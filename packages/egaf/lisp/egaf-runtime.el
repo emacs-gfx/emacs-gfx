@@ -36,7 +36,10 @@
 (require 'egaf-scene)
 
 (defvar bookmark-make-record-function)
+(defvar egaf--layout-isolated-p)
+(declare-function egaf--expand-for-viewport "egaf-component" (raw-tree root-context app inst-table))
 (declare-function egaf--dom-notify-flush "egaf-dom" (app))
+(declare-function egaf--dom-notify-view-switch "egaf-dom" (app))
 (declare-function egaf--dom-reset-visuals "egaf-dom" (app))
 (declare-function egaf--dom-cleanup "egaf-dom" (app))
 (declare-function egaf--dom-xy-to-pos "egaf-dom" (app screen-x screen-y &optional max-dist pane-bounds pure-text-only))
@@ -171,7 +174,44 @@
   dom
   on-gamepad
   on-key
-  (inline nil))
+  (inline nil)
+  (peers nil)
+  (window-hosted nil)
+  (host-options nil))
+
+(cl-defstruct (egaf--peer-view (:constructor egaf--peer-view-make) (:copier nil))
+  "Secondary live Emacs window viewport hosting the same `egaf-app' buffer."
+  window
+  canvas
+  scene
+  motion
+  lbox
+  concrete-tree
+  scroll-offsets
+  (dirty-scroll-coords nil)
+  (width 1000.0)
+  (height 680.0)
+  (cached-scale 1.0)
+  (hovered-key nil)
+  (hovered-keys nil)
+  (hovered-id nil)
+  (hovered-lbox nil)
+  (last-cursor 'default)
+  (last-pointer-x nil)
+  (last-pointer-y nil)
+  (recommit-timer nil))
+
+(defvar egaf--active-peer nil
+  "Bound to the active `egaf--peer-view' while dispatching on a secondary window.")
+
+(defvar egaf--window-hosted-apps nil
+  "Live window-hosted `egaf-app' instances tracked for split-window sync.")
+
+(defvar egaf--window-hooks-installed nil
+  "Non-nil while global Emacs window-sync hooks for `egaf' are active.")
+
+(defvar egaf--in-sync-windows nil
+  "Reentrancy guard for `egaf--sync-app-windows'.")
 
 (eval-and-compile
   ;; Clear retired `cl-defstruct' slot inliners from `egaf <= 0.1.17' so
@@ -250,8 +290,12 @@ reset Emacs's internal `current-idle-time' clock."
 (defun egaf--schedule-app-flush (app)
   "Flush APP immediately if budget allows, else coalesce to next 120 Hz frame."
   (when (and (egaf-live-p app) (not (egaf-app-headless app)))
-    (if (or noninteractive (not (display-graphic-p)))
-        (egaf--flush-app app)
+    (cond
+     (egaf--active-peer
+      (setf (egaf-app-dirty app) t))
+     ((or noninteractive (not (display-graphic-p)))
+      (egaf--flush-app app))
+     (t
       (let* ((now (float-time))
              (elapsed (- now (float (or (egaf-app-last-flush-time app) 0.0)))))
         (if (and (not executing-kbd-macro) (>= elapsed 0.0075))
@@ -266,7 +310,7 @@ reset Emacs's internal `current-idle-time' clock."
                      (when (and (egaf-live-p app)
                                 (not (egaf-app-headless app))
                                 (egaf-app-dirty app))
-                       (egaf--flush-app app)))))))))))
+                       (egaf--flush-app app))))))))))))
 
 (defun egaf--drain-commit-apps ()
   "Flush all dirty `egaf-app' instances queued during reactive phase 1."
@@ -389,6 +433,10 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
     (setf (egaf-app-style app) resolved)
     (egaf-layout-clear-memo)
     (egaf--sync-buffer-bg app bg)
+    (dolist (peer (egaf-app-peers app))
+      (when-let* ((pcv (egaf--peer-view-canvas peer)))
+        (when (egfx-live-p pcv)
+          (egfx-configure pcv :background bg))))
     (when-let* ((cv (egaf-app-canvas app)))
       (when (and (not (egaf-app-headless app)) (egfx-live-p cv))
         (egfx-configure cv :background bg)
@@ -495,9 +543,13 @@ Bypasses reconcile, layout, and full scene diffing for 60 FPS compositor motion.
              (not (egaf-app-headless app))
              (egaf-app-canvas app)
              node-id prop-overrides)
-    (egaf--scene-patch-batch
-     (egaf-app-scene app) (egaf-app-canvas app)
-     (list (cons node-id prop-overrides)))))
+    (let ((patches (list (cons node-id prop-overrides))))
+      (dolist (peer (egaf-app-peers app))
+        (when (egfx-live-p (egaf--peer-view-canvas peer))
+          (egaf--scene-patch-batch
+           (egaf--peer-view-scene peer) (egaf--peer-view-canvas peer) patches)))
+      (egaf--scene-patch-batch
+       (egaf-app-scene app) (egaf-app-canvas app) patches))))
 
 (defun egaf-scene-patch-batch (app patches)
   "Apply a batch of O(1) compositor PATCHES on APP in one GPU commit.
@@ -506,6 +558,10 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
              (not (egaf-app-headless app))
              (egaf-app-canvas app)
              patches)
+    (dolist (peer (egaf-app-peers app))
+      (when (egfx-live-p (egaf--peer-view-canvas peer))
+        (egaf--scene-patch-batch
+         (egaf--peer-view-scene peer) (egaf--peer-view-canvas peer) patches)))
     (egaf--scene-patch-batch
      (egaf-app-scene app) (egaf-app-canvas app) patches)))
 
@@ -1741,33 +1797,32 @@ viewport updates `scroll-y' atomically inside `egaf-layout' before GPU paint."
   "Reveal auto-hide overlay scrollbar for SCROLL-ID and schedule fade-out."
   (when (and (egaf-live-p app) (eq egaf-scrollbar-visibility 'auto))
     (let* ((scene (egaf-app-scene app))
+           (cv (egaf-app-canvas app))
+           (motion (egaf-app-motion app))
            (timers (egaf--scene-scrollbar-timers scene))
            (old-tm (gethash scroll-id timers)))
       (when (timerp old-tm)
         (ignore-errors (cancel-timer old-tm)))
-      (when-let* ((m (egaf-app-motion app)))
-        (remhash (cons 'sb-alpha scroll-id) (egaf--motion-tracks m)))
+      (when motion
+        (remhash (cons 'sb-alpha scroll-id) (egaf--motion-tracks motion)))
       (puthash scroll-id 1.0 (egaf--scene-scrollbar-alpha scene))
       (puthash scroll-id
                (run-at-time
                 0.85 nil
                 (lambda ()
-                  (when (egaf-live-p app)
-                    (let ((sc (egaf-app-scene app)))
-                      (remhash scroll-id (egaf--scene-scrollbar-timers sc))
-                      (if egaf-motion-enabled
-                          (egaf--motion-tween
-                           (egaf-app-motion app) (cons 'sb-alpha scroll-id)
-                           1.0 0.0 :duration 0.28 :ease 'ease-out
-                           :on-update
-                           (lambda (a)
-                             (when (egaf-live-p app)
-                               (egaf--scene-update-scrollbar-alpha
-                                (egaf-app-scene app) (egaf-app-canvas app)
-                                scroll-id a (egaf-app-style app)))))
-                        (egaf--scene-update-scrollbar-alpha
-                         sc (egaf-app-canvas app)
-                         scroll-id 0.0 (egaf-app-style app)))))))
+                  (when (and (egaf-live-p app) (egfx-live-p cv))
+                    (remhash scroll-id (egaf--scene-scrollbar-timers scene))
+                    (if (and egaf-motion-enabled motion)
+                        (egaf--motion-tween
+                         motion (cons 'sb-alpha scroll-id)
+                         1.0 0.0 :duration 0.28 :ease 'ease-out
+                         :on-update
+                         (lambda (a)
+                           (when (and (egaf-live-p app) (egfx-live-p cv))
+                             (egaf--scene-update-scrollbar-alpha
+                              scene cv scroll-id a (egaf-app-style app)))))
+                      (egaf--scene-update-scrollbar-alpha
+                       scene cv scroll-id 0.0 (egaf-app-style app))))))
                timers))))
 
 (defun egaf--apply-scroll-step (app slb scroll-id tx ty)
@@ -2273,10 +2328,21 @@ KIND is `hover' or `active'."
               (egaf-app-press-click-targets app) nil)
       (let ((buf (egaf-app-buffer app)))
         (when (buffer-live-p buf)
-          (when-let* ((win (get-buffer-window buf (selected-frame))))
+          (when-let* ((win (let ((aw (egaf-app-window app)))
+                             (if (and (window-live-p aw) (eq (window-buffer aw) buf))
+                                 aw
+                               (get-buffer-window buf (selected-frame))))))
             (unless (eq win (selected-window))
               (select-window win)))
           (with-current-buffer buf
+            (when (and (bound-and-true-p isearch-mode)
+                       (fboundp 'isearch-done))
+              (ignore-errors (isearch-done))
+              (when (and (not noninteractive)
+                         (current-message)
+                         (not (active-minibuffer-window)))
+                (let ((message-log-max nil))
+                  (message nil))))
             (egaf--sync-scroll-coords app)
             (egaf--clear-tooltip app t)
             (let* ((x (float (or (plist-get ev :x) -1.0)))
@@ -2370,7 +2436,10 @@ KIND is `hover' or `active'."
               (egaf-app-press-click-targets app) nil)
       (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
-        (when-let* ((win (get-buffer-window buf (selected-frame))))
+        (when-let* ((win (let ((aw (egaf-app-window app)))
+                           (if (and (window-live-p aw) (eq (window-buffer aw) buf))
+                               aw
+                             (get-buffer-window buf (selected-frame))))))
           (unless (eq win (selected-window))
             (select-window win)))
         (with-current-buffer buf
@@ -2946,21 +3015,33 @@ dialogs reuse their exact `eq' vnode across frames."
   (when (egaf-live-p app)
     (if (or noninteractive (not (display-graphic-p)))
         (egaf--recommit-scene app)
-      (unless (timerp (egaf-app-recommit-timer app))
-        (setf (egaf-app-recommit-timer app)
-              (run-at-time 0.010 nil
-                           (lambda ()
-                             (when (egaf-app-p app)
-                               (setf (egaf-app-recommit-timer app) nil))
-                             (when (egaf-live-p app)
-                               (egaf--recommit-scene app)))))))))
+      (let ((target-peer egaf--active-peer))
+        (unless (timerp (egaf-app-recommit-timer app))
+          (setf (egaf-app-recommit-timer app)
+                (run-at-time
+                 0.010 nil
+                 (lambda ()
+                   (cond
+                    (target-peer
+                     (setf (egaf--peer-view-recommit-timer target-peer) nil)
+                     (when (and (egaf-live-p app)
+                                (memq target-peer (egaf-app-peers app))
+                                (egfx-live-p (egaf--peer-view-canvas target-peer)))
+                       (egaf--call-with-peer-view
+                        app target-peer
+                        (lambda () (egaf--recommit-scene app)))))
+                    (t
+                     (when (egaf-app-p app)
+                       (setf (egaf-app-recommit-timer app) nil))
+                     (when (egaf-live-p app)
+                       (egaf--recommit-scene app))))))))))))
 
 (defun egaf--app-frame (app)
   "Return host parent Emacs frame for EGAF APP."
   (let* ((buf (and (egaf-app-p app) (egaf-app-buffer app)))
-         (win (or (and (buffer-live-p buf) (get-buffer-window buf t))
-                  (and (egaf-app-p app) (window-live-p (egaf-app-window app))
-                       (egaf-app-window app))))
+         (win (or (and (egaf-app-p app) (window-live-p (egaf-app-window app))
+                       (egaf-app-window app))
+                  (and (buffer-live-p buf) (get-buffer-window buf t))))
          (f (if (window-live-p win) (window-frame win) (selected-frame))))
     (when (and (framep f) (frame-live-p f))
       (or (frame-parent f) f))))
@@ -3096,7 +3177,14 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
          (egaf-app-lbox app)
          (plist-get st :bg)
          (egaf--scene-state-for app st))
-        (egaf--sync-ime-cursor-spot app)))))
+        (unless egaf--active-peer
+          (egaf--sync-ime-cursor-spot app)
+          (dolist (peer (egaf-app-peers app))
+            (when (and (egfx-live-p (egaf--peer-view-canvas peer))
+                       (egaf--peer-view-lbox peer))
+              (egaf--call-with-peer-view
+               app peer
+               (lambda () (egaf--recommit-scene app))))))))))
 
 (defun egaf--prepare-virtual-node (node style vw)
   "Expand `component', `:class', `($ :var)', and font/color on virtual NODE."
@@ -3180,7 +3268,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                                 :scroll-offsets (egaf-app-scroll-offsets app))))
         (when lbox
           (setf (egaf-app-lbox app) lbox)
-          (egaf--sync-editables app lbox)
+          (unless egaf--active-peer
+            (egaf--sync-editables app lbox))
           (egaf--recommit-scene app))))))
 
 (defun egaf--min-viewport-dim (app)
@@ -3404,6 +3493,10 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                  :file-cache (egaf-app-file-cache app)
                  :on-image-ready (egaf--on-image-ready-for app)))
           (egaf--sync-ime-cursor-spot app)
+          (when (egaf-app-peers app)
+            (dolist (peer (copy-sequence (egaf-app-peers app)))
+              (when (memq peer (egaf-app-peers app))
+                (egaf--flush-peer-view app peer))))
           (when (fboundp 'egaf--dom-notify-flush)
             (egaf--dom-notify-flush app))))))))
 
@@ -3641,6 +3734,12 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
       (setf (egaf-app-on-unmount app) nil))
     (when (egaf-app-motion app)
       (egaf--motion-clear (egaf-app-motion app)))
+    (dolist (peer (copy-sequence (egaf-app-peers app)))
+      (egaf--destroy-peer-view peer))
+    (setf (egaf-app-peers app) nil
+          (egaf-app-window-hosted app) nil)
+    (setq egaf--window-hosted-apps (delq app egaf--window-hosted-apps))
+    (egaf--update-window-hooks)
     (egaf--unmount-all-instances (egaf-app-instances app))
     (let ((cv (egaf-app-canvas app))
           (buf (egaf-app-buffer app)))
@@ -3886,6 +3985,514 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
       (with-current-buffer b
         (and (egaf-live-p egaf--buffer-app) egaf--buffer-app)))))
 
+(defun egaf--copy-scroll-offsets (src)
+  "Return a shallow copy of `scroll-offsets' hash table SRC."
+  (let ((dst (make-hash-table :test #'equal)))
+    (when (hash-table-p src)
+      (maphash (lambda (k v)
+                 (puthash k (if (consp v) (cons (car v) (cdr v)) v) dst))
+               src))
+    dst))
+
+(defun egaf--swap-peer-slots (app peer)
+  "Swap per-window viewport state in place between APP and PEER."
+  (cl-rotatef (egaf-app-window app) (egaf--peer-view-window peer))
+  (cl-rotatef (egaf-app-canvas app) (egaf--peer-view-canvas peer))
+  (cl-rotatef (egaf-app-scene app) (egaf--peer-view-scene peer))
+  (cl-rotatef (egaf-app-motion app) (egaf--peer-view-motion peer))
+  (cl-rotatef (egaf-app-lbox app) (egaf--peer-view-lbox peer))
+  (cl-rotatef (egaf-app-concrete-tree app) (egaf--peer-view-concrete-tree peer))
+  (cl-rotatef (egaf-app-scroll-offsets app) (egaf--peer-view-scroll-offsets peer))
+  (cl-rotatef (egaf-app-dirty-scroll-coords app) (egaf--peer-view-dirty-scroll-coords peer))
+  (cl-rotatef (egaf-app-width app) (egaf--peer-view-width peer))
+  (cl-rotatef (egaf-app-height app) (egaf--peer-view-height peer))
+  (cl-rotatef (egaf-app-cached-scale app) (egaf--peer-view-cached-scale peer))
+  (cl-rotatef (egaf-app-hovered-key app) (egaf--peer-view-hovered-key peer))
+  (cl-rotatef (egaf-app-hovered-keys app) (egaf--peer-view-hovered-keys peer))
+  (cl-rotatef (egaf-app-hovered-id app) (egaf--peer-view-hovered-id peer))
+  (cl-rotatef (egaf-app-hovered-lbox app) (egaf--peer-view-hovered-lbox peer))
+  (cl-rotatef (egaf-app-last-cursor app) (egaf--peer-view-last-cursor peer))
+  (cl-rotatef (egaf-app-last-pointer-x app) (egaf--peer-view-last-pointer-x peer))
+  (cl-rotatef (egaf-app-last-pointer-y app) (egaf--peer-view-last-pointer-y peer))
+  (cl-rotatef (egaf-app-recommit-timer app) (egaf--peer-view-recommit-timer peer)))
+
+(defun egaf--call-with-peer-view (app peer fn)
+  "Execute zero-arg FN with PEER temporarily swapped into APP's viewport slots."
+  (if (not (and (egaf-app-p app) (egaf--peer-view-p peer)))
+      (funcall fn)
+    (let ((egaf--active-peer peer)
+          (egaf--layout-isolated-p t))
+      (egaf--swap-peer-slots app peer)
+      (unwind-protect
+          (funcall fn)
+        (egaf--swap-peer-slots app peer)))
+    (when (and (null egaf--active-peer)
+               (egaf-live-p app)
+               (egaf-app-dirty app))
+      (egaf--schedule-app-flush app))))
+
+(defun egaf--peer-for-canvas (app cv)
+  "Return the `egaf--peer-view' on APP owning canvas CV, or nil."
+  (and cv (cl-find cv (egaf-app-peers app) :key #'egaf--peer-view-canvas :test #'eq)))
+
+(defun egaf--peer-for-window (app win)
+  "Return the `egaf--peer-view' on APP anchored to Emacs WIN, or nil."
+  (and win (cl-find win (egaf-app-peers app) :key #'egaf--peer-view-window :test #'eq)))
+
+(defun egaf--activate-peer-view (app peer)
+  "Promote secondary split-window PEER to APP's active primary viewport in O(1)."
+  (when (and (egaf-app-p app)
+             (egaf--peer-view-p peer)
+             (memq peer (egaf-app-peers app)))
+    (let ((vp-diff (or (> (abs (- (egaf-app-width app)
+                                  (egaf--peer-view-width peer)))
+                          0.05)
+                       (> (abs (- (egaf-app-height app)
+                                  (egaf--peer-view-height peer)))
+                          0.05)
+                       (> (abs (- (egaf-app-cached-scale app)
+                                  (egaf--peer-view-cached-scale peer)))
+                          0.001))))
+      (when (and (egaf-app-scene app)
+                 (egaf-app-canvas app)
+                 (egfx-live-p (egaf-app-canvas app)))
+        (ignore-errors
+          (egaf--scene-clear-visual-text (egaf-app-scene app) (egaf-app-canvas app)))
+        (ignore-errors
+          (egfx-set-ime-cursor-rect (egaf-app-canvas app) nil)))
+      (egaf--swap-peer-slots app peer)
+      (when vp-diff
+        (setf (egaf-app-root-dirty app) t))
+      (egaf--sync-ime-cursor-spot app)
+      (when (fboundp 'egaf--dom-notify-view-switch)
+        (egaf--dom-notify-view-switch app)))
+    t))
+
+(defun egaf--focus-canvas-view (app cv)
+  "Select CV's window and promote CV to APP's active viewport when clicked."
+  (when (and (egaf-live-p app) cv)
+    (cond
+     ((eq cv (egaf-app-canvas app))
+      (let ((win (egaf-app-window app))
+            (buf (egaf-app-buffer app)))
+        (when (and (window-live-p win)
+                   (eq (window-buffer win) buf)
+                   (not (eq win (selected-window))))
+          (select-window win))))
+     (t
+      (when-let* ((peer (egaf--peer-for-canvas app cv)))
+        (let ((pwin (egaf--peer-view-window peer))
+              (buf (egaf-app-buffer app)))
+          (when (and (window-live-p pwin)
+                     (eq (window-buffer pwin) buf)
+                     (not (eq pwin (selected-window))))
+            (select-window pwin)))
+        (egaf--activate-peer-view app peer))))))
+
+(defun egaf--call-with-canvas-view (app cv fn)
+  "Run zero-arg FN against whichever view (primary or peer) owns canvas CV."
+  (cond
+   ((or (null cv) (eq cv (egaf-app-canvas app)))
+    (funcall fn))
+   (t
+    (if-let* ((peer (egaf--peer-for-canvas app cv)))
+        (egaf--call-with-peer-view app peer fn)
+      (funcall fn)))))
+
+(defun egaf--destroy-peer-view (peer)
+  "Dispose timers, animations, and GPU canvas owned by secondary PEER."
+  (when (egaf--peer-view-p peer)
+    (when (timerp (egaf--peer-view-recommit-timer peer))
+      (ignore-errors (cancel-timer (egaf--peer-view-recommit-timer peer)))
+      (setf (egaf--peer-view-recommit-timer peer) nil))
+    (when-let* ((sc (egaf--peer-view-scene peer))
+                (sb-tms (egaf--scene-scrollbar-timers sc)))
+      (maphash (lambda (_k tm)
+                 (when (timerp tm) (ignore-errors (cancel-timer tm))))
+               sb-tms)
+      (clrhash sb-tms))
+    (when (egaf--peer-view-motion peer)
+      (ignore-errors (egaf--motion-clear (egaf--peer-view-motion peer)))
+      (setf (egaf--peer-view-motion peer) nil))
+    (let ((cv (egaf--peer-view-canvas peer)))
+      (setf (egaf--peer-view-canvas peer) nil
+            (egaf--peer-view-lbox peer) nil
+            (egaf--peer-view-concrete-tree peer) nil)
+      (when (and cv (egfx-live-p cv))
+        (ignore-errors (egfx-set-ime-cursor-rect cv nil))
+        (ignore-errors (egfx-close cv))))))
+
+(defun egaf--flush-peer-view (app peer)
+  "Reconcile, lay out, and commit secondary split-window PEER for APP."
+  (let ((cv (egaf--peer-view-canvas peer))
+        (pwin (egaf--peer-view-window peer)))
+    (when (and (egaf-live-p app)
+               (not (egaf-app-headless app))
+               cv (egfx-live-p cv))
+      (when (timerp (egaf--peer-view-recommit-timer peer))
+        (ignore-errors (cancel-timer (egaf--peer-view-recommit-timer peer)))
+        (setf (egaf--peer-view-recommit-timer peer) nil))
+      (setf (egaf--peer-view-dirty-scroll-coords peer) nil)
+      (let* ((min-dim (egaf--min-viewport-dim app))
+             (pf (and (window-live-p pwin) (window-frame pwin)))
+             (sc (egaf-scale (and (frame-live-p pf) (or (frame-parent pf) pf))
+                             (egaf-app-scale-spec app)))
+             (prev-sc (float (or (egaf--peer-view-cached-scale peer) sc 1.0)))
+             (sz (or (egfx-canvas-size cv)
+                     (cons (* (egaf--peer-view-width peer) prev-sc)
+                           (* (egaf--peer-view-height peer) prev-sc))))
+             (raw-w (float (or (car-safe sz) (* (egaf-app-width app) sc) 1000.0)))
+             (raw-h (float (or (cdr-safe sz) (* (egaf-app-height app) sc) 680.0)))
+             (vw (max min-dim (/ raw-w sc)))
+             (vh (max min-dim (/ raw-h sc)))
+             (style (egaf-app-style app))
+             (same-vp (and (egaf-app-concrete-tree app)
+                           (<= (abs (- vw (egaf-app-width app))) 0.05)
+                           (<= (abs (- vh (egaf-app-height app))) 0.05)
+                           (<= (abs (- sc (egaf-app-cached-scale app))) 0.001)))
+             (concrete
+              (if same-vp
+                  (egaf-app-concrete-tree app)
+                (let* ((peer-ctx (list :app app :vw vw :vh vh :ui-scale sc
+                                       :style style
+                                       :styles (egaf-app-styles app)
+                                       :palette (plist-get style :palette)
+                                       :aesthetic (plist-get style :aesthetic)))
+                       (egaf--current-context peer-ctx)
+                       (egaf--current-app app)
+                       (base-tree (egaf-untracked
+                                    (funcall (egaf-app-render-fn app) app style vw vh)))
+                       (styled-tree (if-let* ((sheet (egaf-app-styles app)))
+                                        (and (egaf-node-p base-tree)
+                                             (egaf-css-cascade-tree base-tree sheet))
+                                      base-tree))
+                       (ov-nodes (egaf--build-runtime-overlay-nodes app style vw vh))
+                       (full-raw (if (and ov-nodes (egaf-node-p styled-tree))
+                                     (egaf--node-make
+                                      :type (egaf-node-type styled-tree)
+                                      :key (egaf-node-key styled-tree)
+                                      :id (egaf-node-id styled-tree)
+                                      :props (egaf-node-props styled-tree)
+                                      :children (append (egaf-node-children styled-tree)
+                                                        ov-nodes))
+                                   styled-tree)))
+                  (and (egaf-node-p full-raw)
+                       (egaf--expand-for-viewport
+                        full-raw peer-ctx app (egaf-app-instances app))))))
+             (egaf--virtual-row-prepare-sig (cons style vw))
+             (egaf--virtual-row-prepare-fn
+              (lambda (n) (egaf--prepare-virtual-node n style vw)))
+             (egaf--layout-isolated-p t)
+             (lbox (and concrete
+                        (egaf-layout concrete vw vh
+                                     :scroll-offsets (egaf--peer-view-scroll-offsets peer)))))
+        (setf (egaf--peer-view-cached-scale peer) sc
+              (egaf--peer-view-width peer) vw
+              (egaf--peer-view-height peer) vh
+              (egaf--peer-view-concrete-tree peer) concrete)
+        (when lbox
+          (setf (egaf--peer-view-lbox peer) lbox)
+          (when (or (egaf--peer-view-hovered-keys peer)
+                    (and (numberp (egaf--peer-view-last-pointer-x peer))
+                         (numberp (egaf--peer-view-last-pointer-y peer))))
+            (let* ((px (egaf--peer-view-last-pointer-x peer))
+                   (py (egaf--peer-view-last-pointer-y peer))
+                   (fresh-chain (when (and (numberp px) (numberp py))
+                                  (egaf--hit-chain lbox px py)))
+                   (fresh-keys
+                    (if (and (numberp px) (numberp py))
+                        (mapcar #'egaf-lbox-key
+                                (cl-remove-if-not #'egaf--interactive-p fresh-chain))
+                      (cl-remove-if-not (lambda (k) (egaf--find-lbox-by-key lbox k))
+                                        (egaf--peer-view-hovered-keys peer))))
+                   (top-lb (and (car fresh-keys) (egaf--find-lbox-by-key lbox (car fresh-keys)))))
+              (setf (egaf--peer-view-hovered-keys peer) fresh-keys
+                    (egaf--peer-view-hovered-key peer) (car fresh-keys)
+                    (egaf--peer-view-hovered-id peer) (and top-lb (egaf-lbox-id top-lb)))
+              (when (and (numberp px) (numberp py))
+                (let ((cur (egaf--cursor-for-chain fresh-chain)))
+                  (unless (eq cur (egaf--peer-view-last-cursor peer))
+                    (setf (egaf--peer-view-last-cursor peer) cur)
+                    (egfx-set-cursor cv cur))))))
+          (egaf--scene-flush
+           (egaf--peer-view-scene peer) cv lbox (plist-get style :bg)
+           (list :hovered-key (egaf--peer-view-hovered-key peer)
+                 :hovered-keys (egaf--peer-view-hovered-keys peer)
+                 :active-key nil
+                 :focused-id (egaf-app-focused-id app)
+                 :focus-visible nil
+                 :motion (egaf--peer-view-motion peer)
+                 :editable-map (egaf-app-editable-map app)
+                 :style style
+                 :ui-scale sc
+                 :inspector nil
+                 :file-cache (egaf-app-file-cache app)
+                 :on-image-ready (egaf--on-image-ready-for app))))))))
+
+(defun egaf--build-app-canvas (app target-in &rest opts)
+  "Construct an `egfx-canvas' for APP on TARGET-IN routing events per view."
+  (let* ((cv-cell (list nil))
+         (resolved-style (egaf-app-style app))
+         (cv (egfx-canvas
+              :in target-in
+              :columns (or (plist-get opts :columns) 60)
+              :rows (or (plist-get opts :rows) 14)
+              :width (round (or (plist-get opts :width) (egaf-app-width app) 1000.0))
+              :height (round (or (plist-get opts :height) (egaf-app-height app) 680.0))
+              :backend (plist-get opts :backend)
+              :fallback (plist-get opts :fallback)
+              :background (plist-get resolved-style :bg)
+              :key-mode (or (plist-get opts :key-mode) 'emacs)
+              :occlusion (plist-get opts :occlusion)
+              :multi-window (or (plist-get opts :multi-window) 'active-only)
+              :on-click
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--focus-canvas-view app (car cv-cell))
+                  (egaf--handle-click app (egaf--scale-pointer-event app ev))))
+              :on-double-click
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--focus-canvas-view app (car cv-cell))
+                  (egaf--handle-double-click app (egaf--scale-pointer-event app ev))))
+              :on-pointer-down
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--focus-canvas-view app (car cv-cell))
+                  (egaf--handle-pointer-down app (egaf--scale-pointer-event app ev))))
+              :on-pointer-up
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--call-with-canvas-view
+                   app (car cv-cell)
+                   (lambda ()
+                     (egaf--handle-pointer-up app (egaf--scale-pointer-event app ev))))))
+              :on-hover
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--call-with-canvas-view
+                   app (car cv-cell)
+                   (lambda ()
+                     (egaf--handle-hover app (egaf--scale-pointer-event app ev))))))
+              :on-drag
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--call-with-canvas-view
+                   app (car cv-cell)
+                   (lambda ()
+                     (egaf--handle-drag app (egaf--scale-pointer-event app ev))))))
+              :on-wheel
+              (lambda (ev)
+                (egaf--with-frame-gc
+                  (egaf--call-with-canvas-view
+                   app (car cv-cell)
+                   (lambda ()
+                     (egaf--handle-wheel app (egaf--scale-pointer-event app ev t))))))
+              :on-resize
+              (lambda (_cv w h)
+                (when (and (egaf-app-p app) (> w 0) (> h 0))
+                  (let ((this-cv (car cv-cell)))
+                    (cond
+                     ((eq this-cv (egaf-app-canvas app))
+                      (let ((sc (egaf-app-effective-scale app)))
+                        (setf (egaf-app-cached-scale app) sc
+                              (egaf-app-width app) (/ (float w) sc)
+                              (egaf-app-height app) (/ (float h) sc)))
+                      (when (egaf-live-p app)
+                        (egaf-refresh app)))
+                     (t
+                      (when-let* ((peer (egaf--peer-for-canvas app this-cv)))
+                        (let* ((pwin (egaf--peer-view-window peer))
+                               (pf (and (window-live-p pwin) (window-frame pwin)))
+                               (sc (egaf-scale (and (frame-live-p pf) (or (frame-parent pf) pf))
+                                               (egaf-app-scale-spec app))))
+                          (setf (egaf--peer-view-cached-scale peer) sc
+                                (egaf--peer-view-width peer) (/ (float w) sc)
+                                (egaf--peer-view-height peer) (/ (float h) sc)))
+                        (when (and (egaf-live-p app) (not egaf--in-sync-windows))
+                          (egaf--flush-peer-view app peer))))))))
+              :on-key (egaf-app-on-key app)
+              :on-gamepad (egaf-app-on-gamepad app)
+              :on-native-event
+              (lambda (ev)
+                (pcase (plist-get ev :type)
+                  ('ime-preedit
+                   (egaf--with-frame-gc
+                     (egaf--handle-ime-preedit app ev)))
+                  ('closed
+                   (let ((this-cv (car cv-cell)))
+                     (cond
+                      ((when-let* ((peer (egaf--peer-for-canvas app this-cv)))
+                         (setf (egaf-app-peers app) (delq peer (egaf-app-peers app)))
+                         (egaf--destroy-peer-view peer)
+                         t))
+                      ((and (eq this-cv (egaf-app-canvas app))
+                            (egaf-app-peers app))
+                       (let ((next-peer (car (egaf-app-peers app))))
+                         (egaf--activate-peer-view app next-peer)
+                         (setf (egaf-app-peers app) (delq next-peer (egaf-app-peers app)))
+                         (egaf--destroy-peer-view next-peer)))
+                      ((egaf-live-p app)
+                       (egaf-unmount app))))))))))
+    (setcar cv-cell cv)
+    cv))
+
+(defun egaf--create-peer-view (app win)
+  "Mount and flush a new secondary split-window `egaf--peer-view' on APP for WIN."
+  (let* ((buf (egaf-app-buffer app))
+         (opts (egaf-app-host-options app))
+         (pf (and (window-live-p win) (window-frame win)))
+         (sc (egaf-scale (and (frame-live-p pf) (or (frame-parent pf) pf))
+                         (egaf-app-scale-spec app)))
+         (cv (with-current-buffer buf
+               (apply #'egaf--build-app-canvas app win opts)))
+         (sz (egfx-canvas-size cv))
+         (vw (if (and sz (numberp (car sz)) (> (car sz) 0))
+                 (/ (float (car sz)) sc)
+               (egaf-app-width app)))
+         (vh (if (and sz (numberp (cdr sz)) (> (cdr sz) 0))
+                 (/ (float (cdr sz)) sc)
+               (egaf-app-height app)))
+         (peer (egaf--peer-view-make
+                :window win
+                :canvas cv
+                :scene (egaf--scene-make)
+                :scroll-offsets (egaf--copy-scroll-offsets (egaf-app-scroll-offsets app))
+                :width vw
+                :height vh
+                :cached-scale sc)))
+    (setf (egaf--peer-view-motion peer)
+          (egaf--motion-make
+           :canvas cv
+           :on-tick (lambda ()
+                      (when (and (egaf-live-p app) (egfx-live-p cv))
+                        (egaf--call-with-canvas-view
+                         app cv
+                         (lambda () (egaf--recommit-scene app)))))))
+    (setf (egaf-app-peers app) (append (egaf-app-peers app) (list peer)))
+    (egaf--flush-peer-view app peer)
+    peer))
+
+(defun egaf--live-buffer-windows (buf)
+  "Return all live Emacs windows currently displaying BUF."
+  (when (buffer-live-p buf)
+    (cl-remove-if-not #'window-live-p (get-buffer-window-list buf nil t))))
+
+(defun egaf--desired-primary-window (app wins)
+  "Choose which window in WINS should act as APP's active primary viewport."
+  (let ((sel (selected-window)))
+    (cond
+     ((memq sel wins) sel)
+     ((and (minibuffer-window-active-p sel)
+           (let ((mw (minibuffer-selected-window)))
+             (and (memq mw wins) mw))))
+     ((memq (egaf-app-window app) wins) (egaf-app-window app))
+     (t (car wins)))))
+
+(defun egaf--sync-app-windows (app)
+  "Ensure every live Emacs window showing APP's buffer owns a live GPU viewport."
+  (when (and (not egaf--in-sync-windows)
+             (egaf-app-p app)
+             (egaf-app-window-hosted app)
+             (not (egaf-app-headless app))
+             (not (egaf-app-inline app))
+             (egaf-live-p app))
+    (let* ((buf (egaf-app-buffer app))
+           (wins (egaf--live-buffer-windows buf)))
+      (when (buffer-live-p buf)
+        (let* ((cur-win (egaf-app-window app))
+               (peers (egaf-app-peers app))
+               (desired (and wins (egaf--desired-primary-window app wins))))
+          ;; O(1) zero-allocation fast path when window assignment is unchanged.
+          (unless (and (eq cur-win desired)
+                       (if (null (cdr wins))
+                           (null peers)
+                         (and (= (length peers) (1- (length wins)))
+                              (cl-every (lambda (p)
+                                          (memq (egaf--peer-view-window p) wins))
+                                        peers)
+                              (cl-every #'egfx-live-p
+                                        (mapcar #'egaf--peer-view-canvas peers)))))
+            (let ((egaf--in-sync-windows t))
+              (egaf--sync-window-chrome buf)
+              ;; 1. Prune peers whose window closed or switched to another buffer.
+              (dolist (p (copy-sequence (egaf-app-peers app)))
+                (unless (and (memq (egaf--peer-view-window p) wins)
+                             (egfx-live-p (egaf--peer-view-canvas p)))
+                  (setf (egaf-app-peers app) (delq p (egaf-app-peers app)))
+                  (egaf--destroy-peer-view p)))
+              (cond
+               ;; 2. Buffer currently offscreen in all windows: keep primary warm.
+               ((null wins)
+                (setf (egaf-app-window app) nil))
+               (t
+                ;; 3. Align active primary viewport with `desired'.
+                (cond
+                 ((and (eq (egaf-app-window app) desired)
+                       (egfx-live-p (egaf-app-canvas app)))
+                  nil)
+                 ;; `desired' already owns a live peer: promote in O(1)!
+                 ((when-let* ((existing-peer (egaf--peer-for-window app desired)))
+                    (let ((old-still-shown (memq (egaf-app-window app) wins)))
+                      (egaf--activate-peer-view app existing-peer)
+                      (unless old-still-shown
+                        (setf (egaf-app-peers app)
+                              (delq existing-peer (egaf-app-peers app)))
+                        (egaf--destroy-peer-view existing-peer)))
+                    t))
+                 ;; Old primary window is STILL displaying `buf' too (e.g. user
+                 ;; switched a second window to `buf'): mount new view on
+                 ;; `desired' and promote it while keeping old primary as a peer!
+                 ((and (memq (egaf-app-window app) wins)
+                       (egfx-live-p (egaf-app-canvas app)))
+                  (let ((new-peer (egaf--create-peer-view app desired)))
+                    (egaf--activate-peer-view app new-peer)))
+                 ;; Old primary window is offscreen/gone: re-anchor primary canvas.
+                 ((egfx-live-p (egaf-app-canvas app))
+                  (setf (egaf-app-window app) desired)
+                  (egfx-configure (egaf-app-canvas app) :in desired)
+                  (egfx-refresh (egaf-app-canvas app)))
+                 (t
+                  (apply #'egaf--attach-canvas-to-app app :window desired
+                         (egaf-app-host-options app))))
+                ;; Sync primary geometry first so equal-width splits hit the
+                ;; zero-reconcile `same-vp' fast path on new peer creation!
+                (when (egfx-live-p (egaf-app-canvas app))
+                  (egfx-refresh (egaf-app-canvas app)))
+                ;; 4. Mount peer views for any remaining split windows showing `buf'.
+                (dolist (w wins)
+                  (unless (or (eq w (egaf-app-window app))
+                              (egaf--peer-for-window app w))
+                    (egaf--create-peer-view app w))))))))))))
+
+(defun egaf--hook-sync-windows (&rest _args)
+  "Global Emacs hook keeping split windows in sync for all live EGAF buffers."
+  (when (and egaf--window-hosted-apps (not egaf--in-sync-windows))
+    (dolist (app (copy-sequence egaf--window-hosted-apps))
+      (if (and (egaf-app-p app)
+               (egaf-app-window-hosted app)
+               (egaf-live-p app))
+          (ignore-errors (egaf--sync-app-windows app))
+        (setq egaf--window-hosted-apps (delq app egaf--window-hosted-apps))))
+    (unless egaf--window-hosted-apps
+      (egaf--update-window-hooks))))
+
+(defun egaf--update-window-hooks ()
+  "Install global EGAF split-window hooks when active, remove when idle."
+  (cond
+   ((and egaf--window-hosted-apps (not egaf--window-hooks-installed))
+    (setq egaf--window-hooks-installed t)
+    (add-hook 'pre-redisplay-functions #'egaf--hook-sync-windows -20)
+    (add-hook 'window-configuration-change-hook #'egaf--hook-sync-windows)
+    (add-hook 'window-buffer-change-functions #'egaf--hook-sync-windows)
+    (add-hook 'window-size-change-functions #'egaf--hook-sync-windows))
+   ((and (null egaf--window-hosted-apps) egaf--window-hooks-installed)
+    (setq egaf--window-hooks-installed nil)
+    (remove-hook 'pre-redisplay-functions #'egaf--hook-sync-windows)
+    (remove-hook 'window-configuration-change-hook #'egaf--hook-sync-windows)
+    (remove-hook 'window-buffer-change-functions #'egaf--hook-sync-windows)
+    (remove-hook 'window-size-change-functions #'egaf--hook-sync-windows))))
+
 (cl-defun egaf--attach-canvas-to-app (app &key window in backend fallback
                                           (columns 60) (rows 14)
                                           (multi-window 'active-only)
@@ -3899,16 +4506,25 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
                      (in in)
                      (use-mock 'detached)
                      (t (or window (get-buffer-window buf) (selected-window)))))
+         (win-hosted-p (and (windowp target-in)
+                            (not (or (eq in 'point) (overlayp in)))
+                            t))
          (width (round (or (egaf-app-width app) 1000.0)))
          (height (round (or (egaf-app-height app) 680.0)))
          (resolved-style (egaf-app-style app))
-         (on-key (egaf-app-on-key app))
-         (on-gamepad (egaf-app-on-gamepad app)))
-    ;; Dispose timers, motion state, and retained GPU diff cache from any prior
-    ;; canvas so the freshly created canvas receives 100% of items, groups, bg,
-    ;; and visual-text overlays on its first flush.
+         (host-opts (list :columns columns :rows rows
+                          :width width :height height
+                          :backend eff-backend :fallback eff-fallback
+                          :key-mode key-mode :occlusion occlusion
+                          :multi-window multi-window)))
+    ;; Dispose timers, motion state, peers, and retained GPU diff cache from any
+    ;; prior canvas so the freshly created canvas receives 100% of items, groups,
+    ;; bg, and visual-text overlays on its first flush.
     (egaf--cancel-recommit-timer app)
     (egaf--cancel-flush-timer app)
+    (dolist (peer (copy-sequence (egaf-app-peers app)))
+      (egaf--destroy-peer-view peer))
+    (setf (egaf-app-peers app) nil)
     (when (timerp (egaf-app-persist-timer app))
       (ignore-errors (cancel-timer (egaf-app-persist-timer app)))
       (setf (egaf-app-persist-timer app) nil)
@@ -3919,7 +4535,9 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
     (egaf--scene-reset (egaf-app-scene app))
     (when (fboundp 'egaf--dom-reset-visuals)
       (egaf--dom-reset-visuals app))
-    (setf (egaf-app-window app) window
+    (setf (egaf-app-window app) (and (windowp target-in) target-in)
+          (egaf-app-window-hosted app) win-hosted-p
+          (egaf-app-host-options app) host-opts
           (egaf-app-headless app) nil
           (egaf-app-inline app) (or (eq in 'point) (overlayp in))
           (egaf-app-root-dirty app) t
@@ -3935,41 +4553,7 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
       (unless (egaf-app-inline app)
         (egaf--sync-window-chrome buf))
       (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t)
-      (let ((cv (egfx-canvas
-                 :in target-in
-                 :columns columns :rows rows
-                 :width width :height height
-                 :backend eff-backend
-                 :fallback eff-fallback
-                 :background (plist-get resolved-style :bg)
-                 :key-mode key-mode
-                 :occlusion occlusion
-                 :multi-window multi-window
-                 :on-click (lambda (ev) (egaf--with-frame-gc (egaf--handle-click app (egaf--scale-pointer-event app ev))))
-                 :on-double-click (lambda (ev) (egaf--with-frame-gc (egaf--handle-double-click app (egaf--scale-pointer-event app ev))))
-                 :on-pointer-down (lambda (ev) (egaf--with-frame-gc (egaf--handle-pointer-down app (egaf--scale-pointer-event app ev))))
-                 :on-pointer-up (lambda (ev) (egaf--with-frame-gc (egaf--handle-pointer-up app (egaf--scale-pointer-event app ev))))
-                 :on-hover (lambda (ev) (egaf--with-frame-gc (egaf--handle-hover app (egaf--scale-pointer-event app ev))))
-                 :on-drag (lambda (ev) (egaf--with-frame-gc (egaf--handle-drag app (egaf--scale-pointer-event app ev))))
-                 :on-wheel (lambda (ev) (egaf--with-frame-gc (egaf--handle-wheel app (egaf--scale-pointer-event app ev t))))
-                 :on-resize (lambda (_cv w h)
-                              (when (and (egaf-app-p app) (> w 0) (> h 0))
-                                (let ((sc (egaf-app-effective-scale app)))
-                                  (setf (egaf-app-cached-scale app) sc
-                                        (egaf-app-width app) (/ (float w) sc)
-                                        (egaf-app-height app) (/ (float h) sc)))
-                                (when (egaf-live-p app)
-                                  (egaf-refresh app))))
-                 :on-key on-key
-                 :on-gamepad on-gamepad
-                 :on-native-event (lambda (ev)
-                                    (pcase (plist-get ev :type)
-                                      ('ime-preedit
-                                       (egaf--with-frame-gc
-                                         (egaf--handle-ime-preedit app ev)))
-                                      ('closed
-                                       (when (egaf-live-p app)
-                                         (egaf-unmount app))))))))
+      (let ((cv (apply #'egaf--build-app-canvas app target-in host-opts)))
         (when-let* ((sz (egfx-canvas-size cv)))
           (when (and (numberp (car sz)) (> (car sz) 0)
                      (numberp (cdr sz)) (> (cdr sz) 0))
@@ -3982,18 +4566,25 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
               (egaf--motion-make
                :canvas cv
                :on-tick (lambda ()
-                          (when (egaf-live-p app)
-                            (egaf--recommit-scene app)))))
+                          (when (and (egaf-live-p app) (egfx-live-p cv))
+                            (egaf--call-with-canvas-view
+                             app cv
+                             (lambda () (egaf--recommit-scene app)))))))
         (if (egaf-app-inline app)
             (cl-pushnew app egaf--inline-apps)
           (setq egaf--buffer-app app))
+        (when win-hosted-p
+          (cl-pushnew app egaf--window-hosted-apps :test #'eq)
+          (egaf--update-window-hooks))
         (when (and (not use-mock) (display-graphic-p))
           (let ((be (plist-get (egfx-canvas-info cv) :backend)))
             (unless (memq be '(native-gpu native-container))
               (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
               (message "[egaf] Hardware GPU backend unavailable (active: %s); run M-x egfx-install-native RET egfx or M-x egfx-doctor"
                        be)))))
-      (egaf-refresh app))
+      (egaf-refresh app)
+      (when win-hosted-p
+        (egaf--sync-app-windows app)))
     app))
 
 (cl-defun egaf-mount (&key name buffer window in render state store styles
@@ -4839,10 +5430,15 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
            ((and (window-live-p win)
                  (not use-mock)
                  (not (eq (egaf-app-window existing) win)))
-            (when-let* ((old-cv (egaf-app-canvas existing)))
-              (ignore-errors (egfx-close old-cv)))
-            (egaf--attach-canvas-to-app
-             existing :window win :backend backend)
+            (if (and (egaf-app-window-hosted existing)
+                     (egfx-live-p (egaf-app-canvas existing)))
+                (progn
+                  (egaf--sync-app-windows existing)
+                  (egaf-refresh existing))
+              (when-let* ((old-cv (egaf-app-canvas existing)))
+                (ignore-errors (egfx-close old-cv)))
+              (egaf--attach-canvas-to-app
+               existing :window win :backend backend))
             existing)
            (t
             (egaf-refresh existing)

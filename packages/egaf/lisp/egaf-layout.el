@@ -78,6 +78,9 @@ Defaults to `elisp'; may also be a custom function `(NODE W H OPTS) -> LBOX'.")
 (defvar egaf--virtual-row-prepare-sig nil
   "Identity signature `(STYLE . VW)' of active `egaf--virtual-row-prepare-fn'.")
 
+(defvar egaf--layout-isolated-p nil
+  "When non-nil, isolate layout from mutating `egaf--layout-memo-table'.")
+
 (defvar egaf--text-width-cache (make-hash-table :test #'equal :size 2048)
   "Bounded in-memory glyph width cache `(TEXT SIZE FONT WEIGHT ITALIC) -> PX'.")
 
@@ -2380,7 +2383,8 @@ parents so inner `:align' / `:justify' / `fill' resolve in a single pass."
                ('portal    (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
                                             :x 0.0 :y 0.0 :w 0.0 :h 0.0))
                (_          (egaf--layout-leaf node avail-w avail-h path-key ctx)))))
-        (when (and (or (egaf-node-children node) is-vscroll (eq ntype 'rich-text))
+        (when (and (not egaf--layout-isolated-p)
+                   (or (egaf-node-children node) is-vscroll (eq ntype 'rich-text))
                    (egaf--subtree-memoizable-p node))
           (let ((rec (vector constraint
                              (if (eq ntype 'scroll)
@@ -2603,7 +2607,8 @@ Returns a pure `egaf-lbox' tree with resolved screen coords and hoisted portals.
           (let* ((vw (max 1.0 (float width)))
                  (vh (max 1.0 (float height)))
                  (portals-cell (list nil))
-                 (claimed (make-hash-table :test #'eq :size 256))
+                 (claimed (unless egaf--layout-isolated-p
+                            (make-hash-table :test #'eq :size 256)))
                  (_ (when (> (hash-table-count egaf--lbox-parent-cache) 16384)
                       (clrhash egaf--lbox-parent-cache)
                       (clrhash egaf--lbox-sticky-cache)

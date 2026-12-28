@@ -4991,5 +4991,141 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
       (when (buffer-live-p plain) (kill-buffer plain))
       (when (buffer-live-p ebuf) (kill-buffer ebuf)))))
 
+(ert-deftest egaf-test-multi-window-split-peer-viewports-and-click-handoff ()
+  "Splitting an EGAF window mounts live peer GPU viewports on every split window."
+  (let ((buf (generate-new-buffer " *egaf-test-split*"))
+        (other (generate-new-buffer " *egaf-test-split-other*"))
+        (orig-canvas (symbol-function 'egfx-canvas))
+        (cb-table (make-hash-table :test #'eq))
+        (app nil))
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'egfx-canvas)
+                     (lambda (&rest args)
+                       (let ((cv (apply orig-canvas args)))
+                         (puthash cv args cb-table)
+                         cv)))
+                    ((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                    ((symbol-function 'egfx-window-viewport)
+                     (lambda (w)
+                       (when (window-live-p w)
+                         (list :x 0 :y 0
+                               :w (if (eq w (frame-first-window (window-frame w)))
+                                      640 520)
+                               :h 480 :right-div 0 :right-hit-inset 5.0))))
+                    ((symbol-function 'frame-visible-p) (lambda (_f) t)))
+            (let ((noninteractive nil)
+                  (egaf-scale '(:fixed . 1.0)))
+              (delete-other-windows)
+              (let ((w1 (selected-window)))
+                (set-window-buffer w1 buf)
+                (with-current-buffer buf (egaf-mode))
+                (setq app
+                      (egaf-mount
+                       :buffer buf :window w1 :in w1
+                       :backend 'mock :width 640 :height 480
+                       :state '(:count 0)
+                       :render
+                       (lambda (a st vw _vh)
+                         (egaf-vstack :width 'fill :height 'fill :padding 12.0 :gap 8.0
+                                      :bg (plist-get st :bg)
+                           (egaf-text (format "W:%d C:%d" (round vw) (egaf-get a :count 0)))
+                           (egaf-ui-button "Inc" :id 'inc-btn
+                                        :on-click (lambda (_e)
+                                                    (egaf-update a :count #'1+)))
+                           (egaf-scroll :scroll-id 'ep-scroll :flex 1.0
+                             (egaf-vstack :gap 4.0
+                               (cl-loop for i from 1 to 24
+                                        collect (egaf-box :height 36.0 :width 'fill
+                                                  (egaf-text (format "Row-%02d" i))))))))))
+                (let ((cv1 (egaf-canvas-of app)))
+                  (should (egfx-live-p cv1))
+                  (should (eq (egaf-app-window app) w1))
+                  (should (null (egaf-app-peers app)))
+                  ;; 1. Split window (`C-x 3'): `w2' mounts its own live peer canvas
+                  ;;    with responsive viewport (`520px' vs `640px')!
+                  (let ((w2 (split-window w1 nil 'right)))
+                    (set-window-buffer w2 buf)
+                    (egaf--sync-app-windows app)
+                    (should (= (length (egaf-app-peers app)) 1))
+                    (let* ((peer (car (egaf-app-peers app)))
+                           (cv2 (egaf--peer-view-canvas peer)))
+                      (should (eq (egaf--peer-view-window peer) w2))
+                      (should (egfx-live-p cv2))
+                      (should-not (eq cv1 cv2))
+                      (should (member "W:640 C:0"
+                                      (egaf--scene-last-texts (egaf-app-scene app))))
+                      (should (member "W:520 C:0"
+                                      (egaf--scene-last-texts (egaf--peer-view-scene peer))))
+                      ;; 2. Reactive state update commits across BOTH split windows.
+                      (egaf-set app :count 1)
+                      (when (egaf-app-dirty app) (egaf--flush-app app))
+                      (should (member "W:640 C:1"
+                                      (egaf--scene-last-texts (egaf-app-scene app))))
+                      (should (member "W:520 C:1"
+                                      (egaf--scene-last-texts (egaf--peer-view-scene peer))))
+                      ;; 3. Trackpad wheel over unselected `w2' scrolls `w2' independently.
+                      (funcall (plist-get (gethash cv2 cb-table) :on-wheel)
+                               '(:type wheel :x 80.0 :y 220.0 :dx 0.0 :dy -60.0 :code 1))
+                      (should (eq (selected-window) w1))
+                      (should (> (cdr (gethash 'ep-scroll
+                                               (egaf--peer-view-scroll-offsets peer)))
+                                 0.0))
+                      (should (= (cdr (egaf-scroll-offset app 'ep-scroll)) 0.0))
+                      ;; 4. Real pointer click inside `w2' selects `w2', promotes `cv2'
+                      ;;    to active primary in O(1) without destroying `cv1' or `cv2',
+                      ;;    and dispatches the button click!
+                      (let* ((btn-lb (egaf-lbox-find (egaf--peer-view-lbox peer) 'inc-btn))
+                             (bx (+ (egaf-lbox-abs-x btn-lb) (* 0.5 (egaf-lbox-w btn-lb))))
+                             (by (+ (egaf-lbox-abs-y btn-lb) (* 0.5 (egaf-lbox-h btn-lb))))
+                             (cbs2 (gethash cv2 cb-table)))
+                        (funcall (plist-get cbs2 :on-pointer-down)
+                                 (list :type 'pointer-down :button 'left :x bx :y by))
+                        (funcall (plist-get cbs2 :on-pointer-up)
+                                 (list :type 'pointer-up :button 'left :x bx :y by))
+                        (funcall (plist-get cbs2 :on-click)
+                                 (list :type 'click :button 'left :x bx :y by)))
+                      (when (egaf-app-dirty app) (egaf--flush-app app))
+                      (should (eq (selected-window) w2))
+                      (should (eq (egaf-app-window app) w2))
+                      (should (eq (egaf-canvas-of app) cv2))
+                      (should (egfx-live-p cv1))
+                      (should (egfx-live-p cv2))
+                      (should (= (egaf-get app :count) 2))
+                      (should (member "W:520 C:2"
+                                      (egaf--scene-last-texts (egaf-app-scene app))))
+                      (should (member "W:640 C:2"
+                                      (egaf--scene-last-texts
+                                       (egaf--peer-view-scene (car (egaf-app-peers app))))))
+                      ;; 5. Switching `w2' to another buffer closes only `cv2' and
+                      ;;    promotes `w1' (`cv1') back to primary seamlessly!
+                      (set-window-buffer w2 other)
+                      (egaf--sync-app-windows app)
+                      (should-not (egfx-live-p cv2))
+                      (should (egfx-live-p cv1))
+                      (should (null (egaf-app-peers app)))
+                      (should (eq (egaf-app-window app) w1))
+                      (should (eq (egaf-canvas-of app) cv1))
+                      ;; 6. Splitting again and deleting `w1' promotes `w3' without
+                      ;;    losing state or unmounting the app.
+                      (select-window w1)
+                      (delete-other-windows)
+                      (let ((w3 (split-window w1 nil 'below)))
+                        (set-window-buffer w3 buf)
+                        (egaf--sync-app-windows app)
+                        (should (= (length (egaf-app-peers app)) 1))
+                        (let ((cv3 (egaf--peer-view-canvas (car (egaf-app-peers app)))))
+                          (delete-window w1)
+                          (egaf--sync-app-windows app)
+                          (should-not (egfx-live-p cv1))
+                          (should (egfx-live-p cv3))
+                          (should (null (egaf-app-peers app)))
+                          (should (eq (egaf-app-window app) w3))
+                          (should (eq (egaf-canvas-of app) cv3))
+                          (should (= (egaf-get app :count) 2))))))))))
+        (when (egaf-live-p app) (egaf-unmount app))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (when (buffer-live-p other) (kill-buffer other))))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

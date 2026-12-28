@@ -185,13 +185,16 @@ columns cleanly in `swiper', `consult-line', `occur', and Emacs windows."
 (defun egaf--dom-target-window (buf)
   "Return the primary live window displaying BUF (preferring active/targeted)."
   (when (buffer-live-p buf)
-    (let ((sw (selected-window)))
+    (let ((sw (selected-window))
+          (app (buffer-local-value 'egaf--buffer-app buf)))
       (cond
        ((and (window-live-p sw) (eq (window-buffer sw) buf))
         sw)
        ((and (minibuffer-window-active-p sw)
              (let ((mw (minibuffer-selected-window)))
                (and (window-live-p mw) (eq (window-buffer mw) buf) mw))))
+       ((let ((aw (and (egaf-app-p app) (egaf-app-window app))))
+          (and (window-live-p aw) (eq (window-buffer aw) buf) aw)))
        (t
         (get-buffer-window buf t))))))
 
@@ -2775,16 +2778,26 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
                  cursor-type)
         (setq-local cursor-type nil))
       (let* ((buf (egaf-app-buffer app))
-             (pt (egaf--dom-effective-point buf win)))
-        (when (and (not (egaf--dom-state-editing st))
-                   (not (egaf--dom-state-syncing st))
-                   (/= pt (egaf--dom-state-last-point st)))
-          (goto-char (max (point-min) (min (point-max) pt)))
-          (setf (egaf--dom-state-last-point st) pt)
-          (egaf--dom-ensure-point-visible-on-gpu app st pt)
-          (unless (egaf--dom-mark-active-p)
-            (egaf-dom--sync-point-selection-to-app app st pt)))
-        (egaf-dom--sync-visuals app nil win)))))
+             (tw (egaf--dom-target-window buf)))
+        (when (or (null win) (null tw) (eq win tw))
+          (let ((pt (egaf--dom-effective-point buf win)))
+            (when (and (not (egaf--dom-state-editing st))
+                       (not (egaf--dom-state-syncing st))
+                       (/= pt (egaf--dom-state-last-point st)))
+              (goto-char (max (point-min) (min (point-max) pt)))
+              (setf (egaf--dom-state-last-point st) pt)
+              (egaf--dom-ensure-point-visible-on-gpu app st pt)
+              (unless (egaf--dom-mark-active-p)
+                (egaf-dom--sync-point-selection-to-app app st pt)))
+            (egaf-dom--sync-visuals app nil win)))))))
+
+(defun egaf--dom-notify-view-switch (app)
+  "Rebind Spatial Buffer glyph runs and GPU visuals after active window switch."
+  (when (and egaf-dom-enabled (egaf-live-p app))
+    (when-let* ((st (egaf-app-dom app)))
+      (setf (egaf--dom-state-content-sig st) nil
+            (egaf--dom-state-visual-sig st) nil)
+      (egaf--dom-notify-flush app))))
 
 (defun egaf-dom--on-isearch-start ()
   "Snapshot pre-search `text' cursor state on `isearch-mode-hook'."

@@ -2704,5 +2704,97 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
                              (plist-get vp :w) (plist-get vp :h))
                        '(1 1 478 302)))))))
 
+(ert-deftest egfx-test-echo-area-dismissal-and-multi-surface-window-isolation ()
+  ;; 1. Native pipe user actions (`pointer-down', `wheel', drag `pointer-move',
+  ;;    `key-down') clear stale echo-area messages before callbacks run, while
+  ;;    preserving hover-only moves, callback-emitted messages, and `isearch'.
+  (let* ((echo-msg "Stale echo")
+         (queued nil)
+         (surf (egfx--surface-make
+                :id 9998
+                :live-p t
+                :visible t
+                :backend 'native-gpu
+                :native-handle 'fake-handle
+                :pointer-mode 'capture
+                :keyboard-mode 'emacs
+                :on-event (lambda (_s ev)
+                            (when (eq (plist-get ev :type) 'pointer-up)
+                              (message "Fresh click message")))))
+         (egfx--surfaces (list surf))
+         (noninteractive nil)
+         (isearch-mode nil))
+    (cl-letf (((symbol-function 'current-message) (lambda () echo-msg))
+              ((symbol-function 'active-minibuffer-window) (lambda () nil))
+              ((symbol-function 'message)
+               (lambda (fmt &rest args)
+                 (setq echo-msg (and fmt (apply #'format fmt args)))))
+              ((symbol-function 'egfx--native-surface-poll-events)
+               (lambda (_h)
+                 (prog1 queued (setq queued nil)))))
+      ;; Pure hover (`code = 0' -> `:button nil') must NOT wipe echo message.
+      (setq queued '((:type pointer-move :x 40.0 :y 40.0 :code 0)))
+      (egfx--poll-all-events)
+      (should (equal echo-msg "Stale echo"))
+      ;; Click (`pointer-down' + `pointer-up'): clears `"Stale echo"' on down,
+      ;; and preserves `"Fresh click message"' emitted during `pointer-up'.
+      (setq queued '((:type pointer-down :x 40.0 :y 40.0 :code 1 :clicks 1)
+                     (:type pointer-up   :x 40.0 :y 40.0 :code 1 :clicks 1)))
+      (egfx--poll-all-events)
+      (should (equal echo-msg "Fresh click message"))
+      ;; Wheel scroll clears `"Fresh click message"' unless `isearch-mode' is on.
+      (setq isearch-mode t
+            queued '((:type wheel :x 40.0 :y 40.0 :dx 0.0 :dy -24.0 :code 1)))
+      (egfx--poll-all-events)
+      (should (equal echo-msg "Fresh click message"))
+      (setq isearch-mode nil
+            queued '((:type wheel :x 40.0 :y 40.0 :dx 0.0 :dy -24.0 :code 1)))
+      (egfx--poll-all-events)
+      (should-not echo-msg)
+      ;; Active drag (`pointer-move' with `:code 1') and `key-down' clear echo.
+      (setq echo-msg "Drag echo"
+            queued '((:type pointer-move :x 50.0 :y 50.0 :code 1)))
+      (egfx--poll-all-events)
+      (should-not echo-msg)
+      (setq echo-msg "Key echo"
+            queued '((:type key-down :code 13 :key "j")))
+      (egfx--poll-all-events)
+      (should-not echo-msg)))
+  ;; 2. Two window-anchored surfaces for the same buffer never hijack each
+  ;;    other's live window when one window switches buffers.
+  (let ((buf (generate-new-buffer " *egfx-split-iso*"))
+        (other (generate-new-buffer " *egfx-split-other*")))
+    (save-window-excursion
+      (unwind-protect
+          (progn
+            (delete-other-windows)
+            (let* ((w1 (selected-window))
+                   (_ (set-window-buffer w1 buf))
+                   (w2 (split-window w1 nil 'right)))
+              (set-window-buffer w2 buf)
+              (egfx-with-canvas (cv1 :in w1 :backend 'mock)
+                (egfx-with-canvas (cv2 :in w2 :backend 'mock)
+                  (let ((s1 (egfx-canvas-surface cv1))
+                        (s2 (egfx-canvas-surface cv2)))
+                    (should (eq (plist-get (egfx--anchor-resolve
+                                            (egfx-surface-anchor s1) s1)
+                                           :window)
+                                w1))
+                    (should (eq (plist-get (egfx--anchor-resolve
+                                            (egfx-surface-anchor s2) s2)
+                                           :window)
+                                w2))
+                    ;; Switch `w1' away from `buf': `s1' hides rather than
+                    ;; colliding onto `w2' (already owned by live `s2').
+                    (set-window-buffer w1 other)
+                    (should-not (egfx--anchor-resolve
+                                 (egfx-surface-anchor s1) s1))
+                    (should (eq (plist-get (egfx--anchor-resolve
+                                            (egfx-surface-anchor s2) s2)
+                                           :window)
+                                w2)))))))
+        (when (buffer-live-p buf) (kill-buffer buf))
+        (when (buffer-live-p other) (kill-buffer other))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

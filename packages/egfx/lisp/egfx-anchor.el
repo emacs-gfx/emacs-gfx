@@ -409,6 +409,17 @@ with a 5px drag-resize hit zone."
             :right-div div-vis-r
             :right-hit-inset hit-r))))
 
+(defun egfx--window-claimed-by-other-surface-p (win self-surface)
+  "Return non-nil when another live `egfx-surface' is pinned to Emacs WIN."
+  (cl-some (lambda (s)
+             (and (not (eq s self-surface))
+                  (egfx-surface-live-p s)
+                  (let ((a (egfx-surface-anchor s)))
+                    (and a
+                         (eq (egfx--anchor-kind a) 'window)
+                         (eq (egfx--anchor-window a) win)))))
+           egfx--surfaces))
+
 (defun egfx--anchor-resolve (anchor surface)
   "Resolve ANCHOR for SURFACE into a normalized geometry plist or nil."
   (when anchor
@@ -437,7 +448,15 @@ with a 5px drag-resize hit zone."
                               (eq (window-buffer orig-win) owner-buf)))
                      orig-win)
                     ((and (bufferp owner-buf) (buffer-live-p owner-buf))
-                     (get-buffer-window owner-buf t))
+                     (let ((cand (cl-find-if
+                                  (lambda (w)
+                                    (and (window-live-p w)
+                                         (not (egfx--window-claimed-by-other-surface-p
+                                               w surface))))
+                                  (get-buffer-window-list owner-buf nil t))))
+                       (when cand
+                         (setf (egfx--anchor-window anchor) cand))
+                       cand))
                     (t nil)))
               (vp (and (windowp win) (window-live-p win)
                        (egfx-window-viewport win))))

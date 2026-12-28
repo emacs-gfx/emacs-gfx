@@ -60,6 +60,9 @@
 (defvar egaf--current-app nil
   "Active `egaf-app' during EGAF tree reconciliation.")
 
+(defvar egaf--secondary-viewport-render-p nil
+  "Non-nil during read-only secondary split-window viewport expansion.")
+
 ;;;; Public Hooks, Slots & Context Readers
 
 (defun egaf-use-context (key &optional default)
@@ -170,12 +173,15 @@ INITIAL is used only when the component mounts (may be a value or thunk)."
   "Memoize zero-arg FN under SLOT, recomputing only when DEPS changes (`equal')."
   (unless egaf--current-instance
     (user-error "egaf-use-memo must be called inside an `egaf-defcomponent' render"))
-  (let* ((tbl (egaf-instance-memos egaf--current-instance))
-         (prev (gethash slot tbl)))
+  (let* ((eff-slot (if egaf--secondary-viewport-render-p
+                       (cons 'egaf--sec-vp slot)
+                     slot))
+         (tbl (egaf-instance-memos egaf--current-instance))
+         (prev (gethash eff-slot tbl)))
     (if (and prev (equal (car prev) deps))
         (cdr prev)
       (let ((val (funcall fn)))
-        (puthash slot (cons deps val) tbl)
+        (puthash eff-slot (cons deps val) tbl)
         val))))
 
 (cl-defun egaf-use-poll (slot interval-sec loader-fn
@@ -243,15 +249,16 @@ calls `(funcall done DATA)' when finished."
 Automatically calls `remove-hook' when this component unmounts."
   (unless egaf--current-instance
     (user-error "egaf-use-subscribe must be called inside an `egaf-defcomponent' render"))
-  (let* ((inst egaf--current-instance)
-         (tbl (egaf-instance-hook-subs inst)))
-    (unless (gethash slot tbl)
-      (let* ((tag (cons inst slot))
-             (wrapper (lambda (&rest args)
-                        (ignore tag)
-                        (apply fn args))))
-        (add-hook hook-sym wrapper)
-        (puthash slot (cons hook-sym wrapper) tbl))))
+  (unless egaf--secondary-viewport-render-p
+    (let* ((inst egaf--current-instance)
+           (tbl (egaf-instance-hook-subs inst)))
+      (unless (gethash slot tbl)
+        (let* ((tag (cons inst slot))
+               (wrapper (lambda (&rest args)
+                          (ignore tag)
+                          (apply fn args))))
+          (add-hook hook-sym wrapper)
+          (puthash slot (cons hook-sym wrapper) tbl)))))
   t)
 
 (defun egaf-use-timer (slot seconds repeat-p fn)
@@ -259,11 +266,12 @@ Automatically calls `remove-hook' when this component unmounts."
 Automatically cancels the timer when the component unmounts."
   (unless egaf--current-instance
     (user-error "egaf-use-timer must be called inside an `egaf-defcomponent' render"))
-  (let* ((inst egaf--current-instance)
-         (tbl (egaf-instance-timers inst)))
-    (unless (gethash slot tbl)
-      (let ((tm (run-at-time seconds (and repeat-p seconds) fn)))
-        (puthash slot tm tbl))))
+  (unless egaf--secondary-viewport-render-p
+    (let* ((inst egaf--current-instance)
+           (tbl (egaf-instance-timers inst)))
+      (unless (gethash slot tbl)
+        (let ((tm (run-at-time seconds (and repeat-p seconds) fn)))
+          (puthash slot tm tbl)))))
   t)
 
 (cl-defun egaf-use-process (slot command &key on-line)
@@ -274,7 +282,7 @@ Automatically kills the subprocess when the component unmounts."
   (let* ((inst egaf--current-instance)
          (ptbl (egaf-instance-processes inst))
          (out-sig (egaf-use-signal (cons 'proc-out slot) "")))
-    (unless (gethash slot ptbl)
+    (unless (or egaf--secondary-viewport-render-p (gethash slot ptbl))
       (let ((proc (make-process
                    :name (format "egaf-proc-%s" slot)
                    :command command
@@ -352,26 +360,28 @@ cancels any pending timer on unmount."
 If FN returns a cleanup function, it runs before re-execution and on unmount."
   (unless egaf--current-instance
     (user-error "egaf-use-effect must be called inside an `egaf-defcomponent' render"))
-  (let* ((inst egaf--current-instance)
-         (tbl (egaf-instance-effects inst))
-         (prev (gethash slot tbl)))
-    (when (or (null prev) (not (equal (car prev) deps)))
-      (when (functionp (cdr prev))
-        (ignore-errors (funcall (cdr prev))))
-      (let ((cleanup (funcall fn)))
-        (puthash slot (cons deps (and (functionp cleanup) cleanup)) tbl))))
+  (unless egaf--secondary-viewport-render-p
+    (let* ((inst egaf--current-instance)
+           (tbl (egaf-instance-effects inst))
+           (prev (gethash slot tbl)))
+      (when (or (null prev) (not (equal (car prev) deps)))
+        (when (functionp (cdr prev))
+          (ignore-errors (funcall (cdr prev))))
+        (let ((cleanup (funcall fn)))
+          (puthash slot (cons deps (and (functionp cleanup) cleanup)) tbl)))))
   t)
 
 (defun egaf-use-unmount (slot fn)
   "Register cleanup FN under SLOT to run when the current component unmounts."
   (unless egaf--current-instance
     (user-error "egaf-use-unmount must be called inside an `egaf-defcomponent' render"))
-  (let* ((inst egaf--current-instance)
-         (al (egaf-instance-unmount-fns inst))
-         (cell (assoc slot al)))
-    (if cell
-        (setcdr cell fn)
-      (setf (egaf-instance-unmount-fns inst) (cons (cons slot fn) al))))
+  (unless egaf--secondary-viewport-render-p
+    (let* ((inst egaf--current-instance)
+           (al (egaf-instance-unmount-fns inst))
+           (cell (assoc slot al)))
+      (if cell
+          (setcdr cell fn)
+        (setf (egaf-instance-unmount-fns inst) (cons (cons slot fn) al)))))
   t)
 
 (defun egaf-use-viewport ()
@@ -835,6 +845,138 @@ functions by identity so closures capturing app state never trigger deep walks."
       (aset egaf--bench-sink 1
             (+ (aref egaf--bench-sink 1) (* 1000.0 (- (float-time) t0)))))
     concrete))
+
+(defun egaf--expand-node-for-viewport (node path-key context app inst-table visited)
+  "Expand NODE for a secondary split-window viewport without mutating INST-TABLE."
+  (when node
+    (pcase (egaf-node-type node)
+      ('provide
+       (let* ((next-ctx (egaf--context-extend context (plist-get (egaf-node-props node) :context)))
+              (egaf--current-context next-ctx)
+              (chs (cl-loop for idx from 0
+                            for ch in (egaf-node-children node)
+                            for ckey = (format "%s/p%d" path-key idx)
+                            for res = (egaf--expand-node-for-viewport
+                                       ch ckey next-ctx app inst-table visited)
+                            when res collect res)))
+         (if (= (length chs) 1)
+             (car chs)
+           (egaf--node-make :type 'box :key (format "%s:prov" path-key)
+                            :props '(:direction column)
+                            :children chs))))
+      ('component
+       (let* ((pl (egaf-node-props node))
+              (cname (plist-get pl :comp-name))
+              (cfn (plist-get pl :comp-fn))
+              (cprops (plist-get pl :comp-props))
+              (cchildren (egaf-node-children node))
+              (base-ckey (if (egaf-node-key node)
+                             (format "%s/%s:%s" path-key cname (egaf-node-key node))
+                           (format "%s/%s" path-key cname)))
+              (ckey (if (not (gethash base-ckey visited))
+                        base-ckey
+                      (let ((n 2) (cand nil))
+                        (while (gethash (setq cand (format "%s~%d" base-ckey n)) visited)
+                          (cl-incf n))
+                        cand)))
+              (existing (gethash ckey inst-table))
+              (inst (if (and existing (eq (egaf-instance-comp-name existing) cname))
+                        existing
+                      (egaf--instance-make
+                       :path-key ckey
+                       :comp-name cname
+                       :comp-fn cfn
+                       :props cprops
+                       :children cchildren
+                       :context context))))
+         (puthash ckey t visited)
+         (if (and existing
+                  (eq inst existing)
+                  (not (egaf-instance-dirty inst))
+                  (egaf-instance-cached-tree inst)
+                  (not (egaf-instance-uses-viewport inst))
+                  (egaf--props-same-p (egaf-instance-props inst) cprops)
+                  (equal (egaf-instance-children inst) cchildren)
+                  (egaf--context-same-p (egaf-instance-context inst) context nil)
+                  (not (egaf--subtree-has-dirty-child-p inst-table inst)))
+             (progn
+               (egaf--mark-cached-subtree-live inst-table inst visited)
+               (egaf-instance-cached-tree inst))
+           (let* ((egaf--current-context context)
+                  (egaf--current-app app)
+                  (egaf--current-instance inst)
+                  (raw (funcall cfn cprops cchildren))
+                  (casc (if-let* ((sheet (or (plist-get cprops :styles)
+                                             (plist-get context :styles))))
+                            (and (egaf-node-p raw)
+                                 (egaf-css-cascade-tree
+                                  raw sheet (plist-get context :css-vars)))
+                          raw)))
+             (and (egaf-node-p casc)
+                  (egaf--expand-node-for-viewport
+                   casc ckey context app inst-table visited))))))
+      (_
+       (let* ((raw-pl (egaf-node-props node))
+              (node-vars (plist-get raw-pl :vars))
+              (eff-ctx (if node-vars
+                           (egaf--context-extend context (list :vars node-vars))
+                         context))
+              (vars (egaf--effective-vars eff-ctx))
+              (vw (plist-get eff-ctx :vw))
+              (exp-pl (egaf-expand-node-style raw-pl vars vw))
+              (st (plist-get eff-ctx :style))
+              (ntype (egaf-node-type node)))
+         (when (and st (memq ntype '(text rich-text editable)))
+           (let ((need-col (null (plist-get exp-pl :color)))
+                 (need-fnt (null (plist-get exp-pl :font)))
+                 (scoped-font (if (egaf-style-get st :mono-all)
+                                  (egaf-style-get st :font-mono)
+                                (egaf-style-get st :font-sans))))
+             (when (or need-col (and need-fnt scoped-font))
+               (setq exp-pl (copy-sequence exp-pl))
+               (when need-col
+                 (setq exp-pl (plist-put exp-pl :color (egaf-style-get st :text))))
+               (when (and need-fnt scoped-font)
+                 (setq exp-pl (plist-put exp-pl :font scoped-font))))))
+         (let* ((eff-type (if (eq ntype 'box)
+                              (egaf--infer-box-type 'box exp-pl)
+                            ntype))
+                (children (egaf-node-children node)))
+           (if (null children)
+               (if (and (eq exp-pl raw-pl) (eq eff-type ntype))
+                   node
+                 (egaf--node-make :type eff-type
+                                  :key (egaf-node-key node)
+                                  :id (egaf-node-id node)
+                                  :props exp-pl
+                                  :children nil))
+             (let* ((egaf--current-context eff-ctx)
+                    (ch-changed nil)
+                    (new-ch (cl-loop for idx from 0
+                                     for ch in children
+                                     for ckey = (if (egaf-node-key ch)
+                                                    (format "%s/%s" path-key (egaf-node-key ch))
+                                                  (format "%s/#%d" path-key idx))
+                                     for res = (egaf--expand-node-for-viewport
+                                                ch ckey eff-ctx app inst-table visited)
+                                     do (unless (eq res ch) (setq ch-changed t))
+                                     when res collect res)))
+               (if (and (eq exp-pl raw-pl) (eq eff-type ntype)
+                        (not ch-changed) (= (length new-ch) (length children)))
+                   node
+                 (egaf--node-make :type eff-type
+                                  :key (egaf-node-key node)
+                                  :id (egaf-node-id node)
+                                  :props exp-pl
+                                  :children new-ch))))))))))
+
+(defun egaf--expand-for-viewport (raw-tree root-context app inst-table)
+  "Expand RAW-TREE for a secondary viewport read-only against INST-TABLE."
+  (let ((egaf--secondary-viewport-render-p t)
+        (visited (make-hash-table :test #'equal)))
+    (egaf-untracked
+      (egaf--expand-node-for-viewport
+       raw-tree "root" root-context app inst-table visited))))
 
 (provide 'egaf-component)
 ;;; egaf-component.el ends here

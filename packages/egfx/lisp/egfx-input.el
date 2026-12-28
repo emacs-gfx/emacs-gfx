@@ -301,6 +301,18 @@ When UNCONDITIONAL is non-nil, dismiss without re-checking pointer coordinates."
     (egfx--dismiss-emacs-tooltip t)
     t))
 
+(defun egfx--clear-emacs-echo-area ()
+  "Clear any transient echo-area message on interactive native input.
+Mirrors GNU Emacs `read_char' echo-area dismissal for OS pipe events that
+bypass the Emacs command loop, while preserving active minibuffer prompts
+and live `isearch' sessions."
+  (when (and (not noninteractive)
+             (current-message)
+             (not (active-minibuffer-window))
+             (not (bound-and-true-p isearch-mode)))
+    (let ((message-log-max nil))
+      (message nil))))
+
 (defun egfx--coalesce-event-batch (raw-events)
   "Coalesce consecutive `wheel' and `pointer-move' bursts within RAW-EVENTS.
 Preserves exact ordering around clicks, button changes, keys, and focus."
@@ -367,6 +379,12 @@ Preserves exact ordering around clicks, button changes, keys, and focus."
                                  (or (not (memq etype '(pointer-move wheel)))
                                      (egfx--tooltip-active-p)))
                         (ignore-errors (egfx--dismiss-emacs-tooltip t)))
+                      (when (or (memq etype '(pointer-down wheel pinch
+                                              key-down text-input
+                                              gamepad-button-down))
+                                (and (eq etype 'pointer-move)
+                                     (plist-get ev :button)))
+                        (ignore-errors (egfx--clear-emacs-echo-area)))
                       (when (functionp cb)
                         (condition-case err
                             (funcall cb s ev)
