@@ -2124,6 +2124,7 @@ rest of the application tree.  Returns non-nil on success."
              (content-h (egaf-lbox-h content-lb))
              (max-sx (if horiz-scroll (max 0.0 (- content-w box-w)) 0.0))
              (max-sy (max 0.0 (- content-h box-h)))
+             (anchored-p nil)
              (_ (when (hash-table-p offsets)
                   (when-let* ((anchors (gethash offsets egaf--scroll-anchor-table))
                               (cell (assoc sid anchors)))
@@ -2131,11 +2132,12 @@ rest of the application tree.  Returns non-nil on success."
                       (if rem
                           (puthash offsets rem egaf--scroll-anchor-table)
                         (remhash offsets egaf--scroll-anchor-table)))
-                    (setq raw-sy (- content-h (cdr cell))))))
+                    (setq anchored-p t
+                          raw-sy (- content-h (cdr cell))))))
              (sx (max 0.0 (min max-sx raw-sx)))
              (sy (max 0.0 (min max-sy raw-sy))))
         (when (and (hash-table-p offsets)
-                   (or (/= sx raw-sx) (/= sy raw-sy)))
+                   (or anchored-p (/= sx raw-sx) (/= sy raw-sy)))
           (puthash sid (cons sx sy) offsets))
         (when (and (plist-get props :center-if-fits) (< content-h box-h))
           (setf (egaf-lbox-y content-lb) (/ (- box-h content-h) 2.0)))
