@@ -33,6 +33,7 @@
   (pcase (egaf-untracked (egaf-get app :tab 'terminal))
     ('f9 (if (eq (egaf-untracked (egaf-get app :f9-mode)) 'pk) "pk" "stock"))
     ('screener "screener")
+    ('options "options")
     ('review "review")
     ('paper "portfolio")
     (_ "stock")))
@@ -52,6 +53,39 @@
              (eq (egaf-untracked (egaf-get app :f5-sub)) 'ai))
       (egaf-untracked (egaf-get app :ai-drawer-open nil)))))
 
+(defun egaf-market-ui-ai-select-scope (app sc)
+  "Switch AI panel on APP to scope SC and recall its local SQLite cache."
+  (when (egaf-live-p app)
+    (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (pmode (symbol-name (or (egaf-untracked (egaf-get app :paper-mode)) 'real)))
+           (pdays (or (egaf-untracked (egaf-get app :pk-days)) 250))
+           (psyms (or (egaf-untracked (egaf-get app :pk-symbols))
+                      (list sym "hk00700")))
+           (ound (or (egaf-untracked (egaf-get app :opt-underlying)) "510050"))
+           (oexp (or (egaf-untracked (egaf-get app :opt-expiry)) ""))
+           (ck (pcase sc
+                 ("pk" (format "pk:%s:%d"
+                               (mapconcat #'identity (sort (copy-sequence psyms) #'string<) ",")
+                               pdays))
+                 ("options" (format "options:%s:%s" ound (if (string-empty-p oexp) "near" oexp)))
+                 ("review" (format "review:%s" (format-time-string "%Y-%m-%d")))
+                 ("portfolio" (format "portfolio:%s" pmode))
+                 (_ (format "stock:%s" sym))))
+           (hit (egaf-market-api--read-local-ai ck)))
+      (egaf-set app :ai-scope sc)
+      (if hit
+          (egaf-market-api--apply-cached-ai app hit)
+        (egaf-batch
+          (egaf-set app :ai-mode "standard")
+          (egaf-set app :ai-title "")
+          (egaf-set app :ai-summary-line "")
+          (egaf-set app :ai-reasoning "")
+          (egaf-set app :ai-content "")
+          (egaf-set app :ai-ref-price nil)
+          (egaf-set app :ai-actions nil)
+          (egaf-set app :ai-error nil)
+          (egaf-set app :ai-turns nil))))))
+
 (defun egaf-market-ui-open-ai (app &optional scope auto-run force)
   "Reveal AI companion panel/drawer on APP and optionally run SCOPE analysis."
   (when (egaf-live-p app)
@@ -64,6 +98,10 @@
             (egaf-set app :f5-sub 'ai)
             (egaf-set app :ai-drawer-open nil))
         (egaf-set app :ai-drawer-open t))
+      (when (and (not auto-run)
+                 (not (egaf-untracked (egaf-get app :ai-streaming)))
+                 (not (equal eff-scope (egaf-untracked (egaf-get app :ai-scope)))))
+        (egaf-market-ui-ai-select-scope app eff-scope))
       (when (null (egaf-untracked (egaf-get app :ai-status)))
         (egaf-market-api-ai-refresh-status app))
       (when (and auto-run (not (equal eff-scope "screener")))
@@ -185,11 +223,125 @@
 (defun egaf-market-ui-ai--quick-prompts (scope)
   "Return 3 concise follow-up prompt pills tailored to SCOPE."
   (pcase scope
-    ("pk"        '("谁估值性价比最高" "谁成长确定性更强" "回撤与波动风控对比"))
-    ("screener"  '("挑前2只展开对比" "哪只资金合力最强" "排查潜在估值陷阱"))
-    ("review"    '("主线板块能持续吗" "明日情绪观察锚点" "高低切轮动方向"))
-    ("portfolio" '("最大集中度风险点" "弱势股去留优先级" "次日止盈止损纪律"))
-    (_           '("筹码支撑阻力在哪" "最新财报核心隐患" "短线介入盈亏比"))))
+    ("pk"           '("谁估值性价比最高" "谁成长确定性更强" "回撤与波动风控对比"))
+    ("screener"     '("挑前2只展开对比" "哪只资金合力最强" "排查潜在估值陷阱"))
+    ("options"      '("买正股还是买认购划算" "构建低损耗牛市价差" "卖方备兑安全行权价"))
+    ("announcement" '("有无隐性利空或摊薄" "市场提前反应了吗" "后续关键跟踪节点"))
+    ("alert"        '("真突破还是诱多假摔" "板块龙头联动强弱" "破哪根线无条件离场"))
+    ("review"       '("主线板块能持续吗" "明日情绪观察锚点" "高低切轮动方向"))
+    ("portfolio"    '("如何纠正赚小亏大" "弱势股去留优先级" "单一行业集中度风控"))
+    (_              '("筹码支撑阻力在哪" "对比同业估值贵吗" "按1%风控该怎么挂单"))))
+
+(defun egaf-market-ui-ai--live-trade-plan (app sym cur-px levels base-plan)
+  "Compute or refresh deterministic R:R & lot-rounded position sizing live."
+  (when (and (stringp sym)
+             (not (string-match-p "\\`\\(sh000\\|sz399\\|bj899\\|yh_\\^\\)" sym))
+             (or (consp levels) (consp base-plan)))
+    (let* ((px (float (or (and (numberp cur-px) (> cur-px 0) cur-px)
+                          (plist-get base-plan :entry_price)
+                          0.0)))
+           (risk-pct (float (or (egaf-get app :ai-risk-pct) 1.0)))
+           (rh (egaf-untracked (egaf-get app :real-holdings)))
+           (pf (egaf-untracked (egaf-get app :portfolio)))
+           (eq-cny (float (cond
+                           ((and (numberp (plist-get rh :total_value_cny))
+                                 (>= (plist-get rh :total_value_cny) 20000))
+                            (plist-get rh :total_value_cny))
+                           ((and (numberp (plist-get pf :equity))
+                                 (>= (plist-get pf :equity) 20000))
+                            (plist-get pf :equity))
+                           ((numberp (plist-get base-plan :equity_cny))
+                            (plist-get base-plan :equity_cny))
+                           (t 200000.0))))
+           (fx (cond ((string-prefix-p "yh_" sym) 7.18)
+                     ((string-prefix-p "hk" sym) 0.92)
+                     (t 1.0)))
+           (lot (cond ((string-match-p "\\`sh688" sym) 1)
+                      ((string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" sym) 100)
+                      ((string-match-p "\\`hk[0-9]\\{5\\}\\'" sym) 100)
+                      (t 1)))
+           (min-q (if (string-match-p "\\`sh688" sym) 200 lot))
+           (fee-rate (cond ((string-prefix-p "hk" sym) 0.0016)
+                           ((string-prefix-p "yh_" sym) 0.0004)
+                           (t 0.00102))))
+      (when (> px 0.0)
+        (let* ((lowers (sort (cl-copy-list
+                              (cl-remove-if-not
+                               (lambda (l)
+                                 (and (numberp (plist-get l :price))
+                                      (< (plist-get l :price) (* px 0.997))))
+                               levels))
+                             (lambda (a b) (> (plist-get a :price) (plist-get b :price)))))
+               (uppers (sort (cl-copy-list
+                              (cl-remove-if-not
+                               (lambda (l)
+                                 (and (numberp (plist-get l :price))
+                                      (> (plist-get l :price) (* px 1.003))))
+                               levels))
+                             (lambda (a b) (< (plist-get a :price) (plist-get b :price)))))
+               (sup-lv (or (cl-find "支撑" lowers :key (lambda (x) (plist-get x :tag)) :test #'equal)
+                           (car lowers)))
+               (def-lv (or (cl-find "防守" lowers :key (lambda (x) (plist-get x :tag)) :test #'equal)
+                           (cadr lowers)
+                           sup-lv))
+               (tgt-lv (or (cl-find "目标" uppers :key (lambda (x) (plist-get x :tag)) :test #'equal)
+                           (car uppers)))
+               (cur-stop (float (or (plist-get def-lv :price)
+                                    (plist-get base-plan :stop_price)
+                                    (* px 0.955))))
+               (cur-tgt (float (or (plist-get tgt-lv :price)
+                                   (plist-get base-plan :target_price)
+                                   (* px 1.08))))
+               (cur-risk (max 1e-4 (+ (- px cur-stop) (* px fee-rate))))
+               (cur-gain (max 0.0 (- (- cur-tgt px) (* px fee-rate))))
+               (cur-rr (/ cur-gain cur-risk))
+               (pb-px (and sup-lv (< (plist-get sup-lv :price) (* px 0.992))
+                           (float (plist-get sup-lv :price))))
+               (pb-stop (when pb-px
+                          (if (and def-lv (< (plist-get def-lv :price) (* pb-px 0.992)))
+                              (float (plist-get def-lv :price))
+                            (* pb-px 0.968))))
+               (pb-rr (when (and pb-px pb-stop (> cur-tgt pb-px))
+                        (/ (max 0.0 (- (- cur-tgt pb-px) (* pb-px fee-rate)))
+                           (max 1e-4 (+ (- pb-px pb-stop) (* pb-px fee-rate))))))
+               (use-pb (and (< cur-rr 1.45) pb-rr (> pb-rr (+ cur-rr 0.35))))
+               (eff-entry (if use-pb pb-px px))
+               (eff-stop (if use-pb pb-stop cur-stop))
+               (eff-rr (if use-pb pb-rr cur-rr))
+               (budget-cny (* eq-cny (/ risk-pct 100.0)))
+               (ps-risk-cny (* (max 1e-4 (+ (- eff-entry eff-stop) (* eff-entry fee-rate))) fx))
+               (raw-q (min (floor (/ budget-cny ps-risk-cny))
+                           (floor (/ (* eq-cny 0.30) (* eff-entry fx)))))
+               (qty (cond ((>= raw-q min-q)
+                           (if (> lot 1) (* (floor (/ raw-q lot)) lot) raw-q))
+                          ((<= (* ps-risk-cny min-q) (* budget-cny 1.6)) min-q)
+                          (t 0)))
+               (max-loss (round (* qty ps-risk-cny)))
+               (verdict (cond ((>= cur-rr 1.8) "favorable")
+                              ((>= cur-rr 1.25) "neutral")
+                              (t "poor")))
+               (vtxt (cond
+                      ((>= cur-rr 1.8)
+                       (format "现价扣费净赔率 %.2f:1 达标" cur-rr))
+                      ((>= cur-rr 1.25)
+                       (format "现价净赔率 %.2f:1 中性，回踩买点更稳" cur-rr))
+                      (use-pb
+                       (format "现价净赔率 %.2f:1 偏低，宜挂回踩 %g 计划 (赔率 %.2f:1)"
+                               cur-rr pb-px pb-rr))
+                      (t
+                       (format "现价净赔率仅 %.2f:1 (<1.25)，不宜追高" cur-rr)))))
+          (list :symbol sym
+                :entry_mode (if use-pb "pullback" "current")
+                :entry_price (string-to-number (format "%.2f" eff-entry))
+                :stop_price (string-to-number (format "%.2f" eff-stop))
+                :target_price (string-to-number (format "%.2f" cur-tgt))
+                :net_rr (string-to-number (format "%.2f" eff-rr))
+                :current_rr (string-to-number (format "%.2f" cur-rr))
+                :suggested_qty (max min-q qty)
+                :risk_pct risk-pct
+                :max_loss_cny max-loss
+                :verdict verdict
+                :verdict_text vtxt))))))
 
 ;;;; Companion AI Research Panel (`egaf-defcomponent' Isolated from 60Hz Chart)
 
@@ -203,7 +355,9 @@
                 (plist-get (egaf-untracked (egaf-get app :kline)) :quote)))
          (sym-name (or (and (equal (plist-get q :symbol) sym) (plist-get q :name))
                        sym))
+         (cur-px (and (equal (plist-get q :symbol) sym) (plist-get q :last)))
          (scope (or (egaf-get app :ai-scope) "stock"))
+         (ai-mode (or (egaf-get app :ai-mode) "standard"))
          (streaming (egaf-get app :ai-streaming nil))
          (title (or (egaf-get app :ai-title) ""))
          (sum-line (or (egaf-get app :ai-summary-line) ""))
@@ -216,6 +370,13 @@
          (err (egaf-get app :ai-error))
          (actions (egaf-get app :ai-actions))
          (levels (plist-get actions :levels))
+         (trade-plan (when (equal scope "stock")
+                       (egaf-market-ui-ai--live-trade-plan
+                        app sym cur-px levels (plist-get actions :trade_plan))))
+         (drift-info (when (and (egaf-get app :ai-from-cache nil)
+                                (equal scope "stock")
+                                (not streaming))
+                       (egaf-market-api-ai-cache-drift-status app cur-px)))
          (ref-syms (plist-get actions :symbols))
          (turns (egaf-get app :ai-turns))
          (elapsed (egaf-get app :ai-elapsed-ms))
@@ -254,34 +415,13 @@
                 :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 10.0
                 :on-click
                 (lambda (_e)
-                  (egaf-set app :ai-scope sc)
-                  (let* ((pmode (symbol-name (or (egaf-untracked (egaf-get app :paper-mode)) 'real)))
-                         (pdays (or (egaf-untracked (egaf-get app :pk-days)) 250))
-                         (psyms (or (egaf-untracked (egaf-get app :pk-symbols))
-                                    (list sym "hk00700")))
-                         (ck (pcase sc
-                               ("pk" (format "pk:%s:%d"
-                                             (mapconcat #'identity (sort (copy-sequence psyms) #'string<) ",")
-                                             pdays))
-                               ("review" (format "review:%s" (format-time-string "%Y-%m-%d")))
-                               ("portfolio" (format "portfolio:%s" pmode))
-                               (_ (format "stock:%s" sym))))
-                         (hit (egaf-market-api--read-local-ai ck)))
-                    (if hit
-                        (egaf-market-api--apply-cached-ai app hit)
-                      (egaf-batch
-                        (egaf-set app :ai-title "")
-                        (egaf-set app :ai-summary-line "")
-                        (egaf-set app :ai-reasoning "")
-                        (egaf-set app :ai-content "")
-                        (egaf-set app :ai-actions nil)
-                        (egaf-set app :ai-error nil)
-                        (egaf-set app :ai-turns nil))))))))
+                  (egaf-market-ui-ai-select-scope app sc)))))
            '(("stock"     . "诊股")
              ("pk"        . "对比")
+             ("options"   . "期权")
              ("review"    . "复盘")
              ("portfolio" . "持仓"))))
-        (egaf-hstack :gap 4.0 :align 'center
+        (egaf-hstack :gap 3.5 :align 'center
           (if streaming
               (egaf-market-ui--chip
                "■ 停止" :id (if in-drawer 'mkt-ai-dstop 'mkt-ai-stop)
@@ -289,14 +429,25 @@
                :height 20.0 :pad-x 6.5 :radius 3.5 :font-size 10.0
                :on-click (lambda (_e) (egaf-market-api-ai-cancel app)))
             (list
+             (when (equal scope "stock")
+               (egaf-market-ui--chip
+                "挑刺"
+                :id (if in-drawer 'mkt-ai-ddevil 'mkt-ai-devil)
+                :st st :active (equal ai-mode "devil")
+                :height 20.0 :pad-x 5.5 :radius 3.5 :font-size 9.5
+                :tooltip "反方挑刺（魔鬼代言人）：强制站在空头与风控视角审视买入逻辑最脆弱的死穴"
+                :on-click (lambda (_e)
+                            (egaf-market-api-ai-analyze
+                             app :scope "stock" :mode "devil" :tier "deep" :force t))))
              (egaf-market-ui--chip
               (if has-body "↻ 重研" "深度研判")
               :id (if in-drawer 'mkt-ai-drun 'mkt-ai-run)
-              :st st :active (not has-body)
+              :st st :active (and (not has-body) (not (equal ai-mode "devil")))
               :height 20.0 :pad-x 6.5 :radius 3.5 :font-size 10.0
-              :tooltip "基于最新实时盘口、筹码与 F9 数据执行深度研判"
+              :tooltip "基于最新实时盘口、5策略回测胜率、筹码与 F9 同业估值执行深度研判"
               :on-click (lambda (_e)
-                          (egaf-market-api-ai-analyze app :scope scope :tier "deep" :force t)))
+                          (egaf-market-api-ai-analyze
+                           app :scope scope :mode "standard" :tier "deep" :force t)))
              (unless in-drawer
                (egaf-market-ui--chip
                 (if wide-p "收窄" "拓宽")
@@ -336,31 +487,40 @@
                (egaf-text
                 (pcase scope
                   ("pk" "多股 12 维基本面与回撤横向比武")
+                  ("options" "期权隐波溢价 (IV vs HV20)、Max Pain 与策略组合顾问")
                   ("review" "全市场 11 档涨跌广度与连板主线复盘")
-                  ("portfolio" "持仓组合行业集中度与风控体检")
-                  (_ (format "%s (%s) 实时盘口 + 筹码 + F9 深度诊股"
+                  ("portfolio" "实盘行业集中度、夏普回撤与交割单行为偏差体检")
+                  (_ (format "%s (%s) 实证回测 + 筹码 + 同业估值深度诊股"
                              sym-name (egaf-market-ui--short-code sym))))
                 :size 12.0 :weight 'bold :color (egaf-style-get st :text) :wrap t)
                (egaf-text
-                "所有分析均实时抓取五档资金、多周期指标、CYQ 筹码峰与 F9 历史估值分位，零幻觉生成可执行关键价位。"
+                "自动注入五档资金、近 1 年 5 策略真实回测胜率、CYQ 筹码峰与 F9 同业可比估值，输出扣费净赔率与风控手数。"
                 :size 10.5 :color (egaf-style-get st :text-muted) :wrap t))
              (egaf-hstack :gap 6.0 :wrap t :align 'center
                (egaf-ui-button
                 (pcase scope
                   ("pk" "开始多股横向裁决")
+                  ("options" "开始期权策略研判")
                   ("review" "生成今日主线复盘")
-                  ("portfolio" "开始持仓组合诊断")
+                  ("portfolio" "开始组合与行为体检")
                   (_ "深度综合诊股"))
                 :id (if in-drawer 'mkt-ai-dstart-deep 'mkt-ai-start-deep)
                 :variant 'primary :size 'xs
                 :on-click (lambda (_e)
-                            (egaf-market-api-ai-analyze app :scope scope :tier "deep" :force t)))
+                            (egaf-market-api-ai-analyze app :scope scope :mode "standard" :tier "deep" :force t)))
+               (when (equal scope "stock")
+                 (egaf-ui-button
+                  "反方挑刺排雷"
+                  :id (if in-drawer 'mkt-ai-dstart-devil 'mkt-ai-start-devil)
+                  :variant 'secondary :size 'xs
+                  :on-click (lambda (_e)
+                              (egaf-market-api-ai-analyze app :scope "stock" :mode "devil" :tier "deep" :force t))))
                (egaf-ui-button
-                "极速盘口速评"
+                "极速速评"
                 :id (if in-drawer 'mkt-ai-dstart-fast 'mkt-ai-start-fast)
-                :variant 'secondary :size 'xs
+                :variant 'ghost :size 'xs
                 :on-click (lambda (_e)
-                            (egaf-market-api-ai-analyze app :scope scope :tier "fast" :force t))))
+                            (egaf-market-api-ai-analyze app :scope scope :mode "standard" :tier "fast" :force t))))
              (egaf-vstack :width 'fill :gap 5.0 :padding '(4 0 0 0)
                (egaf-text "快捷定向提问" :size 10.0 :color (egaf-style-get st :text-subtle))
                (mapcar
@@ -405,7 +565,27 @@
                   (egaf-market-ui--meta-sep st 9.5)
                   (egaf-text (if from-cache (format "本地缓存 · %s" upd-at) upd-at)
                              :size 9.5 :font nfont
-                             :color (egaf-style-get st :text-subtle))))))
+                             :color (egaf-style-get st :text-subtle)))))
+             (when drift-info
+               (let* ((sev (plist-get drift-info :severity))
+                      (dcol (pcase sev
+                              ('danger (egaf-style-get st :danger))
+                              ('warning (egaf-style-get st :warning))
+                              ('accent (egaf-style-get st :accent))
+                              (_ (egaf-style-get st :text-subtle)))))
+                 (egaf-hstack :width 'fill :gap 6.0 :wrap t :align 'center :padding '(2 0 0 0)
+                   (egaf-text (plist-get drift-info :text)
+                              :size 9.8 :font nfont
+                              :weight (if (plist-get drift-info :breached) 'bold 'normal)
+                              :color dcol :wrap t)
+                   (when (plist-get drift-info :breached)
+                     (egaf-market-ui--chip
+                      "复盘重研"
+                      :id (if in-drawer 'mkt-ai-ddrift-rerun 'mkt-ai-drift-rerun)
+                      :st st :active t :height 18.0 :pad-x 5.5 :radius 3.0 :font-size 9.0
+                      :on-click (lambda (_e)
+                                  (egaf-market-api-ai-analyze
+                                   app :scope "stock" :mode "standard" :tier "deep" :force t))))))))
 
            ;; Error Banner (if request failed)
            (when (and err (not (string-empty-p err)))
@@ -446,35 +626,70 @@
              (egaf-vstack :key 'ai-md-body :width 'fill :gap 4.5
                (egaf-market-ui-ai--render-markdown-blocks content st)))
 
-           ;; Actionable Key Price Levels -> 1-Click `+预警' & `画线'
-           (when (and (consp levels) (not streaming))
-             (egaf-vstack :width 'fill :padding '(7 8) :gap 5.0 :radius 4.0
+           ;; Actionable Key Price Levels + Deterministic R:R & Position Sizing -> `+预警' / `画线' / `+转计划单'
+           (when (and (or (consp levels) trade-plan) (not streaming))
+             (egaf-vstack :width 'fill :padding '(7 8) :gap 6.0 :radius 4.0
                           :bg (egaf-style-get st :bg-subtle)
-               (egaf-text "识别关键价位 · 一键联动图表与预警"
-                          :size 9.5 :color (egaf-style-get st :text-subtle))
-               (mapcar
-                (lambda (lv)
-                  (let* ((tag (or (plist-get lv :tag) "关键位"))
-                         (ptxt (or (plist-get lv :price_text)
-                                   (format "%g" (or (plist-get lv :price) 0))))
-                         (upper-p (equal (plist-get lv :alert_kind) "price_above"))
-                         (lcol (if upper-p up-col dn-col)))
-                    (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0
-                      (egaf-hstack :gap 5.0 :align 'center
-                        (egaf-text tag :size 10.0 :weight 'medium :color lcol)
-                        (egaf-text ptxt :size 11.0 :font nfont :weight 'bold :color lcol))
-                      (egaf-hstack :gap 4.0 :align 'center
-                        (egaf-market-ui--chip
-                         "+预警" :st st
-                         :height 19.0 :pad-x 6.0 :radius 3.0 :font-size 9.5
-                         :tooltip "将该价位添加至实时到价预警监控"
-                         :on-click (lambda (_e) (egaf-market-api-ai-level-alert app lv)))
-                        (egaf-market-ui--chip
-                         "画线" :st st
-                         :height 19.0 :pad-x 6.0 :radius 3.0 :font-size 9.5
-                         :tooltip "在当前 K 线图上标出该水平参考线"
-                         :on-click (lambda (_e) (egaf-market-api-ai-level-hline app lv)))))))
-                levels)))
+               (when (consp levels)
+                 (egaf-vstack :width 'fill :gap 4.5
+                   (egaf-text "识别关键价位 · 一键联动图表与预警"
+                              :size 9.5 :color (egaf-style-get st :text-subtle))
+                   (mapcar
+                    (lambda (lv)
+                      (let* ((tag (or (plist-get lv :tag) "关键位"))
+                             (ptxt (or (plist-get lv :price_text)
+                                       (format "%g" (or (plist-get lv :price) 0))))
+                             (upper-p (equal (plist-get lv :alert_kind) "price_above"))
+                             (lcol (if upper-p up-col dn-col)))
+                        (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0
+                          (egaf-hstack :gap 5.0 :align 'center
+                            (egaf-text tag :size 10.0 :weight 'medium :color lcol)
+                            (egaf-text ptxt :size 11.0 :font nfont :weight 'bold :color lcol))
+                          (egaf-hstack :gap 4.0 :align 'center
+                            (egaf-market-ui--chip
+                             "+预警" :st st :filled-idle t
+                             :height 19.0 :pad-x 6.0 :radius 3.0 :font-size 9.5
+                             :tooltip "将该价位添加至实时到价预警监控"
+                             :on-click (lambda (_e) (egaf-market-api-ai-level-alert app lv)))
+                            (egaf-market-ui--chip
+                             "画线" :st st :filled-idle t
+                             :height 19.0 :pad-x 6.0 :radius 3.0 :font-size 9.5
+                             :tooltip "在当前 K 线图上标出该水平参考线"
+                             :on-click (lambda (_e) (egaf-market-api-ai-level-hline app lv)))))))
+                    levels)))
+               (when trade-plan
+                 (let* ((verd (plist-get trade-plan :verdict))
+                        (vcol (cond
+                               ((equal verd "favorable")
+                                (egaf-color-legible (egaf-style-get st :success)
+                                                    (egaf-style-get st :bg-subtle) 4.2))
+                               ((equal verd "poor") (egaf-style-get st :warning))
+                               (t (egaf-style-get st :text-secondary))))
+                        (epx (plist-get trade-plan :entry_price))
+                        (spx (plist-get trade-plan :stop_price))
+                        (tpx (plist-get trade-plan :target_price))
+                        (qty (or (plist-get trade-plan :suggested_qty) 0))
+                        (rpct (or (plist-get trade-plan :risk_pct) 1.0))
+                        (mloss (or (plist-get trade-plan :max_loss_cny) 0)))
+                   (egaf-vstack :width 'fill :gap 4.0
+                                :padding (if (consp levels) '(5 0 0 0) '(0 0 0 0))
+                                :border-top (when (consp levels)
+                                              (list 1.0 (egaf-style-get st :border-subtle)))
+                     (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0 :wrap t
+                       (egaf-text (or (plist-get trade-plan :verdict_text) "风控赔率试算")
+                                  :size 10.0 :font nfont :weight 'bold :color vcol :wrap t)
+                       (egaf-market-ui--chip
+                        "+转计划单"
+                        :id (if in-drawer 'mkt-ai-dplan-draft 'mkt-ai-plan-draft)
+                        :st st :active (equal verd "favorable") :filled-idle t
+                        :height 19.5 :pad-x 6.5 :radius 3.5 :font-size 9.5
+                        :tooltip "将触发价、止损价、目标价与风控整手股数填入条件计划单草稿"
+                        :on-click (lambda (_e) (egaf-market-api-ai-plan-draft app trade-plan))))
+                     (egaf-text
+                      (format "触发 %g  |  止损 %g  |  目标 %g  |  %g%%风控上限 %d股 (-¥%d)"
+                              (or epx 0) (or spx 0) (or tpx 0) rpct qty mloss)
+                      :size 9.6 :font nfont
+                      :color (egaf-style-get st :text-muted) :wrap t))))))
 
            ;; Referenced Stock Jump Anchors (for PK / Screener / Review / Portfolio)
            (when (and (consp ref-syms) (> (length ref-syms) 1) (not streaming))
@@ -615,8 +830,8 @@
                 :tooltip (cdr ex)
                 :on-click (lambda (_e) (egaf-market-api-ai-screener app (cdr ex)))))
              '(("低估高ROE" . "PE<20 ROE>15% 市值>200亿 主力净流入")
-               ("资金抢筹科技" . "半导体 主力净流入 换手>3% 红盘")
-               ("医药龙头企稳" . "医药 PE<30 ROE>12% 市值>200亿"))))))
+               ("回踩20日线绩优" . "ROE>12% PE<28 回踩20日线")
+               ("金叉抢筹科技" . "半导体 主力净流入 MACD金叉"))))))
       ;; Read-only semantic display of compiled multi-factor filters (zero button-box clutter!)
       (when (consp tags)
         (egaf-hstack :id 'mkt-scr-ai-tags-row
@@ -655,6 +870,7 @@
          (nfont (egaf-market-ui--num-font st))
          (cur-prov (or (egaf-get app :ai-provider) "deepseek"))
          (cur-style (or (egaf-get app :ai-style) "balanced"))
+         (cur-risk (float (or (egaf-get app :ai-risk-pct) 1.0)))
          (inc-notes (egaf-get app :ai-include-notes t))
          (inc-holds (egaf-get app :ai-include-holdings nil))
          (ai-st (egaf-get app :ai-status))
@@ -799,29 +1015,50 @@
       :description "控制 AI 拆解标的时的侧重权重与风控尺度"
       :style st)
 
-     ;; Row 6: Context & Privacy Switches
+     ;; Row 6: Risk Budget & Privacy Switches
      (egaf-ui-settings-row
-      "本地上下文与隐私边界"
-      (egaf-hstack :max-width ctrl-max-w :gap 6.0 :row-gap 5.0
-                   :justify (if (< eff-vw 560.0) 'start 'end)
-                   :align 'center :wrap t
-        (egaf-market-ui--chip
-         "附带盘面随手记"
-         :id 'mkt-set-ai-notes :st st
-         :active inc-notes :filled-idle t :dot t
-         :height 26.0 :pad-x 9.5 :radius 5.0 :font-size 11.0
-         :on-click (lambda (_e)
-                     (egaf-update app :ai-include-notes #'not)
-                     (egaf-market-api-save-settings app)))
-        (egaf-market-ui--chip
-         "附带实盘持仓成本"
-         :id 'mkt-set-ai-holds :st st
-         :active inc-holds :filled-idle t :dot t
-         :height 26.0 :pad-x 9.5 :radius 5.0 :font-size 11.0
-         :on-click (lambda (_e)
-                     (egaf-update app :ai-include-holdings #'not)
-                     (egaf-market-api-save-settings app))))
-      :description "诊股时默认只发送公开行情与财报快照；开启后才会将你本地记录的随手记或持仓成本一并纳入分析"
+      "单笔风控预算与本地隐私边界"
+      (egaf-vstack :max-width ctrl-max-w :gap 6.0
+                   :align (if (< eff-vw 560.0) 'start 'end)
+        (egaf-hstack :max-width ctrl-max-w :gap 5.0 :row-gap 5.0
+                     :justify (if (< eff-vw 560.0) 'start 'end)
+                     :align 'center :wrap t
+          (egaf-text "单笔止损预算" :size 10.0 :color (egaf-style-get st :text-subtle))
+          (mapcar
+           (lambda (rp)
+             (let ((rv (car rp))
+                   (rlbl (cdr rp)))
+               (egaf-market-ui--chip
+                rlbl
+                :id (intern (format "mkt-set-airisk-%d" (round (* rv 10))))
+                :st st :active (< (abs (- cur-risk rv)) 0.05) :filled-idle t
+                :height 24.0 :pad-x 8.0 :radius 4.5 :font-size 10.5
+                :on-click (lambda (_e)
+                            (egaf-set app :ai-risk-pct rv)
+                            (egaf-market-api-save-settings app)))))
+           '((0.5 . "0.5% 稳健")
+             (1.0 . "1.0% 标准")
+             (2.0 . "2.0% 进取"))))
+        (egaf-hstack :max-width ctrl-max-w :gap 6.0 :row-gap 5.0
+                     :justify (if (< eff-vw 560.0) 'start 'end)
+                     :align 'center :wrap t
+          (egaf-market-ui--chip
+           "附带盘面随手记"
+           :id 'mkt-set-ai-notes :st st
+           :active inc-notes :filled-idle t :dot t
+           :height 26.0 :pad-x 9.5 :radius 5.0 :font-size 11.0
+           :on-click (lambda (_e)
+                       (egaf-update app :ai-include-notes #'not)
+                       (egaf-market-api-save-settings app)))
+          (egaf-market-ui--chip
+           "附带实盘持仓成本"
+           :id 'mkt-set-ai-holds :st st
+           :active inc-holds :filled-idle t :dot t
+           :height 26.0 :pad-x 9.5 :radius 5.0 :font-size 11.0
+           :on-click (lambda (_e)
+                       (egaf-update app :ai-include-holdings #'not)
+                       (egaf-market-api-save-settings app)))))
+      :description "风控预算用于自动折算每笔计划单的整手股数上限；隐私开关关闭时绝不向云端模型发送持仓成本与随手记"
       :style st))))
 
 (provide 'egaf-market-ui-ai)

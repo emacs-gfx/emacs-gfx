@@ -367,6 +367,10 @@ runtime (`M-x egaf-nodejs-install')."
          (ai-inc-hold (egaf-market--saved-bool saved :ai_include_holdings nil))
          (ai-inc-note (egaf-market--saved-bool saved :ai_include_notes t))
          (ai-wide (egaf-market--saved-bool saved :ai_wide nil))
+         (s-airisk (plist-get saved :ai_risk_pct))
+         (ai-risk (if (and (numberp s-airisk) (>= s-airisk 0.1) (<= s-airisk 5.0))
+                      (float s-airisk)
+                    1.0))
          (s-iv (plist-get saved :refresh_interval))
          (iv (if (and (numberp s-iv) (>= s-iv 2.0))
                  (float s-iv)
@@ -530,6 +534,9 @@ runtime (`M-x egaf-nodejs-install')."
           :ai-include-holdings ai-inc-hold
           :ai-include-notes ai-inc-note
           :ai-wide ai-wide
+          :ai-risk-pct ai-risk
+          :ai-mode "standard"
+          :ai-ref-price (plist-get init-ai :ref_price)
           :ai-drawer-open nil
           :ai-status nil
           :ai-testing nil

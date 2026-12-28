@@ -1019,15 +1019,30 @@ async function fetchScreener(stateDir, params = {}) {
   const isSinaBoard = Boolean(boardCode && /^(new_|gn_|sw_)/i.test(boardCode));
   const isClsBoard = /^cls\d+$/i.test(boardCode);
   let fromBoardEndpoint = isBkBoard || isSinaBoard || isClsBoard;
-  const cfg = isBkBoard
+  const baseCfg = isBkBoard
     ? { fs: `b:${boardCode}`, fid: 'f3', po: 1, market: 'CN' }
     : SCREENER_PRESETS[presetKey] || SCREENER_PRESETS.cn_inflow;
+  const sortFidMap = {
+    roe: 'f37',
+    inflow: 'f62',
+    change_pct: 'f3',
+    turnover: 'f8',
+    amount: 'f6',
+    mcap: 'f20',
+  };
+  const effFid =
+    hasQuantFilters && baseCfg.market === 'CN'
+      ? sortFidMap[sortBy] ||
+        (minRoe !== null ? 'f37' : minInflowWan !== null ? 'f62' : maxPe !== null || maxPb !== null ? 'f37' : baseCfg.fid)
+      : baseCfg.fid;
+  const cfg = { ...baseCfg, fid: effFid };
   const pz = hasQuantFilters
-    ? 260
+    ? 250
     : presetKey === 'cn_value' || mcapFilter !== 'all' || peFilter !== 'all' || (!boardCode && boardName)
       ? 180
       : 80;
-  const ckey = `scr:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${pz}`;
+  const multiPage = Boolean(hasQuantFilters && !isBkBoard && cfg.market === 'CN');
+  const ckey = `scr:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${cfg.fid}:${pz}:${multiPage ? 2 : 1}`;
   let rawRows = cacheGet(ckey, 10000);
   if (!rawRows) {
     if (isClsBoard) {
@@ -1053,15 +1068,26 @@ async function fetchScreener(stateDir, params = {}) {
     } else {
       try {
         const fields = 'f12,f13,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f20,f21,f23,f24,f25,f37,f62,f100,f115';
-        const u = `https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=${pz}&po=${cfg.po}&np=1&fltt=2&invt=2&fid=${cfg.fid}&fs=${cfg.fs}&fields=${fields}`;
-        const d = await fetchEmJsonWithMirror(u, { timeoutMs: 2800 });
+        const mkUrl = (pn) =>
+          `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=${pz}&po=${cfg.po}&np=1&fltt=2&invt=2&fid=${cfg.fid}&fs=${cfg.fs}&fields=${fields}`;
+        const pages = await Promise.all(
+          multiPage
+            ? [
+                fetchEmJsonWithMirror(mkUrl(1), { timeoutMs: 2800 }),
+                fetchEmJsonWithMirror(mkUrl(2), { timeoutMs: 2800 }).catch(() => null),
+              ]
+            : [fetchEmJsonWithMirror(mkUrl(1), { timeoutMs: 2800 })]
+        );
         const v = (x) => (x === '-' || x === undefined || x === null ? null : toNum(x));
-        rawRows = (d?.data?.diff || [])
-          .map((it) => {
+        const seenSyms = new Set();
+        rawRows = [];
+        for (const d of pages) {
+          for (const it of d?.data?.diff || []) {
             const sym = mapClistItemToSymbol(it, cfg.market);
             const last = v(it.f2);
-            if (!sym || last === null) return null;
-            return {
+            if (!sym || last === null || seenSyms.has(sym)) continue;
+            seenSyms.add(sym);
+            rawRows.push({
               symbol: sym,
               code: String(it.f12 || ''),
               name: String(it.f14 || sym),
@@ -1079,9 +1105,9 @@ async function fetchScreener(stateDir, params = {}) {
               pb: v(it.f23),
               roe: v(it.f37),
               ytd_pct: v(it.f25),
-            };
-          })
-          .filter(Boolean);
+            });
+          }
+        }
         if (rawRows.length) cacheSet(ckey, rawRows);
       } catch {
         rawRows = null;

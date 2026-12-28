@@ -8,6 +8,7 @@ import { readJsonSafe, writeJsonAtomic, toNum, roundN } from './http.mjs';
 import { stateFiles } from './state-files.mjs';
 import { emitEvent } from './live-state.mjs';
 import { cnSessionInfo, putAiAnalysis } from './storage.mjs';
+import { marketTradeRules, estimateOrderFees } from './portfolio.mjs';
 
 export const AI_PROVIDERS = {
   deepseek: {
@@ -163,6 +164,8 @@ export function resolveAiConfig(stateDir, overrides = {}) {
   const customPrompt = String(overrides.custom_prompt || overrides.customPrompt || '').trim();
   const includeHoldings = overrides.include_holdings === true || overrides.includeHoldings === true;
   const includeNotes = overrides.include_notes !== false && overrides.includeNotes !== false;
+  const rawRiskPct = toNum(overrides.risk_pct ?? overrides.riskPct);
+  const riskPct = rawRiskPct && rawRiskPct > 0.05 && rawRiskPct <= 10 ? roundN(rawRiskPct, 2) : 1.0;
   const protocol = overrides.protocol || prov.protocol || 'openai';
 
   return {
@@ -176,6 +179,7 @@ export function resolveAiConfig(stateDir, overrides = {}) {
     custom_prompt: customPrompt,
     include_holdings: includeHoldings,
     include_notes: includeNotes,
+    risk_pct: riskPct,
     api_key: apiKey,
     configured: Boolean(apiKey || keyOptional),
     key_source: keySource,
@@ -377,7 +381,148 @@ export async function completeAiJson(stateDir, { system, user, config = {}, time
   return JSON.parse(m[0]);
 }
 
-// Extract actionable price levels & referenced symbols from completed AI text.
+// Deterministic fee-adjusted Risk/Reward & Position-Sizing calculator (NEVER LLM mental math).
+export function computeDeterministicTradePlan({
+  symbol = '',
+  refPrice = null,
+  decimals = 2,
+  levels = [],
+  equityCny = 200000,
+  fxRate = 1.0,
+  riskPct = 1.0,
+} = {}) {
+  const px = toNum(refPrice);
+  if (!symbol || !px || px <= 0 || /^(sh000|sz399|bj899|yh_\^)/.test(symbol)) {
+    return null;
+  }
+  const dec = Number.isInteger(decimals) ? decimals : px < 5 ? 3 : 2;
+  const effEquity = Math.max(20000, toNum(equityCny, 200000) || 200000);
+  const effFx = Math.max(0.05, toNum(fxRate, 1.0) || 1.0);
+  const effRiskPct = Math.max(0.1, Math.min(5.0, toNum(riskPct, 1.0) || 1.0));
+  const riskBudgetCny = effEquity * (effRiskPct / 100.0);
+
+  const lowers = (levels || [])
+    .filter((l) => toNum(l.price) && toNum(l.price) < px * 0.997)
+    .sort((a, b) => b.price - a.price);
+  const uppers = (levels || [])
+    .filter((l) => toNum(l.price) && toNum(l.price) > px * 1.003)
+    .sort((a, b) => a.price - b.price);
+
+  const supportLv = lowers.find((l) => l.tag === '支撑') || lowers[0] || null;
+  const defenseLv =
+    lowers.find((l) => l.tag === '防守' && (!supportLv || l.price < supportLv.price * 0.998)) ||
+    lowers[1] ||
+    supportLv ||
+    null;
+  const targetLv = uppers.find((l) => l.tag === '目标') || uppers[0] || null;
+
+  // Prefer pullback entry at support when current R:R is stretched and a deeper defense stop exists
+  const curStop = roundN(
+    defenseLv && defenseLv.price < px * 0.995
+      ? defenseLv.price
+      : supportLv && supportLv.price < px * 0.992
+        ? supportLv.price
+        : px * 0.955,
+    dec
+  );
+  const curTarget = roundN(
+    targetLv && targetLv.price > px * 1.008 ? targetLv.price : px * 1.08,
+    dec
+  );
+
+  const rules = marketTradeRules(symbol);
+  const evalEntry = (entryPx, stopPx, tgtPx, entryMode) => {
+    if (!(entryPx > 0 && stopPx > 0 && stopPx < entryPx && tgtPx > entryPx)) return null;
+    const perShareRiskLocal = entryPx - stopPx;
+    const perShareRiskCny = perShareRiskLocal * effFx;
+    if (perShareRiskCny <= 1e-6) return null;
+
+    // Cap single position at 30% of portfolio equity AND within riskBudgetCny
+    const rawByRisk = Math.floor(riskBudgetCny / perShareRiskCny);
+    const rawByCap = Math.floor((effEquity * 0.30) / (entryPx * effFx));
+    const rawMax = Math.max(0, Math.min(rawByRisk, rawByCap));
+    let qty = 0;
+    if (rawMax >= rules.min_qty) {
+      qty = rules.lot > 1 ? Math.floor(rawMax / rules.lot) * rules.lot : rawMax;
+    } else if (rules.min_qty > 0 && perShareRiskCny * rules.min_qty <= riskBudgetCny * 1.6) {
+      qty = rules.min_qty;
+    }
+    const calcQty = Math.max(qty, rules.min_qty || 100);
+    const buyFee = estimateOrderFees(symbol, false, entryPx * calcQty).total_fee;
+    const sellStopFee = estimateOrderFees(symbol, true, stopPx * calcQty).total_fee;
+    const sellTgtFee = estimateOrderFees(symbol, true, tgtPx * calcQty).total_fee;
+
+    const netLossLocal = (entryPx - stopPx) * calcQty + buyFee + sellStopFee;
+    const netGainLocal = Math.max(0, (tgtPx - entryPx) * calcQty - buyFee - sellTgtFee);
+    const netRr = netLossLocal > 0 ? roundN(netGainLocal / netLossLocal, 2) : 0;
+
+    return {
+      symbol,
+      entry_mode: entryMode, // 'current' | 'pullback'
+      entry_price: roundN(entryPx, dec),
+      stop_price: roundN(stopPx, dec),
+      target_price: roundN(tgtPx, dec),
+      stop_pct: roundN(((stopPx - entryPx) / entryPx) * 100, 2),
+      target_pct: roundN(((tgtPx - entryPx) / entryPx) * 100, 2),
+      net_rr: netRr,
+      suggested_qty: qty,
+      lot_step: rules.lot,
+      risk_pct: effRiskPct,
+      equity_cny: roundN(effEquity, 0),
+      max_loss_cny: qty > 0 ? roundN(((entryPx - stopPx) * qty + buyFee + sellStopFee) * effFx, 0) : 0,
+      est_gain_cny: qty > 0 ? roundN(Math.max(0, (tgtPx - entryPx) * qty - buyFee - sellTgtFee) * effFx, 0) : 0,
+      roundtrip_fee_local: roundN(buyFee + sellTgtFee, 2),
+    };
+  };
+
+  const curPlan = evalEntry(px, curStop, curTarget, 'current');
+  let pbPlan = null;
+  if (
+    supportLv &&
+    supportLv.price < px * 0.993 &&
+    defenseLv &&
+    defenseLv.price < supportLv.price * 0.992
+  ) {
+    pbPlan = evalEntry(supportLv.price, defenseLv.price, curTarget, 'pullback');
+  } else if (supportLv && supportLv.price < px * 0.99) {
+    pbPlan = evalEntry(supportLv.price, roundN(supportLv.price * 0.968, dec), curTarget, 'pullback');
+  }
+
+  if (!curPlan && !pbPlan) return null;
+  const best =
+    curPlan && curPlan.net_rr >= 1.5
+      ? curPlan
+      : pbPlan && (!curPlan || pbPlan.net_rr > curPlan.net_rr + 0.35)
+        ? pbPlan
+        : curPlan || pbPlan;
+
+  const curRr = curPlan ? curPlan.net_rr : best.net_rr;
+  const verdict =
+    curRr >= 1.8
+      ? 'favorable'
+      : curRr >= 1.25
+        ? 'neutral'
+        : 'poor';
+  const verdictText =
+    verdict === 'favorable'
+      ? `现价扣费净赔率 ${curRr}:1 达标`
+      : verdict === 'neutral'
+        ? `现价净赔率 ${curRr}:1 中性，回踩入场更优`
+        : pbPlan
+          ? `现价净赔率仅 ${curRr}:1 偏低，宜等回踩 ${pbPlan.entry_price} (赔率 ${pbPlan.net_rr}:1)`
+          : `现价净赔率仅 ${curRr}:1 (<1.25)，不宜追高`;
+
+  return {
+    ...best,
+    current_rr: curRr,
+    pullback_entry: pbPlan ? pbPlan.entry_price : null,
+    pullback_rr: pbPlan ? pbPlan.net_rr : null,
+    verdict,
+    verdict_text: verdictText,
+  };
+}
+
+// Extract actionable price levels, deterministic R:R trade plan & referenced symbols.
 export function extractActionAnchors(content, contextMeta = {}) {
   const text = String(content || '');
   const refPrice = toNum(contextMeta.ref_price);
@@ -431,7 +576,25 @@ export function extractActionAnchors(content, contextMeta = {}) {
     }
   }
 
-  return { levels, symbols };
+  const trade_plan =
+    primarySym && refPrice && refPrice > 0 && contextMeta.enable_trade_plan !== false
+      ? computeDeterministicTradePlan({
+          symbol: primarySym,
+          refPrice,
+          decimals: dec,
+          levels,
+          equityCny: contextMeta.equity_cny,
+          fxRate: contextMeta.fx_rate,
+          riskPct: contextMeta.risk_pct,
+        })
+      : null;
+
+  return {
+    ref_price: refPrice,
+    levels,
+    symbols,
+    trade_plan,
+  };
 }
 
 // Incremental `<think>...</think>` tag splitter for models that inline reasoning inside `content`.
@@ -645,6 +808,7 @@ export async function streamAiCompletion(
     const tradeDate = cnSessionInfo().ymd;
     const nowMs = Date.now();
     const meta = {
+      ref_price: toNum(contextMeta.ref_price),
       actions,
       elapsed_ms: nowMs - t0,
       context_summary: contextMeta.summary_line || '',
@@ -658,6 +822,7 @@ export async function streamAiCompletion(
           symbols_key: symbolsKey,
           title,
           trade_date: tradeDate,
+          ref_price: toNum(contextMeta.ref_price),
           provider: cfg.provider,
           model,
           reasoning: fullReasoning.trim(),
@@ -675,6 +840,7 @@ export async function streamAiCompletion(
       symbols_key: symbolsKey,
       title,
       trade_date: tradeDate,
+      ref_price: toNum(contextMeta.ref_price),
       provider: cfg.provider,
       provider_label: cfg.provider_label,
       model,

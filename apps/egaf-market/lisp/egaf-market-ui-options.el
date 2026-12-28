@@ -14,6 +14,7 @@
 (require 'egaf)
 (require 'egaf-market-api)
 (require 'egaf-market-ui-core)
+(require 'egaf-market-ui-ai)
 (require 'egaf-market-chart)
 
 ;;;; Component 3: Options IV Smile & Squarified Sector Treemap
@@ -628,15 +629,25 @@
               :on-click (lambda (_e) (egaf-market-api-load-options app pid nil)))))
          vis-presets)
         (egaf-spacer)
-        (egaf-market-ui--chip
-         "搜期权标的…" :id 'mkt-opt-custom :st st
-         :height 22.0 :pad-x 8.0 :radius 4.0 :font-size 10.0
-         :tooltip "输入任意美股/ETF或国内期权代码 (如 MSFT / AMD / BABA / COIN / GLD / 159915 / mo)"
-         :on-click
-         (lambda (_e)
-           (let ((u (read-string "输入期权标的代码 (如 MSFT / AMD / BABA / GLD / 159915 / io / ag): ")))
-             (unless (string-empty-p (string-trim u))
-               (egaf-market-api-load-options app (string-trim u) nil))))))
+        (egaf-hstack :gap 5.0 :align 'center :flex-shrink 0.0
+          (egaf-market-ui--chip
+           "AI 期权策略" :id 'mkt-opt-ai-btn :st st
+           :active (and (egaf-market-ui-ai-visible-p app vw)
+                        (equal (egaf-get app :ai-scope) "options"))
+           :height 22.0 :pad-x 8.0 :radius 4.0 :font-size 10.0
+           :tooltip "对比平值隐波 IV 与标的 HV20、Max Pain 与 Greeks，推荐最优期权策略组合"
+           :on-click (lambda (_e)
+                       (egaf-market-api-ai-analyze
+                        app :scope "options" :open-panel t)))
+          (egaf-market-ui--chip
+           "搜期权标的…" :id 'mkt-opt-custom :st st
+           :height 22.0 :pad-x 8.0 :radius 4.0 :font-size 10.0
+           :tooltip "输入任意美股/ETF或国内期权代码 (如 MSFT / AMD / BABA / COIN / GLD / 159915 / mo)"
+           :on-click
+           (lambda (_e)
+             (let ((u (read-string "输入期权标的代码 (如 MSFT / AMD / BABA / GLD / 159915 / io / ag): ")))
+               (unless (string-empty-p (string-trim u))
+                 (egaf-market-api-load-options app (string-trim u) nil)))))))
 
       ;; Row 2: Complete Expiration Dates (zero truncation!) + Chain Telemetry
       (egaf-hstack :width 'fill :min-height 29.0 :padding '(4 10)

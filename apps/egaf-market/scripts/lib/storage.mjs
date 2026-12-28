@@ -449,6 +449,29 @@ const MARKET_MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 7,
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_analysis_log (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          cache_key TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          symbols_key TEXT DEFAULT '',
+          trade_date TEXT DEFAULT '',
+          ref_price REAL,
+          provider TEXT DEFAULT '',
+          model TEXT DEFAULT '',
+          title TEXT DEFAULT '',
+          content TEXT NOT NULL,
+          meta_json TEXT DEFAULT '{}',
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_analysis_log_key
+          ON ai_analysis_log(cache_key, created_at DESC);
+      `);
+    },
+  },
 ];
 
 export function cnSessionInfo(nowMs = Date.now()) {
@@ -1271,14 +1294,27 @@ export function putAiAnalysis(stateDir, rec = {}) {
   if (!db || !rec?.cache_key || !rec?.content) return null;
   const now = Number(rec.updated_at) || Date.now();
   const td = String(rec.trade_date || cnSessionInfo(now).ymd).slice(0, 10);
-  const metaStr =
-    typeof rec.meta_json === 'string' ? rec.meta_json : JSON.stringify(rec.meta || {});
+  const metaObj =
+    typeof rec.meta_json === 'string'
+      ? (() => { try { return JSON.parse(rec.meta_json) || {}; } catch { return {}; } })()
+      : { ...(rec.meta || {}) };
+  const refPx = Number.isFinite(Number(rec.ref_price))
+    ? Number(rec.ref_price)
+    : Number.isFinite(Number(metaObj.ref_price))
+      ? Number(metaObj.ref_price)
+      : null;
+  if (refPx !== null && metaObj.ref_price === undefined) {
+    metaObj.ref_price = refPx;
+  }
+  const metaStr = JSON.stringify(metaObj);
+  const ckey = String(rec.cache_key);
+
   db.prepare(`
     INSERT OR REPLACE INTO ai_analyses
       (cache_key, scope, symbols_key, title, trade_date, provider, model, reasoning, content, meta_json, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    String(rec.cache_key),
+    ckey,
     String(rec.scope || 'stock'),
     String(rec.symbols_key || ''),
     String(rec.title || ''),
@@ -1290,7 +1326,83 @@ export function putAiAnalysis(stateDir, rec = {}) {
     metaStr,
     now
   );
-  return getAiAnalysis(stateDir, rec.cache_key);
+
+  try {
+    db.prepare(`
+      INSERT INTO ai_analysis_log
+        (cache_key, scope, symbols_key, trade_date, ref_price, provider, model, title, content, meta_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      ckey,
+      String(rec.scope || 'stock'),
+      String(rec.symbols_key || ''),
+      td,
+      refPx,
+      String(rec.provider || ''),
+      String(rec.model || ''),
+      String(rec.title || ''),
+      String(rec.content || ''),
+      metaStr,
+      now
+    );
+    db.prepare(`
+      DELETE FROM ai_analysis_log
+      WHERE cache_key = ?
+        AND id NOT IN (
+          SELECT id FROM ai_analysis_log
+          WHERE cache_key = ?
+          ORDER BY created_at DESC, id DESC
+          LIMIT 8
+        )
+    `).run(ckey, ckey);
+  } catch { /* non-fatal history log */ }
+
+  return getAiAnalysis(stateDir, ckey);
+}
+
+export function listAiAnalysisHistory(stateDir, cacheKey, limit = 5) {
+  const db = openMarketDb(stateDir);
+  if (!db || !cacheKey) return [];
+  const lim = Math.max(1, Math.min(20, Number(limit) || 5));
+  try {
+    const rows = db
+      .prepare(
+        `SELECT id, cache_key, scope, symbols_key, trade_date, ref_price, provider, model, title, content, meta_json, created_at
+         FROM ai_analysis_log WHERE cache_key = ?
+         ORDER BY created_at DESC, id DESC LIMIT ?`
+      )
+      .all(String(cacheKey), lim);
+    return rows.map((r) => {
+      let meta = {};
+      try { meta = JSON.parse(r.meta_json || '{}') || {}; } catch { meta = {}; }
+      return {
+        id: Number(r.id),
+        cache_key: r.cache_key,
+        scope: r.scope,
+        symbols_key: r.symbols_key,
+        trade_date: r.trade_date,
+        ref_price: Number.isFinite(Number(r.ref_price))
+          ? Number(r.ref_price)
+          : Number.isFinite(Number(meta.ref_price))
+            ? Number(meta.ref_price)
+            : null,
+        provider: r.provider,
+        model: r.model,
+        title: r.title,
+        content: r.content || '',
+        meta,
+        created_at: Number(r.created_at) || 0,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export function getPreviousAiAnalysis(stateDir, cacheKey) {
+  const hist = listAiAnalysisHistory(stateDir, cacheKey, 2);
+  if (hist.length > 0) return hist[0];
+  return getAiAnalysis(stateDir, cacheKey);
 }
 
 export function getAiAnalysis(stateDir, cacheKey) {
@@ -1347,9 +1459,11 @@ export function clearAiAnalyses(stateDir, cacheKey = null) {
   if (!db) return { deleted: 0 };
   if (cacheKey) {
     const r = db.prepare('DELETE FROM ai_analyses WHERE cache_key = ?').run(String(cacheKey));
+    try { db.prepare('DELETE FROM ai_analysis_log WHERE cache_key = ?').run(String(cacheKey)); } catch { /* ignore */ }
     return { deleted: r?.changes ?? 0 };
   }
   const r = db.prepare('DELETE FROM ai_analyses').run();
+  try { db.prepare('DELETE FROM ai_analysis_log').run(); } catch { /* ignore */ }
   return { deleted: r?.changes ?? 0 };
 }
 

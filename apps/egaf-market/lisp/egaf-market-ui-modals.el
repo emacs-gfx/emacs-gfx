@@ -201,7 +201,22 @@ Never treats a background `:headless t' data engine as `'mock' UI."
                                          :color (egaf-style-get st :text) :ellipsis t :flex-shrink 0.0)
                               (egaf-market-ui--meta-label hrule :variant 'warning :size 10.0 :weight 'medium :style st)
                               (egaf-text hmsg :flex 1.0 :size 10.5
-                                         :color (egaf-style-get st :text-secondary) :ellipsis t)))))))
+                                         :color (egaf-style-get st :text-secondary) :ellipsis t)
+                              (egaf-market-ui--chip
+                               "AI 归因"
+                               :id (intern (format "mkt-al-ai-%d" hi))
+                               :st st :filled-idle t :height 20.0 :pad-x 6.5 :radius 3.5 :font-size 9.5
+                               :tooltip "一键串联板块联动、两市广度与 7x24 电报归因该次异动"
+                               :on-click
+                               (lambda (_e)
+                                 (when-let* ((p (egaf-popup-active)))
+                                   (egaf-popup-close p))
+                                 (when (and (stringp hsym) (not (string-empty-p hsym)))
+                                   (egaf-market-api-select-symbol app hsym))
+                                 (egaf-market-api-ai-analyze
+                                  app :scope "alert" :symbol hsym
+                                  :rule-label hrule :alert-message hmsg :triggered-at htime
+                                  :tier "fast" :open-panel t :force t)))))))))
                    (egaf-hstack :width 'fill :height 34.0 :padding '(0 14) :justify 'between :align 'center
                                 :bg (egaf-style-get st :surface-chrome)
                                 :border-top (list 1.0 (egaf-style-get st :border))
@@ -552,9 +567,9 @@ Optional TARGET-SYMBOL and DATE-ANCHOR pre-select the security and candle date."
                (egaf-set papp :loading nil))))))
       pop)))
 
-(defun egaf-market-ui-open-announcement-modal (app title date column url body)
+(defun egaf-market-ui-open-announcement-modal (app title date column url body &optional art-code)
   "Open centered EGAF GPU Reader Modal for announcement TITLE on APP.
-Displays DATE, COLUMN, optional original URL, and formatted BODY text."
+Displays DATE, COLUMN, optional original URL, BODY text, and optional ART-CODE."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (mock-p (and client (egaf-market-client-mock-p client)))
@@ -602,6 +617,18 @@ Displays DATE, COLUMN, optional original URL, and formatted BODY text."
                (egaf-text (or date "") :size 11.0 :font (egaf-market-ui--num-font st)
                           :color (egaf-style-get st :text-muted)))
              (egaf-hstack :gap 6.0 :align 'center
+               (egaf-ui-button "AI 解读公告" :id 'mkt-ann-ai-btn
+                            :variant 'primary :size 'xs
+                            :on-click (lambda (_e)
+                                        (when-let* ((pop (egaf-popup-active)))
+                                          (egaf-popup-close pop))
+                                        (egaf-market-api-ai-analyze
+                                         app :scope "announcement"
+                                         :art-code art-code
+                                         :ann-title title
+                                         :ann-date date
+                                         :ann-body clean-body
+                                         :tier "fast" :open-panel t :force t)))
                (when (and (stringp url) (not (string-empty-p url)))
                  (egaf-ui-button "打开原文 / PDF ↗" :id 'mkt-ann-open-url
                               :variant 'secondary :size 'xs

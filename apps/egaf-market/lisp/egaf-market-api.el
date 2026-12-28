@@ -134,8 +134,8 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
   bg-pending
   bg-reveal-fn)
 
-(declare-function egaf-market-ui-open-announcement-modal "egaf-market-ui"
-                  (app title date column url body))
+(declare-function egaf-market-ui-open-announcement-modal "egaf-market-ui-modals"
+                  (app title date column url body &optional art-code))
 
 (defun egaf-market-api--kline-cache-key (app symbol period adj)
   "Build canonical client LRU cache key for SYMBOL, PERIOD, ADJ, and APP preset."
@@ -391,6 +391,7 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                       :ai_include_holdings (if (egaf-untracked (egaf-get app :ai-include-holdings nil)) t :false)
                       :ai_include_notes (if (egaf-untracked (egaf-get app :ai-include-notes t)) t :false)
                       :ai_wide (if (egaf-untracked (egaf-get app :ai-wide nil)) t :false)
+                      :ai_risk_pct (float (or (egaf-untracked (egaf-get app :ai-risk-pct)) 1.0))
                       :refresh_interval (float (or (egaf-untracked (egaf-get app :refresh-interval)) 5.0))
                       :paused (if (egaf-untracked (egaf-get app :paused nil)) t :false))))
           (make-directory dir t)
@@ -1575,23 +1576,56 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
         ("ai_analyze"
          (let* ((req-id (or (plist-get params :req_id) "ai_mock_1"))
                 (scope (or (plist-get params :scope) "stock"))
+                (mode (or (plist-get params :mode) "standard"))
+                (devil-p (equal mode "devil"))
                 (sym (or (plist-get params :symbol) "sh601899"))
+                (und (or (plist-get params :underlying) "510050"))
                 (is-fu (plist-get params :is_followup))
                 (fu-q (plist-get params :followup_question))
                 (title (pcase scope
                          ("pk" "紫金矿业 vs 山东黄金 vs 腾讯控股 多股横向裁决")
                          ("review" "全市场盘面广度与主线复盘")
-                         ("portfolio" "实盘持仓组合深度体检")
-                         (_ (format "%s 深度诊股" sym))))
-                (ckey (format "%s:%s" scope sym))
-                (content (if is-fu
-                             (format "针对追问「%s」：当前主筹码峰位于 17.45 附近，90%% 筹码集中度收敛，短线回踩支撑位 17.20 不破可继续持有，上方压力位 18.60。"
-                                     (or fu-q ""))
-                           "【核心定调】\n- 量价维持多头排列，主力资金净流入，估值位于近三年合理偏低分位。\n\n【技术与筹码关键位】\n- 支撑位 17.20（20 日均线与主筹码峰上沿共振）\n- 压力位 18.60（前高密集成交区）\n- 防守位 16.80（跌破则短线减仓防守）")))
+                         ("portfolio" "实盘持仓与交易行为深度体检")
+                         ("options" (format "%s 期权策略与波动率研判" und))
+                         ("announcement" (format "公告深度解读：%s" (or (plist-get params :ann_title) "核心公告")))
+                         ("alert" (format "异动预警归因：%s (%s)" sym (or (plist-get params :rule_label) "价格突破")))
+                         (_ (if devil-p
+                                (format "%s 反方挑刺与风控压力测试" sym)
+                              (format "%s 深度诊股" sym)))))
+                (ckey (cond
+                       (devil-p (format "devil:%s" sym))
+                       ((equal scope "options") (format "options:%s:near" und))
+                       (t (format "%s:%s" scope sym))))
+                (content
+                 (cond
+                  (is-fu
+                   (format "针对追问「%s」：当前主筹码峰位于 17.45 附近，90%% 筹码集中度收敛，短线回踩支撑位 17.20 不破可继续持有，上方压力位 18.60。"
+                           (or fu-q "")))
+                  ((equal scope "options")
+                   "【隐含波动率定价与持仓墙】\n- 平值 ATM IV 18.4% 较标的 HV20 (15.6%) 存在 +2.8% 温和溢价，最大痛点位于平值附近。\n\n【最优期权策略选型】\n- 温和看涨宜采用牛市认购价差（买平值购 + 卖虚二档购），对冲 Theta 时间衰减。")
+                  ((equal scope "announcement")
+                   "【核心条款提炼】\n- 营收与归母净利延续稳健增长，经营现金流净额匹配度良好，无股本摊薄条款。\n\n【预期差与应对】\n- 公告前近 5 日涨幅温和，未出现明显抢跑透支。")
+                  ((equal scope "alert")
+                   "【异动驱动归因】\n- 属板块主力资金净流入共振驱动，盘口主动买盘大于卖盘，非孤立假突破。")
+                  (devil-p
+                   "【多头逻辑最脆弱的 3 个死穴】\n- 高位获利盘超 78%，若大宗金属价格回调易触发获利了结踩踏。\n- 历史均线突破策略存在假突破回撤，不宜在压力位 18.60 下方盲目重仓追涨。\n- 硬性止损防守位 16.80，支撑位 17.20。")
+                  (t
+                   "【核心定调】\n- 量价维持多头排列，主力资金净流入，近 1 年布林回踩策略胜率 75%，估值位于同业合理偏低分位。\n\n【技术与筹码关键位】\n- 支撑位 17.20（20 日均线与主筹码峰上沿共振）\n- 压力位 18.60（前高密集成交区）\n- 防守位 16.80（跌破则短线减仓防守）")))
+                (stock-p (equal scope "stock"))
+                (tplan (when stock-p
+                         (list :symbol sym :entry_mode "pullback"
+                               :entry_price 17.20 :stop_price 16.80 :target_price 18.60
+                               :stop_pct -2.33 :target_pct 8.14
+                               :net_rr 3.32 :current_rr 0.68
+                               :pullback_entry 17.20 :pullback_rr 3.32
+                               :suggested_qty 4900 :lot_step 100 :risk_pct 1.0
+                               :equity_cny 200000 :max_loss_cny 1982 :est_gain_cny 6814
+                               :verdict "poor"
+                               :verdict_text "现价净赔率仅 0.68:1 偏低，宜等回踩 17.2 (赔率 3.32:1)"))))
            (funcall callback t
                     (list :started t :req_id req-id :cache_key ckey
                           :scope scope :symbols_key sym :title title
-                          :summary_line "紫金矿业 现价 17.86 (+1.25%) · PE 14.2 · 获利盘 78.4%"
+                          :summary_line "紫金矿业 现价 17.86 (+1.25%) · PE 14.2 · 获利盘 78.4% · 最优回测 75%"
                           :provider "deepseek" :model "deepseek-reasoner")
                     nil)
            (egaf-market-api--handle-push-event
@@ -1600,7 +1634,7 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                   :data (list :req_id req-id :cache_key ckey :scope scope
                               :symbols_key sym :title title
                               :provider "deepseek" :model "deepseek-reasoner"
-                              :reasoning_delta "核对日K均线、CYQ筹码峰与F9三年PE分位..."
+                              :reasoning_delta "核对日K均线、5策略真实回测胜率、CYQ筹码峰与F9同业估值..."
                               :content_delta "【核心定调】\n"
                               :elapsed_ms 65)))
            (egaf-market-api--handle-push-event
@@ -1609,16 +1643,20 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                   :data (list :req_id req-id :cache_key ckey :scope scope
                               :symbols_key sym :title title
                               :trade_date "2026-12-28"
+                              :ref_price (when stock-p 17.86)
                               :provider "deepseek" :provider_label "DeepSeek"
                               :model "deepseek-reasoner"
-                              :reasoning "核对日K均线、CYQ筹码峰与F9三年PE分位，确认支撑与压力区间。"
+                              :reasoning "核对日K均线、5策略真实回测胜率、CYQ筹码峰与F9同业估值，确认支撑与压力区间。"
                               :content content
-                              :actions (list :levels (list (list :symbol sym :tag "支撑" :price 17.20
-                                                                 :price_text "17.20" :alert_kind "price_below")
-                                                           (list :symbol sym :tag "压力" :price 18.60
-                                                                 :price_text "18.60" :alert_kind "price_above")
-                                                           (list :symbol sym :tag "防守" :price 16.80
-                                                                 :price_text "16.80" :alert_kind "price_below"))
+                              :actions (list :ref_price (when stock-p 17.86)
+                                             :trade_plan tplan
+                                             :levels (when stock-p
+                                                       (list (list :symbol sym :tag "支撑" :price 17.20
+                                                                   :price_text "17.20" :alert_kind "price_below")
+                                                             (list :symbol sym :tag "压力" :price 18.60
+                                                                   :price_text "18.60" :alert_kind "price_above")
+                                                             (list :symbol sym :tag "防守" :price 16.80
+                                                                   :price_text "16.80" :alert_kind "price_below")))
                                              :symbols (list (list :symbol sym :name "紫金矿业")))
                               :context_summary "紫金矿业 现价 17.86 (+1.25%) · PE 14.2 · 获利盘 78.4%"
                               :elapsed_ms 210
@@ -3711,7 +3749,7 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                   pdf-url
                                 aurl)))
                 (egaf-market-ui-open-announcement-modal
-                 app atitle adate acol best-url body))))))
+                 app atitle adate acol best-url body acode))))))
     (if (or (null client) (string-empty-p acode))
         (funcall show-doc "" "")
       (let* ((mem-hit (egaf-market-api--cache-get client ckey))
@@ -4436,6 +4474,7 @@ Invokes CALLBACK with `(OK DATA ERR)'."
         :deep_model (or (egaf-untracked (egaf-get app :ai-deep-model)) "deepseek-reasoner")
         :style (or (egaf-untracked (egaf-get app :ai-style)) "balanced")
         :custom_prompt (or (egaf-untracked (egaf-get app :ai-custom-prompt)) "")
+        :risk_pct (float (or (egaf-untracked (egaf-get app :ai-risk-pct)) 1.0))
         :include_holdings (if (egaf-untracked (egaf-get app :ai-include-holdings nil)) t :false)
         :include_notes (if (egaf-untracked (egaf-get app :ai-include-notes t)) t :false)))
 
@@ -4470,6 +4509,8 @@ Invokes CALLBACK with `(OK DATA ERR)'."
                     :model (or (nth 5 row) "")
                     :reasoning (or (nth 6 row) "")
                     :content content
+                    :ref_price (or (plist-get meta :ref_price)
+                                   (plist-get (plist-get meta :actions) :ref_price))
                     :actions (plist-get meta :actions)
                     :context_summary (or (plist-get meta :context_summary) "")
                     :elapsed_ms (plist-get meta :elapsed_ms)
@@ -4497,7 +4538,12 @@ Invokes CALLBACK with `(OK DATA ERR)'."
     (egaf-set app :ai-reasoning (or (plist-get rec :reasoning) ""))
     (egaf-set app :ai-reasoning-open nil)
     (egaf-set app :ai-content (or (plist-get rec :content) ""))
+    (egaf-set app :ai-ref-price (or (plist-get rec :ref_price)
+                                    (plist-get (plist-get rec :actions) :ref_price)))
     (egaf-set app :ai-actions (plist-get rec :actions))
+    (egaf-set app :ai-mode (if (string-prefix-p "devil:" (or (plist-get rec :cache_key) ""))
+                               "devil"
+                             "standard"))
     (egaf-set app :ai-elapsed-ms (plist-get rec :elapsed_ms))
     (egaf-set app :ai-updated-at (or (plist-get rec :time_text) "本地缓存"))
     (egaf-set app :ai-from-cache t)
@@ -4579,6 +4625,9 @@ in `< 0.5 ms' without spending network tokens."
             (egaf-set app :ai-model m))
           (when-let* ((el (plist-get data :elapsed_ms)))
             (egaf-set app :ai-elapsed-ms el))
+          (when-let* ((rpx (or (plist-get data :ref_price)
+                               (plist-get (plist-get data :actions) :ref_price))))
+            (egaf-set app :ai-ref-price rpx))
           (when-let* ((acts (plist-get data :actions)))
             (egaf-set app :ai-actions acts))
           (if fu-p
@@ -4700,7 +4749,11 @@ in `< 0.5 ms' without spending network tokens."
         (unless quiet-p
           (egaf-ui-notify app "已停止当前 AI 研判流" :variant 'info :duration 1.6 :placement 'top-center))))))
 
-(cl-defun egaf-market-api-ai-analyze (app &key (scope "stock") symbol symbols days
+(cl-defun egaf-market-api-ai-analyze (app &key (scope "stock") (mode "standard")
+                                          symbol symbols days underlying expiry
+                                          opt-legs strategy-preset
+                                          art-code ann-title ann-date ann-body
+                                          rule-label alert-message triggered-at
                                           (tier "deep") prompt force open-panel)
   "Launch or recall data-grounded AI research on APP for SCOPE.
 When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
@@ -4719,15 +4772,27 @@ When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
            (eff-syms (or symbols (egaf-untracked (egaf-get app :pk-symbols))
                          (list eff-sym "hk00700")))
            (eff-days (or days (egaf-untracked (egaf-get app :pk-days)) 250))
+           (eff-und (or underlying (egaf-untracked (egaf-get app :opt-underlying)) "510050"))
+           (eff-exp (or expiry (egaf-untracked (egaf-get app :opt-expiry)) ""))
+           (eff-legs (or opt-legs (egaf-untracked (egaf-get app :opt-legs))))
+           (eff-spreset (or strategy-preset
+                            (when-let* ((sp (egaf-untracked (egaf-get app :opt-strategy-preset))))
+                              (symbol-name sp))
+                            ""))
            (pmode (symbol-name (or (egaf-untracked (egaf-get app :paper-mode)) 'real)))
+           (devil-p (and (equal scope "stock") (equal mode "devil")))
            (ckey (pcase scope
                    ("pk" (format "pk:%s:%d"
                                  (mapconcat #'identity (sort (copy-sequence eff-syms) #'string<) ",")
                                  eff-days))
                    ("review" (format "review:%s" (format-time-string "%Y-%m-%d")))
                    ("portfolio" (format "portfolio:%s" pmode))
-                   (_ (format "stock:%s" eff-sym))))
+                   ("options" (format "options:%s:%s" eff-und (if (string-empty-p eff-exp) "near" eff-exp)))
+                   ("announcement" (format "ann:%s:%s" eff-sym (or art-code (substring (or ann-title "doc") 0 (min 20 (length (or ann-title "doc")))))))
+                   ("alert" (format "alert:%s:%s" eff-sym (or rule-label "trig")))
+                   (_ (if devil-p (format "devil:%s" eff-sym) (format "stock:%s" eff-sym)))))
            (cached (and (not force) (null prompt)
+                        (not (member scope '("alert" "announcement")))
                         (egaf-market-api--read-local-ai ckey))))
       (if (and cached (plist-get cached :same_day_p))
           (egaf-market-api--apply-cached-ai app cached)
@@ -4740,20 +4805,29 @@ When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
             (egaf-set app :ai-error nil)
             (egaf-set app :ai-from-cache nil)
             (egaf-set app :ai-scope scope)
+            (egaf-set app :ai-mode (if devil-p "devil" "standard"))
             (egaf-set app :ai-cache-key ckey)
-            (egaf-set app :ai-symbols-key (if (equal scope "pk")
-                                              (mapconcat #'identity eff-syms ",")
-                                            eff-sym))
+            (egaf-set app :ai-symbols-key
+                      (pcase scope
+                        ("pk" (mapconcat #'identity eff-syms ","))
+                        ("options" (format "%s:%s" eff-und eff-exp))
+                        (_ eff-sym)))
             (egaf-set app :ai-title
                       (pcase scope
                         ("pk" "正在拉取 12 维多股矩阵并生成横向裁决…")
                         ("review" "正在汇总全市场涨跌广度、连板梯队与电报主线…")
-                        ("portfolio" "正在扫描持仓集中度、浮盈亏归因与风控敞口…")
-                        (_ (format "正在组装 %s 盘口、筹码与 F9 财报深度诊股…" eff-sym))))
+                        ("portfolio" "正在扫描持仓集中度、历史交割行为与风控敞口…")
+                        ("options" (format "正在计算 %s 期权链隐波溢价 (IV vs HV20) 与希腊字母策略…" eff-und))
+                        ("announcement" (format "正在拆解 %s 公告核心条款与股价预期差…" eff-sym))
+                        ("alert" (format "正在串联板块联动、大盘广度与快讯归因 %s 异动…" eff-sym))
+                        (_ (if devil-p
+                               (format "正在对 %s 执行空头视角反方挑刺与风险压力测试…" eff-sym)
+                             (format "正在组装 %s 盘口、5策略回测胜率、筹码与 F9 同业估值…" eff-sym)))))
             (egaf-set app :ai-summary-line "")
             (egaf-set app :ai-reasoning "")
             (egaf-set app :ai-reasoning-open nil)
             (egaf-set app :ai-content "")
+            (egaf-set app :ai-ref-price nil)
             (egaf-set app :ai-actions nil)
             (egaf-set app :ai-elapsed-ms 0)
             (egaf-set app :ai-turns nil))
@@ -4762,11 +4836,33 @@ When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
            "ai_analyze"
            (list :req_id req-id
                  :scope scope
+                 :mode (if devil-p "devil" "standard")
                  :symbol eff-sym
                  :period (or (egaf-untracked (egaf-get app :period)) "1D")
                  :adj (or (egaf-untracked (egaf-get app :adj)) "qfq")
                  :symbols (vconcat eff-syms)
                  :days eff-days
+                 :underlying eff-und
+                 :expiry eff-exp
+                 :opt_legs (vconcat
+                            (mapcar (lambda (lg)
+                                      (list :side (symbol-name (or (plist-get lg :side) 'call))
+                                            :dir (symbol-name (or (plist-get lg :dir) 'long))
+                                            :strike (plist-get lg :strike)
+                                            :qty (or (plist-get lg :qty) 1)
+                                            :price (plist-get lg :price)
+                                            :delta (plist-get lg :delta)
+                                            :theta (plist-get lg :theta)
+                                            :vega (plist-get lg :vega)))
+                                    eff-legs))
+                 :strategy_preset eff-spreset
+                 :art_code art-code
+                 :ann_title ann-title
+                 :ann_date ann-date
+                 :ann_body ann-body
+                 :rule_label rule-label
+                 :alert_message alert-message
+                 :triggered_at triggered-at
                  :paper_mode pmode
                  :tier tier
                  :prompt prompt
@@ -4825,12 +4921,15 @@ When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
            "ai_analyze"
            (list :req_id req-id
                  :scope scope
+                 :mode (or (egaf-untracked (egaf-get app :ai-mode)) "standard")
                  :symbol (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899")
                  :period (or (egaf-untracked (egaf-get app :period)) "1D")
                  :adj (or (egaf-untracked (egaf-get app :adj)) "qfq")
                  :symbols (vconcat (or (egaf-untracked (egaf-get app :pk-symbols))
                                        '("sh601899" "hk00700")))
                  :days (or (egaf-untracked (egaf-get app :pk-days)) 250)
+                 :underlying (or (egaf-untracked (egaf-get app :opt-underlying)) "510050")
+                 :expiry (or (egaf-untracked (egaf-get app :opt-expiry)) "")
                  :paper_mode (symbol-name (or (egaf-untracked (egaf-get app :paper-mode)) 'real))
                  :tier "fast"
                  :is_followup t
@@ -4995,6 +5094,97 @@ When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
                     :variant 'success :duration 2.4 :placement 'top-center))
                (egaf-ui-notify app (format "画线失败: %s" err)
                                :variant 'warning :placement 'top-center)))))))))
+
+(defun egaf-market-api-ai-cache-drift-status (app &optional live-px)
+  "Compute live price drift & level-breach status for cached AI report on APP.
+Optional LIVE-PX overrides APP's active quote price."
+  (when (and (egaf-live-p app)
+             (equal (egaf-untracked (egaf-get app :ai-scope)) "stock"))
+    (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol)) ""))
+           (q (or (egaf-untracked (egaf-get app :live-quote))
+                  (plist-get (egaf-untracked (egaf-get app :kline)) :quote)))
+           (cur-px (or live-px
+                       (and (equal (plist-get q :symbol) sym) (plist-get q :last))))
+           (acts (egaf-untracked (egaf-get app :ai-actions)))
+           (ref-px (or (egaf-untracked (egaf-get app :ai-ref-price))
+                       (plist-get acts :ref_price)))
+           (levels (plist-get acts :levels)))
+      (when (and (numberp cur-px) (> cur-px 0)
+                 (numberp ref-px) (> ref-px 0))
+        (let* ((drift-pct (* 100.0 (/ (- (float cur-px) (float ref-px)) (float ref-px))))
+               (def-lv (or (cl-find "防守" levels :key (lambda (x) (plist-get x :tag)) :test #'equal)
+                           (car (last (cl-remove-if-not
+                                       (lambda (x) (equal (plist-get x :alert_kind) "price_below"))
+                                       levels)))))
+               (res-lv (car (cl-remove-if-not
+                             (lambda (x) (equal (plist-get x :alert_kind) "price_above"))
+                             levels)))
+               (def-px (plist-get def-lv :price))
+               (res-px (plist-get res-lv :price)))
+          (cond
+           ((and (numberp def-px) (< def-px ref-px) (< cur-px (* def-px 0.998)))
+            (list :severity 'danger
+                  :drift_pct drift-pct
+                  :breached t
+                  :text (format "现价 %g 较研判时 %+.2f%%，已跌破原%s位 %g · 原逻辑失效，建议重研"
+                                cur-px drift-pct (or (plist-get def-lv :tag) "防守") def-px)))
+           ((and (numberp res-px) (> res-px ref-px) (> cur-px (* res-px 1.002)))
+            (list :severity 'accent
+                  :drift_pct drift-pct
+                  :breached t
+                  :text (format "现价 %g 较研判时 %+.2f%%，已突破原%s位 %g · 可重研上移止盈位"
+                                cur-px drift-pct (or (plist-get res-lv :tag) "压力") res-px)))
+           ((>= (abs drift-pct) 2.5)
+            (list :severity 'warning
+                  :drift_pct drift-pct
+                  :breached nil
+                  :text (format "现价较研判基准 (%g) 已偏移 %+.2f%% · 可按需重研校准"
+                                ref-px drift-pct)))
+           ((>= (abs drift-pct) 0.05)
+            (list :severity 'calm
+                  :drift_pct drift-pct
+                  :breached nil
+                  :text (format "较研判基准 (%g) %+.2f%% · 关键位仍有效"
+                                ref-px drift-pct)))
+           (t nil)))))))
+
+(defun egaf-market-api-ai-plan-draft (app &optional plan-override)
+  "Populate conditional plan order draft on APP from AI trade plan.
+Optional PLAN-OVERRIDE overrides APP's active `:trade_plan' plist."
+  (when (egaf-live-p app)
+    (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (acts (egaf-untracked (egaf-get app :ai-actions)))
+           (plan (or plan-override (plist-get acts :trade_plan)))
+           (q (or (egaf-untracked (egaf-get app :live-quote))
+                  (plist-get (egaf-untracked (egaf-get app :kline)) :quote)))
+           (cur-px (or (and (equal (plist-get q :symbol) sym) (plist-get q :last)) 10.0))
+           (entry (or (plist-get plan :entry_price) cur-px))
+           (stop (or (plist-get plan :stop_price) (* entry 0.955)))
+           (target (or (plist-get plan :target_price) (* entry 1.08)))
+           (qty (max 100 (round (or (plist-get plan :suggested_qty) 100))))
+           (rr (or (plist-get plan :net_rr) 1.5)))
+      (egaf-batch
+        (egaf-set app :ai-drawer-open nil)
+        (egaf-set app :paper-mode 'sim)
+        (egaf-set app :tab 'paper)
+        (egaf-set app :account-sub 'plans)
+        (egaf-set app :ticket-symbol sym)
+        (egaf-set app :ticket-side 'long)
+        (egaf-set app :ticket-kind 'plan)
+        (egaf-set app :ticket-price (format "%g" entry))
+        (egaf-set app :ticket-stop (format "%g" stop))
+        (egaf-set app :ticket-target (format "%g" target))
+        (egaf-set app :ticket-qty (format "%d" qty))
+        (egaf-set app :ticket-reason (format "AI风控计划 (净R:R %g:1)" rr))
+        (let* ((cv (egaf-canvas-of app))
+               (cvi (and cv (egfx-live-p cv) (egfx-canvas-info cv)))
+               (vw (float (or (plist-get cvi :width) 1280.0))))
+          (when (< vw 920.0)
+            (egaf-set app :ticket-drawer-open t))))
+      (egaf-ui-notify
+       app (format "已生成 AI 条件计划草稿: 触发 %g / 止损 %g / 目标 %g (%d 股)"
+                   entry stop target qty)
+       :variant 'success :duration 3.2 :placement 'top-center))))
 
 (provide 'egaf-market-api)
 ;;; egaf-market-api.el ends here

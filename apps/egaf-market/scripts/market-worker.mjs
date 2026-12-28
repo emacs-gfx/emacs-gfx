@@ -8,7 +8,7 @@ import {
 } from './lib/http.mjs';
 import {
   getDbStats, pruneBarsCache, listAlertHistory, clearAlertHistory,
-  listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, clearAiAnalyses, closeAllDbs,
+  listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, listAiAnalysisHistory, clearAiAnalyses, closeAllDbs,
 } from './lib/storage.mjs';
 import { runBacktestOnBars } from './lib/indicators.mjs';
 import { liveStream, emitEvent, registerBreadthFetcher } from './lib/live-state.mjs';
@@ -574,7 +574,11 @@ async function dispatchRpc(msg) {
     case 'ai_get_cached':
       return { record: getAiAnalysis(stateDir, p.cache_key) };
     case 'ai_history':
-      return { items: listAiAnalyses(stateDir, p.limit || 20) };
+      return {
+        items: p.cache_key
+          ? listAiAnalysisHistory(stateDir, p.cache_key, p.limit || 5)
+          : listAiAnalyses(stateDir, p.limit || 20),
+      };
     case 'ai_clear':
       return clearAiAnalyses(stateDir, p.cache_key || null);
     default:

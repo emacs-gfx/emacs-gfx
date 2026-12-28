@@ -2853,5 +2853,234 @@ process.stdout.write(JSON.stringify({
         (egaf-db-close-all)
         (ignore-errors (delete-directory tmp-dir t))))))
 
+(ert-deftest egaf-market-test-ai-decision-risk-loop-backtest-drift-options-and-plan ()
+  "Verify R:R trade plan, devil's advocate, cache breach alert, options AI, and behavioral audit."
+  ;; 1. Real pointer interactions across R:R plan draft, devil stress test, cache breach & options AI
+  (save-window-excursion
+    (let* ((egfx-default-backend 'mock)
+           (egaf-motion-enabled nil)
+           (egaf-market-persist-in-mock nil)
+           (buf (egaf-market))
+           (app (and buf (egaf-buffer-app buf))))
+      (unwind-protect
+          (progn
+            (should (egaf-live-p app))
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 840)
+            (egaf-set app :f5-dock-open t)
+            (egaf-set app :f5-sub 'ai)
+            (egaf-refresh app)
+            (egaf-app-click app 'mkt-ai-start-deep)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-ai-plan-draft))
+            (should (egaf-layout-rect app 'mkt-ai-devil))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Click `挑刺' (Devil's Advocate Bear-Case Stress Test)
+            (egaf-app-click app 'mkt-ai-devil)
+            (egaf-refresh app)
+            (should (equal (egaf-get app :ai-mode) "devil"))
+            (should (string-match-p "反方挑刺" (or (egaf-get app :ai-title) "")))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Simulate cached thesis whose defense level (16.80) is breached by live price (16.35)
+            (egaf-batch
+              (egaf-set app :ai-mode "standard")
+              (egaf-set app :ai-from-cache t)
+              (egaf-set app :ai-ref-price 17.86)
+              (egaf-set app :live-quote
+                        (plist-put (copy-sequence (or (egaf-get app :live-quote)
+                                                      (list :symbol "sh601899" :name "紫金矿业")))
+                                   :last 16.35)))
+            (egaf-refresh app)
+            (let ((drift (egaf-market-api-ai-cache-drift-status app 16.35)))
+              (should (eq (plist-get drift :breached) t))
+              (should (eq (plist-get drift :severity) 'danger))
+              (should (string-match-p "原逻辑失效" (or (plist-get drift :text) ""))))
+            (should (egaf-layout-rect app 'mkt-ai-drift-rerun))
+            (should (null (egaf-layout-audit app)))
+            (egaf-app-click app 'mkt-ai-drift-rerun)
+            (egaf-refresh app)
+            (should (null (egaf-get app :ai-from-cache)))
+
+            ;; Click `+转计划单' -> routes directly to `模拟盘 -> 计划委托' with prefilled R:R parameters
+            (egaf-app-click app 'mkt-ai-plan-draft)
+            (egaf-refresh app)
+            (should (eq (egaf-get app :tab) 'paper))
+            (should (eq (egaf-get app :paper-mode) 'sim))
+            (should (eq (egaf-get app :ticket-kind) 'plan))
+            (should (> (string-to-number (or (egaf-get app :ticket-price) "0")) 0))
+            (should (> (string-to-number (or (egaf-get app :ticket-stop) "0")) 0))
+            (should (> (string-to-number (or (egaf-get app :ticket-target) "0")) 0))
+            (should (>= (string-to-number (or (egaf-get app :ticket-qty) "0")) 100))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Workspace 5 (`期权') -> click `AI 期权策略' across 1280/860/500px
+            (egaf-market-ui-switch-tab app 'options)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-opt-ai-btn))
+            (egaf-app-click app 'mkt-opt-ai-btn)
+            (egaf-refresh app)
+            (should (egaf-get app :ai-drawer-open))
+            (should (equal (egaf-get app :ai-scope) "options"))
+            (should (string-match-p "HV20" (or (egaf-get app :ai-content) "")))
+            (dolist (w '(1280 860 500))
+              (egfx-configure (egaf-canvas-of app) :width w :height 860)
+              (egaf-refresh app)
+              (should (null (egaf-layout-audit app))))
+            (egaf-set app :ai-drawer-open nil)
+
+            ;; `设置' -> Single-trade risk budget chips (`0.5%' / `2.0%')
+            (egaf-market-ui-switch-tab app 'settings)
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 980)
+            (egaf-refresh app)
+            (egaf-app-click app 'mkt-set-airisk-5)
+            (should (< (abs (- (egaf-get app :ai-risk-pct) 0.5)) 0.01))
+            (egaf-app-click app 'mkt-set-airisk-20)
+            (should (< (abs (- (egaf-get app :ai-risk-pct) 2.0)) 0.01))
+            (should (null (egaf-layout-audit app))))
+        (when (egaf-live-p app) (egaf-unmount app))
+        (when (buffer-live-p buf) (kill-buffer buf)))))
+
+  ;; 2. Deterministic Node ESM engines: R:R + lot sizing, 5-strategy backtest, behavior & tech screener
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-ai-risk-" t)))
+    (when (and node-bin (file-directory-p worker-dir) (egaf-db-available-p))
+      (unwind-protect
+          (let* ((db-mod (egaf-db-node-module))
+                 (process-environment
+                  (if (and (stringp db-mod) (file-exists-p db-mod))
+                      (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                    process-environment))
+                 (script
+                  (format
+                   "import { openMarketDb, putAiAnalysis, listAiAnalysisHistory, getPreviousAiAnalysis, closeAllDbs } from %S;
+import { computeDeterministicTradePlan } from %S;
+import { computeEmpiricalBacktestSummary, analyzeTradingBehavior, evaluateBarsTechPattern, parseScreenerQueryDeterministic } from %S;
+
+const dir = %S;
+openMarketDb(dir);
+
+const plan1 = computeDeterministicTradePlan({
+  symbol: 'sh603259',
+  refPrice: 155.0,
+  decimals: 2,
+  levels: [
+    { tag: '支撑', price: 152.0 },
+    { tag: '防守', price: 149.5 },
+    { tag: '压力', price: 158.8 },
+  ],
+  equityCny: 300000,
+  riskPct: 1.0,
+});
+const planStar = computeDeterministicTradePlan({
+  symbol: 'sh688981',
+  refPrice: 90.0,
+  decimals: 2,
+  levels: [{ tag: '防守', price: 85.0 }, { tag: '目标', price: 102.0 }],
+  equityCny: 200000,
+  riskPct: 1.0,
+});
+
+const bars = Array.from({ length: 120 }, (_, i) => {
+  const base = 50 + i * 0.22 + Math.sin(i / 4) * 1.1;
+  return {
+    day: `2026-${String(Math.floor(i / 28) + 1).padStart(2, '0')}-${String((i %% 28) + 1).padStart(2, '0')}`,
+    open: base - 0.3,
+    high: base + 0.8,
+    low: base - 0.7,
+    close: base,
+    volume: 150000 + i * 400,
+    turnover: 1.9,
+  };
+});
+const bt = computeEmpiricalBacktestSummary(bars);
+const techBull = evaluateBarsTechPattern(bars, 'ma_bull');
+
+const behav = analyzeTradingBehavior([
+  { date: '2026-06-01', symbol: 'sh600036', action: 'buy', qty: 1000, price: 30.0, fee: 8 },
+  { date: '2026-06-03', symbol: 'sh600036', action: 'sell', qty: 1000, price: 30.6, fee: 23 },
+  { date: '2026-07-01', symbol: 'sz000001', action: 'buy', qty: 2000, price: 12.0, fee: 6 },
+  { date: '2026-08-20', symbol: 'sz000001', action: 'sell', qty: 2000, price: 10.2, fee: 18 },
+]);
+
+const nlTech = parseScreenerQueryDeterministic('半导体 ROE>15%% PE<28 回踩20日线');
+
+putAiAnalysis(dir, {
+  cache_key: 'stock:sh603259',
+  scope: 'stock',
+  symbols_key: 'sh603259',
+  title: '第一次诊股',
+  trade_date: '2026-12-25',
+  ref_price: 148.5,
+  provider: 'deepseek',
+  model: 'deepseek-chat',
+  content: '支撑位 145.00',
+  updated_at: 1798100000000,
+});
+putAiAnalysis(dir, {
+  cache_key: 'stock:sh603259',
+  scope: 'stock',
+  symbols_key: 'sh603259',
+  title: '第二次诊股',
+  trade_date: '2026-12-28',
+  ref_price: 155.0,
+  provider: 'deepseek',
+  model: 'deepseek-chat',
+  content: '支撑位 152.00',
+  updated_at: 1798400000000,
+});
+const hist = listAiAnalysisHistory(dir, 'stock:sh603259', 5);
+const prev = getPreviousAiAnalysis(dir, 'stock:sh603259');
+closeAllDbs();
+
+process.stdout.write(JSON.stringify({
+  planMode: plan1?.entry_mode,
+  planQtyMod100: (plan1?.suggested_qty || 0) %% 100,
+  planNetRr: plan1?.net_rr,
+  starVerdict: planStar?.verdict,
+  starQtyMin: planStar?.suggested_qty,
+  btCount: bt?.items?.length || 0,
+  btBestWin: bt?.best?.win_rate_pct,
+  techBullMatched: Boolean(techBull?.matched),
+  behavClosed: behav?.closed_count,
+  behavBiases: behav?.biases?.length || 0,
+  nlTechPattern: nlTech.tech_pattern,
+  histCount: hist.length,
+  prevRefPx: prev?.ref_price,
+}));"
+                   (egaf-market-test--file-url (expand-file-name "lib/storage.mjs" worker-dir))
+                   (egaf-market-test--file-url (expand-file-name "lib/ai-engine.mjs" worker-dir))
+                   (egaf-market-test--file-url (expand-file-name "lib/ai-context.mjs" worker-dir))
+                   tmp-dir))
+                 (mjs-file (make-temp-file "egaf-mkt-airisk-" nil ".mjs"))
+                 (out
+                  (unwind-protect
+                      (progn
+                        (let ((coding-system-for-write 'utf-8-unix))
+                          (write-region script nil mjs-file nil 'silent))
+                        (let ((coding-system-for-read 'utf-8)
+                              (coding-system-for-write 'utf-8-unix))
+                          (with-temp-buffer
+                            (should (eql 0 (call-process node-bin nil (list (current-buffer) nil) nil
+                                                         "--no-warnings" mjs-file)))
+                            (json-parse-string (string-trim (buffer-string))
+                                               :object-type 'plist :false-object nil))))
+                    (ignore-errors (delete-file mjs-file)))))
+            (should (equal (plist-get out :planMode) "pullback"))
+            (should (= (plist-get out :planQtyMod100) 0))
+            (should (> (plist-get out :planNetRr) 2.0))
+            (should (equal (plist-get out :starVerdict) "favorable"))
+            (should (>= (plist-get out :starQtyMin) 200))
+            (should (= (plist-get out :btCount) 5))
+            (should (numberp (plist-get out :btBestWin)))
+            (should (= (plist-get out :behavClosed) 2))
+            (should (>= (plist-get out :behavBiases) 2))
+            (should (equal (plist-get out :nlTechPattern) "ma20_pullback"))
+            (should (= (plist-get out :histCount) 2))
+            (should (= (plist-get out :prevRefPx) 155)))
+        (egaf-db-close-all)
+        (ignore-errors (delete-directory tmp-dir t))))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here
