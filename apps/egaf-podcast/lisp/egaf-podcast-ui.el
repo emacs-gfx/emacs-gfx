@@ -2812,8 +2812,11 @@
                                          (egaf-update app :queue-open #'not))))))
 
       ;; Split-Pane Compact Full-Bleed Studio Header (`vw < 840.0')
-      (let ((very-narrow (< vw 470.0))
-            (pad-x (if (< vw 480.0) 14.0 20.0)))
+      (let* ((very-narrow (< vw 470.0))
+             (ultra-narrow (< vw 360.0))
+             (pad-x (cond (ultra-narrow 10.0)
+                          ((< vw 480.0) 14.0)
+                          (t 20.0))))
         (egaf-vstack
          :id 'pod-player-console
          :width 'fill :flex-shrink 0.0
@@ -2824,10 +2827,11 @@
           app st cl ep muted dsp-on fav-p sleep status-txt)
 
          ;; Horizontal Left-Aligned Media Identity Row (compact & balanced)
-         (egaf-hstack :width 'fill :gap 14.0 :align 'center
+         (egaf-hstack :width 'fill :gap (if ultra-narrow 10.0 14.0) :align 'center
            (egaf-podcast-ui--cover-box
             st (and ep (plist-get ep :cover))
-            :size (if very-narrow 54.0 66.0) :radius 11.0
+            :size (cond (ultra-narrow 48.0) (very-narrow 54.0) (t 66.0))
+            :radius 11.0
             :title pod-title :color pod-color
             :shadow '(:blur 14.0 :dy 3.0 :color "#0F172A18"))
            (egaf-vstack :flex 1.0 :gap 4.0 :overflow 'hidden
@@ -2851,7 +2855,8 @@
           :ep ep :bins bins :bookmarks bookmarks)
 
          ;; Single-Row Balanced Transport + Speed / Bookmark / Queue
-         (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0
+         (egaf-hstack :width 'fill :justify 'between :align 'center
+                      :gap (if ultra-narrow 2.0 6.0)
            (egaf-ui-button (egaf-podcast-api-format-speed spd)
                            :id 'pod-player-speed-btn
                            :variant 'secondary :size 'xs :radius 999.0
@@ -2859,10 +2864,13 @@
                            :on-click (lambda (_e)
                                        (egaf-podcast-api-cycle-speed cl app)))
 
-           (egaf-hstack :gap (if very-narrow 4.0 10.0) :align 'center
+           (egaf-hstack :gap (cond (ultra-narrow 1.0)
+                                   (very-narrow 4.0)
+                                   (t 10.0))
+                        :align 'center
              (egaf-ui-icon-button
               'skip-prev :id 'pod-player-prev-ep-btn
-              :size 30.0 :variant 'ghost :radius 999.0
+              :size (if ultra-narrow 26.0 30.0) :variant 'ghost :radius 999.0
               :tooltip "上一集 (p)"
               :on-click (lambda (_e) (egaf-podcast-api-step cl app -1)))
              (egaf-ui-button "-15" :id 'pod-player-back-btn
@@ -2872,7 +2880,7 @@
                                           cl app -15.0)))
              (egaf-podcast-ui--circle-play-btn
               st playing
-              :id 'pod-player-play-btn :size 42.0 :solid t
+              :id 'pod-player-play-btn :size (if ultra-narrow 38.0 42.0) :solid t
               :on-click (lambda (_e) (egaf-podcast-api-toggle-play cl app)))
              (egaf-ui-button "+30" :id 'pod-player-fwd-btn
                              :variant 'ghost :size 'xs :radius 999.0
@@ -2881,20 +2889,21 @@
                                           cl app 30.0)))
              (egaf-ui-icon-button
               'skip-next :id 'pod-player-next-ep-btn
-              :size 30.0 :variant 'ghost :radius 999.0
+              :size (if ultra-narrow 26.0 30.0) :variant 'ghost :radius 999.0
               :tooltip "下一集 (n)"
               :on-click (lambda (_e) (egaf-podcast-api-step cl app 1))))
 
-           (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+           (egaf-hstack :gap (if ultra-narrow 2.0 4.0)
+                        :align 'center :flex-shrink 0.0
              (egaf-ui-icon-button
               'star :id 'pod-bookmark-btn
-              :size 30.0 :variant 'ghost :radius 999.0
+              :size (if ultra-narrow 26.0 30.0) :variant 'ghost :radius 999.0
               :tooltip "将当前秒记为时间点书签 (m)"
               :on-click (lambda (_e) (egaf-podcast-api-add-bookmark cl app)))
              (if very-narrow
                  (egaf-ui-icon-button
                   'list :id 'pod-player-queue-btn
-                  :size 30.0 :variant 'ghost :radius 999.0
+                  :size (if ultra-narrow 26.0 30.0) :variant 'ghost :radius 999.0
                   :tooltip (format "待播列表 (%d)" q-len)
                   :on-click (lambda (_e) (egaf-update app :queue-open #'not)))
                (egaf-ui-button (format "待播 (%d)" q-len)

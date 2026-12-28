@@ -32,7 +32,10 @@
 (require 'egaf-podcast)
 
 (ert-deftest egaf-podcast-test-zero-jitter-tabs-pan-podcast-features-and-responsive ()
+  (when (or (egaf-app-find 'egaf-podcast) (egaf-app-find 'egaf-podcast-sidebar))
+    (egaf-podcast-quit))
   (let ((egfx-default-backend 'mock)
+        (egaf-scale '(:fixed . 1.0))
         (egaf-motion-enabled nil)
         (orig-canvas (symbol-function 'egfx-canvas))
         (cap-down nil)
@@ -283,8 +286,8 @@
                 (should-not (egaf-layout-rect app 'pod-tx-seg-0))
                 (egaf-app-set-input app 'pod-tx-search-input "" nil)
 
-                ;; Responsive Player across Wide (860px) & Compact Split (580px / 500px / 380px).
-                (dolist (dims '((860 . 780) (580 . 920) (500 . 760) (380 . 760)))
+                ;; Responsive Player across Wide (860px) & Compact Split (580px / 500px / 380px / 320px).
+                (dolist (dims '((860 . 780) (580 . 920) (500 . 760) (380 . 760) (320 . 640)))
                   (egfx-configure (egaf-canvas-of app) :width (car dims) :height (cdr dims))
                   (when (functionp cap-resize)
                     (funcall cap-resize (egaf-canvas-of app) (car dims) (cdr dims)))
@@ -436,7 +439,10 @@
       (egaf-podcast-quit))))
 
 (ert-deftest egaf-podcast-test-sqlite-wal-zero-thrash-and-optimistic-subscribe ()
+  (when (or (egaf-app-find 'egaf-podcast) (egaf-app-find 'egaf-podcast-sidebar))
+    (egaf-podcast-quit))
   (let* ((egfx-default-backend 'mock)
+         (egaf-scale '(:fixed . 1.0))
          (egaf-motion-enabled nil)
          (tmp-dir (make-temp-file "egaf-podcast-sqlite-" t))
          (egaf-podcast-state-dir tmp-dir))
