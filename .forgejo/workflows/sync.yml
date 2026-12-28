@@ -1,0 +1,106 @@
+name: Sync Forgejo Projections & Domestic ELPA Archive
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    # Daily self-healing reconciliation net for projections, ELPA archive & native mirror.
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Optional single projection target id (blank = reconcile all)
+        required: false
+        default: ''
+
+concurrency:
+  group: forgejo-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'emacs-gfx/emacs-gfx'
+    runs-on: aliyun-host
+    timeout-minutes: 20
+    env:
+      PROJECTION_TOKEN: ${{ secrets.PROJECTION_TOKEN }}
+      FORGEJO_LOCAL_URL: http://127.0.0.1:13000
+      FORGEJO_PUBLIC_URL: https://forgejo.vhkd.top
+      DOMESTIC_DEPLOY_ROOT: /srv/vhkd.top/egfx
+      DOMESTIC_ARCHIVE_URL: https://vhkd.top/egfx/packages/
+      DOMESTIC_NATIVE_URL: https://vhkd.top/egfx/native/
+      DOCS_URL: https://emacs-gfx.github.io
+      PYTHONUTF8: '1'
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Checkout monorepo from local Forgejo
+        id: checkout
+        run: |
+          set -euo pipefail
+          if [ -z "${PROJECTION_TOKEN:-}" ]; then
+            echo "PROJECTION_TOKEN secret is not configured on emacs-gfx." >&2
+            exit 1
+          fi
+          REPO_URL="${FORGEJO_LOCAL_URL}/emacs-gfx/emacs-gfx.git"
+          LATEST_MAIN="$(git --no-pager -c "http.${FORGEJO_LOCAL_URL}.proxy=" ls-remote "${REPO_URL}" refs/heads/main | awk '{print $1}')"
+          TARGET_SHA="${GITHUB_SHA:-}"
+          if [ -z "${TARGET_SHA}" ] || [ "${GITHUB_EVENT_NAME:-}" = "schedule" ]; then
+            TARGET_SHA="${LATEST_MAIN}"
+          fi
+          if [ -n "${LATEST_MAIN}" ] && [ "${TARGET_SHA}" != "${LATEST_MAIN}" ]; then
+            echo "Skipping superseded revision ${TARGET_SHA} (refs/heads/main is at ${LATEST_MAIN})."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "skip=false" >> "${GITHUB_OUTPUT}"
+          echo "target_sha=${TARGET_SHA}" >> "${GITHUB_OUTPUT}"
+
+          CACHE_REPO="${HOME}/.cache/emacs-gfx-forgejo/monorepo.git"
+          mkdir -p "$(dirname "${CACHE_REPO}")"
+          if [ ! -d "${CACHE_REPO}" ]; then
+            git --no-pager -c "http.${FORGEJO_LOCAL_URL}.proxy=" clone --mirror "${REPO_URL}" "${CACHE_REPO}"
+          else
+            git --no-pager -C "${CACHE_REPO}" -c "http.${FORGEJO_LOCAL_URL}.proxy=" remote set-url origin "${REPO_URL}"
+            git --no-pager -C "${CACHE_REPO}" -c "http.${FORGEJO_LOCAL_URL}.proxy=" fetch --prune origin
+          fi
+          rm -rf repo
+          git --no-pager -c "http.${FORGEJO_LOCAL_URL}.proxy=" clone --reference "${CACHE_REPO}" "${REPO_URL}" repo
+          git --no-pager -C repo checkout --detach "${TARGET_SHA}"
+
+      - name: Project read-only sub-repositories to Forgejo
+        if: steps.checkout.outputs.skip != 'true'
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          TARGET_SHA="${{ steps.checkout.outputs.target_sha }}"
+          COMMON_ARGS=(
+            --host "${FORGEJO_LOCAL_URL}"
+            --public-host "${FORGEJO_PUBLIC_URL}"
+            --api-url "${FORGEJO_LOCAL_URL}/api/v1"
+            --ensure-forgejo-repos
+            --engine auto
+            --rev "${TARGET_SHA}"
+          )
+          BOOTSTRAP_FLAG="${HOME}/.cache/emacs-gfx-forgejo/projections-bootstrapped-v1"
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] && [ -n "${{ inputs.target }}" ]; then
+            python3 scripts/project-repos.py "${COMMON_ARGS[@]}" --target "${{ inputs.target }}"
+          elif [ -f "${BOOTSTRAP_FLAG}" ] && [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ -n "${{ github.event.before }}" ]; then
+            python3 scripts/project-repos.py "${COMMON_ARGS[@]}" --reconcile-missing --changed-since "${{ github.event.before }}"
+          else
+            python3 scripts/project-repos.py "${COMMON_ARGS[@]}"
+            touch "${BOOTSTRAP_FLAG}"
+          fi
+
+      - name: Build & deploy domestic ELPA archive and sync native mirror
+        if: steps.checkout.outputs.skip != 'true'
+        working-directory: repo
+        run: |
+          set -euo pipefail
+          python3 scripts/sync-forgejo-archive.py \
+            --deploy-root "${DOMESTIC_DEPLOY_ROOT}" \
+            --archive-url "${DOMESTIC_ARCHIVE_URL}" \
+            --native-mirror-url "${DOMESTIC_NATIVE_URL}" \
+            --forge-url "${FORGEJO_PUBLIC_URL}" \
+            --docs-url "${DOCS_URL}" \
+            --keep-releases 3

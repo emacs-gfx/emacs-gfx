@@ -107,6 +107,8 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
 (require 'package)
 (add-to-list 'package-archives
              '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+;; China / Forgejo dev archive mirror (auto-synced with forgejo.vhkd.top):
+;; (add-to-list 'package-archives '("egfx" . "https://vhkd.top/egfx/packages/") t)
 (package-initialize)
 ;; M-x package-refresh-contents RET
 ;; M-x package-install RET egaf-mesh RET      ;; multi-host workspace (+ egfx, egaf, egfx-mesh)
@@ -121,6 +123,7 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
 
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git
+# China / Forgejo dev mirror: git clone https://forgejo.vhkd.top/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
 make autoloads

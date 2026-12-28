@@ -281,6 +281,9 @@
 ;; Variable: egfx-install-native-url
 ;; Optional HTTPS base URL or local directory overriding native module download URLs.
 ;;
+;; Variable: egfx-install-native-mirror-url
+;; Optional HTTPS mirror base URL for prebuilt native modules (prioritized for `vhkd.top' installs, fallback otherwise).
+;;
 ;; Variable: egfx-package-catalog
 ;; Catalog of official Emacs GFX packages managed by `egfx-install'.
 ;;

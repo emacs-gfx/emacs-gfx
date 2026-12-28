@@ -2576,5 +2576,55 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
                (+ (string-bytes s1) (string-bytes s2) (string-bytes s3)
                   (string-bytes s4) (string-bytes s5))))))
 
+(ert-deftest egfx-test-native-candidate-urls-domestic-mirror-priority-and-isolation ()
+  "Verify `egfx--native-candidate-urls' domestic priority and hermetic isolation."
+  (let* ((tmp-gh (make-temp-file "egfx-git-gh-" t))
+         (tmp-fj (make-temp-file "egfx-git-fj-" t))
+         (egfx-native-release-catalog
+          '((egfx-fake-mir :module "egfx-fake-mir" :version "1" :repo "emacs-gfx/egfx-fake-mir")))
+         (egfx-install-native-url nil)
+         (egfx-install-native-mirror-url "https://vhkd.top/egfx/native/"))
+    (unwind-protect
+        (progn
+          (dolist (pair (list (cons tmp-gh "https://github.com/emacs-gfx/egfx-fake-mir.git")
+                              (cons tmp-fj "https://forgejo.vhkd.top/emacs-gfx/egfx-fake-mir.git")))
+            (let ((dir (car pair))
+                  (url (cdr pair)))
+              (write-region "(provide 'egfx-fake-mir)\n" nil
+                            (expand-file-name "egfx-fake-mir.el" dir) nil 'silent)
+              (make-directory (expand-file-name ".git" dir) t)
+              (write-region (format "[remote \"origin\"]\n\turl = %s\n" url)
+                            nil (expand-file-name ".git/config" dir) nil 'silent)))
+          ;; 1. Default GitHub archive + GitHub git checkout -> GitHub first, vhkd.top fallback.
+          (let ((load-path (cons tmp-gh load-path))
+                (package-archives '(("egfx" . "https://emacs-gfx.github.io/packages/")))
+                (egfx-install-archive-url "https://emacs-gfx.github.io/packages/"))
+            (should (equal (egfx--native-candidate-urls 'egfx-fake-mir "darwin-arm64")
+                           '("https://github.com/emacs-gfx/egfx-fake-mir/releases/download/native-v1/egfx-fake-mir-v1-darwin-arm64.dylib"
+                             "https://vhkd.top/egfx/native/egfx-fake-mir-v1-darwin-arm64.dylib"))))
+          ;; 2. Domestic archive on vhkd.top -> vhkd.top mirror first, GitHub fallback.
+          (let ((load-path (cons tmp-gh load-path))
+                (package-archives '(("egfx" . "https://vhkd.top/egfx/packages/")))
+                (egfx-install-archive-url "https://emacs-gfx.github.io/packages/"))
+            (should (equal (egfx--native-candidate-urls 'egfx-fake-mir "darwin-arm64")
+                           '("https://vhkd.top/egfx/native/egfx-fake-mir-v1-darwin-arm64.dylib"
+                             "https://github.com/emacs-gfx/egfx-fake-mir/releases/download/native-v1/egfx-fake-mir-v1-darwin-arm64.dylib"))))
+          ;; 3. Forgejo git checkout (`origin' = forgejo.vhkd.top) even with default archive -> vhkd.top mirror first.
+          (let ((load-path (cons tmp-fj load-path))
+                (package-archives '(("egfx" . "https://emacs-gfx.github.io/packages/")))
+                (egfx-install-archive-url "https://emacs-gfx.github.io/packages/"))
+            (should (equal (egfx--native-candidate-urls 'egfx-fake-mir "linux-x86_64")
+                           '("https://vhkd.top/egfx/native/egfx-fake-mir-v1-linux-x86_64.so"
+                             "https://github.com/emacs-gfx/egfx-fake-mir/releases/download/native-v1/egfx-fake-mir-v1-linux-x86_64.so"))))
+          ;; 4. Hermetic `file://' test fixtures inject zero HTTP mirror URLs.
+          (cl-letf (((symbol-function 'egfx-native-module-url)
+                     (lambda (_pkg &optional _plat) "file:///tmp/fallback.dylib")))
+            (should (equal (egfx--native-candidate-urls
+                            'egfx-fake-mir "darwin-arm64"
+                            '(("urls" . ("file:///tmp/primary.dylib"))))
+                           '("file:///tmp/primary.dylib" "file:///tmp/fallback.dylib")))))
+      (ignore-errors (delete-directory tmp-gh t))
+      (ignore-errors (delete-directory tmp-fj t)))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

@@ -41,6 +41,15 @@ Useful for mirrors, offline installations, and deterministic test fixtures."
                  (string :tag "Base URL or local directory"))
   :group 'egfx)
 
+(defcustom egfx-install-native-mirror-url "https://vhkd.top/egfx/native/"
+  "Optional HTTPS mirror base URL for prebuilt `emacs-gfx' native modules.
+Tried before GitHub Releases when the active `egfx' archive or local Git
+checkout `origin' remote uses `vhkd.top', and kept as an automatic fallback
+mirror whenever any candidate download URL targets `https://github.com/'."
+  :type '(choice (const :tag "Disable mirror fallback" nil)
+                 (string :tag "Mirror base URL"))
+  :group 'egfx)
+
 (defconst egfx-package-catalog
   '((egfx-browser
      :group application :native t :native-deps (egfx-mesh egfx-browser-host) :open egfx-browser :doctor egfx-browser-doctor :deps (egfx egaf)
@@ -532,34 +541,75 @@ package declaring PACKAGE in `:native-deps' (matching by module name)."
               (egfx--manifest-path-for-package (car entry)) want-mod platform nil)))
          egfx-package-catalog))))
 
+(defun egfx-install--git-origin-matches-p (dir needle)
+  "Return non-nil if DIR's Git `origin' remote URL contains NEEDLE."
+  (when-let* ((git-root (and (stringp dir) (locate-dominating-file dir ".git")))
+              (git-cfg (expand-file-name ".git/config" git-root)))
+    (when (file-regular-p git-cfg)
+      (condition-case nil
+          (with-temp-buffer
+            (insert-file-contents git-cfg)
+            (goto-char (point-min))
+            (when (re-search-forward "^\\[remote \"origin\"\\]" nil t)
+              (let ((section-end (save-excursion
+                                   (if (re-search-forward "^\\[" nil t)
+                                       (match-beginning 0)
+                                     (point-max)))))
+                (re-search-forward (regexp-quote needle) section-end t))))
+        (error nil)))))
+
+(defun egfx-install--prefer-domestic-mirror-p (package)
+  "Return non-nil if PACKAGE or active `egfx' archive uses `vhkd.top'."
+  (let ((arch (ignore-errors (egfx-install--archive-location))))
+    (or (and (stringp arch) (string-search "vhkd.top" arch))
+        (cl-some (lambda (dir)
+                   (egfx-install--git-origin-matches-p dir "vhkd.top"))
+                 (egfx--package-root-candidates package)))))
+
 (defun egfx--native-candidate-urls (package platform &optional entry)
   "Return ordered mirror download URLs for PACKAGE on PLATFORM.
 Honors `egfx-install-native-url' override first when set, then uses bundled
-manifest `urls' in ENTRY, and finally falls back to `egfx-native-module-url'."
-  (let* ((override-url
-          (when (and (stringp egfx-install-native-url)
-                     (not (string-empty-p (string-trim egfx-install-native-url))))
-            (pcase-let* ((`(,_sym . ,spec) (egfx--native-package-spec package))
-                         (ext (egfx--native-spec-ext spec platform))
-                         (fname (format "%s-v%s-%s%s"
-                                        (plist-get spec :module)
-                                        (plist-get spec :version)
-                                        platform ext))
-                         (base (string-trim egfx-install-native-url)))
-              (cond
-               ((string-match-p "\\`\\(https?\\|file\\)://" base)
-                (concat (string-remove-suffix "/" base) "/" fname))
-               ((file-directory-p base)
-                (concat "file://" (expand-file-name fname base)))
-               (t nil)))))
-         (manifest-urls
-          (cl-remove-if-not
-           (lambda (u) (and (stringp u) (not (string-empty-p u))))
-           (and entry (cdr (assoc "urls" entry)))))
-         (fallback (egfx-native-module-url package platform)))
-    (cl-remove-duplicates
-     (delq nil (append (list override-url) manifest-urls (list fallback)))
-     :test #'equal :from-end t)))
+manifest `urls' in ENTRY, and finally falls back to `egfx-native-module-url'.
+When any candidate targets `https://github.com/' and
+`egfx-install-native-mirror-url' is configured, includes the mirror URL
+ahead of GitHub for `vhkd.top' installs or as a trailing fallback otherwise."
+  (pcase-let* ((`(,_sym . ,spec) (egfx--native-package-spec package))
+               (ext (egfx--native-spec-ext spec platform))
+               (fname (format "%s-v%s-%s%s"
+                              (plist-get spec :module)
+                              (plist-get spec :version)
+                              platform ext))
+               (override-url
+                (when (and (stringp egfx-install-native-url)
+                           (not (string-empty-p (string-trim egfx-install-native-url))))
+                  (let ((base (string-trim egfx-install-native-url)))
+                    (cond
+                     ((string-match-p "\\`\\(https?\\|file\\)://" base)
+                      (concat (string-remove-suffix "/" base) "/" fname))
+                     ((file-directory-p base)
+                      (concat "file://" (expand-file-name fname base)))
+                     (t nil)))))
+               (manifest-urls
+                (cl-remove-if-not
+                 (lambda (u) (and (stringp u) (not (string-empty-p u))))
+                 (and entry (cdr (assoc "urls" entry)))))
+               (fallback (egfx-native-module-url package platform))
+               (has-github-p
+                (cl-some (lambda (u)
+                           (and (stringp u)
+                                (string-prefix-p "https://github.com/" u)))
+                         (append manifest-urls (list fallback))))
+               (mirror-url
+                (when (and has-github-p
+                           (stringp egfx-install-native-mirror-url)
+                           (not (string-empty-p (string-trim egfx-install-native-mirror-url))))
+                  (concat (string-remove-suffix "/" (string-trim egfx-install-native-mirror-url))
+                          "/" fname)))
+               (ordered
+                (if (and mirror-url (egfx-install--prefer-domestic-mirror-p package))
+                    (append (list override-url mirror-url) manifest-urls (list fallback))
+                  (append (list override-url) manifest-urls (list fallback mirror-url)))))
+    (cl-remove-duplicates (delq nil ordered) :test #'equal :from-end t)))
 
 (defun egfx-install--native-cache-path (package)
   "Return canonical prebuilt native module/binary cache path for PACKAGE."

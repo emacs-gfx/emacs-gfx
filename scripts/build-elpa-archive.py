@@ -9,7 +9,7 @@ suitable for static hosting on GitHub Pages (`https://emacs-gfx.github.io/packag
 from __future__ import annotations
 
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import html
 import io
@@ -29,10 +29,18 @@ import workspace_layout
 
 SITE_URL = "https://emacs-gfx.github.io"
 ARCHIVE_URL = f"{SITE_URL}/packages/"
-ORG_URL = "https://github.com/emacs-gfx"
-MONOREPO_SLUG = "emacs-gfx/emacs-gfx"
-MONOREPO_URL = f"https://github.com/{MONOREPO_SLUG}"
+FORGE_URL = "https://github.com"
+ORG_SLUG = "emacs-gfx"
+ORG_URL = f"{FORGE_URL}/{ORG_SLUG}"
+MONOREPO_SLUG = f"{ORG_SLUG}/emacs-gfx"
+MONOREPO_URL = f"{FORGE_URL}/{MONOREPO_SLUG}"
 OG_IMAGE_URL = f"{SITE_URL}/og/landing.png"
+
+INLINE_FAVICON_DATA_URI = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
+    "%3Crect width='32' height='32' rx='6' fill='%230369a1'/%3E"
+    "%3Cpath d='M8 10h16v3H11v3.5h10v3H11V23h13v3H8V10z' fill='%23faf8f3'/%3E%3C/svg%3E"
+)
 
 SUMMARY_RE = re.compile(r"^;;;\s+[^\s]+\.el\s+---\s+(.+?)\s*(?:-\*-.*-\*-)?\s*$")
 VERSION_RE = re.compile(r"^;;\s*Version:\s*([0-9]+(?:\.[0-9]+)*)\s*$", re.M)
@@ -70,12 +78,17 @@ MONTHS_LONG = (
     "July", "August", "September", "October", "November", "December",
 )
 
-BOOTSTRAP_SNIPPET = f"""(require 'package)
-(add-to-list 'package-archives '("egfx" . "{ARCHIVE_URL}") t)
+def make_bootstrap_snippet(archive_url: str = ARCHIVE_URL) -> str:
+    norm = archive_url.rstrip("/") + "/"
+    return f"""(require 'package)
+(add-to-list 'package-archives '("egfx" . "{norm}") t)
 (package-initialize)
 (package-refresh-contents)
 (package-install 'egfx)
 (call-interactively #'egfx-install)"""
+
+
+BOOTSTRAP_SNIPPET = make_bootstrap_snippet(ARCHIVE_URL)
 
 TAR_ICON = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" '
@@ -277,16 +290,27 @@ th.src, td.src { width: 1%; text-align: right; white-space: nowrap; }
   .facts > div { grid-template-columns: 1fr; gap: .1rem; }
 }"""
 
-HEADER_HTML = f"""<header class="site-header">
+def make_header_html(
+    *,
+    org_url: str = ORG_URL,
+    forge_label: str = "GitHub",
+    docs_url: str = "",
+    standalone: bool = False,
+) -> str:
+    base = docs_url.rstrip("/") if standalone and docs_url else ""
+    brand_href = "./" if standalone else "/"
+    brand_icon = INLINE_FAVICON_DATA_URI if standalone else "/favicon.svg"
+    packages_href = "./" if standalone else "/packages/"
+    return f"""<header class="site-header">
 <div class="wrap bar">
-<a class="brand" href="/"><img src="/favicon.svg" alt="" width="24" height="24"><span>EGFX</span></a>
+<a class="brand" href="{html.escape(brand_href)}"><img src="{brand_icon}" alt="" width="24" height="24"><span>EGFX</span></a>
 <div class="bar-end">
 <nav class="site-nav" aria-label="Site sections">
-<a href="/introduction/">Manual</a>
-<a href="/packages/" aria-current="page">Packages</a>
-<a href="/native-providers/">Native ABI</a>
-<a href="/zh-cn/">中文</a>
-<a href="{ORG_URL}">GitHub</a>
+<a href="{html.escape(base)}/introduction/">Manual</a>
+<a href="{html.escape(packages_href)}" aria-current="page">Packages</a>
+<a href="{html.escape(base)}/native-providers/">Native ABI</a>
+<a href="{html.escape(base)}/zh-cn/">中文</a>
+<a href="{html.escape(org_url)}">{html.escape(forge_label)}</a>
 </nav>
 <button class="theme" type="button" data-theme-toggle aria-label="Toggle color theme" title="Toggle color theme">
 <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
@@ -295,6 +319,9 @@ HEADER_HTML = f"""<header class="site-header">
 </div>
 </div>
 </header>"""
+
+
+HEADER_HTML = make_header_html()
 
 THEME_SCRIPT = """(() => {
   const root = document.documentElement;
@@ -459,7 +486,7 @@ def git_last_change(pkg_dir: Path, shipped_relpaths: list[str]) -> tuple[str, st
             capture_output=True,
             text=True,
             timeout=15,
-            env=dict(os.environ, GIT_PAGER="cat"),
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat"),
         )
     except (OSError, subprocess.SubprocessError):
         return "", ""
@@ -633,13 +660,102 @@ def collect_package_files(pkg_dir: Path, name: str) -> dict[str, bytes]:
     return files
 
 
-def build_tar(out_dir: Path, pkg_dir: Path, name: str, ws_packages: dict) -> dict:
+def is_forgejo_host(forge_url: str) -> bool:
+    lowered = forge_url.lower()
+    return "forgejo" in lowered or "gitea" in lowered
+
+
+def forge_repo_url(forge_url: str, repo_slug: str, relpath: str = "") -> str:
+    base = forge_url.rstrip("/")
+    if repo_slug == MONOREPO_SLUG and relpath:
+        tree_seg = "src/branch/main" if is_forgejo_host(base) else "tree/main"
+        return f"{base}/{repo_slug}/{tree_seg}/{relpath}"
+    return f"{base}/{repo_slug}"
+
+
+def forge_blob_url(forge_url: str, repo_slug: str, ref: str, relpath: str) -> str:
+    base = forge_url.rstrip("/")
+    if is_forgejo_host(base):
+        seg = f"src/commit/{ref}" if ref and ref != "main" else "src/branch/main"
+        return f"{base}/{repo_slug}/{seg}/{relpath}"
+    return f"{base}/{repo_slug}/blob/{ref}/{relpath}"
+
+
+def dev_snapshot_version(base_version: str, iso_stamp: str) -> str:
+    """Append monotonic UTC `.YYYYMMDD.HMS` snapshot components safe for `package-version-join`."""
+    dt = parse_iso_datetime(iso_stamp)
+    if dt is None:
+        return base_version
+    dt_utc = dt.astimezone(timezone.utc)
+    ymd = int(dt_utc.strftime("%Y%m%d"))
+    hms = int(dt_utc.strftime("%H%M%S"))
+    return f"{base_version}.{ymd}.{hms}"
+
+
+def inject_native_mirror(raw_bytes: bytes, mirror_url: str) -> bytes:
+    """Prepend `<mirror_url>/<file>` to each platform's `urls` in `native/manifest.json`."""
+    base = mirror_url.strip().rstrip("/")
+    if not base:
+        return raw_bytes
+    data = json.loads(raw_bytes.decode("utf-8"))
+    for mod in data.get("modules", []):
+        if not isinstance(mod, dict):
+            continue
+        platforms = mod.get("platforms")
+        if not isinstance(platforms, dict):
+            continue
+        for _plat, entry in platforms.items():
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("file") or "").strip()
+            if not fname:
+                continue
+            m_url = f"{base}/{fname}"
+            existing = entry.get("urls")
+            urls = [
+                str(u)
+                for u in (existing if isinstance(existing, list) else [])
+                if isinstance(u, str) and u
+            ]
+            entry["urls"] = [m_url] + [u for u in urls if u != m_url]
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
+
+
+def build_tar(
+    out_dir: Path,
+    pkg_dir: Path,
+    name: str,
+    ws_packages: dict,
+    *,
+    forge_url: str = FORGE_URL,
+    dev_snapshot: bool = False,
+    native_mirror_url: str = "",
+) -> dict:
     info = parse_metadata(pkg_dir, name, ws_packages)
+    files = collect_package_files(pkg_dir, name)
+    shipped_source_rels = sorted(files.keys())
+    commit, updated = git_last_change(pkg_dir, shipped_source_rels)
+
+    base_forge = forge_url.rstrip("/")
+    if base_forge != FORGE_URL:
+        info = dict(
+            info,
+            url=forge_repo_url(base_forge, info["repo"], info.get("relpath") or ""),
+        )
+    if dev_snapshot and updated:
+        info = dict(
+            info,
+            base_version=info["version"],
+            version=dev_snapshot_version(info["version"], updated),
+        )
+    if native_mirror_url and "native/manifest.json" in files:
+        files["native/manifest.json"] = inject_native_mirror(
+            files["native/manifest.json"], native_mirror_url
+        )
+
     version = info["version"]
     reqs_sexp = "(" + " ".join(f'({k} "{v}")' for k, v in info["requirements"]) + ")"
     kw_sexp = "(" + " ".join(json.dumps(k) for k in info["keywords"]) + ")"
-    files = collect_package_files(pkg_dir, name)
-    shipped_source_rels = sorted(files.keys())
     files[f"{name}-pkg.el"] = (
         ";;; -*- lexical-binding: t; -*-\n"
         f";;; {name}-pkg.el --- Generated package metadata\n"
@@ -660,7 +776,6 @@ def build_tar(out_dir: Path, pkg_dir: Path, name: str, ws_packages: dict) -> dic
             ti.uid = ti.gid = 0
             tf.addfile(ti, io.BytesIO(data))
     raw = tar_path.read_bytes()
-    commit, updated = git_last_change(pkg_dir, shipped_source_rels)
     native_modules = load_native_modules(pkg_dir)
     changelog_items, changelog_relpath = extract_changelog_highlights(pkg_dir)
     return dict(
@@ -681,10 +796,21 @@ def manifest_record(rec: dict) -> dict:
     return {k: v for k, v in rec.items() if not k.startswith("_")}
 
 
-def render_page(title: str, body: str, *, canonical: str, description: str) -> str:
+def render_page(
+    title: str,
+    body: str,
+    *,
+    canonical: str,
+    description: str,
+    header_html: str = HEADER_HTML,
+    standalone: bool = False,
+    og_image_url: str = OG_IMAGE_URL,
+) -> str:
     safe_title = html.escape(title)
     safe_desc = html.escape(description)
     safe_canonical = html.escape(canonical)
+    safe_og_img = html.escape(og_image_url)
+    favicon_href = INLINE_FAVICON_DATA_URI if standalone else "/favicon.svg"
     return f"""<!doctype html>
 <html lang="en" data-theme="dark">
 <head>
@@ -699,20 +825,20 @@ def render_page(title: str, body: str, *, canonical: str, description: str) -> s
 <meta property="og:title" content="{safe_title}">
 <meta property="og:description" content="{safe_desc}">
 <meta property="og:url" content="{safe_canonical}">
-<meta property="og:image" content="{OG_IMAGE_URL}">
+<meta property="og:image" content="{safe_og_img}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="{safe_title}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="{safe_title}">
 <meta name="twitter:description" content="{safe_desc}">
-<meta name="twitter:image" content="{OG_IMAGE_URL}">
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="twitter:image" content="{safe_og_img}">
+<link rel="icon" href="{favicon_href}" type="image/svg+xml">
 <style>{STYLE}</style>
 <script>{THEME_SCRIPT}</script>
 </head>
 <body>
-{HEADER_HTML}
+{header_html}
 {body}
 <script>{PAGE_SCRIPT}</script>
 </body>
@@ -776,6 +902,12 @@ def write_package_detail_page(
     rec: dict,
     known_names: set[str],
     used_by: dict[str, list[str]],
+    *,
+    archive_url: str = ARCHIVE_URL,
+    forge_url: str = FORGE_URL,
+    docs_url: str = SITE_URL,
+    standalone: bool = False,
+    header_html: str = HEADER_HTML,
 ) -> None:
     name = rec["name"]
     safe_name = html.escape(name)
@@ -784,11 +916,9 @@ def write_package_detail_page(
     tarball = html.escape(rec["file"])
     repo = rec["repo"]
     relpath = rec.get("relpath") or ""
-    raw_repo_url = (
-        f"https://github.com/{repo}/tree/main/{relpath}"
-        if repo == MONOREPO_SLUG and relpath
-        else f"https://github.com/{repo}"
-    )
+    base_forge = forge_url.rstrip("/")
+    monorepo_url = f"{base_forge}/{MONOREPO_SLUG}"
+    raw_repo_url = forge_repo_url(base_forge, repo, relpath)
     repo_url = html.escape(raw_repo_url)
     safe_repo = html.escape(f"{repo}/{relpath}" if repo == MONOREPO_SLUG and relpath else repo)
     stamp = rec.get("updated", "")
@@ -796,6 +926,9 @@ def write_package_detail_page(
     size_label = format_size_kb(rec["size"])
     files_label = pluralize(rec["files"], "file")
     group_label = dict(GROUPS).get(rec.get("group", "other"), "Other")
+    docs_prefix = docs_url.rstrip("/") if standalone and docs_url else ""
+    bootstrap_snippet = make_bootstrap_snippet(archive_url)
+    og_image_url = f"{(docs_url or SITE_URL).rstrip('/')}/og/landing.png"
 
     when_html = ""
     if stamp:
@@ -816,7 +949,7 @@ def write_package_detail_page(
     if changelog_items:
         items_markup = "\n".join(f"<li>{html.escape(item)}</li>" for item in changelog_items)
         ref = commit or "main"
-        changelog_url = html.escape(f"{MONOREPO_URL}/blob/{ref}/{changelog_relpath}")
+        changelog_url = html.escape(forge_blob_url(base_forge, MONOREPO_SLUG, ref, changelog_relpath))
         changes_html = f"""<section class="changes" aria-labelledby="changes-title">
 <div class="group-head"><h2 id="changes-title">Latest changes</h2></div>
 <p class="note">Newest entries in the <code>CHANGELOG.md</code> shipped with this version.</p>
@@ -867,7 +1000,7 @@ def write_package_detail_page(
     facts.append(f"<div><dt>Installs</dt><dd>{html.escape(files_label)}, {html.escape(size_label)} downloaded</dd></div>")
     facts.append(f'<div><dt>Repository</dt><dd><a href="{repo_url}">{safe_repo}</a></dd></div>')
     if commit:
-        commit_url = html.escape(f"{MONOREPO_URL}/commit/{commit}")
+        commit_url = html.escape(f"{monorepo_url}/commit/{commit}")
         facts.append(
             f'<div><dt>Source commit</dt><dd><a href="{commit_url}">'
             f"<code>{html.escape(commit[:12])}</code></a></dd></div>"
@@ -879,6 +1012,7 @@ def write_package_detail_page(
         " — the exact bytes <code>package.el</code> installs, byte-compiled locally on install</dd></div>"
     )
 
+    intro_href = html.escape(f"{docs_prefix}/introduction/#installation")
     if name == "egfx":
         install_note = (
             "One entry installs everything Emacs GFX provides. Evaluate this once to bootstrap "
@@ -886,7 +1020,7 @@ def write_package_detail_page(
             "to add apps or games, or <code>M-x egfx-install-native</code> to fetch the prebuilt "
             "native GPU module with no local compiler required. Manage upgrades and removals with "
             "<code>M-x egfx-install-manage</code>. Read the "
-            '<a href="/introduction/#installation">installation reference</a> for the full workflow.'
+            f'<a href="{intro_href}">installation reference</a> for the full workflow.'
         )
     else:
         native_clause = (
@@ -899,7 +1033,7 @@ def write_package_detail_page(
             f"<code>egfx-install</code> resolves every dependency{native_clause}. "
             "Upgrade or remove with <code>M-x egfx-install-manage</code> or "
             '<code>M-x list-packages</code>. Read the '
-            '<a href="/introduction/#installation">installation reference</a> for the full workflow.'
+            f'<a href="{intro_href}">installation reference</a> for the full workflow.'
         )
 
     body = f"""<main class="wrap">
@@ -917,7 +1051,7 @@ def write_package_detail_page(
 <section class="install" aria-labelledby="install-title">
 <div class="install-head"><h2 id="install-title">Install</h2>
 <button class="copy" type="button" data-copy="#bootstrap">Copy</button></div>
-<pre id="bootstrap"><code>{html.escape(BOOTSTRAP_SNIPPET)}</code></pre>
+<pre id="bootstrap"><code>{html.escape(bootstrap_snippet)}</code></pre>
 <p class="note">{install_note}</p>
 </section>
 {changes_html}
@@ -933,20 +1067,32 @@ The archive is built from the commit above; rebuild it from that commit to compa
 </footer>
 </main>"""
 
+    norm_archive = archive_url.rstrip("/") + "/"
     target = out_dir / name / "index.html"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(
         render_page(
             f"{name} — Emacs GFX package archive",
             body,
-            canonical=f"{ARCHIVE_URL}{name}/",
+            canonical=f"{norm_archive}{name}/",
             description=rec["summary"],
+            header_html=header_html,
+            standalone=standalone,
+            og_image_url=og_image_url,
         ),
         encoding="utf-8",
     )
 
 
-def write_archive_pages(out_dir: Path, records: list[dict]) -> None:
+def write_archive_pages(
+    out_dir: Path,
+    records: list[dict],
+    *,
+    archive_url: str = ARCHIVE_URL,
+    forge_url: str = FORGE_URL,
+    docs_url: str = SITE_URL,
+    standalone: bool = False,
+) -> None:
     packages = sorted(records, key=lambda r: r["name"])
     known_names = {r["name"] for r in packages}
     used_by: dict[str, list[str]] = {}
@@ -954,6 +1100,21 @@ def write_archive_pages(out_dir: Path, records: list[dict]) -> None:
         for dep, _ in rec["requirements"]:
             if dep in known_names:
                 used_by.setdefault(dep, []).append(rec["name"])
+
+    base_forge = forge_url.rstrip("/")
+    org_url = f"{base_forge}/{ORG_SLUG}"
+    monorepo_url = f"{base_forge}/{MONOREPO_SLUG}"
+    forge_label = "Forgejo" if is_forgejo_host(base_forge) else "GitHub"
+    header_html = make_header_html(
+        org_url=org_url,
+        forge_label=forge_label,
+        docs_url=docs_url,
+        standalone=standalone,
+    )
+    docs_prefix = docs_url.rstrip("/") if standalone and docs_url else ""
+    norm_archive = archive_url.rstrip("/") + "/"
+    bootstrap_snippet = make_bootstrap_snippet(norm_archive)
+    og_image_url = f"{(docs_url or SITE_URL).rstrip('/')}/og/landing.png"
 
     latest_stamp = ""
     latest_dt: datetime | None = None
@@ -984,7 +1145,7 @@ def write_archive_pages(out_dir: Path, records: list[dict]) -> None:
                 f'<td class="pkg"><a href="{name}/"><strong>{name}</strong></a>'
                 f'<span class="summary">{summary}</span></td>'
                 f'<td class="version-cell"><span class="version">{version}</span></td>'
-                f'<td class="author"><a href="{ORG_URL}">emacs-gfx</a></td>'
+                f'<td class="author"><a href="{html.escape(org_url)}">{ORG_SLUG}</a></td>'
                 f"{format_updated_cell(rec)}"
                 f'<td class="requires">{reqs_html}</td>'
                 f'<td class="num" data-label="size">{size_label}</td>'
@@ -1022,6 +1183,8 @@ def write_archive_pages(out_dir: Path, records: list[dict]) -> None:
     meta_items.append("<span>Emacs 29.1 or newer</span>")
     meta_html = '\n<span class="dot" aria-hidden="true">·</span>\n'.join(meta_items)
 
+    intro_install_href = html.escape(f"{docs_prefix}/introduction/#installation")
+    intro_href = html.escape(f"{docs_prefix}/introduction/")
     body = f"""<main class="wrap">
 <section class="hero">
 <p class="eyebrow">package.el archive</p>
@@ -1033,12 +1196,12 @@ Add it once, then <code>M-x egfx-install</code> pulls each target and its prebui
 <section class="install" aria-labelledby="install-title">
 <div class="install-head"><h2 id="install-title">Install</h2>
 <button class="copy" type="button" data-copy="#bootstrap">Copy</button></div>
-<pre id="bootstrap"><code>{html.escape(BOOTSTRAP_SNIPPET)}</code></pre>
+<pre id="bootstrap"><code>{html.escape(bootstrap_snippet)}</code></pre>
 <p class="note">Evaluate this once; it bootstraps <code>egfx</code> and its interactive installer.
 Then run <code>M-x egfx-install</code> and pick a target — dependencies and SHA-256 verified
 prebuilt native modules install automatically with no local C or Rust compiler required. Read the
-<a href="/introduction/#installation">installation reference</a> or the
-<a href="/introduction/">EGFX Reference Manual</a> for the supported workflows.</p>
+<a href="{intro_install_href}">installation reference</a> or the
+<a href="{intro_href}">EGFX Reference Manual</a> for the supported workflows.</p>
 </section>
 <div class="filter" data-filter-box hidden>
 <label class="visually-hidden" for="package-filter">Filter packages</label>
@@ -1055,7 +1218,7 @@ package page states the exact commit.</p>
 <p>Index <a href="archive-contents">archive-contents</a> and manifest
 <a href="manifest.json">manifest.json</a> record all versions, checksums and source revisions.
 All packages are licensed under GPL-3.0-or-later and built from
-<a href="{MONOREPO_URL}">{MONOREPO_SLUG}</a>.</p>
+<a href="{html.escape(monorepo_url)}">{MONOREPO_SLUG}</a>.</p>
 </footer>
 </main>"""
 
@@ -1063,20 +1226,42 @@ All packages are licensed under GPL-3.0-or-later and built from
         render_page(
             "Emacs GFX package archive",
             body,
-            canonical=ARCHIVE_URL,
+            canonical=norm_archive,
             description=(
                 "Emacs GFX package archive: native GPU engine, WebView browser and games "
                 "for GNU Emacs 29.1 and newer. One package.el entry installs everything."
             ),
+            header_html=header_html,
+            standalone=standalone,
+            og_image_url=og_image_url,
         ),
         encoding="utf-8",
     )
 
     for rec in packages:
-        write_package_detail_page(out_dir, rec, known_names, used_by)
+        write_package_detail_page(
+            out_dir,
+            rec,
+            known_names,
+            used_by,
+            archive_url=norm_archive,
+            forge_url=base_forge,
+            docs_url=docs_url,
+            standalone=standalone,
+            header_html=header_html,
+        )
 
 
-def write_archive_files(out_dir: Path, records: list[dict]) -> None:
+def write_archive_files(
+    out_dir: Path,
+    records: list[dict],
+    *,
+    archive_url: str = ARCHIVE_URL,
+    forge_url: str = FORGE_URL,
+    docs_url: str = SITE_URL,
+    standalone: bool = False,
+) -> None:
+    norm_archive = archive_url.rstrip("/") + "/"
     lines = ["(1"]
     for rec in sorted(records, key=lambda r: r["name"]):
         ver = "(" + rec["version"].replace(".", " ") + ")"
@@ -1097,7 +1282,7 @@ def write_archive_files(out_dir: Path, records: list[dict]) -> None:
         json.dumps(
             {
                 "schema": 1,
-                "archive_url": ARCHIVE_URL,
+                "archive_url": norm_archive,
                 "packages": [manifest_record(r) for r in records],
             },
             indent=2,
@@ -1105,7 +1290,14 @@ def write_archive_files(out_dir: Path, records: list[dict]) -> None:
         + "\n",
         encoding="utf-8",
     )
-    write_archive_pages(out_dir, records)
+    write_archive_pages(
+        out_dir,
+        records,
+        archive_url=norm_archive,
+        forge_url=forge_url,
+        docs_url=docs_url,
+        standalone=standalone,
+    )
 
 
 def verify_clean_install(out_dir: Path, emacs: str) -> None:
@@ -1222,6 +1414,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "site" / "dist" / "packages")
     parser.add_argument("--emacs", default="emacs")
     parser.add_argument(
+        "--archive-url",
+        default=ARCHIVE_URL,
+        help=f"Canonical package.el archive URL (default: {ARCHIVE_URL})",
+    )
+    parser.add_argument(
+        "--forge-url",
+        default=FORGE_URL,
+        help=f"Git forge base URL for repository links (default: {FORGE_URL})",
+    )
+    parser.add_argument(
+        "--docs-url",
+        default=SITE_URL,
+        help=f"Reference manual base URL when --standalone is set (default: {SITE_URL})",
+    )
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Render archive HTML as a standalone endpoint without local Astro website routes",
+    )
+    parser.add_argument(
+        "--dev-snapshot",
+        action="store_true",
+        help="Append monotonic UTC commit timestamp (.YYYYMMDD.HMS) to package versions for dev archives",
+    )
+    parser.add_argument(
+        "--native-mirror-url",
+        default="",
+        help="Optional mirror base URL prepended to shipped native/manifest.json download lists",
+    )
+    parser.add_argument(
         "--verify",
         action="store_true",
         help="Run clean-room emacs -Q package-install verification",
@@ -1236,8 +1458,26 @@ def main(argv: list[str] | None = None) -> int:
     ws = workspace_layout.load_workspace(ROOT)
     ws_packages = ws.get("packages") if isinstance(ws.get("packages"), dict) else {}
     pkg_dirs = workspace_layout.package_dirs(ROOT)
-    records = [build_tar(out_dir, pkg_dir, name, ws_packages) for name, pkg_dir in sorted(pkg_dirs.items())]
-    write_archive_files(out_dir, records)
+    records = [
+        build_tar(
+            out_dir,
+            pkg_dir,
+            name,
+            ws_packages,
+            forge_url=args.forge_url,
+            dev_snapshot=args.dev_snapshot,
+            native_mirror_url=args.native_mirror_url,
+        )
+        for name, pkg_dir in sorted(pkg_dirs.items())
+    ]
+    write_archive_files(
+        out_dir,
+        records,
+        archive_url=args.archive_url,
+        forge_url=args.forge_url,
+        docs_url=args.docs_url,
+        standalone=args.standalone,
+    )
     total_kb = sum(r["size"] for r in records) // 1024
     print(f"Built ELPA archive at {out_dir} ({len(records)} packages, {total_kb} KB total)")
     for r in records:

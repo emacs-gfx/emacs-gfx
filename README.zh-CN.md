@@ -107,6 +107,8 @@
 (require 'package)
 (add-to-list 'package-archives
              '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+;; 国内开发归档源（与 forgejo.vhkd.top 实时同步，含国内预编译二进制加速）：
+;; (add-to-list 'package-archives '("egfx" . "https://vhkd.top/egfx/packages/") t)
 (package-initialize)
 ;; M-x package-refresh-contents RET
 ;; M-x package-install RET egaf-mesh RET      ;; 多机持久工作区（自动拉取 egfx / egaf / egfx-mesh）
@@ -121,6 +123,7 @@
 
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git
+# 国内开发仓镜像：git clone https://forgejo.vhkd.top/emacs-gfx/emacs-gfx.git
 cd emacs-gfx
 make native
 make autoloads

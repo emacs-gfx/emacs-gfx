@@ -25,6 +25,14 @@ def load_publish_site():
     return mod
 
 
+def load_script_module(module_name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(module_name, SCRIPTS_DIR / filename)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def make_manifest(entries: list[dict]) -> dict:
     return {"schema": 1, "archive_url": "https://emacs-gfx.github.io/packages/", "packages": entries}
 
@@ -229,6 +237,103 @@ class ArchiveReleaseUnitTests(unittest.TestCase):
                 short_sha="deadbeef",
             )
             self.assertTrue(pushed)
+
+    def test_forgejo_projection_and_domestic_archive_helpers(self):
+        import hashlib
+
+        project_repos = load_script_module("project_repos", "project-repos.py")
+        build_archive = load_script_module("build_elpa_archive", "build-elpa-archive.py")
+        sync_forgejo = load_script_module("sync_forgejo_archive", "sync-forgejo-archive.py")
+
+        # 1. project-repos.py host & auth URL formatting
+        self.assertEqual(
+            project_repos.remote_url("emacs-gfx/egfx-browser", host="https://forgejo.vhkd.top"),
+            "https://forgejo.vhkd.top/emacs-gfx/egfx-browser.git",
+        )
+        self.assertEqual(
+            project_repos.remote_url(
+                "emacs-gfx/egfx-browser",
+                host="http://127.0.0.1:13000/",
+                token="tok123",
+            ),
+            "http://x-access-token:tok123@127.0.0.1:13000/emacs-gfx/egfx-browser.git",
+        )
+
+        # 2. dev_snapshot_version handles leading-zero UTC hours cleanly (`03:20:46` -> `.32046`)
+        v1 = build_archive.dev_snapshot_version("0.6.13", "2026-12-28T08:05:09+08:00")
+        v2 = build_archive.dev_snapshot_version("0.6.13", "2026-12-28T19:20:46+08:00")
+        self.assertEqual(v1, "0.6.13.20261228.509")
+        self.assertEqual(v2, "0.6.13.20261228.112046")
+        self.assertEqual(archive_release.compare_versions("0.6.13", v1), -1)
+        self.assertEqual(archive_release.compare_versions(v1, v2), -1)
+        self.assertEqual(archive_release.compare_versions(v2, "0.6.14"), -1)
+
+        # 3. inject_native_mirror prepends domestic URL without mutating sha256 or dropping GitHub fallback
+        raw_manifest = json.dumps(
+            {
+                "schema": 1,
+                "package": "egfx",
+                "modules": [
+                    {
+                        "name": "egfx-core",
+                        "version": "3",
+                        "platforms": {
+                            "darwin-arm64": {
+                                "file": "egfx-core-v3-darwin-arm64.dylib",
+                                "urls": [
+                                    "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib"
+                                ],
+                                "sha256": "abc123",
+                            }
+                        },
+                    }
+                ],
+            }
+        ).encode("utf-8")
+        injected = json.loads(
+            build_archive.inject_native_mirror(raw_manifest, "https://vhkd.top/egfx/native/").decode("utf-8")
+        )
+        urls = injected["modules"][0]["platforms"]["darwin-arm64"]["urls"]
+        self.assertEqual(
+            urls,
+            [
+                "https://vhkd.top/egfx/native/egfx-core-v3-darwin-arm64.dylib",
+                "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib",
+            ],
+        )
+
+        # 4. Forgejo tree & blob links
+        self.assertEqual(
+            build_archive.forge_repo_url("https://forgejo.vhkd.top", "emacs-gfx/egfx-browser", "apps/egfx-browser"),
+            "https://forgejo.vhkd.top/emacs-gfx/egfx-browser",
+        )
+        self.assertEqual(
+            build_archive.forge_repo_url("https://forgejo.vhkd.top", "emacs-gfx/emacs-gfx", "apps/egaf-telegram"),
+            "https://forgejo.vhkd.top/emacs-gfx/emacs-gfx/src/branch/main/apps/egaf-telegram",
+        )
+
+        # 5. Atomic symlink rotation, release pruning & SHA-256 verified native mirror sync
+        with tempfile.TemporaryDirectory(prefix="egfx-fj-sync-") as tmp:
+            base = Path(tmp)
+            rel_dir = base / "releases"
+            for idx in range(1, 5):
+                d = rel_dir / f"20261228T0{idx}0000Z-aaaa{idx}" / "packages"
+                d.mkdir(parents=True)
+                (d / "marker.txt").write_text(f"r{idx}", encoding="utf-8")
+                sync_forgejo.atomic_symlink(f"releases/20261228T0{idx}0000Z-aaaa{idx}/packages", base / "packages")
+            pruned = sync_forgejo.prune_old_releases(rel_dir, "20261228T040000Z-aaaa4", 2)
+            self.assertEqual(pruned, ["20261228T010000Z-aaaa1", "20261228T020000Z-aaaa2"])
+            self.assertEqual((base / "packages" / "marker.txt").read_text(encoding="utf-8"), "r4")
+
+            src_bin = base / "src.dylib"
+            payload = b"NATIVE_BIN_PAYLOAD"
+            src_bin.write_bytes(payload)
+            want_sha = hashlib.sha256(payload).hexdigest()
+            dest_bin = base / "native" / "test.dylib"
+            used = sync_forgejo.download_and_verify([f"file://{src_bin}"], want_sha, dest_bin)
+            self.assertTrue(used.startswith("file://"))
+            self.assertTrue(sync_forgejo.cached_matches_sha(dest_bin, want_sha))
+            self.assertFalse(sync_forgejo.cached_matches_sha(dest_bin, "0" * 64))
 
 
 if __name__ == "__main__":
