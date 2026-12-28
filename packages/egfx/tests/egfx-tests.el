@@ -2554,6 +2554,8 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
       (egfx-set-ime-cursor-rect cv nil)
       (should (null (plist-get (egfx-canvas-info cv) :ime-rect))))))
 
+(defvar w32-ansi-code-page)
+
 (ert-deftest egfx-test-to-utf8-str-w32-cp936-and-mixed-concat-invariants ()
   "Verify `egfx--to-utf8-str' guarantees exact UTF-8 byte lengths across CP936/raw/surrogate strings."
   (let* ((w32-ansi-code-page 936)

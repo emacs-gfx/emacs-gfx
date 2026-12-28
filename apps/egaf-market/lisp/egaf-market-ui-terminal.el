@@ -446,19 +446,19 @@ native GPU and `'mock' modes) with memoization."
   "Partition watchlist filter ITEMS into (VISIBLE . OVERFLOW) for WATCH-W.
 Keeps the bar on one crisp row aligned with the F5 header, promoting ACTIVE-ID
 into VISIBLE whenever narrow width or extra custom groups trigger overflow."
-  (let* ((gap 2.0)
-         (inner-w (max 110.0 (- (float watch-w) 12.0)))
-         ;; Reserve 21px pinned `+' button + 3px spacer
-         (budget (- inner-w 24.0))
+  (let* ((gap 1.5)
+         (inner-w (max 110.0 (- (float watch-w) 10.0)))
+         ;; Reserve 20px pinned `+' button + 2px spacer
+         (budget (- inner-w 22.0))
          (widths (mapcar (lambda (it)
-                           (egaf-market-ui--chip-est-w (plist-get it :label) 10.5 4.8 st))
+                           (egaf-market-ui--chip-est-w (plist-get it :label) 10.5 3.6 st))
                          items))
          (total-w (+ (apply #'+ 0.0 widths)
                      (* gap (max 0 (1- (length items)))))))
     (if (<= total-w budget)
         (cons items nil)
-      ;; Overflow needed: reserve 21px `⋯' button + 2px gap
-      (let ((vis-budget (- budget 23.0))
+      ;; Overflow needed: reserve 20px `⋯' button + 1.5px gap
+      (let ((vis-budget (- budget 21.5))
             (used 0.0)
             (vis nil)
             (ovf nil))
@@ -523,8 +523,8 @@ into VISIBLE whenever narrow width or extra custom groups trigger overflow."
     (egaf-vstack :key 'watch-pane :width 'fill :height 'fill :flex 1.0
                  :bg (egaf-style-get st :surface)
       (egaf-hstack :id 'mkt-watch-filter-bar
-                   :width 'fill :height 30.0 :padding '(0 6)
-                   :gap 2.0 :align 'center :overflow 'hidden
+                   :width 'fill :height 30.0 :padding '(0 5)
+                   :gap 1.5 :align 'center :overflow 'hidden
                    :bg (egaf-style-get st :surface)
                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
         (append
@@ -540,7 +540,7 @@ into VISIBLE whenever narrow width or extra custom groups trigger overflow."
               (egaf-market-ui--chip
                lbl :key (format "wf-%s" tid) :id cid
                :st st :active act
-               :height 21.0 :pad-x 4.8 :radius 4.0 :font-size 10.5
+               :height 21.0 :pad-x 3.6 :radius 4.0 :font-size 10.5
                :tooltip (when grp "左键筛选分组 · 右键重命名或删除分组")
                :on-click (lambda (_e) (egaf-set app :watch-filter tid))
                :on-context-menu
