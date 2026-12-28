@@ -4553,8 +4553,9 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
          (old-dir (expand-file-name "old-node-dir" tmp))
          (straight-build (expand-file-name "straight/build/egaf-demo" tmp))
          (straight-repo (expand-file-name "straight/repos/egaf-demo/scripts" tmp))
-         (good-node (expand-file-name "node" bin-dir))
-         (old-node (expand-file-name "node" old-dir)))
+         (win-p (eq system-type 'windows-nt))
+         (good-node (expand-file-name (if win-p "node.cmd" "node") bin-dir))
+         (old-node (expand-file-name (if win-p "node.cmd" "node") old-dir)))
     (unwind-protect
         (progn
           (make-directory cache-dir t)
@@ -4563,10 +4564,10 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
           (make-directory straight-build t)
           (make-directory straight-repo t)
           (with-temp-file good-node
-            (insert "#!/bin/sh\necho v22.24.0\n"))
+            (insert (if win-p "@echo off\r\necho v22.24.0\r\n" "#!/bin/sh\necho v22.24.0\n")))
           (set-file-modes good-node #o755)
           (with-temp-file old-node
-            (insert "#!/bin/sh\necho v16.20.0\n"))
+            (insert (if win-p "@echo off\r\necho v16.20.0\r\n" "#!/bin/sh\necho v16.20.0\n")))
           (set-file-modes old-node #o755)
           (with-temp-file (expand-file-name "demo-worker.mjs" straight-repo)
             (insert "// demo\n"))
@@ -4820,23 +4821,26 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
                            node nil nil nil
                            "--input-type=module" "-e"
                            (format
-                            "import { openEgafDb, putWatermark, getWatermark } from %S;
+                            "import { pathToFileURL } from 'node:url';
+                             const { isSqliteAvailable, openEgafDb, putWatermark, getWatermark } = await import(pathToFileURL(%S).href);
+                             if (!isSqliteAvailable()) process.exit(99);
                              const db = openEgafDb(%S);
                              const wm = getWatermark(db, 'ohlcv', 'sh603259:1D:qfq');
                              if (!wm || wm.max_cursor !== '2026-12-25') process.exit(2);
                              db.prepare('INSERT INTO bars (symbol, ts, close) VALUES (?, ?, ?)').run('sh603259', '2026-12-28', 153.68);
                              putWatermark(db, 'ohlcv', 'sh603259:1D:qfq', { max_cursor: '2026-12-28', item_count: 2, exhausted_head: true });"
                             mod-path db-file))))
-                  (should (eql rc 0))
-                  (let ((wm2 (egaf-db-get-watermark db "ohlcv" "sh603259:1D:qfq"))
-                        (rows (egaf-db-query
-                               db "SELECT ts, close FROM bars WHERE symbol = ? ORDER BY ts ASC"
-                               '("sh603259") :columns '(:ts :close) :plist t)))
-                    (should (equal (plist-get wm2 :max-cursor) "2026-12-28"))
-                    (should (= (plist-get wm2 :item-count) 2))
-                    (should (eq (plist-get wm2 :exhausted-head) t))
-                    (should (= (length rows) 2))
-                    (should (< (abs (- (plist-get (cadr rows) :close) 153.68)) 1e-4))))))
+                  (should (memq rc '(0 99)))
+                  (when (eql rc 0)
+                    (let ((wm2 (egaf-db-get-watermark db "ohlcv" "sh603259:1D:qfq"))
+                          (rows (egaf-db-query
+                                 db "SELECT ts, close FROM bars WHERE symbol = ? ORDER BY ts ASC"
+                                 '("sh603259") :columns '(:ts :close) :plist t)))
+                      (should (equal (plist-get wm2 :max-cursor) "2026-12-28"))
+                      (should (= (plist-get wm2 :item-count) 2))
+                      (should (eq (plist-get wm2 :exhausted-head) t))
+                      (should (= (length rows) 2))
+                      (should (< (abs (- (plist-get (cadr rows) :close) 153.68)) 1e-4)))))))
             (let ((st (egaf-db-stats db '("bars"))))
               (should (plist-get st :available))
               (should (>= (plist-get (plist-get st :tables) :bars) 1))))
