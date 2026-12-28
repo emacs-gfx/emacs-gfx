@@ -247,7 +247,8 @@
 
                 ;; 9. Centered Floating Modals (`Contacts`, `Calls`, `Settings`) & Responsive Splits
                 (click-id 'tg-btn-menu)
-                (should (egaf-layout-rect app 'tg-nav-drawer))
+                (should (equal (mapcar #'round (egaf-layout-rect app 'tg-nav-drawer))
+                               '(0 0 284 800)))
                 (click-id 'tg-nav-contacts)
                 (should (egaf-layout-rect app 'tg-contacts-modal))
                 (should (egaf-layout-rect app 'tg-chat-list-pane))

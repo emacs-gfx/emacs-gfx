@@ -4596,132 +4596,174 @@
                     :font (egaf-telegram-ui--num-font st) :color "#FFFFFF" :ellipsis nil)))
      right-node)))
 
-(defun egaf-telegram-ui--render-nav-drawer (app st vh)
-  "Render 1:1 `Telegram Desktop' Left Slide-Out Navigation Drawer (`284px')."
-  (when (egaf-get app :nav-drawer-open)
-    (let* ((cl (egaf-untracked (egaf-get app :client)))
-           (me (egaf-get app :me))
-           (my-id (or (plist-get me :id) 0))
-           (my-name (or (plist-get me :name) "Telegram User"))
-           (my-uname (or (plist-get me :username) ""))
-           (my-phone (or (plist-get me :phone) ""))
-           (my-av (plist-get me :avatar))
-           (arch-t (or (egaf-get app :archived-total) 0))
-           (dark-p (egaf-telegram-ui--dark-p app st))
-           (sbg (egaf-telegram-ui--sidebar-bg app st))
-           (bd (egaf-telegram-ui--border-col app st))
-           (fg (egaf-telegram-ui--text-col app st))
-           (muted (egaf-telegram-ui--muted-col app st))
-           (ac (egaf-telegram-ui--accent-col app st))
-           (sw-track (if dark-p ac "#CBD5E1")))
-      (egaf-portal
-       :key 'tg-nav-drawer-portal :x 0.0 :y 0.0 :z 228
-       :focus-trap t
-       :backdrop (if dark-p "#00000078" "#0F172A40")
-       :on-dismiss (lambda () (egaf-set app :nav-drawer-open nil))
-       (egaf-vstack
-        :id 'tg-nav-drawer
-        :width 284.0 :height vh
-        :bg sbg
-        :border-right bd :border-width 1.0
-        :shadow '(:blur 24.0 :dy 4.0 :color "#00000055")
-        :overflow 'hidden
-        (egaf-vstack
-         :id 'tg-nav-my-card
-         :width 'fill :padding '(20 18 14 18) :gap 11.0
-         :border-bottom bd :border-width 1.0
-         :cursor 'hand
-         :on-click (lambda (_e) (egaf-telegram-api-open-my-profile cl app))
-         (egaf-telegram-ui--avatar
-          my-id my-name my-av 54.0 st nil t nil 'tg-nav-my-av)
-         (egaf-vstack :width 'fill :gap 2.5
-           (egaf-text my-name :size 14.5 :weight 'bold :color fg
-                      :max-lines 1 :ellipsis t)
-           (egaf-text (string-join
-                       (delq nil
-                             (list (unless (string-empty-p my-phone)
-                                     (if (string-prefix-p "+" my-phone)
-                                         my-phone
-                                       (concat "+" my-phone)))
-                                   (unless (string-empty-p my-uname)
-                                     (concat "@" my-uname))))
-                       " · ")
-                      :size 12.0 :color muted :max-lines 1 :ellipsis t)))
-        (egaf-scroll :scroll-id 'tg-nav-scroll :flex 1.0 :width 'fill
-          (egaf-vstack :width 'fill :padding '(8 8 12 8) :gap 2.0
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-profile "My Profile" 'user
-             (lambda (_e) (egaf-telegram-api-open-my-profile cl app)))
-            (egaf-box :width 'fill :padding '(4 8)
-              (egaf-divider :width 'fill :color bd))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-new-group "New Group" 'group
-             (lambda (_e)
-               (egaf-telegram-ui--prepare-create-chat app cl 'group)))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-new-channel "New Channel" 'channel
-             (lambda (_e)
-               (egaf-telegram-ui--prepare-create-chat app cl 'channel)))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-join "Join by Link / @username" 'arrow-right
-             (lambda (_e)
-               (egaf-batch
-                 (egaf-set app :nav-drawer-open nil)
-                 (egaf-set app :join-target "")
-                 (egaf-set app :join-modal-open t))))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-contacts "Contacts" 'user
-             (lambda (_e) (egaf-telegram-api-load-contacts cl app)))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-calls "Calls" 'phone
-             (lambda (_e) (egaf-telegram-api-load-calls cl app)))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-saved "Saved Messages" 'saved
-             (lambda (_e)
-               (egaf-set app :nav-drawer-open nil)
-               (egaf-set app :sidebar-view 'chats)
-               (let ((sc (cl-find-if (lambda (c)
-                                       (egaf-telegram-api--json-bool (plist-get c :is_saved)))
-                                     (egaf-untracked (egaf-get app :chats)))))
-                 (if (and sc (plist-get sc :id))
-                     (egaf-telegram-api-select-chat cl app (plist-get sc :id))
-                   (when (> my-id 0)
-                     (egaf-telegram-api-open-user-chat cl app my-id))))))
-            (when (> arch-t 0)
+(egaf-defcomponent egaf-telegram-ui--nav-drawer-comp (&key st vw vh)
+  "Flush left-edge slide-out Telegram Navigation Drawer (`0px' edge gap)."
+  (let* ((app (egaf-use-app))
+         (open-p (not (null (egaf-get app :nav-drawer-open))))
+         (mounted-sig (egaf-use-signal :nav-mounted open-p))
+         (prog-sig (egaf-use-signal :nav-prog
+                                    (if open-p (if egaf-motion-enabled 0.0 1.0) 0.0)))
+         (gen-cell (egaf-use-memo :nav-gen nil (lambda () (list 0)))))
+    (egaf-use-effect
+     :nav-life (list open-p egaf-motion-enabled)
+     (lambda ()
+       (let ((my-gen (setcar gen-cell (1+ (car gen-cell)))))
+         (if open-p
+             (progn
+               (egaf-sig-set mounted-sig t)
+               (if (and egaf-motion-enabled (egaf-live-p app))
+                   (egaf-animate-signal app prog-sig 1.0 :kind 'tween
+                                        :duration 0.18 :ease 'ease-out)
+                 (egaf-sig-set prog-sig 1.0)))
+           (when (egaf-sig-peek mounted-sig)
+             (if (and egaf-motion-enabled (egaf-live-p app))
+                 (egaf-animate-signal
+                  app prog-sig 0.0 :kind 'tween
+                  :duration 0.14 :ease 'ease-in
+                  :on-done (lambda (_v)
+                             (when (= my-gen (car gen-cell))
+                               (egaf-sig-set mounted-sig nil))))
+               (egaf-sig-set prog-sig 0.0)
+               (egaf-sig-set mounted-sig nil)))))
+       nil))
+    (when (if egaf-motion-enabled
+              (or open-p (egaf-sig-get mounted-sig))
+            open-p)
+      (let* ((cl (egaf-untracked (egaf-get app :client)))
+             (me (egaf-get app :me))
+             (my-id (or (plist-get me :id) 0))
+             (my-name (or (plist-get me :name) "Telegram User"))
+             (my-uname (or (plist-get me :username) ""))
+             (my-phone (or (plist-get me :phone) ""))
+             (my-av (plist-get me :avatar))
+             (arch-t (or (egaf-get app :archived-total) 0))
+             (dark-p (egaf-telegram-ui--dark-p app st))
+             (sbg (egaf-telegram-ui--sidebar-bg app st))
+             (bd (egaf-telegram-ui--border-col app st))
+             (fg (egaf-telegram-ui--text-col app st))
+             (muted (egaf-telegram-ui--muted-col app st))
+             (ac (egaf-telegram-ui--accent-col app st))
+             (sw-track (if dark-p ac "#CBD5E1"))
+             (dw (min 284.0 (max 220.0 (- (float vw) 36.0))))
+             (p (max 0.0 (min 1.0 (float (or (egaf-sig-get prog-sig)
+                                             (if open-p 1.0 0.0))))))
+             (tx (* (- 1.0 p) (- dw)))
+             (scrim-col (when open-p
+                          (egaf-color-alpha (if dark-p "#000000" "#0F172A")
+                                            (* (if dark-p 0.47 0.25) p)))))
+        (egaf-portal
+         :key 'tg-nav-drawer-portal :placement 'left :z 228
+         :focus-trap open-p
+         :pointer-events (unless open-p 'none)
+         :backdrop scrim-col
+         :on-dismiss (when open-p
+                       (lambda () (egaf-set app :nav-drawer-open nil)))
+         (egaf-vstack
+          :id 'tg-nav-drawer
+          :width dw :height vh :radius 0.0
+          :bg sbg
+          :border-right bd :border-width 1.0
+          :shadow '(:blur 26.0 :dx 6.0 :dy 0.0 :color "#00000055")
+          :transform (when (and egaf-motion-enabled (< p 0.999))
+                       (list :tx tx :ty 0.0))
+          :overflow 'hidden
+          :on-click #'ignore
+          (egaf-vstack
+           :id 'tg-nav-my-card
+           :width 'fill :padding '(18 18 14 18) :gap 11.0
+           :border-bottom bd :border-width 1.0
+           :cursor 'hand
+           :on-click (lambda (_e) (egaf-telegram-api-open-my-profile cl app))
+           (egaf-telegram-ui--avatar
+            my-id my-name my-av 54.0 st nil t nil 'tg-nav-my-av)
+           (egaf-vstack :width 'fill :gap 2.5
+             (egaf-text my-name :size 14.5 :weight 'bold :color fg
+                        :max-lines 1 :ellipsis t)
+             (egaf-text (string-join
+                         (delq nil
+                               (list (unless (string-empty-p my-phone)
+                                       (if (string-prefix-p "+" my-phone)
+                                           my-phone
+                                         (concat "+" my-phone)))
+                                     (unless (string-empty-p my-uname)
+                                       (concat "@" my-uname))))
+                         " · ")
+                        :size 12.0 :color muted :max-lines 1 :ellipsis t)))
+          (egaf-scroll :scroll-id 'tg-nav-scroll :flex 1.0 :width 'fill
+            (egaf-vstack :width 'fill :padding '(8 8 12 8) :gap 2.0
               (egaf-telegram-ui--nav-row
-               app st 'tg-nav-archived "Archived Chats" 'folder
+               app st 'tg-nav-profile "My Profile" 'user
+               (lambda (_e) (egaf-telegram-api-open-my-profile cl app)))
+              (egaf-box :width 'fill :padding '(4 8)
+                (egaf-divider :width 'fill :color bd))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-new-group "New Group" 'group
+               (lambda (_e)
+                 (egaf-telegram-ui--prepare-create-chat app cl 'group)))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-new-channel "New Channel" 'channel
+               (lambda (_e)
+                 (egaf-telegram-ui--prepare-create-chat app cl 'channel)))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-join "Join by Link / @username" 'arrow-right
                (lambda (_e)
                  (egaf-batch
                    (egaf-set app :nav-drawer-open nil)
-                   (egaf-set app :sidebar-view 'chats))
-                 (egaf-telegram-api-load-chats cl app "archive"))
-               arch-t))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-settings "Settings" 'sliders
-             (lambda (_e)
-               (egaf-batch
+                   (egaf-set app :join-target "")
+                   (egaf-set app :join-modal-open t))))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-contacts "Contacts" 'user
+               (lambda (_e) (egaf-telegram-api-load-contacts cl app)))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-calls "Calls" 'phone
+               (lambda (_e) (egaf-telegram-api-load-calls cl app)))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-saved "Saved Messages" 'saved
+               (lambda (_e)
                  (egaf-set app :nav-drawer-open nil)
-                 (egaf-set app :settings-modal-open t))))
-            (egaf-telegram-ui--nav-row
-             app st 'tg-nav-night "Night Mode" 'moon
-             (lambda (_e)
-               (egaf-telegram-ui-apply-style
-                app (if dark-p 'tg-day 'tg-night) nil)
-               (egaf-telegram-api-save-settings app))
-             nil
-             (egaf-hstack
-              :id 'tg-nav-night-switch
-              :width 38.0 :height 22.0 :padding '(2 2) :radius 999.0
-              :flex-shrink 0.0 :no-stretch t
-              :bg sw-track
-              :align 'center
-              :justify (if dark-p 'end 'start)
-              (egaf-box :width 18.0 :height 18.0 :radius 999.0
-                        :flex-shrink 0.0 :bg "#FFFFFF")))))
-        (egaf-vstack :width 'fill :padding '(12 18 14 18) :gap 2.0
-          (egaf-text "Telegram Desktop" :size 12.0 :weight 'semibold :color muted)
-          (egaf-text "Version 7.5.4 · EGAF GPU" :size 11.0 :font (egaf-telegram-ui--num-font st)
-                     :color (egaf-color-alpha muted 0.80))))))))
+                 (egaf-set app :sidebar-view 'chats)
+                 (let ((sc (cl-find-if (lambda (c)
+                                         (egaf-telegram-api--json-bool (plist-get c :is_saved)))
+                                       (egaf-untracked (egaf-get app :chats)))))
+                   (if (and sc (plist-get sc :id))
+                       (egaf-telegram-api-select-chat cl app (plist-get sc :id))
+                     (when (> my-id 0)
+                       (egaf-telegram-api-open-user-chat cl app my-id))))))
+              (when (> arch-t 0)
+                (egaf-telegram-ui--nav-row
+                 app st 'tg-nav-archived "Archived Chats" 'folder
+                 (lambda (_e)
+                   (egaf-batch
+                     (egaf-set app :nav-drawer-open nil)
+                     (egaf-set app :sidebar-view 'chats))
+                   (egaf-telegram-api-load-chats cl app "archive"))
+                 arch-t))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-settings "Settings" 'sliders
+               (lambda (_e)
+                 (egaf-batch
+                   (egaf-set app :nav-drawer-open nil)
+                   (egaf-set app :settings-modal-open t))))
+              (egaf-telegram-ui--nav-row
+               app st 'tg-nav-night "Night Mode" 'moon
+               (lambda (_e)
+                 (egaf-telegram-ui-apply-style
+                  app (if dark-p 'tg-day 'tg-night) nil)
+                 (egaf-telegram-api-save-settings app))
+               nil
+               (egaf-hstack
+                :id 'tg-nav-night-switch
+                :width 38.0 :height 22.0 :padding '(2 2) :radius 999.0
+                :flex-shrink 0.0 :no-stretch t
+                :bg sw-track
+                :align 'center
+                :justify (if dark-p 'end 'start)
+                (egaf-box :width 18.0 :height 18.0 :radius 999.0
+                          :flex-shrink 0.0 :bg "#FFFFFF")))))
+          (egaf-vstack :width 'fill :padding '(12 18 14 18) :gap 2.0
+            (egaf-text "Telegram Desktop" :size 12.0 :weight 'semibold :color muted)
+            (egaf-text "Version 7.5.4 · EGAF GPU" :size 11.0 :font (egaf-telegram-ui--num-font st)
+                       :color (egaf-color-alpha muted 0.80)))))))))
 
 (cl-defun egaf-telegram-ui--floating-modal (app st open-p &key key id close-id
                                                 title (width 416.0) on-close
@@ -6130,7 +6172,7 @@
        :body (when drawer-info-p
                (egaf-telegram-ui--render-info-body app st))
        :style st)
-      (egaf-telegram-ui--render-nav-drawer app st vh)
+      (egaf-telegram-ui--nav-drawer-comp :key 'tg-nav-drawer-comp :st st :vw vw :vh vh)
       (egaf-telegram-ui--render-settings-modal app st vw vh)
       (egaf-telegram-ui--render-contacts-modal app st vw vh)
       (egaf-telegram-ui--render-calls-modal app st vw vh)
