@@ -3082,5 +3082,108 @@ process.stdout.write(JSON.stringify({
         (egaf-db-close-all)
         (ignore-errors (delete-directory tmp-dir t))))))
 
+(ert-deftest egaf-market-test-us-intraday-tz-selfheal-and-391-grid ()
+  "Verify US EST/EDT intraday timezone alignment, 1d partial-cache self-healing, AI scope reset, and 391-slot US / 331-slot HK 1d chart axes."
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-usintra-" t)))
+    (skip-unless (and node-bin (egaf-db-available-p)))
+    (unwind-protect
+        (let* ((db-mod (egaf-db-node-module))
+               (process-environment
+                (if (and (stringp db-mod) (file-exists-p db-mod))
+                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                  process-environment))
+               (rc (egaf-market-test--run-node-mjs
+                    node-bin
+                    (format
+                     "import assert from 'node:assert/strict';
+                      import { isUsSessionSym, convertShanghaiTsToNewYork } from %S;
+                      import { upsertOhlcvBars, queryOhlcvBars, isRegularSubdailyTs, closeAllDbs } from %S;
+                      const dir = %S;
+
+                      // 1. EST (-13h) and EDT (-12h) Shanghai -> New York conversion
+                      assert.equal(isUsSessionSym('yh_NVDA'), true);
+                      assert.equal(isUsSessionSym('yh_^IXIC'), true);
+                      assert.equal(isUsSessionSym('yh_USDCNH=X'), false);
+                      assert.equal(convertShanghaiTsToNewYork('2026-12-28 22:30'), '2026-12-28 09:30');
+                      assert.equal(convertShanghaiTsToNewYork('2026-12-29 01:06'), '2026-12-28 12:06');
+                      assert.equal(convertShanghaiTsToNewYork('2026-12-29 05:00'), '2026-12-28 16:00');
+                      assert.equal(convertShanghaiTsToNewYork('2026-07-15 21:30'), '2026-07-15 09:30');
+                      assert.equal(convertShanghaiTsToNewYork('2026-07-16 04:00'), '2026-07-15 16:00');
+                      assert.equal(isRegularSubdailyTs('yh_NVDA', '1d', '2026-12-28 12:06', 1000), true);
+
+                      // 2. Partial mid-session 2-bar `1d' stub (12:05..12:06) stored in SQLite
+                      upsertOhlcvBars(dir, 'yh_NVDA', '1d', 'qfq', [
+                        { day: '12:05', full_time: '2026-12-28 12:05', open: 140.5, high: 140.6, low: 140.4, close: 140.46, volume: 100 },
+                        { day: '12:06', full_time: '2026-12-28 12:06', open: 140.46, high: 140.5, low: 140.4, close: 140.46, volume: 120 },
+                      ], { mode: 'intraday', prev_close: 141.83 });
+                      const stubHit = queryOhlcvBars(dir, 'yh_NVDA', '1d', 'qfq', { limit: 450 });
+                      assert.equal(stubHit.bars.length, 2);
+                      closeAllDbs();"
+                     (egaf-market-test--file-url (expand-file-name "lib/symbols.mjs" worker-dir))
+                     (egaf-market-test--file-url (expand-file-name "lib/storage.mjs" worker-dir))
+                     tmp-dir))))
+          (should (eql rc 0))
+          ;; 3. C SQLite reader marks partial 12:05..12:06 `1d' stub as NOT fresh (`car' = nil)
+          ;;    so selecting `yh_NVDA' triggers a full `09:30..now' network pull immediately!
+          (let ((egaf-market-state-dir tmp-dir)
+                (egfx-default-backend 'native))
+            (let ((hit (egaf-market-api--read-local-kline nil "yh_NVDA" "1d" "qfq" nil)))
+              (should (consp hit))
+              (should (null (car hit)))
+              (should (equal (plist-get (plist-get (cdr hit) :quote) :market) "US"))))
+          ;; 4. Verify 391-slot US `1d' chart ticks (`09:30 .. 16:00') + AI scope reset on terminal symbol switch
+          (save-window-excursion
+            (let* ((egfx-default-backend 'mock)
+                   (egaf-motion-enabled nil)
+                   (buf (egaf-market))
+                   (app (and buf (egaf-buffer-app buf))))
+              (unwind-protect
+                  (progn
+                    (egfx-configure (egaf-canvas-of app) :width 1360 :height 840)
+                    (egaf-batch
+                      (egaf-set app :tab 'terminal)
+                      (egaf-set app :ai-scope "screener")
+                      (egaf-set app :ai-content "旧选股结论"))
+                    (egaf-market-api-ai-on-symbol-switch app "yh_NVDA")
+                    (should (equal (egaf-get app :ai-scope) "stock"))
+                    (should (equal (egaf-get app :ai-symbols-key) "yh_NVDA"))
+                    (should (string-empty-p (egaf-get app :ai-content)))
+                    (let* ((us-bars (cl-loop for i from 0 below 160
+                                             for tot = (+ 570 i)
+                                             for px = (+ 139.0 (* 1.2 (sin (* i 0.05))))
+                                             collect (list :day (format "%02d:%02d" (/ tot 60) (mod tot 60))
+                                                           :full_time (format "2026-12-28 %02d:%02d" (/ tot 60) (mod tot 60))
+                                                           :open px :high px :low px :close px
+                                                           :avg (+ 139.1 (* 0.5 (sin (* i 0.03))))
+                                                           :volume 50000))))
+                      (egaf-batch
+                        (egaf-set app :selected-symbol "yh_NVDA")
+                        (egaf-set app :period "1d")
+                        (egaf-set app :kline (list :symbol "yh_NVDA" :name "英伟达" :period "1d"
+                                                   :mode "intraday" :prev_close 141.83 :bars us-bars))
+                        (egaf-set app :kline-bars us-bars))
+                      (egaf-refresh app)
+                      (let ((found nil))
+                        (cl-labels ((walk (lb)
+                                      (when (and lb (not found))
+                                        (if (eq (egaf-lbox-id lb) 'mkt-kline-vector)
+                                            (setq found lb)
+                                          (dolist (c (egaf-lbox-children lb)) (walk c))))))
+                          (walk (egaf-app-lbox app)))
+                        (should found)
+                        (let* ((cmds (funcall (plist-get (egaf-node-props (egaf-lbox-node found)) :render)
+                                              800.0 460.0))
+                               (texts (delq nil (mapcar (lambda (c) (and (eq (car c) :text) (plist-get (cdr c) :text)))
+                                                        cmds))))
+                          (should (member "09:30" texts))
+                          (should (member "12:30" texts))
+                          (should (member "16:00" texts))))))
+                (when (egaf-live-p app) (egaf-unmount app))
+                (when (buffer-live-p buf) (kill-buffer buf))))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

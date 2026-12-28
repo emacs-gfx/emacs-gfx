@@ -87,7 +87,12 @@ export function isRegularSubdailyTs(symbol = '', period = '1D', ts = '', vol = n
   if (/^hk/i.test(sym)) {
     return (hhmm >= '09:30' && hhmm <= '12:00') || (hhmm >= '13:00' && hhmm <= '16:00');
   }
-  if (/^yh_/i.test(sym) && !sym.includes('=X') && !sym.includes('=F')) {
+  if (
+    /^yh_/i.test(sym) &&
+    !sym.includes('=X') &&
+    !sym.includes('=F') &&
+    !/^yh_(dx-y\.nyb|\^tnx|.*-usd)$/i.test(sym)
+  ) {
     return hhmm >= '09:30' && hhmm <= '16:00';
   }
   return true;
@@ -470,6 +475,44 @@ const MARKET_MIGRATIONS = [
         CREATE INDEX IF NOT EXISTS idx_ai_analysis_log_key
           ON ai_analysis_log(cache_key, created_at DESC);
       `);
+    },
+  },
+  {
+    version: 8,
+    up(db) {
+      // Heal legacy partial/timezone-misaligned US, HK & global-futures sub-daily rows
+      // (including 360-bar truncated `5d' series and UTC-formatted `yh_*' minute bars)
+      // while preserving all historical daily candles, holdings, notes, and AI analyses.
+      db.exec(`
+        DELETE FROM ohlcv_bars
+         WHERE (period IN ('1d', '5d', '1m', '5m', '15m', '30m', '60m')
+                AND (symbol LIKE 'yh_%' OR symbol LIKE 'hk%' OR symbol LIKE 'hf_%'))
+            OR period = '5d';
+        DELETE FROM _egaf_watermarks
+         WHERE scope = 'ohlcv'
+           AND ((series_key LIKE 'yh_%' OR series_key LIKE 'hk%' OR series_key LIKE 'hf_%')
+                AND (series_key LIKE '%:1d:%'
+                     OR series_key LIKE '%:5d:%'
+                     OR series_key LIKE '%:1m:%'
+                     OR series_key LIKE '%:5m:%'
+                     OR series_key LIKE '%:15m:%'
+                     OR series_key LIKE '%:30m:%'
+                     OR series_key LIKE '%:60m:%'))
+            OR (scope = 'ohlcv' AND series_key LIKE '%:5d:%');
+        DELETE FROM ticks_cache WHERE symbol LIKE 'yh_%';
+      `);
+      try {
+        db.exec("DELETE FROM dataset_cache WHERE cache_key LIKE 'f5:yh_%' OR cache_key LIKE 'f1:yh_%';");
+      } catch { /* dataset_cache created in v5 */ }
+    },
+  },
+  {
+    version: 9,
+    up(db) {
+      db.exec("DELETE FROM ticks_cache WHERE symbol LIKE 'yh_%';");
+      try {
+        db.exec("DELETE FROM dataset_cache WHERE cache_key LIKE 'f5:yh_%' OR cache_key LIKE 'f1:yh_%';");
+      } catch { /* optional */ }
     },
   },
 ];

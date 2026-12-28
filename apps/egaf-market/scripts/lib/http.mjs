@@ -23,7 +23,7 @@ const industryBoardCodeMap = new Map();
 const sinaBoardCodeMap = new Map();
 const sinaBoardNameByCode = new Map();
 let clistCooldownUntil = 0;
-let push2hisCooldownUntil = 0;
+let klineHisCooldownUntil = 0;
 
 function cacheGet(key, ttlMs) {
   const hit = memCache.get(key);
@@ -148,6 +148,7 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
   const isClist = url.includes('/api/qt/clist/get');
   const isPush2His =
     url.includes('://push2his.eastmoney.com/') || url.includes('://82.push2his.eastmoney.com/');
+  const isKlineHis = isPush2His && url.includes('/api/qt/stock/kline/get');
   const isPush2 =
     isPush2His ||
     url.includes('://push2.eastmoney.com/') ||
@@ -155,8 +156,8 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
   if (isClist && Date.now() < clistCooldownUntil) {
     throw new Error('clist circuit-breaker active');
   }
-  if (isPush2His && Date.now() < push2hisCooldownUntil) {
-    throw new Error('push2his circuit-breaker active');
+  if (isKlineHis && Date.now() < klineHisCooldownUntil) {
+    throw new Error('push2his kline circuit-breaker active');
   }
   const effOpts = isPush2
     ? { timeoutMs: isPush2His ? 2200 : 2400, ...opts, retries: 0 }
@@ -172,12 +173,12 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
         return JSON.parse(await fetchText(mirrorUrl, { headers: EM_HEADERS, ...effOpts }));
       } catch (err2) {
         if (isClist) clistCooldownUntil = Date.now() + 30000;
-        if (isPush2His) push2hisCooldownUntil = Date.now() + 60000;
+        if (isKlineHis) klineHisCooldownUntil = Date.now() + 45000;
         throw err2;
       }
     }
     if (isClist) clistCooldownUntil = Date.now() + 30000;
-    if (isPush2His) push2hisCooldownUntil = Date.now() + 60000;
+    if (isKlineHis) klineHisCooldownUntil = Date.now() + 45000;
     throw err;
   }
 }

@@ -2915,8 +2915,7 @@ seconds, `'cn-settled', or nil."
         (or (and (not (string< hhmm "09:30")) (not (string< "12:00" hhmm)))
             (and (not (string< hhmm "13:00")) (not (string< "16:00" hhmm)))))
        ((and (string-prefix-p "yh_" sym)
-             (not (string-suffix-p "=x" sym))
-             (not (string-suffix-p "=f" sym)))
+             (not (string-match-p "\\(=x\\|=f\\|dx-y\\.nyb\\|\\^tnx\\|-usd\\)\\'" sym)))
         (and (not (string< hhmm "09:30")) (not (string< "16:00" hhmm))))
        (t t)))))
 
@@ -2939,13 +2938,16 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                    (eff-adj (or adj "qfq"))
                    (skey (format "%s:%s:%s" symbol eff-per eff-adj))
                    (wm (egaf-db-get-watermark db "ohlcv" skey))
+                   (row-lim (if (equal eff-per "5d") 2200 450))
                    (rows (egaf-db-query
                           db
-                          "SELECT ts, day, open, high, low, close, volume, amount,
-                                  avg, turnover, amplitude, change_pct, change_amt
-                           FROM ohlcv_bars
-                           WHERE symbol = ? AND period = ? AND adj = ?
-                           ORDER BY ts DESC LIMIT 425"
+                          (format
+                           "SELECT ts, day, open, high, low, close, volume, amount,
+                                   avg, turnover, amplitude, change_pct, change_amt
+                            FROM ohlcv_bars
+                            WHERE symbol = ? AND period = ? AND adj = ?
+                            ORDER BY ts DESC LIMIT %d"
+                           row-lim)
                           (list symbol eff-per eff-adj))))
               (when (consp rows)
                 (setq rows (nreverse rows))
@@ -3009,10 +3011,15 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                      raw-enriched))
                          (tail-b (car (last enriched)))
                          (cname (or (car meta-row) (plist-get seed-quote :name) symbol))
+                         (def-mkt (cond ((string-prefix-p "yh_" symbol) "US")
+                                        ((string-prefix-p "hk" symbol) "HK")
+                                        ((or (string-prefix-p "nf_" symbol)
+                                             (string-prefix-p "hf_" symbol)) "FUT")
+                                        (t "CN")))
                          (q (or seed-quote
                                 (list :symbol symbol
                                       :name cname
-                                      :market (or (nth 1 meta-row) "CN")
+                                      :market (or (nth 1 meta-row) def-mkt)
                                       :decimals (nth 2 meta-row)
                                       :last (plist-get tail-b :close)
                                       :prev_close wm-prev)))
@@ -3030,9 +3037,24 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                             (nth 5 now-cst) (nth 4 now-cst) (nth 3 now-cst)))
                          (cn-closed-p (or (= dow 0) (= dow 6) (< hhmm 915) (> hhmm 1515)))
                          (bar-cnt (length enriched))
+                         (first-ts (or (plist-get (car enriched) :full_time)
+                                       (plist-get (car enriched) :day) ""))
+                         (first-hm (and (>= (length first-ts) 5)
+                                        (substring first-ts (- (length first-ts) 5))))
+                         (reg-1d-p (and (equal eff-per "1d")
+                                        (let ((ls (downcase symbol)))
+                                          (or (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls)
+                                              (string-prefix-p "hk" ls)
+                                              (and (string-prefix-p "yh_" ls)
+                                                   (not (string-match-p "\\(=x\\|=f\\|dx-y\\.nyb\\|\\^tnx\\|-usd\\)\\'" ls)))))))
+                         (has-1d-head-p (or (not reg-1d-p)
+                                            (and first-hm
+                                                 (not (string< first-hm "09:30"))
+                                                 (not (string< "09:35" first-hm)))))
                          (exh-p (and raw-exh-p (>= bar-cnt (min min-bars 4))))
                          (settled-p (and (or daily-p (member eff-per '("1d" "5d" "1m" "5m" "15m" "30m" "60m")))
                                          cn-closed-p
+                                         has-1d-head-p
                                          (not (string-prefix-p "yh_" symbol))
                                          (not (string-prefix-p "hf_" symbol))
                                          (not (string-empty-p max-ymd))
@@ -3041,9 +3063,14 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                          (numberp (plist-get q :last))))
                          (fresh-p (or settled-p
                                       (and (> updated-ms 0)
+                                           has-1d-head-p
                                            (< age-s (egaf-market-api--period-cache-ttl eff-per))
                                            (or exh-p (>= bar-cnt (if (equal eff-per "1d") 10 min-bars)))
-                                           (not (and cn-closed-p (equal eff-per "1d") (< bar-cnt 180)))
+                                           (not (and cn-closed-p
+                                                     (not (string-prefix-p "yh_" symbol))
+                                                     (not (string-prefix-p "hf_" symbol))
+                                                     (equal eff-per "1d")
+                                                     (< bar-cnt 180)))
                                            (numberp (plist-get q :last))))))
                     (ignore app)
                     (cons fresh-p
@@ -4491,7 +4518,7 @@ Invokes CALLBACK with `(OK DATA ERR)'."
                                   FROM ai_analyses WHERE cache_key = ?"
                                  (list cache-key))))
                       (content (nth 7 row))
-                      (_ (and (stringp content) (not (string-empty-p content)))))
+                      ((and (stringp content) (not (string-empty-p content)))))
             (let* ((meta-str (nth 8 row))
                    (meta (and (stringp meta-str)
                               (not (string-empty-p meta-str))
@@ -4555,8 +4582,12 @@ Cancels any stale single-stock stream and recalls `stock:SYMBOL' from SQLite
 in `< 0.5 ms' without spending network tokens."
   (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
     (let ((cur-scope (or (egaf-untracked (egaf-get app :ai-scope)) "stock"))
+          (cur-tab (or (egaf-untracked (egaf-get app :tab)) 'terminal))
           (streaming-p (egaf-untracked (egaf-get app :ai-streaming))))
-      (when (equal cur-scope "stock")
+      (when (or (equal cur-scope "stock")
+                (and (eq cur-tab 'terminal)
+                     (not streaming-p)
+                     (member cur-scope '("screener" "alert" "announcement"))))
         (when streaming-p
           (egaf-market-api-ai-cancel app t))
         (if-let* ((cached (egaf-market-api--read-local-ai (format "stock:%s" symbol))))
@@ -4566,6 +4597,7 @@ in `< 0.5 ms' without spending network tokens."
             (egaf-set app :ai-streaming nil)
             (egaf-set app :ai-followup-active nil)
             (egaf-set app :ai-error nil)
+            (egaf-set app :ai-scope "stock")
             (egaf-set app :ai-cache-key (format "stock:%s" symbol))
             (egaf-set app :ai-symbols-key symbol)
             (egaf-set app :ai-title "")

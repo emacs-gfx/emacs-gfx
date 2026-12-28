@@ -393,6 +393,76 @@ const GLOBAL_FUT_EM_SECIDS = {
   hf_CHA50CFD: '104.CN00Y',
 };
 
+function isUsSessionSym(sym = '') {
+  const s = String(sym || '');
+  if (!s.startsWith('yh_')) return false;
+  if (s.includes('=X') || s.includes('=F')) return false;
+  const raw = s.slice(3).toUpperCase();
+  if (raw === 'DX-Y.NYB' || raw === '^TNX' || raw.endsWith('-USD')) return false;
+  return true;
+}
+
+const NY_MINUTE_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/New_York',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+const SH_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  hour12: false,
+});
+
+function formatEpochMsInNewYork(ms) {
+  if (!Number.isFinite(ms)) return null;
+  const parts = NY_MINUTE_FMT.formatToParts(new Date(ms));
+  const get = (t) => parts.find((p) => p.type === t)?.value || '00';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  const ymd = `${get('year')}-${get('month')}-${get('day')}`;
+  const hm = `${hh}:${get('minute')}`;
+  const hms = `${hm}:${get('second')}`;
+  return { dateYmd: ymd, hm, hms, fullTime: `${ymd} ${hm}` };
+}
+
+// Convert Eastmoney `Asia/Shanghai' (`+08:00', no DST) `YYYY-MM-DD HH:MM[:SS]'
+// timestamps on US equities/ETFs/indices into `America/New_York' Eastern Time
+// (automatically handling both EDT `-12h' and EST `-13h').
+function convertShanghaiTsToNewYork(rawDt) {
+  const s = String(rawDt || '').trim();
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?/);
+  if (!m) return s;
+  const ms = Date.parse(`${m[1]}T${m[2]}:${m[3] || '00'}+08:00`);
+  const ny = formatEpochMsInNewYork(ms);
+  return ny ? ny.fullTime : s;
+}
+
+function convertShanghaiHmsToNewYork(rawHms, nowMs = Date.now()) {
+  const s = String(rawHms || '').trim();
+  const m = s.match(/^(\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return null;
+  const tickHour = Number(m[1]);
+  const shParts = SH_DATE_FMT.formatToParts(new Date(nowMs));
+  const getSh = (t) => shParts.find((p) => p.type === t)?.value || '00';
+  const nowHour = Number(getSh('hour')) % 24;
+  let refMs = nowMs;
+  if (tickHour >= 21 && nowHour <= 5) refMs -= 86400000;
+  else if (tickHour <= 5 && nowHour >= 21) refMs += 86400000;
+  const adjParts = SH_DATE_FMT.formatToParts(new Date(refMs));
+  const getAdj = (t) => adjParts.find((p) => p.type === t)?.value || '00';
+  const shYmd = `${getAdj('year')}-${getAdj('month')}-${getAdj('day')}`;
+  const ms = Date.parse(`${shYmd}T${m[1]}:${m[2]}:${m[3] || '00'}+08:00`);
+  return formatEpochMsInNewYork(ms);
+}
+
 async function resolveEmSecid(sym) {
   if (!sym) return null;
   if (emSecidCache.has(sym)) return emSecidCache.get(sym);
@@ -414,18 +484,40 @@ async function resolveEmSecid(sym) {
     else if (raw === 'USDCNH=X') secid = '133.USDCNH';
     else if (raw === 'EURUSD=X') secid = '133.EURUSD';
     else if (raw === 'USDJPY=X') secid = '133.USDJPY';
-    else if (/^[A-Z.]{1,8}$/.test(raw)) {
-      const probes = ['105', '106', '107'].map(async (mkt) => {
-        try {
-          const id = `${mkt}.${raw}`;
-          const u = `https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2&secid=${id}&fields=f43,f57,f58`;
-          const d = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 3500 }));
-          if (d?.data && d.data.f43 !== undefined && d.data.f43 !== '-') return id;
-        } catch { /* try next */ }
-        return null;
-      });
-      const res = await Promise.all(probes);
-      secid = res.find(Boolean) || null;
+    else if (/^[A-Z0-9.-]{1,10}$/.test(raw)) {
+      const normCode = raw.replace(/-/g, '.');
+      try {
+        const sugUrl = `https://searchadapter.eastmoney.com/api/suggest/get?input=${encodeURIComponent(normCode)}&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=8`;
+        const sug = JSON.parse(await fetchText(sugUrl, { headers: EM_HEADERS, timeoutMs: 2600, retries: 1 }));
+        const rows = sug?.QuotationCodeTable?.Data || [];
+        const hit = rows.find((r) => {
+          const rCode = String(r?.Code || '').toUpperCase();
+          const mkt = String(r?.MktNum || '');
+          return (
+            (r?.Classify === 'UsStock' || ['105', '106', '107'].includes(mkt)) &&
+            (rCode === normCode || rCode === raw)
+          );
+        });
+        if (hit) {
+          secid = hit.QuoteID || (hit.MktNum && hit.Code ? `${hit.MktNum}.${hit.Code}` : null);
+          if (hit.Name && !getCanonicalName(sym)) {
+            rememberCanonicalName(sym, String(hit.Name));
+          }
+        }
+      } catch { /* fall back to trends2 probe below */ }
+      if (!secid) {
+        const probes = ['105', '106', '107'].map(async (mkt) => {
+          try {
+            const id = `${mkt}.${normCode}`;
+            const u = `https://push2.eastmoney.com/api/qt/stock/trends2/get?secid=${encodeURIComponent(id)}&fields1=f1,f2,f3&fields2=f51,f53&ndays=1&iscr=0`;
+            const d = await fetchEmJsonWithMirror(u, { timeoutMs: 2000 });
+            if (d?.data && Array.isArray(d.data.trends)) return id;
+          } catch { /* try next */ }
+          return null;
+        });
+        const res = await Promise.all(probes);
+        secid = res.find(Boolean) || null;
+      }
     }
   }
   if (secid) emSecidCache.set(sym, secid);
@@ -530,7 +622,9 @@ function extractMentionedEntities(text, seedEntities = []) {
 export {
   CN_ALIASES, HK_ALIASES, US_ALIASES, GLOBAL_FUT_ALIASES, CN_FUT_ALIASES,
   CFFEX_NAMES, YAHOO_NAMES, FUT_MULTIPLIERS, GLOBAL_FUT_EM_SECIDS,
-  isCnFundSym, canonicalNameCache, rememberCanonicalName, getCanonicalName, inferDirectTypeLabel,
+  isCnFundSym, isUsSessionSym, formatEpochMsInNewYork,
+  convertShanghaiTsToNewYork, convertShanghaiHmsToNewYork,
+  canonicalNameCache, rememberCanonicalName, getCanonicalName, inferDirectTypeLabel,
   normalizeSync, mapEastmoneySuggestRow, searchSymbols, resolveSymbol,
   marketTagOf, inferMultiplier, resolveEmSecid, normalizePeriodCode, toTencentKlineCode,
   extractMentionedEntities,

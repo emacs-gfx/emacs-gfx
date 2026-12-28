@@ -6,7 +6,8 @@ import { enrichTechnicalIndicators, ensureIntradayAvg } from './indicators.mjs';
 import { upsertOhlcvBars, canonicalBarTs, isRegularSubdailyTs } from './storage.mjs';
 import { liveStream, emitEvent, registerSyncLiveStreamBaseline, getBreadthFetcher } from './live-state.mjs';
 import {
-  isCnFundSym, rememberCanonicalName, getCanonicalName,
+  isCnFundSym, isUsSessionSym, convertShanghaiTsToNewYork, convertShanghaiHmsToNewYork,
+  rememberCanonicalName, getCanonicalName,
   resolveSymbol, marketTagOf, resolveEmSecid, normalizePeriodCode,
 } from './symbols.mjs';
 import {
@@ -285,7 +286,7 @@ function computeMinuteBucket(period, mode, dateYmd, timeHms, sym = '', allowExte
   const s = String(sym || '');
   const isCn = /^(sh|sz|bj)\d{6}$/i.test(s);
   const isHk = /^hk/i.test(s);
-  const isUsEq = /^yh_/i.test(s) && !s.includes('=X') && !s.includes('=F');
+  const isUsEq = isUsSessionSym(s);
 
   if (!allowExtended && (mode === 'intraday' || ['1m', '5m', '15m', '30m', '60m'].includes(period))) {
     if (isCn) {
@@ -322,12 +323,19 @@ function computeMinuteBucket(period, mode, dateYmd, timeHms, sym = '', allowExte
         const idx = Math.min(maxSlots, Math.max(1, Math.ceil(relSec / (step * 60))));
         bucket = sessStart + idx * step;
       }
+    } else if (!allowExtended && (isUsEq || isHk)) {
+      const sessStart = isHk && tot > 720 ? 780 : 570;
+      const sessEnd = isHk && tot <= 720 ? 720 : 960;
+      if (period === '1m') {
+        bucket = tot;
+      } else {
+        const relSec = Math.max(1, (tot - sessStart) * 60 + ss);
+        const idx = Math.max(1, Math.ceil(relSec / (step * 60)));
+        bucket = Math.min(sessEnd, sessStart + idx * step);
+      }
     } else {
       bucket = Math.ceil(tot / step) * step;
-      const atSessionClose =
-        (!allowExtended && isHk && (tot === 720 || tot === 960)) ||
-        (!allowExtended && isUsEq && tot === 960) ||
-        (hh === 15 && mm === 0);
+      const atSessionClose = hh === 15 && mm === 0;
       if (tot % step === 0 && ss > 0 && !atSessionClose) bucket = tot + step;
     }
     const bh = Math.min(23, Math.floor(bucket / 60));
@@ -824,6 +832,7 @@ function ingestEastmoneyDetailsFrame(frame, gen) {
   if (gen !== liveStream.gen || !liveStream.active) return;
   const rows = frame?.data?.details;
   if (!Array.isArray(rows) || !rows.length) return;
+  const usTzP = !liveStream.sseBase && isUsSessionSym(liveStream.symbol);
   const parsed = [];
   for (const raw of rows) {
     const p = String(raw).split(',');
@@ -831,10 +840,18 @@ function ingestEastmoneyDetailsFrame(frame, gen) {
     if (px === null) continue;
     const bs = Number(p[4]);
     const dir = bs === 2 ? 'B' : bs === 1 ? 'S' : 'N';
+    let tickTime = p[0] || '';
+    if (usTzP && tickTime) {
+      const ny = convertShanghaiHmsToNewYork(tickTime);
+      if (ny) {
+        tickTime = ny.hms;
+        liveStream.lastTradeDate = ny.dateYmd;
+      }
+    }
     liveStream.tickSeq += 1;
     parsed.push({
       seq: liveStream.tickSeq,
-      time: p[0] || '',
+      time: tickTime,
       price: px,
       vol: toNum(p[2], 0),
       dir,
@@ -919,19 +936,23 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
   const trends = frame?.data?.trends;
   if (!Array.isArray(trends) || !trends.length) return;
   const ndays = liveStream.period === '5d' ? 5 : 1;
+  const usTzP = !liveStream.sseBase && isUsSessionSym(liveStream.symbol);
   const parseLine = (line) => {
     const p = String(line).split(',');
     const close = toNum(p[2]);
+    const rawOpen = toNum(p[1]);
+    const rawHigh = toNum(p[3]);
+    const rawLow = toNum(p[4]);
     const rawAvg = toNum(p[7]);
-    const dt = String(p[0] || '');
+    const dt = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
     if (dt.length >= 10) liveStream.lastTradeDate = dt.slice(0, 10);
     return {
       day: ndays === 1 ? dt.slice(11, 16) : dt.slice(5, 16),
       full_time: dt,
-      open: toNum(p[1], close),
+      open: rawOpen !== null && rawOpen > 0 ? rawOpen : close,
       close,
-      high: toNum(p[3], close),
-      low: toNum(p[4], close),
+      high: rawHigh !== null && rawHigh > 0 ? rawHigh : close,
+      low: rawLow !== null && rawLow > 0 ? rawLow : close,
       volume: toNum(p[5], 0),
       amount: toNum(p[6], 0),
       avg:
@@ -1229,14 +1250,19 @@ async function subscribeLiveStream(stateDir, params = {}) {
       'f11,f12,f13,f14,f15,f16,f17,f18,f19,f20,f31,f32,f33,f34,f35,f36,f37,f38,f39,f40,' +
       'f43,f44,f45,f46,f47,f48,f49,f50,f51,f52,f57,f58,f59,f60,f71,f86,f116,f117,f127,f128,' +
       'f137,f140,f143,f146,f149,f161,f162,f164,f167,f168,f169,f170,f171,f173,f191,f192,f530';
-    consumeSseLoop(
-      `/api/qt/stock/sse?fltt=2&invt=2&mpi=1000&dpt=pc.hq&ut=fa5fd1943c7b386f172d6893dbfba10b&secid=${encodeURIComponent(secid)}&fields=${stockFields}`,
-      gen,
-      ctrl.signal,
-      ingestEastmoneyStockFrame,
-      sseBase,
-      watchdogMs
-    );
+    // Eastmoney's public `stock/sse' drops US `105/106/107.*' sockets, whereas
+    // `details/sse' + `trends2/sse' + `runHybridTick' stream live US ticks & 1m bars cleanly.
+    const skipPublicUsStockSse = !sseBase && isUsSessionSym(sym);
+    if (!skipPublicUsStockSse) {
+      consumeSseLoop(
+        `/api/qt/stock/sse?fltt=2&invt=2&mpi=1000&dpt=pc.hq&ut=fa5fd1943c7b386f172d6893dbfba10b&secid=${encodeURIComponent(secid)}&fields=${stockFields}`,
+        gen,
+        ctrl.signal,
+        ingestEastmoneyStockFrame,
+        sseBase,
+        watchdogMs
+      );
+    }
     consumeSseLoop(
       `/api/qt/stock/details/sse?secid=${encodeURIComponent(secid)}&mpi=1000&dpt=pc.hq&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55&pos=-18`,
       gen,

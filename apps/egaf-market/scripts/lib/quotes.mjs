@@ -8,7 +8,8 @@ import {
 } from './storage.mjs';
 import { liveStream } from './live-state.mjs';
 import {
-  CFFEX_NAMES, YAHOO_NAMES, isCnFundSym, rememberCanonicalName, getCanonicalName,
+  CFFEX_NAMES, YAHOO_NAMES, isCnFundSym, isUsSessionSym, convertShanghaiHmsToNewYork,
+  rememberCanonicalName, getCanonicalName,
   inferDirectTypeLabel, searchSymbols, resolveSymbol, marketTagOf, resolveEmSecid,
 } from './symbols.mjs';
 import {
@@ -737,14 +738,16 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
           )
         )?.data;
         if (Array.isArray(d?.details)) {
+          const usTzP = isUsSessionSym(sym);
           out.ticks = d.details
             .slice(-140)
             .reverse()
             .map((s) => {
               const p = String(s).split(',');
               const bs = Number(p[4]);
+              const rawTm = p[0] || '';
               return {
-                time: p[0] || '',
+                time: usTzP && rawTm ? (convertShanghaiHmsToNewYork(rawTm)?.hms || rawTm) : rawTm,
                 price: toNum(p[1]),
                 vol: toNum(p[2], 0),
                 dir: bs === 2 ? 'B' : bs === 1 ? 'S' : 'N',
@@ -969,6 +972,7 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
       const json = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 3600, retries: 0 }));
       const d = json?.data;
       if (Array.isArray(d?.details) && d.details.length) {
+        const usTzP = isUsSessionSym(sym);
         ticks = d.details
           .map((row) => {
             const p = String(row).split(',');
@@ -979,8 +983,9 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
             const bs = Number(p[4]);
             const dir = bs === 2 ? 'B' : bs === 1 ? 'S' : 'N';
             const amt = roundN(px * vol * (isLots ? lotMult : 1), 0);
+            const rawTm = p[0] || '';
             return {
-              time: p[0] || '',
+              time: usTzP && rawTm ? (convertShanghaiHmsToNewYork(rawTm)?.hms || rawTm) : rawTm,
               price: px,
               vol,
               amount: amt,
