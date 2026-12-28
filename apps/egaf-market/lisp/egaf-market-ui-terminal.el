@@ -68,8 +68,8 @@ native GPU and `'mock' modes) with memoization."
          (nfont (and st (egaf-market-ui--num-font st)))
          (fsz (if tight-p 10.5 11.0))
          (pfsz (if tight-p 10.0 10.5))
-         (pad-x (if tight-p 5.0 7.0))
-         (igap (if tight-p 3.5 4.5)))
+         (pad-x (if tight-p 4.0 7.0))
+         (igap (if tight-p 3.0 4.5)))
     (+ (egaf-market-ui--text-est-w nm fsz sfont 'medium)
        (egaf-market-ui--text-est-w px-s fsz nfont 'bold)
        (egaf-market-ui--text-est-w pct-s pfsz nfont 'normal)
@@ -121,7 +121,7 @@ native GPU and `'mock' modes) with memoization."
                         ((and (>= vw 780.0) (> turn-yi 0)) 'turn)
                         ((>= vw 500.0) 'compact)
                         (t nil)))
-         (br-bar-w (if (eq br-mode 'compact) 34.0 44.0))
+         (br-bar-w (if (eq br-mode 'compact) 26.0 44.0))
          (br-est-w
           (if (null br-mode)
               0.0
@@ -135,10 +135,10 @@ native GPU and `'mock' modes) with memoization."
                (if (eq br-mode 'full)
                    (+ 3.5 (egaf-market-ui--text-est-w d-txt 10.0 nfont 'bold))
                  0.0))))
-         ;; Keep a clean 16..20 dp minimum separation between benchmark strip and breadth bar
+         ;; Keep a clean separation between benchmark strip and breadth bar
          (min-sep (if (> br-est-w 0.0) 20.0 0.0))
          (avail-norm (- (float vw) 20.0 br-est-w min-sep))
-         (avail-tight (- (float vw) 16.0 br-est-w (if (> br-est-w 0.0) 14.0 0.0)))
+         (avail-tight (- (float vw) 16.0 br-est-w (if (> br-est-w 0.0) 8.0 0.0)))
          (pack-norm (egaf-market-ui--pack-pulse-items bms avail-norm nil st))
          (pack-tight (egaf-market-ui--pack-pulse-items bms avail-tight t st))
          ;; Use tighter spacing automatically whenever it fits more benchmarks cleanly
@@ -211,8 +211,8 @@ native GPU and `'mock' modes) with memoization."
           (egaf-hstack
            :key (format "bm-%s" sym)
            :id (intern (format "mkt-bm-%s" sym))
-           :height 22.0 :padding (if tight-bm '(0 5) '(0 7))
-           :gap (if tight-bm 3.5 4.5) :align 'center :justify 'center :radius 3.5
+           :height 22.0 :padding (if tight-bm '(0 4) '(0 7))
+           :gap (if tight-bm 3.0 4.5) :align 'center :justify 'center :radius 3.5
            :cursor 'hand :flex-shrink 0.0
            :bg (when act (if (egaf-style-get st :dark)
                              (egaf-color-alpha "#ffffff" 0.12)
@@ -435,29 +435,39 @@ native GPU and `'mock' modes) with memoization."
   "Return non-nil when watchlist ROW belongs to futures markets."
   (equal (plist-get row :market) "FUT"))
 
+(defun egaf-market-ui--chip-label-compact (label)
+  "Clamp watchlist group tab LABEL to a tidy single-row width."
+  (let ((s (or label "")))
+    (if (> (string-width s) 10)
+        (concat (truncate-string-to-width s 9) "…")
+      s)))
+
 (defun egaf-market-ui--chip-est-w (label &optional font-size pad-x st)
-  "Return exact rendered dp width of filter chip LABEL at FONT-SIZE and PAD-X."
+  "Return exact upper-bound rendered dp width of filter chip LABEL."
   (+ (egaf-market-ui--text-est-w
-      label (or font-size 10.0) (and st (egaf-style-get st :font-sans)) 'medium)
-     (* 2.0 (float (or pad-x 4.5)))
-     1.5))
+      (egaf-market-ui--chip-label-compact label)
+      (or font-size 10.5) (and st (egaf-style-get st :font-sans)) 'bold)
+     (* 2.0 (float (or pad-x 3.2)))
+     2.0))
 
 (defun egaf-market-ui--partition-watch-tabs (items active-id watch-w &optional st)
   "Partition watchlist filter ITEMS into (VISIBLE . OVERFLOW) for WATCH-W.
 Keeps the bar on one crisp row aligned with the F5 header, promoting ACTIVE-ID
-into VISIBLE whenever narrow width or extra custom groups trigger overflow."
+into VISIBLE without ever exceeding the single-row width budget."
   (let* ((gap 1.5)
-         (inner-w (max 110.0 (- (float watch-w) 10.0)))
-         ;; Reserve 20px pinned `+' button + 2px spacer
-         (budget (- inner-w 22.0))
+         (pad-x 3.2)
+         (inner-w (max 110.0 (- (float watch-w) 8.0)))
+         ;; Reserve 20dp pinned `+' button + 1.5dp gap
+         (budget (- inner-w 21.5))
          (widths (mapcar (lambda (it)
-                           (egaf-market-ui--chip-est-w (plist-get it :label) 10.5 3.6 st))
+                           (egaf-market-ui--chip-est-w
+                            (plist-get it :label) 10.5 pad-x st))
                          items))
          (total-w (+ (apply #'+ 0.0 widths)
                      (* gap (max 0 (1- (length items)))))))
     (if (<= total-w budget)
         (cons items nil)
-      ;; Overflow needed: reserve 20px `⋯' button + 1.5px gap
+      ;; Overflow needed: reserve 20dp `⋯' button + 1.5dp gap
       (let ((vis-budget (- budget 21.5))
             (used 0.0)
             (vis nil)
@@ -472,13 +482,23 @@ into VISIBLE whenever narrow width or extra custom groups trigger overflow."
                       (push it ovf)))
         (setq vis (nreverse vis)
               ovf (nreverse ovf))
-        ;; Ensure active filter is always visible in the single row
+        ;; Promote active filter into VISIBLE, popping enough trailing tabs so
+        ;; wider custom labels (e.g. 4-char group names) never clip `⋯' or `+'.
         (when-let* ((act (cl-find active-id ovf :test #'equal
                                   :key (lambda (it) (plist-get it :id)))))
-          (when (> (length vis) 1)
-            (let ((demoted (car (last vis))))
-              (setq vis (append (butlast vis) (list act))
-                    ovf (cons demoted (cl-remove act ovf :test #'eq))))))
+          (let ((act-w (egaf-market-ui--chip-est-w
+                        (plist-get act :label) 10.5 pad-x st))
+                (demoted nil))
+            (while (and vis
+                        (> (+ used gap act-w) vis-budget))
+              (let* ((d (car (last vis)))
+                     (dw (egaf-market-ui--chip-est-w
+                          (plist-get d :label) 10.5 pad-x st)))
+                (setq vis (butlast vis)
+                      used (max 0.0 (- used dw (if vis gap 0.0))))
+                (push d demoted)))
+            (setq vis (append vis (list act))
+                  ovf (append demoted (cl-remove act ovf :test #'eq)))))
         (cons vis ovf)))))
 
 (defun egaf-market-ui--render-watchlist-pane (app st watch-w)
@@ -523,7 +543,7 @@ into VISIBLE whenever narrow width or extra custom groups trigger overflow."
     (egaf-vstack :key 'watch-pane :width 'fill :height 'fill :flex 1.0
                  :bg (egaf-style-get st :surface)
       (egaf-hstack :id 'mkt-watch-filter-bar
-                   :width 'fill :height 30.0 :padding '(0 5)
+                   :width 'fill :height 30.0 :padding '(0 4)
                    :gap 1.5 :align 'center :overflow 'hidden
                    :bg (egaf-style-get st :surface)
                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
@@ -532,15 +552,16 @@ into VISIBLE whenever narrow width or extra custom groups trigger overflow."
           (lambda (it)
             (let* ((tid (plist-get it :id))
                    (lbl (plist-get it :label))
+                   (disp-lbl (egaf-market-ui--chip-label-compact lbl))
                    (grp (plist-get it :group))
                    (act (equal mkt-filter tid))
                    (cid (if grp
                             (intern (format "mkt-wf-grp-%s" tid))
                           (intern (format "mkt-wf-%s" tid)))))
               (egaf-market-ui--chip
-               lbl :key (format "wf-%s" tid) :id cid
+               disp-lbl :key (format "wf-%s" tid) :id cid
                :st st :active act
-               :height 21.0 :pad-x 3.6 :radius 4.0 :font-size 10.5
+               :height 21.0 :pad-x 3.2 :radius 4.0 :font-size 10.5
                :tooltip (when grp "左键筛选分组 · 右键重命名或删除分组")
                :on-click (lambda (_e) (egaf-set app :watch-filter tid))
                :on-context-menu
@@ -1980,7 +2001,7 @@ into VISIBLE whenever narrow width or extra custom groups trigger overflow."
          (rem-w (- vw (if f5-dock-open f5-w 0.0)))
          (horiz-watch-p (and watch-open (>= rem-w 650.0)))
          (watch-w (if horiz-watch-p
-                      (min 262.0 (max 236.0 (round (* rem-w 0.24))))
+                      (min 264.0 (max 248.0 (round (* rem-w 0.246))))
                     vw))
          (chart-w (if horiz-watch-p (- rem-w watch-w) rem-w)))
     (cond

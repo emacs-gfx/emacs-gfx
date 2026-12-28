@@ -33,6 +33,27 @@
   (let ((norm (replace-regexp-in-string "\\\\" "/" (expand-file-name path))))
     (concat "file:///" (string-trim-left norm "/"))))
 
+(defun egaf-market-test--run-node-mjs (node-bin script &optional parse-json)
+  "Write UTF-8 ESM SCRIPT to a temp `.mjs' file and execute via NODE-BIN.
+Isolates `stdout' from Node 22+ `ExperimentalWarning' on `stderr' and avoids
+Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
+  (let ((mjs-file (make-temp-file "egaf-mkt-node-" nil ".mjs")))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region script nil mjs-file nil 'silent))
+          (let ((coding-system-for-read 'utf-8)
+                (coding-system-for-write 'utf-8-unix))
+            (with-temp-buffer
+              (let ((rc (call-process node-bin nil (list (current-buffer) nil) nil
+                                      "--no-warnings" mjs-file)))
+                (should (eql rc 0))
+                (if parse-json
+                    (json-parse-string (buffer-string)
+                                       :object-type 'plist :false-object nil)
+                  rc)))))
+      (ignore-errors (delete-file mjs-file)))))
+
 (ert-deftest egaf-market-test-workstation-f5-f9-screener-periods-and-responsive ()
   (let ((egfx-default-backend 'mock)
         (egaf-motion-enabled nil)
@@ -1377,10 +1398,10 @@
             (let* ((process-environment (append '("NO_PROXY=127.0.0.1,localhost"
                                                   "no_proxy=127.0.0.1,localhost")
                                                 process-environment))
-                   (st-json (with-temp-buffer
-                              (call-process node-bin nil t nil "-e"
-                                            (format "fetch('http://127.0.0.1:%d/status').then(r=>r.text()).then(t=>process.stdout.write(t))" srv-port))
-                              (json-parse-string (buffer-string) :object-type 'plist :false-object nil))))
+                   (st-json (egaf-market-test--run-node-mjs
+                             node-bin
+                             (format "const r = await fetch('http://127.0.0.1:%d/status'); process.stdout.write(await r.text());" srv-port)
+                             t)))
               (should (plist-get st-json :stockQuerySawF530))
               (should (>= (plist-get st-json :wdConnCount) 2)))))
       (when (buffer-live-p buf) (kill-buffer buf))
@@ -1723,11 +1744,7 @@ process.stdout.write(JSON.stringify({
                  (egaf-market-test--file-url (expand-file-name "lib/indicators.mjs" worker-dir))
                  (egaf-market-test--file-url (expand-file-name "lib/storage.mjs" worker-dir))
                  tmp-dir))
-               (out (let ((coding-system-for-read 'utf-8)
-                          (coding-system-for-write 'utf-8-unix))
-                      (with-temp-buffer
-                        (should (= 0 (call-process node-bin nil t nil "--input-type=module" "-e" script)))
-                        (json-parse-string (buffer-string) :object-type 'plist :false-object nil)))))
+               (out (egaf-market-test--run-node-mjs node-bin script t)))
           (should (= (plist-get out :qty) 1000))
           (should (< (abs (- (plist-get out :realized) 2290.35)) 0.1))
           (should (= (plist-get out :prevValid) 2))
@@ -1777,11 +1794,7 @@ process.stdout.write(JSON.stringify({
 }));"
                (egaf-market-test--file-url (expand-file-name "lib/quotes.mjs" worker-dir))
                (egaf-market-test--file-url (expand-file-name "lib/http.mjs" worker-dir))))
-             (out (let ((coding-system-for-read 'utf-8)
-                        (coding-system-for-write 'utf-8-unix))
-                    (with-temp-buffer
-                      (should (= 0 (call-process node-bin nil t nil "--input-type=module" "-e" script)))
-                      (json-parse-string (buffer-string) :object-type 'plist :false-object nil)))))
+             (out (egaf-market-test--run-node-mjs node-bin script t)))
         (should (< (abs (- (plist-get out :aucLast) 152.9)) 1e-4))
         (should (< (abs (- (plist-get out :aucPct) -1.04)) 1e-4))
         (should (= (plist-get out :bid1Vol) 3))
@@ -2009,12 +2022,7 @@ process.stdout.write(JSON.stringify({
                  (egaf-market-test--file-url (expand-file-name "lib/watchlist-io.mjs" worker-dir))
                  tmp-dir
                  dat-file blk-file dat-file exp-file))
-               (out (let ((coding-system-for-read 'utf-8)
-                          (coding-system-for-write 'utf-8-unix))
-                      (with-temp-buffer
-                        (should (= 0 (call-process node-bin nil (list (current-buffer) nil) nil
-                                                   "--input-type=module" "-e" script)))
-                        (json-parse-string (buffer-string) :object-type 'plist :false-object nil)))))
+               (out (egaf-market-test--run-node-mjs node-bin script t)))
           (should (= (plist-get out :rows) 122))
           (should (equal (plist-get out :maxTs) "2026-12-28"))
           (should (null (plist-get out :deltaDrift)))
@@ -2323,13 +2331,10 @@ process.stdout.write(JSON.stringify({
                 (if (and (stringp db-mod) (file-exists-p db-mod))
                     (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
                   process-environment))
-               (rc (let ((coding-system-for-read 'utf-8)
-                         (coding-system-for-write 'utf-8-unix))
-                     (call-process
-                      node-bin nil nil nil
-                      "--input-type=module" "-e"
-                      (format
-                       "import { openMarketDb, putCachedDataset, getCachedDataset, pruneBarsCache, getDbStats, closeAllDbs } from %S;
+               (rc (egaf-market-test--run-node-mjs
+                    node-bin
+                    (format
+                     "import { openMarketDb, putCachedDataset, getCachedDataset, pruneBarsCache, getDbStats, closeAllDbs } from %S;
                       const dir = %S;
                       openMarketDb(dir);
                       putCachedDataset(dir, 'ann:AN20261220001', { art_code: 'AN20261220001', title: '分红实施公告', date: '2026-12-20', content: '每股派发现金红利0.98元', pdf_url: 'https://pdf.dfcfw.com/test.pdf' }, { scope: 'announcement', tradeDate: '2026-12-20', immutable: true });
@@ -2341,7 +2346,7 @@ process.stdout.write(JSON.stringify({
                       const stats = getDbStats(dir);
                       if (!annAfterPrune || !annAfterPrune.immutable || stats.immutable_entries !== 1) process.exit(3);
                       closeAllDbs();"
-                       (egaf-market-test--file-url storage-mjs) tmp-dir)))))
+                     (egaf-market-test--file-url storage-mjs) tmp-dir))))
           (should (eql rc 0))
           ;; Verify direct C `egaf-db' main-thread reader finds immutable announcement even after 0-day prune!
           (let ((egaf-market-state-dir tmp-dir)
@@ -2367,9 +2372,8 @@ process.stdout.write(JSON.stringify({
                 (if (and (stringp db-mod) (file-exists-p db-mod))
                     (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
                   process-environment))
-               (rc (call-process
-                    node-bin nil nil nil
-                    "--input-type=module" "-e"
+               (rc (egaf-market-test--run-node-mjs
+                    node-bin
                     (format
                      "import assert from 'node:assert/strict';
                       import { normalizeProviderVolume, normalizeProviderAmount, canonicalVwapFromVolAmt } from %S;
