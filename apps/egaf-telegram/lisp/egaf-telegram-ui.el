@@ -33,6 +33,7 @@
 (declare-function egaf-telegram "egaf-telegram" ())
 (declare-function egaf-telegram-chat-buffer "egaf-telegram-emacs" ())
 (declare-function egaf-telegram-org-insert-link "egaf-telegram-emacs" (&optional msg))
+(declare-function dired-jump "dired-x" (&optional other-window file-name))
 
 (defvar egaf-telegram-font-presets)
 (defvar egaf-telegram-default-theme)
@@ -93,21 +94,38 @@
     ('tg-day   egaf-telegram-ui--day-palette)
     (_         'emacs)))
 
+(defun egaf-telegram-ui-typography-spec (font-preset)
+  "Resolve FONT-PRESET symbol into an EGAF `:typography' plist specification."
+  (let* ((fp (or font-preset
+                 (bound-and-true-p egaf-telegram-default-font)
+                 'wenkai))
+         (fmeta (alist-get fp egaf-telegram-font-presets)))
+    (if fmeta
+        (list :typography fp
+              :label (plist-get fmeta :label)
+              :hint (plist-get fmeta :desc)
+              :font-sans (plist-get fmeta :sans)
+              :font-num (plist-get fmeta :num)
+              :font-mono (plist-get fmeta :mono))
+      fp)))
+
 (defun egaf-telegram-ui-apply-style (app &optional theme font-preset)
   "Apply THEME and/or FONT-PRESET onto APP and update reactive style tokens."
   (let* ((th (or theme (egaf-untracked (egaf-get app :theme)) 'emacs))
-         (fp (or font-preset (egaf-untracked (egaf-get app :font-preset)) 'system))
-         (fmeta (alist-get fp egaf-telegram-font-presets))
-         (typo (if fmeta
-                   (list :font-sans (plist-get fmeta :sans)
-                         :font-num (plist-get fmeta :num)
-                         :font-mono (plist-get fmeta :mono))
-                 fp)))
+         (fp (or font-preset
+                 (egaf-untracked (egaf-get app :font-preset))
+                 (bound-and-true-p egaf-telegram-default-font)
+                 'wenkai))
+         (typo (egaf-telegram-ui-typography-spec fp)))
     (egaf-telegram-ui-clear-caches)
     (egaf-batch
       (when theme (egaf-set app :theme th))
-      (when font-preset (egaf-set app :font-preset fp)))
+      (egaf-set app :font-preset fp))
     (egaf-set-style app :palette (egaf-telegram-ui-palette th) :typography typo)))
+
+(defun egaf-telegram-ui--num-font (st)
+  "Return active numeric/timestamp font stack from style ST."
+  (or (egaf-style-get st :font-num) "tabular"))
 
 (defun egaf-telegram-ui--measure-px (text size &optional weight font)
   "Return memoized single-line width in dp for TEXT at SIZE, WEIGHT, and FONT."
@@ -522,25 +540,77 @@
 
 ;;;; Composer Override Keymap (`RET' Send vs `S-RET'/`C-j' Newline + `C-c C-v' Paste)
 
+(defun egaf-telegram-ui--prepare-create-chat (app cl kind)
+  "Open New Group or Channel modal for KIND and preload contacts if needed."
+  (egaf-batch
+    (egaf-set app :nav-drawer-open nil)
+    (egaf-set app :contacts-modal-open nil)
+    (egaf-set app :create-chat-title "")
+    (egaf-set app :create-chat-desc "")
+    (egaf-set app :create-chat-is-forum nil)
+    (egaf-set app :create-chat-member-ids nil)
+    (egaf-set app :create-chat-kind kind))
+  (when (and (eq kind 'group)
+             (null (egaf-untracked (egaf-get app :contacts))))
+    (egaf-telegram-api-call
+     cl "get_contacts" nil
+     (lambda (ok data _e)
+       (when (and ok (egaf-live-p app))
+         (egaf-set app :contacts (plist-get data :contacts)))))))
+
 (defun egaf-telegram-ui--composer-override-keymap (app)
   "Build buffer-safe override keymap for multiline composer on APP."
-  (let ((km (make-sparse-keymap)))
-    (define-key km (kbd "RET")
-                (lambda ()
-                  (interactive)
-                  (when (egaf-live-p app)
-                    (if (eq (egaf-untracked (egaf-get app :ret-behavior)) 'newline)
-                        (egaf-editable-type app 'tg-composer-input "\n")
-                      (egaf-telegram-api-send-or-commit
-                       (egaf-untracked (egaf-get app :client)) app)))))
-    (define-key km (kbd "<return>")
-                (lambda ()
-                  (interactive)
-                  (when (egaf-live-p app)
-                    (if (eq (egaf-untracked (egaf-get app :ret-behavior)) 'newline)
-                        (egaf-editable-type app 'tg-composer-input "\n")
-                      (egaf-telegram-api-send-or-commit
-                       (egaf-untracked (egaf-get app :client)) app)))))
+  (let ((km (make-sparse-keymap))
+        (comp-filter
+         (lambda (cmd)
+           (and (egaf-live-p app)
+                (egaf-untracked (egaf-get app :completion-open))
+                cmd))))
+    (dolist (tab-key '("TAB" "<tab>"))
+      (define-key km (kbd tab-key)
+                  `(menu-item
+                    ""
+                    ,(lambda ()
+                       (interactive)
+                       (egaf-telegram-api-accept-completion app))
+                    :filter ,comp-filter)))
+    (dolist (up-key '("<up>" "C-p"))
+      (define-key km (kbd up-key)
+                  `(menu-item
+                    ""
+                    ,(lambda ()
+                       (interactive)
+                       (let* ((items (egaf-untracked (egaf-get app :completion-items)))
+                              (n (length items)))
+                         (when (> n 0)
+                           (egaf-set app :completion-idx
+                                     (mod (1- (or (egaf-untracked (egaf-get app :completion-idx)) 0)) n)))))
+                    :filter ,comp-filter)))
+    (dolist (dn-key '("<down>" "C-n"))
+      (define-key km (kbd dn-key)
+                  `(menu-item
+                    ""
+                    ,(lambda ()
+                       (interactive)
+                       (let* ((items (egaf-untracked (egaf-get app :completion-items)))
+                              (n (length items)))
+                         (when (> n 0)
+                           (egaf-set app :completion-idx
+                                     (mod (1+ (or (egaf-untracked (egaf-get app :completion-idx)) 0)) n)))))
+                    :filter ,comp-filter)))
+    (dolist (ret-key '("RET" "<return>"))
+      (define-key km (kbd ret-key)
+                  (lambda ()
+                    (interactive)
+                    (when (egaf-live-p app)
+                      (cond
+                       ((egaf-untracked (egaf-get app :completion-open))
+                        (egaf-telegram-api-accept-completion app))
+                       ((eq (egaf-untracked (egaf-get app :ret-behavior)) 'newline)
+                        (egaf-editable-type app 'tg-composer-input "\n"))
+                       (t
+                        (egaf-telegram-api-send-or-commit
+                         (egaf-untracked (egaf-get app :client)) app)))))))
     (dolist (nl-key '("S-RET" "<S-return>" "C-j" "M-RET" "<M-return>"))
       (define-key km (kbd nl-key)
                   (lambda ()
@@ -577,7 +647,8 @@
       (egaf-telegram-ui--accent-col app st)
     (egaf-telegram-ui--muted-col app st)))
 
-(defun egaf-telegram-ui--rail-item (_app st id label spec active-spec badge icon-node on-click fg)
+(defun egaf-telegram-ui--rail-item (_app st id label spec active-spec badge
+                                         icon-node on-click fg &optional on-context-menu)
   "Render one `62px' vertical folder button in the Left Folder Rail."
   (let ((pill-bg (when (equal spec active-spec)
                    (egaf-color-alpha (egaf-style-get st :accent) 0.18)))
@@ -588,6 +659,7 @@
      :align 'center :justify 'center :cursor 'hand
      :hover (list :bg (egaf-color-alpha "#FFFFFF" 0.05))
      :on-click on-click
+     :on-context-menu on-context-menu
      (when active-p
        (egaf-box :position 'absolute :left 0.0 :top 12.0
                  :width 3.0 :height 32.0 :radius 2.0
@@ -604,7 +676,7 @@
                  :bg (egaf-style-get st :accent)
                  :align 'center :justify 'center
          (egaf-text (if (> badge 99) "99+" (number-to-string badge))
-                    :size 9.0 :weight 'bold :font "tabular"
+                    :size 9.0 :weight 'bold :font (egaf-telegram-ui--num-font st)
                     :color "#FFFFFF" :ellipsis nil))))))
 
 (defun egaf-telegram-ui--open-main-menu (app _ev)
@@ -612,13 +684,36 @@
   (egaf-set app :nav-drawer-open
             (not (egaf-untracked (egaf-get app :nav-drawer-open)))))
 
+(defun egaf-telegram-ui--folder-context-menu (app ev cl fid ftitle)
+  "Open right-click context menu on custom TDLib folder FID (`FTITLE')."
+  (egaf-ui-popup-menu
+   app ev
+   (list
+    (list (format "Edit Folder \"%s\"…" ftitle)
+          (lambda () (egaf-telegram-api-open-folder-editor cl app fid))
+          :icon 'sliders)
+    (list "Create New Folder…"
+          (lambda () (egaf-telegram-api-open-folder-editor cl app 0))
+          :icon 'plus)
+    'separator
+    (list (format "Delete Folder \"%s\"…" ftitle)
+          (lambda ()
+            (egaf-ui-confirm
+             app :title (format "Delete folder \"%s\"?" ftitle)
+             :subtitle "Conversations inside this folder will remain in All Chats."
+             :confirm-label "Delete Folder" :danger t
+             :on-confirm (lambda () (egaf-telegram-api-delete-folder cl app fid))))
+          :icon 'trash :danger t))))
+
 (egaf-defcomponent egaf-telegram-ui--folder-rail-comp (&key st)
   "Isolated 62px Left Chat Folders Rail component."
   (let* ((app (egaf-use-app))
          (cl (egaf-untracked (egaf-get app :client)))
          (cur-spec (or (egaf-get app :active-folder) "main"))
          (folders (egaf-get app :folders))
+         (cat-u (egaf-get app :category-unreads))
          (main-u (or (egaf-get app :main-unread) 0))
+         (unread-u (or (plist-get cat-u :unread) main-u))
          (arch-u (or (egaf-get app :archived-unread) 0))
          (arch-t (or (egaf-get app :archived-total) 0))
          (rbg (egaf-telegram-ui--rail-bg app st)))
@@ -641,32 +736,65 @@
           (lambda (_e) (egaf-telegram-api-load-chats cl app "main"))
           (egaf-telegram-ui--rail-fg app st (equal cur-spec "main")))
          (egaf-telegram-ui--rail-item
-          app st 'tg-folder-unread "Unread" "unread" cur-spec nil
+          app st 'tg-folder-unread "Unread" "unread" cur-spec unread-u
           (egaf-icon 'radio :size 16.0 :color (egaf-telegram-ui--rail-fg app st (equal cur-spec "unread")))
           (lambda (_e) (egaf-telegram-api-load-chats cl app "unread"))
           (egaf-telegram-ui--rail-fg app st (equal cur-spec "unread")))
-         (cl-loop
-          for f in folders
-          for fid = (plist-get f :id)
-          for fspec = (format "folder:%s" fid)
-          for ftitle = (or (plist-get f :title) "Folder")
-          for funread = (or (plist-get f :unread_count) 0)
-          collect
-          (let ((spec fspec)
-                (act-fg (egaf-telegram-ui--rail-fg app st (equal cur-spec fspec))))
-            (egaf-telegram-ui--rail-item
-             app st (intern (format "tg-folder-%s" fid))
-             ftitle spec cur-spec funread
-             (egaf-telegram-ui--icon-folder 17.0 act-fg)
-             (lambda (_e) (egaf-telegram-api-load-chats cl app spec))
-             act-fg)))
+         (if (consp folders)
+             (cl-loop
+              for f in folders
+              for fid = (plist-get f :id)
+              for fspec = (format "folder:%s" fid)
+              for ftitle = (or (plist-get f :title) "Folder")
+              for funread = (or (plist-get f :unread_count) 0)
+              collect
+              (let ((spec fspec)
+                    (id-num fid)
+                    (ttl ftitle)
+                    (act-fg (egaf-telegram-ui--rail-fg app st (equal cur-spec fspec))))
+                (egaf-telegram-ui--rail-item
+                 app st (intern (format "tg-folder-%s" fid))
+                 ftitle spec cur-spec funread
+                 (egaf-telegram-ui--icon-folder 17.0 act-fg)
+                 (lambda (_e) (egaf-telegram-api-load-chats cl app spec))
+                 act-fg
+                 (lambda (ev)
+                   (egaf-telegram-ui--folder-context-menu app ev cl id-num ttl)))))
+           (mapcar
+            (lambda (cat)
+              (let* ((cspec (nth 0 cat))
+                     (clbl (nth 1 cat))
+                     (cid-sym (nth 2 cat))
+                     (ckey (nth 3 cat))
+                     (ic-kind (nth 4 cat))
+                     (cbadge (or (plist-get cat-u ckey) 0))
+                     (cfg (egaf-telegram-ui--rail-fg app st (equal cur-spec cspec))))
+                (egaf-telegram-ui--rail-item
+                 app st cid-sym clbl cspec cur-spec cbadge
+                 (pcase ic-kind
+                   ('users (egaf-telegram-ui--icon-users 16.0 cfg (format "ric-%s" cspec)))
+                   ('channel (egaf-telegram-ui--icon-megaphone 16.0 cfg (format "ric-%s" cspec)))
+                   ('bot (egaf-telegram-ui--icon-bot 16.0 cfg (format "ric-%s" cspec)))
+                   (_ (egaf-icon 'user :size 16.0 :color cfg)))
+                 (lambda (_e) (egaf-telegram-api-load-chats cl app cspec))
+                 cfg)))
+            '(("personal" "Personal" tg-folder-personal :personal user)
+              ("groups"   "Groups"   tg-folder-groups   :groups   users)
+              ("channels" "Channels" tg-folder-channels :channels channel)
+              ("bots"     "Bots"     tg-folder-bots     :bots     bot))))
          (when (> arch-t 0)
            (let ((afg (egaf-telegram-ui--rail-fg app st (equal cur-spec "archive"))))
              (egaf-telegram-ui--rail-item
               app st 'tg-folder-archive "Archived" "archive" cur-spec arch-u
               (egaf-icon 'list :size 16.0 :color afg)
               (lambda (_e) (egaf-telegram-api-load-chats cl app "archive"))
-              afg)))))
+              afg)))
+         (let ((nfg (egaf-telegram-ui--rail-fg app st nil)))
+           (egaf-telegram-ui--rail-item
+            app st 'tg-btn-new-folder "Folder" "+folder" cur-spec nil
+            (egaf-icon 'plus :size 16.0 :color nfg)
+            (lambda (_e) (egaf-telegram-api-open-folder-editor cl app 0))
+            nfg))))
      (egaf-vstack :width 'fill :padding '(6 0) :gap 4.0 :align 'center
        (egaf-box :id 'tg-btn-saved :width 42.0 :height 36.0 :radius 8.0
                  :align 'center :justify 'center :cursor 'hand
@@ -690,79 +818,115 @@
 
 ;;;; Isolated Virtualized `68px` Chat List Sidebar Component
 
+(defun egaf-telegram-ui--confirm-leave-or-delete-chat (app cl chat)
+  "Open confirmation dialog to leave group/channel or delete private/bot CHAT."
+  (when chat
+    (let* ((cid (plist-get chat :id))
+           (title (or (plist-get chat :title) "chat"))
+           (kind (or (plist-get chat :kind) "private")))
+      (if (member kind '("group" "supergroup" "channel"))
+          (egaf-ui-confirm
+           app :title (format "Leave %s?" title)
+           :subtitle "You can rejoin later if the group or channel is public."
+           :confirm-label "Leave" :danger t
+           :on-confirm (lambda () (egaf-telegram-api-leave-chat cl app cid)))
+        (egaf-ui-confirm
+         app :title (format "Delete chat with %s?" title)
+         :subtitle "This removes the conversation and its history from your chat list."
+         :confirm-label "Delete for Me" :danger t
+         :extra-buttons
+         (when (equal kind "private")
+           (list (list "Also Delete for Peer"
+                       (lambda () (egaf-telegram-api-delete-chat cl app cid t)))))
+         :on-confirm (lambda () (egaf-telegram-api-delete-chat cl app cid nil)))))))
+
 (defun egaf-telegram-ui--chat-context-menu (app ev chat)
   "Open right-click context menu on CHAT at pointer event EV."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (cid (plist-get chat :id))
          (kind (or (plist-get chat :kind) "private"))
+         (is-saved (egaf-telegram-api--json-bool (plist-get chat :is_saved)))
          (pinned (egaf-telegram-api--json-bool (plist-get chat :is_pinned)))
          (muted (egaf-telegram-api--json-bool (plist-get chat :is_muted)))
          (archived (egaf-telegram-api--json-bool (plist-get chat :is_archived)))
          (unread (or (plist-get chat :unread_count) 0))
-         (marked-u (egaf-telegram-api--json-bool (plist-get chat :is_marked_unread)))
-         (spec (or (egaf-untracked (egaf-get app :active-folder)) "main")))
+         (marked-u (egaf-telegram-api--json-bool (plist-get chat :is_marked_unread))))
     (egaf-ui-popup-menu
      app ev
-     (delq
-      nil
-      (list
-       (list (if pinned "Unpin from Top" "Pin to Top")
-             (lambda ()
-               (egaf-telegram-api-call
-                cl "toggle_pin_chat"
-                (list :chat_id cid :is_pinned (if pinned :false t) :list_spec spec)
-                (lambda (ok data _e)
-                  (when ok (egaf-telegram-api--apply-chats-snapshot app data)))))
-             :icon 'star)
-       (if (or (> unread 0) marked-u)
-           (list "Mark as Read"
-                 (lambda ()
-                   (egaf-telegram-api-call
-                    cl "mark_read" (list :chat_id cid)
-                    (lambda (_ok _d _e)
-                      (egaf-telegram-api-load-chats cl app spec))))
-                 :icon 'check)
-         (list "Mark as Unread"
-               (lambda ()
-                 (egaf-telegram-api-call
-                  cl "toggle_chat_unread" (list :chat_id cid :is_marked_unread t)
-                  (lambda (_ok _d _e)
-                    (egaf-telegram-api-load-chats cl app spec))))
-               :icon 'radio))
-       (list (if muted "Unmute Notifications" "Mute Notifications")
-             (lambda ()
-               (egaf-telegram-api-call
-                cl "toggle_mute_chat"
-                (list :chat_id cid :mute (if muted :false t))
-                (lambda (_ok _d _e)
-                  (egaf-telegram-api-load-chats cl app spec))))
-             :icon (if muted 'volume 'volume-mute))
-       (list (if archived "Unarchive Chat" "Archive Chat")
-             (lambda ()
-               (egaf-telegram-api-call
-                cl "toggle_archive_chat"
-                (list :chat_id cid :archive (if archived :false t))
-                (lambda (ok data _e)
-                  (when ok (egaf-telegram-api--apply-chats-snapshot app data)))))
-             :icon 'list)
-       'separator
-       (list "Clear Chat History…"
-             (lambda ()
-               (egaf-ui-confirm
-                app :title (format "Clear history in %s?" (or (plist-get chat :title) "chat"))
-                :subtitle "Messages will be cleared from your local history."
-                :confirm-label "Clear History" :danger t
-                :on-confirm (lambda () (egaf-telegram-api-clear-history cl app cid))))
-             :icon 'trash)
-       (when (member kind '("group" "supergroup" "channel"))
-         (list (if (equal kind "channel") "Leave Channel…" "Leave Group…")
-               (lambda ()
-                 (egaf-ui-confirm
-                  app :title (format "Leave %s?" (or (plist-get chat :title) "chat"))
-                  :subtitle "You can rejoin later if the group or channel is public."
-                  :confirm-label "Leave" :danger t
-                  :on-confirm (lambda () (egaf-telegram-api-leave-chat cl app cid))))
-               :icon 'close :danger t)))))))
+     (append
+      (delq
+       nil
+       (list
+        (list (if pinned "Unpin from Top" "Pin to Top")
+              (lambda () (egaf-telegram-api-toggle-pin-chat cl app cid))
+              :icon 'star :shortcut "p")
+        (if (or (> unread 0) marked-u)
+            (list "Mark as Read"
+                  (lambda () (egaf-telegram-api-mark-chat-read cl app cid))
+                  :icon 'check :shortcut "R")
+          (list "Mark as Unread"
+                (lambda () (egaf-telegram-api-toggle-unread-chat cl app cid))
+                :icon 'radio))
+        (unless is-saved
+          (list (if muted "Unmute Notifications" "Mute Notifications")
+                (lambda () (egaf-telegram-api-toggle-mute-chat cl app cid))
+                :icon (if muted 'volume 'volume-mute) :shortcut "M-m"))
+        (unless is-saved
+          (list (if archived "Unarchive Chat" "Archive Chat")
+                (lambda () (egaf-telegram-api-toggle-archive-chat cl app cid))
+                :icon 'list :shortcut "A"))
+        (list "Open Chat Info"
+              (lambda ()
+                (unless (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
+                  (egaf-telegram-api-select-chat cl app cid))
+                (egaf-set app :info-open t)
+                (egaf-telegram-api-load-chat-info cl app cid))
+              :icon 'info :shortcut "i")
+        'separator))
+      (when (not is-saved)
+        (let ((folders (egaf-untracked (egaf-get app :folders))))
+          (append
+           (mapcar
+            (lambda (f)
+              (let ((fid (plist-get f :id))
+                    (ftitle (or (plist-get f :title) "Folder")))
+                (list (format "Add to Folder: %s" ftitle)
+                      (lambda ()
+                        (egaf-telegram-api-call
+                         cl "add_chat_to_folder"
+                         (list :folder_id fid :chat_id cid)
+                         (lambda (ok data err)
+                           (when (egaf-live-p app)
+                             (if (not ok)
+                                 (egaf-telegram-api-notify app (or err "Failed to add to folder") 'danger)
+                               (egaf-telegram-api--apply-chats-snapshot app data)
+                               (egaf-telegram-api-notify
+                                app (format "Added to folder \"%s\"" ftitle) 'success 1.6))))))
+                      :icon 'plus)))
+            folders)
+           (list
+            (list "New Chat Folder…"
+                  (lambda () (egaf-telegram-api-open-folder-editor cl app 0))
+                  :icon 'plus)))))
+      (delq
+       nil
+       (list
+        'separator
+        (list "Clear Chat History…"
+              (lambda ()
+                (egaf-ui-confirm
+                 app :title (format "Clear history in %s?" (or (plist-get chat :title) "chat"))
+                 :subtitle "Messages will be cleared from your local history."
+                 :confirm-label "Clear History" :danger t
+                 :on-confirm (lambda () (egaf-telegram-api-clear-history cl app cid))))
+              :icon 'trash)
+        (unless is-saved
+          (list (cond ((equal kind "channel") "Leave Channel…")
+                      ((member kind '("group" "supergroup")) "Leave Group…")
+                      (t "Delete Chat…"))
+                (lambda ()
+                  (egaf-telegram-ui--confirm-leave-or-delete-chat app cl chat))
+                :icon 'close :danger t))))))))
 
 (defun egaf-telegram-ui--peer-type-icon (kind fg cid)
   "Render 13px monochrome peer silhouette icon matching `Telegram.app'."
@@ -850,7 +1014,7 @@
               (if sel-dark-p "#8CC8FF" ac)
               (format "chk-c-%s" cid)))
            (unless (string-empty-p ts)
-             (egaf-text ts :size 11.5 :font "tabular"
+             (egaf-text ts :size 11.5 :font (egaf-telegram-ui--num-font st)
                         :color fg-sub :ellipsis nil))))
        (egaf-hstack :width 'fill :gap 6.0 :align 'center :overflow 'hidden
          (cond
@@ -900,7 +1064,7 @@
                              (if dark-p "#424852" "#9EA8B6")
                            ac)
              (egaf-text (if (> unread 999) "999+" (number-to-string unread))
-                        :size 11.0 :weight 'bold :font "tabular"
+                        :size 11.0 :weight 'bold :font (egaf-telegram-ui--num-font st)
                         :color "#FFFFFF" :ellipsis nil)))
           (marked-u
            (egaf-box :width 12.0 :height 12.0 :radius 999.0 :flex-shrink 0.0 :bg ac))
@@ -909,11 +1073,13 @@
              (egaf-telegram-ui--icon-pin 14.0 fg-sub (format "pin-c-%s" cid))))))))))
 
 (defun egaf-telegram-ui--render-compact-folder-strip (app st)
-  "Render horizontal folder tabs when user has custom folders on medium view."
+  "Render horizontal folder or category tabs on medium/narrow viewports."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (cur-spec (or (egaf-get app :active-folder) "main"))
          (folders (egaf-get app :folders))
+         (cat-u (egaf-get app :category-unreads))
          (main-u (or (egaf-get app :main-unread) 0))
+         (unread-u (or (plist-get cat-u :unread) main-u))
          (arch-t (or (egaf-get app :archived-total) 0)))
     (egaf-hstack
      :key 'tg-compact-folders :id 'tg-compact-folders
@@ -927,27 +1093,46 @@
      (egaf-ui-button "Unread" :id 'tg-cf-unread :size 'xs
                      :variant (if (equal cur-spec "unread") 'secondary 'ghost)
                      :active (equal cur-spec "unread")
+                     :badge (when (> unread-u 0) unread-u)
                      :on-click (lambda (_e) (egaf-telegram-api-load-chats cl app "unread")))
-     (cl-loop
-      for f in folders
-      for fid = (plist-get f :id)
-      for fspec = (format "folder:%s" fid)
-      for ftitle = (or (plist-get f :title) "Folder")
-      for funread = (or (plist-get f :unread_count) 0)
-      collect
-      (let ((spec fspec))
-        (egaf-ui-button ftitle
-                        :id (intern (format "tg-cf-%s" fid))
-                        :size 'xs
-                        :variant (if (equal cur-spec spec) 'secondary 'ghost)
-                        :active (equal cur-spec spec)
-                        :badge (when (> funread 0) funread)
-                        :on-click (lambda (_e) (egaf-telegram-api-load-chats cl app spec)))))
+     (if (consp folders)
+         (cl-loop
+          for f in folders
+          for fid = (plist-get f :id)
+          for fspec = (format "folder:%s" fid)
+          for ftitle = (or (plist-get f :title) "Folder")
+          for funread = (or (plist-get f :unread_count) 0)
+          collect
+          (let ((spec fspec))
+            (egaf-ui-button ftitle
+                            :id (intern (format "tg-cf-%s" fid))
+                            :size 'xs
+                            :variant (if (equal cur-spec spec) 'secondary 'ghost)
+                            :active (equal cur-spec spec)
+                            :badge (when (> funread 0) funread)
+                            :on-click (lambda (_e) (egaf-telegram-api-load-chats cl app spec)))))
+       (mapcar
+        (lambda (cat)
+          (let* ((cspec (nth 0 cat))
+                 (clbl (nth 1 cat))
+                 (cid-sym (nth 2 cat))
+                 (cu (or (plist-get cat-u (nth 3 cat)) 0)))
+            (egaf-ui-button clbl :id cid-sym :size 'xs
+                            :variant (if (equal cur-spec cspec) 'secondary 'ghost)
+                            :active (equal cur-spec cspec)
+                            :badge (when (> cu 0) cu)
+                            :on-click (lambda (_e) (egaf-telegram-api-load-chats cl app cspec)))))
+        '(("personal" "Personal" tg-cf-personal :personal)
+          ("groups"   "Groups"   tg-cf-groups   :groups)
+          ("channels" "Channels" tg-cf-channels :channels)
+          ("bots"     "Bots"     tg-cf-bots     :bots))))
      (when (> arch-t 0)
        (egaf-ui-button "Archived" :id 'tg-cf-archive :size 'xs
                        :variant (if (equal cur-spec "archive") 'secondary 'ghost)
                        :active (equal cur-spec "archive")
-                       :on-click (lambda (_e) (egaf-telegram-api-load-chats cl app "archive")))))))
+                       :on-click (lambda (_e) (egaf-telegram-api-load-chats cl app "archive"))))
+     (egaf-ui-button "+ Folder" :id 'tg-cf-new-folder :size 'xs :variant 'ghost
+                     :on-click (lambda (_e) (egaf-telegram-api-open-folder-editor cl app 0))))))
 
 (defun egaf-telegram-ui--render-search-pill (app st cl &optional has-q-override)
   "Render clean borderless 36px Pill Search input matching `Telegram.app'."
@@ -1005,13 +1190,11 @@
                     (list
                      (list "New Group"
                            (lambda ()
-                             (egaf-set app :create-chat-title "")
-                             (egaf-set app :create-chat-kind 'group))
+                             (egaf-telegram-ui--prepare-create-chat app cl 'group))
                            :icon 'plus)
                      (list "New Channel"
                            (lambda ()
-                             (egaf-set app :create-chat-title "")
-                             (egaf-set app :create-chat-kind 'channel))
+                             (egaf-telegram-ui--prepare-create-chat app cl 'channel))
                            :icon 'sparkles)
                      (list "Join by Invite Link / @username…"
                            (lambda ()
@@ -1110,15 +1293,14 @@
                     :hover (list :bg (egaf-telegram-ui--hover-bg app st))
                     :on-click (lambda (_e)
                                 (egaf-set app :sidebar-view 'chats)
-                                (egaf-telegram-api-select-chat cl app mcid)
-                                (egaf-set app :selected-msg-id mmid))
+                                (egaf-telegram-api-jump-to-message cl app mcid mmid))
                     (egaf-telegram-ui--avatar mcid ctitle (plist-get m :chat_avatar) 42.0 st)
                     (egaf-vstack :flex 1.0 :gap 3.0 :overflow 'hidden
                       (egaf-hstack :width 'fill :justify 'between :align 'center
                         (egaf-text ctitle :size 13.5 :weight 'semibold :color fg
                                    :max-lines 1 :ellipsis t)
                         (egaf-text (egaf-telegram-api-format-chat-time (plist-get m :date))
-                                   :size 11.0 :font "tabular" :color muted :ellipsis nil))
+                                   :size 11.0 :font (egaf-telegram-ui--num-font st) :color muted :ellipsis nil))
                       (egaf-text (or (plist-get m :preview) "")
                                  :size 12.0 :color muted :max-lines 1 :ellipsis t)))))
                ghits))))))))
@@ -1200,7 +1382,7 @@
                       :flex-shrink 0.0 :align 'center :justify 'center
                       :bg (if (egaf-telegram-ui--dark-p app st) "#424852" "#9EA8B6")
               (egaf-text (number-to-string (if (> arch-u 0) arch-u arch-t))
-                         :size 11.0 :weight 'bold :font "tabular"
+                         :size 11.0 :weight 'bold :font (egaf-telegram-ui--num-font st)
                          :color "#FFFFFF" :ellipsis nil))))
          (if (null chats)
              (egaf-box :flex 1.0 :width 'fill :align 'center :justify 'center :padding 20.0
@@ -1345,32 +1527,114 @@
                             :flex-shrink 0.0 :bg accent)
                   (egaf-box :flex 1.0 :overflow 'hidden rt))))))))))
 
-(defun egaf-telegram-ui--render-formatted-text (app st msg-id text entities fg-color revealed-spoilers)
-  "Render message TEXT and ENTITIES preserving line breaks and rich spans."
-  (if (or (null text) (string-empty-p text))
-      nil
-    (if (null entities)
-        (egaf-text text :width 'fill :size 13.5 :line-height 1.40
-                   :color fg-color :wrap t)
-      (if (not (string-match-p "\n" text))
+(defun egaf-telegram-ui--render-formatted-plain-range (app st msg-id text seg-start seg-end
+                                                          entities fg-color revealed-spoilers)
+  "Render text range `[SEG-START..SEG-END)' line-by-line with ENTITIES."
+  (when (> seg-end seg-start)
+    (let ((sub (substring text seg-start seg-end)))
+      (if (not (string-match-p "\n" sub))
           (egaf-telegram-ui--render-formatted-line
-           app st msg-id text 0 (length text) entities fg-color revealed-spoilers)
+           app st msg-id text seg-start seg-end entities fg-color revealed-spoilers)
         (let ((lines nil)
-              (start 0)
-              (len (length text)))
-          (while (<= start len)
+              (start seg-start))
+          (while (<= start seg-end)
             (let ((nl (string-match "\n" text start)))
-              (if nl
+              (if (and nl (< nl seg-end))
                   (progn
                     (push (egaf-telegram-ui--render-formatted-line
                            app st msg-id text start nl entities fg-color revealed-spoilers)
                           lines)
                     (setq start (1+ nl)))
                 (push (egaf-telegram-ui--render-formatted-line
-                       app st msg-id text start len entities fg-color revealed-spoilers)
+                       app st msg-id text start seg-end entities fg-color revealed-spoilers)
                       lines)
-                (setq start (1+ len)))))
+                (setq start (1+ seg-end)))))
           (apply #'egaf-vstack :width 'fill :gap 2.0 (nreverse lines)))))))
+
+(defun egaf-telegram-ui--render-code-block-card (app st msg-id idx code-str lang fg-color)
+  "Render fenced code card with Copy & Emacs major-mode Buffer buttons."
+  (let* ((mono (egaf-style-get st :font-mono))
+         (dark-p (egaf-telegram-ui--dark-p app st))
+         (cbg (if dark-p "#11161DD8" "#0F172A0E"))
+         (hbg (if dark-p "#FFFFFF0D" "#0F172A0A"))
+         (bd (egaf-color-alpha fg-color 0.14))
+         (lbl (let ((l (string-trim (or lang ""))))
+                (if (string-empty-p l) "code" l))))
+    (egaf-vstack
+     :key (format "code-%s-%d" msg-id idx)
+     :id (intern (format "tg-code-%s-%d" msg-id idx))
+     :width 'fill :radius 8.0 :overflow 'hidden
+     :bg cbg :border bd :border-width 1.0
+     (egaf-hstack
+      :width 'fill :height 28.0 :padding '(0 6 0 10) :gap 6.0
+      :align 'center :justify 'between :bg hbg
+      :border-bottom bd :border-width 1.0
+      (egaf-text lbl :size 11.2 :weight 'semibold :font mono
+                 :color (egaf-telegram-ui--muted-col app st) :ellipsis t)
+      (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+        (egaf-ui-button
+         "Copy" :id (intern (format "tg-code-copy-%s-%d" msg-id idx))
+         :size 'xs :variant 'ghost
+         :on-click (lambda (ev)
+                     (egaf-stop-propagation ev)
+                     (kill-new code-str)
+                     (egaf-telegram-api-notify app "Copied code block" 'success 1.4)))
+        (egaf-ui-button
+         "Buffer" :id (intern (format "tg-code-buf-%s-%d" msg-id idx))
+         :size 'xs :variant 'ghost
+         :on-click (lambda (ev)
+                     (egaf-stop-propagation ev)
+                     (egaf-telegram-api-open-code-block code-str lang)))))
+     (egaf-box :width 'fill :padding '(8 10)
+       (egaf-text code-str :width 'fill :font mono :size 12.2 :line-height 1.40
+                  :color fg-color :wrap t)))))
+
+(defun egaf-telegram-ui--render-formatted-text (app st msg-id text entities fg-color revealed-spoilers)
+  "Render message TEXT and ENTITIES with dedicated fenced code block cards."
+  (if (or (null text) (string-empty-p text))
+      nil
+    (if (null entities)
+        (egaf-text text :width 'fill :size 13.5 :line-height 1.40
+                   :color fg-color :wrap t)
+      (let ((pre-ents
+             (sort (copy-sequence
+                    (cl-remove-if-not
+                     (lambda (e) (equal (plist-get e :kind) "pre"))
+                     entities))
+                   (lambda (a b)
+                     (< (or (plist-get a :start) 0)
+                        (or (plist-get b :start) 0))))))
+        (if (null pre-ents)
+            (egaf-telegram-ui--render-formatted-plain-range
+             app st msg-id text 0 (length text) entities fg-color revealed-spoilers)
+          (let ((blocks nil)
+                (pos 0)
+                (len (length text))
+                (cidx 0))
+            (dolist (pe pre-ents)
+              (let ((s (max pos (min len (or (plist-get pe :start) 0))))
+                    (e (max pos (min len (or (plist-get pe :end) 0))))
+                    (lang (or (plist-get pe :extra) "")))
+                (when (> s pos)
+                  (let ((trimmed-end (if (and (> s pos) (eq (aref text (1- s)) ?\n))
+                                         (1- s) s)))
+                    (when (> trimmed-end pos)
+                      (push (egaf-telegram-ui--render-formatted-plain-range
+                             app st msg-id text pos trimmed-end entities fg-color revealed-spoilers)
+                            blocks))))
+                (when (> e s)
+                  (push (egaf-telegram-ui--render-code-block-card
+                         app st msg-id cidx
+                         (string-trim-right (substring text s e) "\n")
+                         lang fg-color)
+                        blocks)
+                  (setq cidx (1+ cidx)))
+                (setq pos (if (and (< e len) (eq (aref text e) ?\n)) (1+ e) e))))
+            (when (< pos len)
+              (push (egaf-telegram-ui--render-formatted-plain-range
+                     app st msg-id text pos len entities fg-color revealed-spoilers)
+                    blocks))
+            (apply #'egaf-vstack :width 'fill :gap 6.0 (nreverse (delq nil blocks)))))))))
 
 (defun egaf-telegram-ui--render-meta-cluster (app st mid msg meta-col &optional check-col)
   "Render compact inline metadata cluster (`↩ N  👁 N  edited  HH:MM  ✓✓')."
@@ -1386,7 +1650,7 @@
                      (if (equal delivery "read")
                          (egaf-style-get st :accent)
                        meta-col))))
-    (egaf-hstack :gap 4.5 :align 'center :flex-shrink 0.0 :no-stretch t
+    (egaf-hstack :padding '(0 2 0 0) :gap 4.5 :align 'center :flex-shrink 0.0 :no-stretch t
       (when (> rep-cnt 0)
         (egaf-hstack :id (intern (format "tg-thread-btn-%s" mid))
                      :gap 2.0 :align 'center :no-stretch t :cursor 'hand
@@ -1394,17 +1658,17 @@
                                  (egaf-stop-propagation ev)
                                  (egaf-telegram-api-open-thread cl app msg))
           (egaf-telegram-ui--icon-reply 11.5 meta-col (format "rc-%s" mid))
-          (egaf-text (number-to-string rep-cnt) :size 11.0 :font "tabular"
+          (egaf-text (number-to-string rep-cnt) :size 11.0 :font (egaf-telegram-ui--num-font st)
                      :color meta-col :ellipsis nil)))
       (when (> views 0)
         (egaf-hstack :gap 2.5 :align 'center :no-stretch t
           (egaf-telegram-ui--icon-eye 12.0 meta-col (format "vw-%s" mid))
-          (egaf-text (egaf-telegram-api-format-views views) :size 11.0 :font "tabular"
+          (egaf-text (egaf-telegram-api-format-views views) :size 11.0 :font (egaf-telegram-ui--num-font st)
                      :color meta-col :ellipsis nil)))
       (when edited
         (egaf-text "edited" :size 10.5 :color meta-col :ellipsis nil))
       (unless (string-empty-p ts)
-        (egaf-text ts :size 11.0 :font "tabular" :color meta-col :ellipsis nil))
+        (egaf-text ts :size 11.0 :font (egaf-telegram-ui--num-font st) :color meta-col :ellipsis nil))
       (when (and out-p (not chan-p))
         (if (equal delivery "pending")
             (egaf-icon 'clock :size 11.0 :color meta-col)
@@ -1581,7 +1845,7 @@
                                      (when (> dur 0) (egaf-telegram-api-format-duration dur))
                                      (unless (string-empty-p dl-size) dl-size)))
                      " · ")
-                    :size 10.5 :font "tabular" :weight 'semibold
+                    :size 10.5 :font (egaf-telegram-ui--num-font st) :weight 'semibold
                     :color "#FFFFFF" :ellipsis nil)))
      (unless has-caption
        (egaf-box :position 'absolute :right 8.0 :bottom 8.0
@@ -1626,15 +1890,15 @@
                   :width 60.0 :height 19.0 :radius 999.0
                   :bg "#0000008C" :align 'center :justify 'center
           (egaf-text (egaf-telegram-api-format-duration dur)
-                     :size 10.5 :font "tabular" :color "#FFFFFF" :ellipsis nil))))
+                     :size 10.5 :font (egaf-telegram-ui--num-font st) :color "#FFFFFF" :ellipsis nil))))
      (egaf-box :height 20.0 :padding '(0 7) :radius 999.0
                :bg "#00000080" :align 'center :justify 'center :flex-shrink 0.0
        (egaf-telegram-ui--render-meta-cluster app st mid msg "#FFFFFF" "#FFFFFF")))))
 
 (defun egaf-telegram-ui--render-voice-payload (app st msg cnt max-inner-w
                                                    voice-active-p voice-playing voice-pos voice-spd
-                                                   &optional fg-col meta-col out-p)
-  "Render Voice Note / Audio card with circular play & 36-bar waveform."
+                                                   &optional fg-col meta-col out-p transcript)
+  "Render Voice Note / Audio card with waveform and `→A' transcription."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (mid (plist-get msg :id))
          (dur (max 1.0 (float (or (plist-get cnt :duration) 15))))
@@ -1647,55 +1911,79 @@
          (dark-p (egaf-telegram-ui--dark-p app st))
          (accent (if (and out-p dark-p) "#67B2F8" (egaf-telegram-ui--accent-col app st)))
          (fg (or fg-col (egaf-telegram-ui--text-col app st)))
-         (mcol (or meta-col (egaf-telegram-ui--muted-col app st))))
-    (egaf-hstack
-     :width (min max-inner-w 284.0) :gap 10.0 :align 'center :overflow 'hidden
-     (egaf-box :id (intern (format "tg-voice-play-%s" mid))
-               :width 38.0 :height 38.0 :radius 999.0 :flex-shrink 0.0
-               :bg accent :align 'center :justify 'center :cursor 'hand
-               :on-click (lambda (ev)
-                           (egaf-stop-propagation ev)
-                           (egaf-telegram-api-download-or-open cl app msg))
-       (egaf-icon (if (and voice-active-p voice-playing) 'pause 'play)
-                  :size 15.0 :color "#FFFFFF"))
-     (egaf-vstack :flex 1.0 :gap 4.0 :overflow 'hidden
-       (if is-audio
-           (egaf-text (format "%s%s"
-                              (let ((p (or (plist-get cnt :performer) "")))
-                                (if (string-empty-p p) "" (concat p " · ")))
-                              (or (plist-get cnt :title) "Audio"))
-                      :size 12.5 :weight 'semibold :color fg
-                      :max-lines 1 :ellipsis t)
-         (egaf-ui-waveform
-          :key (format "wf-%s" mid)
-          :id (intern (format "tg-wf-%s" mid))
-          :bins norm-bins
-          :value pos :max dur
-          :height 24.0 :bar-gap 2.0
-          :active-color accent
-          :inactive-color (egaf-color-alpha accent 0.32)
-          :on-seek (lambda (sec)
-                     (unless voice-active-p
-                       (egaf-telegram-api-toggle-voice cl app msg))
-                     (egaf-telegram-api-seek-voice cl app (/ (float sec) dur)))))
-       (egaf-hstack :width 'fill :justify 'between :align 'center
-         (egaf-text (if voice-active-p
-                        (format "%s / %s"
-                                (egaf-telegram-api-format-duration pos)
-                                (egaf-telegram-api-format-duration dur))
-                      (egaf-telegram-api-format-duration dur))
-                    :size 11.0 :font "tabular"
-                    :color mcol :ellipsis nil)
-         (when voice-active-p
-           (egaf-box :id (intern (format "tg-voice-spd-%s" mid))
-                     :height 18.0 :padding '(0 6) :radius 999.0
-                     :bg (egaf-color-alpha accent 0.20)
-                     :align 'center :justify 'center :cursor 'hand
-                     :on-click (lambda (ev)
-                                 (egaf-stop-propagation ev)
-                                 (egaf-telegram-api-cycle-voice-speed cl app))
-             (egaf-text (format "%.2gx" spd) :size 10.0 :weight 'bold :font "tabular"
-                        :color accent :ellipsis nil))))))))
+         (mcol (or meta-col (egaf-telegram-ui--muted-col app st)))
+         (builtin-tx (let ((bt (plist-get cnt :transcript)))
+                       (and (stringp bt) (not (string-empty-p bt)) bt)))
+         (eff-tx (or transcript builtin-tx))
+         (vw (min max-inner-w 292.0)))
+    (egaf-vstack :width vw :gap 6.0 :overflow 'hidden
+      (egaf-hstack
+       :width 'fill :gap 10.0 :align 'center :overflow 'hidden
+       (egaf-box :id (intern (format "tg-voice-play-%s" mid))
+                 :width 38.0 :height 38.0 :radius 999.0 :flex-shrink 0.0
+                 :bg accent :align 'center :justify 'center :cursor 'hand
+                 :on-click (lambda (ev)
+                             (egaf-stop-propagation ev)
+                             (egaf-telegram-api-download-or-open cl app msg))
+         (egaf-icon (if (and voice-active-p voice-playing) 'pause 'play)
+                    :size 15.0 :color "#FFFFFF"))
+       (egaf-vstack :flex 1.0 :gap 4.0 :overflow 'hidden
+         (if is-audio
+             (egaf-text (format "%s%s"
+                                (let ((p (or (plist-get cnt :performer) "")))
+                                  (if (string-empty-p p) "" (concat p " · ")))
+                                (or (plist-get cnt :title) "Audio"))
+                        :size 12.5 :weight 'semibold :color fg
+                        :max-lines 1 :ellipsis t)
+           (egaf-ui-waveform
+            :key (format "wf-%s" mid)
+            :id (intern (format "tg-wf-%s" mid))
+            :bins norm-bins
+            :value pos :max dur
+            :height 24.0 :bar-gap 2.0
+            :active-color accent
+            :inactive-color (egaf-color-alpha accent 0.32)
+            :on-seek (lambda (sec)
+                       (unless voice-active-p
+                         (egaf-telegram-api-toggle-voice cl app msg))
+                       (egaf-telegram-api-seek-voice cl app (/ (float sec) dur)))))
+         (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0
+           (egaf-text (if voice-active-p
+                          (format "%s / %s"
+                                  (egaf-telegram-api-format-duration pos)
+                                  (egaf-telegram-api-format-duration dur))
+                        (egaf-telegram-api-format-duration dur))
+                      :size 11.0 :font (egaf-telegram-ui--num-font st)
+                      :color mcol :ellipsis nil)
+           (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+             (when voice-active-p
+               (egaf-box :id (intern (format "tg-voice-spd-%s" mid))
+                         :height 18.0 :padding '(0 6) :radius 999.0
+                         :bg (egaf-color-alpha accent 0.20)
+                         :align 'center :justify 'center :cursor 'hand
+                         :on-click (lambda (ev)
+                                     (egaf-stop-propagation ev)
+                                     (egaf-telegram-api-cycle-voice-speed cl app))
+                 (egaf-text (format "%.2gx" spd) :size 10.0 :weight 'bold
+                            :font (egaf-telegram-ui--num-font st)
+                            :color accent :ellipsis nil)))
+             (unless is-audio
+               (egaf-box :id (intern (format "tg-voice-stt-%s" mid))
+                         :height 19.0 :padding '(0 6) :radius 5.0
+                         :bg (egaf-color-alpha accent (if eff-tx 0.26 0.14))
+                         :align 'center :justify 'center :cursor 'hand
+                         :tooltip "Transcribe voice to text (X)"
+                         :on-click (lambda (ev)
+                                     (egaf-stop-propagation ev)
+                                     (egaf-telegram-api-transcribe-voice cl app msg))
+                 (egaf-text "→A" :size 10.0 :weight 'bold :color accent :ellipsis nil)))))))
+      (when eff-tx
+        (egaf-box :id (intern (format "tg-voice-tx-%s" mid))
+                  :width 'fill :padding '(6 2 2 2)
+                  :border-top (egaf-color-alpha fg 0.12) :border-width 1.0
+          (egaf-text (if (eq eff-tx :loading) "Transcribing voice note…" eff-tx)
+                     :width 'fill :size 12.4 :line-height 1.38
+                     :color (if (eq eff-tx :loading) mcol fg) :wrap t))))))
 
 (defun egaf-telegram-ui--render-document-payload (app st msg cnt max-inner-w
                                                       &optional fg-col meta-col out-p)
@@ -1789,11 +2077,11 @@
                  (egaf-icon 'check :size 12.0 :flex-shrink 0.0 :color accent))
                (egaf-text otxt :flex 1.0 :size 12.5 :weight (if chosen 'semibold 'normal)
                           :color fg :max-lines 2 :ellipsis t)
-               (egaf-text (format "%d%%" pct) :size 11.5 :weight 'bold :font "tabular"
+               (egaf-text (format "%d%%" pct) :size 11.5 :weight 'bold :font (egaf-telegram-ui--num-font st)
                           :flex-shrink 0.0 :color accent :ellipsis nil))
              (egaf-ui-progress (/ (float pct) 100.0) :height 4.5 :color accent :style st))))
         options))
-     (egaf-text (format "%d votes" total) :size 11.0 :font "tabular"
+     (egaf-text (format "%d votes" total) :size 11.0 :font (egaf-telegram-ui--num-font st)
                 :color mcol :ellipsis nil))))
 
 (defun egaf-telegram-ui--render-contact-payload (app st cnt max-inner-w fg mcol)
@@ -1809,7 +2097,7 @@
      (egaf-vstack :flex 1.0 :gap 2.0 :overflow 'hidden
        (egaf-text name :size 13.0 :weight 'bold :color fg :max-lines 1 :ellipsis t)
        (unless (string-empty-p phone)
-         (egaf-text phone :size 11.5 :font "tabular" :color mcol :max-lines 1 :ellipsis t)))
+         (egaf-text phone :size 11.5 :font (egaf-telegram-ui--num-font st) :color mcol :max-lines 1 :ellipsis t)))
      (when (> uid 0)
        (egaf-ui-button "Message" :size 'xs :variant 'secondary
                        :on-click (lambda (ev)
@@ -1841,9 +2129,9 @@
        (egaf-text (if (string-empty-p vaddr)
                       (format "%.5f, %.5f" lat lon)
                     vaddr)
-                  :size 11.2 :font "tabular" :color mcol :max-lines 1 :ellipsis t)))))
+                  :size 11.2 :font (egaf-telegram-ui--num-font st) :color mcol :max-lines 1 :ellipsis t)))))
 
-(defun egaf-telegram-ui--render-dice-payload (cnt fg mcol)
+(defun egaf-telegram-ui--render-dice-payload (st cnt fg mcol)
   "Render Telegram Animated Dice / Dart / Basketball card (`messageDice')."
   (let ((em (or (plist-get cnt :emoji) "🎲"))
         (val (or (plist-get cnt :value) 0)))
@@ -1852,10 +2140,10 @@
       (when (> val 0)
         (egaf-vstack :gap 1.5
           (egaf-text (format "Result: %d" val) :size 13.0 :weight 'bold
-                     :font "tabular" :color fg :ellipsis nil)
+                     :font (egaf-telegram-ui--num-font st) :color fg :ellipsis nil)
           (egaf-text "Telegram Random Roll" :size 10.5 :color mcol :ellipsis nil))))))
 
-(defun egaf-telegram-ui--render-call-payload (msg cnt fg mcol)
+(defun egaf-telegram-ui--render-call-payload (st msg cnt fg mcol)
   "Render Voice / Video Call bubble card (`messageCall')."
   (let* ((out-p (egaf-telegram-api--json-bool (plist-get msg :is_outgoing)))
          (missed (egaf-telegram-api--json-bool (plist-get cnt :is_missed)))
@@ -1877,7 +2165,7 @@
         (egaf-text (if (> dur 0)
                        (egaf-telegram-api-format-duration dur)
                      "Tap to open chat")
-                   :size 11.2 :font "tabular" :color mcol :ellipsis nil)))))
+                   :size 11.2 :font (egaf-telegram-ui--num-font st) :color mcol :ellipsis nil)))))
 
 (defun egaf-telegram-ui--render-inline-keyboard (app st msg rows width)
   "Render Telegram Bot Inline Keyboard (`reply_markup') rows beneath MSG."
@@ -1923,7 +2211,6 @@
 (defun egaf-telegram-ui--message-context-menu (app ev msg)
   "Open Telegram Desktop + Telega message context menu at pointer event EV."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
-         (cid (plist-get msg :chat_id))
          (mid (plist-get msg :id))
          (cnt (plist-get msg :content))
          (kind (or (plist-get cnt :kind) "text"))
@@ -1931,7 +2218,15 @@
          (pinned-p (egaf-telegram-api--json-bool (plist-get msg :is_pinned)))
          (rep-cnt (or (plist-get msg :reply_count) 0))
          (marked (memql mid (egaf-untracked (egaf-get app :marked-msg-ids))))
-         (txt (or (plist-get cnt :text) (plist-get msg :preview) "")))
+         (txt (or (plist-get cnt :text) (plist-get msg :preview) ""))
+         (primary-it (if (equal kind "album") (car (plist-get cnt :items)) cnt))
+         (fobj (or (plist-get primary-it :file) (plist-get primary-it :thumb)))
+         (fpath (and (consp fobj) (plist-get fobj :path)))
+         (has-file (or (consp fobj)
+                       (member kind '("photo" "video" "animation" "video_note"
+                                      "album" "document" "voice" "audio"))))
+         (local-file-p (and (stringp fpath) (not (string-empty-p fpath))
+                            (egaf-telegram-api-file-exists-p fpath))))
     (egaf-set app :selected-msg-id mid)
     (egaf-ui-popup-menu
      app ev
@@ -1951,7 +2246,7 @@
                :icon 'list))
        (list "React 👍"
              (lambda () (egaf-telegram-api-toggle-reaction cl app msg "👍"))
-             :icon 'heart)
+             :icon 'heart :shortcut "+")
        (list "React ❤️"
              (lambda () (egaf-telegram-api-toggle-reaction cl app msg "❤️"))
              :icon 'heart)
@@ -1960,6 +2255,9 @@
              :icon 'flame)
        (list "React 🎉"
              (lambda () (egaf-telegram-api-toggle-reaction cl app msg "🎉"))
+             :icon 'sparkles)
+       (list "React 😂"
+             (lambda () (egaf-telegram-api-toggle-reaction cl app msg "😂"))
              :icon 'sparkles)
        (list "Save to Saved Messages"
              (lambda () (egaf-telegram-api-save-to-saved-messages cl app msg))
@@ -1972,10 +2270,37 @@
        (list "Copy Message Link"
              (lambda () (egaf-telegram-api-copy-message-link cl app msg))
              :icon 'info :shortcut "L")
+       (list "More Reactions…"
+             (lambda () (egaf-set app :reaction-picker-msg msg))
+             :icon 'sparkles)
+       (when (consp (plist-get msg :reactions))
+         (list "View Who Reacted…"
+               (lambda () (egaf-telegram-api-open-who-reacted cl app msg))
+               :icon 'user))
+       (when (not (string-empty-p (string-trim txt)))
+         (list (if (assq mid (egaf-untracked (egaf-get app :translations)))
+                   "Hide Translation"
+                 "Translate Message")
+               (lambda () (egaf-telegram-api-translate-message cl app msg))
+               :icon 'sparkles :shortcut "T"))
+       (when (member kind '("voice" "audio" "video_note"))
+         (list "Transcribe Voice to Text"
+               (lambda () (egaf-telegram-api-transcribe-voice cl app msg))
+               :icon 'volume :shortcut "X"))
        (when (member kind '("photo" "video" "animation" "video_note" "album"))
          (list "Open Fullscreen Media Viewer"
                (lambda () (egaf-telegram-api-open-media-viewer cl app msg 0))
-               :icon 'play))
+               :icon 'play :shortcut "V"))
+       (when has-file
+         (list "Save File to ~/Downloads"
+               (lambda () (egaf-telegram-api-save-message-file cl app msg))
+               :icon 'download))
+       (when local-file-p
+         (list "Reveal File in Dired"
+               (lambda ()
+                 (require 'dired-x)
+                 (dired-jump t fpath))
+               :icon 'list))
        (when (and out-p (equal kind "text"))
          (list "Edit Message"
                (lambda ()
@@ -1986,20 +2311,25 @@
                  (egaf-focus app 'tg-composer-input))
                :icon 'sliders :shortcut "e"))
        (list "Forward Message…"
-             (lambda () (egaf-set app :forward-msg msg))
+             (lambda ()
+               (egaf-batch
+                 (egaf-set app :forward-no-quote nil)
+                 (egaf-set app :forward-search "")
+                 (egaf-set app :forward-msg msg)))
              :icon 'chevron-right :shortcut "f")
+       (list "Forward Without Quote…"
+             (lambda ()
+               (egaf-batch
+                 (egaf-set app :forward-no-quote t)
+                 (egaf-set app :forward-search "")
+                 (egaf-set app :forward-msg msg)))
+             :icon 'chevron-right)
        (list (if marked "Unselect Message" "Select Message")
              (lambda () (egaf-telegram-api-toggle-mark-message app mid))
              :icon 'check :shortcut "m")
        (list (if pinned-p "Unpin Message" "Pin Message")
-             (lambda ()
-               (egaf-telegram-api-call
-                cl "pin_message"
-                (list :chat_id cid :message_id mid :unpin (if pinned-p t :false))
-                (lambda (ok _d _e)
-                  (when ok
-                    (egaf-set app :pinned-message (if pinned-p nil msg))))))
-             :icon 'star)
+             (lambda () (egaf-telegram-api-pin-message cl app msg pinned-p))
+             :icon 'star :shortcut "C-c p")
        (list "Insert Org Link (tg:)"
              (lambda () (egaf-telegram-org-insert-link msg))
              :icon 'info :shortcut "O")
@@ -2014,7 +2344,7 @@
                 :danger t
                 :on-confirm (lambda ()
                               (egaf-telegram-api-delete-message cl app msg))))
-             :icon 'trash :danger t))))))
+             :icon 'trash :danger t :shortcut "D"))))))
 
 (defun egaf-telegram-ui--render-reply-quote (app st mid rep &optional out-p)
   "Render high-contrast Reply Quote block (frost inside blue OUT-P bubble)."
@@ -2042,7 +2372,11 @@
      :on-click (lambda (ev)
                  (egaf-stop-propagation ev)
                  (when rmid
-                   (egaf-telegram-api-flash-message app rmid)))
+                   (egaf-telegram-api-jump-to-message
+                    (egaf-untracked (egaf-get app :client))
+                    app
+                    (or (egaf-untracked (egaf-get app :active-chat-id)) rpeer)
+                    rmid)))
      (egaf-box :width 2.5 :height (if has-th 34.0 28.0) :radius 2.0 :flex-shrink 0.0
                :bg bar-col)
      (when has-th
@@ -2095,16 +2429,43 @@
                           (egaf-telegram-api-toggle-reaction cl app msg em))
               (egaf-text em :size 11.5 :ellipsis nil)
               (egaf-text (number-to-string rcnt) :size 10.5 :weight 'semibold
-                         :font "tabular"
+                         :font (egaf-telegram-ui--num-font st)
                          :color (if chosen (egaf-style-get st :accent) fg)
                          :ellipsis nil))))
          reactions)))))
+
+(defun egaf-telegram-ui--render-inline-translation (app st mid tr out-p fg)
+  "Render inline message translation block below message text."
+  (when (consp tr)
+    (let* ((loading (plist-get tr :loading))
+           (ttxt (or (plist-get tr :text) ""))
+           (lang (or (plist-get tr :lang) ""))
+           (dark-p (egaf-telegram-ui--dark-p app st))
+           (bar-col (if (and out-p dark-p) "#8DD0FF" (egaf-telegram-ui--accent-col app st)))
+           (sub-col (if (and out-p dark-p) "#B8E4FF" (egaf-telegram-ui--muted-col app st))))
+      (egaf-hstack
+       :id (intern (format "tg-trans-%s" mid))
+       :width 'fill :padding '(4 6 3 7) :gap 7.0
+       :border-top (egaf-color-alpha fg 0.10) :border-width 1.0
+       (egaf-box :width 2.0 :height 'fill :min-height 18.0 :radius 1.0
+                 :flex-shrink 0.0 :bg bar-col)
+       (egaf-vstack :flex 1.0 :gap 2.0 :overflow 'hidden
+         (egaf-text (if loading
+                        "Translating…"
+                      (if (string-empty-p lang)
+                          "Translated"
+                        (format "Translated (%s)" lang)))
+                    :size 10.8 :weight 'semibold :color sub-col :ellipsis nil)
+         (unless loading
+           (egaf-text ttxt :width 'fill :size 13.0 :line-height 1.38
+                      :color fg :wrap t)))))))
 
 (defun egaf-telegram-ui--build-message-bubble (app st msg chat-kind me pane-w
                                                    first-in-run last-in-run
                                                    flash-p select-mode-p marked-p
                                                    revealed-spoilers
-                                                   voice-active-p voice-playing voice-pos voice-spd)
+                                                   voice-active-p voice-playing voice-pos voice-spd
+                                                   &optional msg-translation msg-transcription)
   "Construct VNode subtree for message MSG (memoized by bubble cache)."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (mid (plist-get msg :id))
@@ -2138,6 +2499,7 @@
              (body-txt (or (plist-get cnt :text) ""))
              (has-cap (not (string-empty-p body-txt)))
              (entities (plist-get cnt :entities))
+             (has-pre (cl-some (lambda (e) (equal (plist-get e :kind) "pre")) entities))
              (fwd-from (or (plist-get msg :forward_from) ""))
              (rep (plist-get msg :reply_to))
              (lp (plist-get cnt :link_preview))
@@ -2204,6 +2566,8 @@
              (inline-fit-p
               (and (equal kind "text")
                    text-1line-p
+                   (not has-pre)
+                   (null msg-translation)
                    (null lp)
                    (null reactions)
                    (null inline-kb)
@@ -2218,12 +2582,15 @@
                       (egaf-telegram-ui--bubble-radii align-right first-in-run last-in-run)))
              (mosaic-w (min (- max-bw 4.0) 436.0))
              (album-inline-cap-p
-              (and edge-media-p has-cap text-1line-p (null reactions)
+              (and edge-media-p has-cap text-1line-p (not has-pre)
+                   (null msg-translation) (null reactions)
                    (<= (+ body-px meta-px 14.0) (- mosaic-w 20.0))))
              (select-click-fn
-              (when select-mode-p
+              (if select-mode-p
+                  (lambda (_e)
+                    (egaf-telegram-api-toggle-mark-message app mid))
                 (lambda (_e)
-                  (egaf-telegram-api-toggle-mark-message app mid))))
+                  (egaf-set app :selected-msg-id mid))))
              (dbl-reply-fn
               (lambda (ev)
                 (egaf-stop-propagation ev)
@@ -2308,19 +2675,19 @@
                     (egaf-zstack :width mosaic-w
                       (egaf-telegram-ui--render-album-mosaic
                        app st msg cnt mosaic-w has-cap revealed-spoilers)
-                      (unless has-cap
+                      (unless (or has-cap msg-translation)
                         (egaf-box :position 'absolute :right 8.0 :bottom 8.0
                                   :height 20.0 :padding '(0 7) :radius 999.0
                                   :bg "#00000088" :align 'center :justify 'center
                           (egaf-telegram-ui--render-meta-cluster app st mid msg "#FFFFFF" "#FFFFFF")))))
                    ((or "photo" "video" "animation")
                     (egaf-telegram-ui--render-photo-or-video-payload
-                     app st msg cnt (- max-bw 4.0) has-cap revealed-spoilers))
+                     app st msg cnt (- max-bw 4.0) (or has-cap msg-translation) revealed-spoilers))
                    ((or "voice" "audio")
                     (egaf-telegram-ui--render-voice-payload
                      app st msg cnt (- max-bw 24.0)
                      voice-active-p voice-playing voice-pos voice-spd
-                     fg meta-col out-p))
+                     fg meta-col out-p msg-transcription))
                    ("document"
                     (egaf-telegram-ui--render-document-payload
                      app st msg cnt (- max-bw 24.0) fg meta-col out-p))
@@ -2334,9 +2701,9 @@
                     (egaf-telegram-ui--render-location-payload
                      st cnt (- max-bw 24.0) fg meta-col ac))
                    ("dice"
-                    (egaf-telegram-ui--render-dice-payload cnt fg meta-col))
+                    (egaf-telegram-ui--render-dice-payload st cnt fg meta-col))
                    ("call"
-                    (egaf-telegram-ui--render-call-payload msg cnt fg meta-col)))
+                    (egaf-telegram-ui--render-call-payload st msg cnt fg meta-col)))
                  (cond
                   (inline-fit-p
                    (egaf-hstack :width 'fill :gap 10.0 :align 'end :justify 'between :overflow 'hidden
@@ -2355,7 +2722,7 @@
                             app st mid body-txt 0 (length body-txt) entities fg revealed-spoilers))
                        (egaf-text body-txt :size 13.5 :color fg :max-lines 1 :ellipsis t))
                      (egaf-telegram-ui--render-meta-cluster app st mid msg meta-col chk-col)))
-                  ((or has-cap (not edge-media-p))
+                  ((or has-cap msg-translation (not edge-media-p))
                    (egaf-vstack
                     :width (if edge-media-p mosaic-w 'fill)
                     :padding (if edge-media-p '(6 10 5 10) 0.0)
@@ -2363,6 +2730,9 @@
                     (when (and has-cap (not (equal kind "poll")))
                       (egaf-telegram-ui--render-formatted-text
                        app st mid body-txt entities fg revealed-spoilers))
+                    (when msg-translation
+                      (egaf-telegram-ui--render-inline-translation
+                       app st mid msg-translation out-p fg))
                     (when (and (consp lp) (not (string-empty-p (or (plist-get lp :title) ""))))
                       (let* ((url (or (plist-get lp :url) ""))
                              (lp-th-obj (plist-get lp :thumb))
@@ -2462,7 +2832,8 @@
                                                     flash-p select-mode-p marked-p
                                                     revealed-spoilers
                                                     voice-active-p voice-playing voice-pos voice-spd
-                                                    theme font-preset)
+                                                    theme font-preset
+                                                    &optional msg-translation msg-transcription)
   "Return O(1) memoized VNode subtree for MSG, preserving `eq' identity."
   (let* ((mid (plist-get msg :id))
          (msg-spoilers (when revealed-spoilers
@@ -2474,8 +2845,10 @@
                             revealed-spoilers))))
          (voice-sig (when voice-active-p
                       (list voice-playing (round (* (or voice-pos 0.0) 5.0)) voice-spd)))
-         (cache-key (list msg chat-kind first-in-run last-in-run
+         (cache-key (list (egaf-app-buffer app)
+                          msg chat-kind first-in-run last-in-run
                           flash-p select-mode-p marked-p msg-spoilers voice-sig
+                          msg-translation msg-transcription
                           theme font-preset (round (/ (float pane-w) 4.0))))
          (hit (gethash cache-key egaf-telegram-ui--bubble-cache)))
     (or hit
@@ -2484,7 +2857,8 @@
                       first-in-run last-in-run
                       flash-p select-mode-p marked-p
                       msg-spoilers
-                      voice-active-p voice-playing voice-pos voice-spd)))
+                      voice-active-p voice-playing voice-pos voice-spd
+                      msg-translation msg-transcription)))
           (when (> (hash-table-count egaf-telegram-ui--bubble-cache) 600)
             (clrhash egaf-telegram-ui--bubble-cache))
           (puthash cache-key built egaf-telegram-ui--bubble-cache)
@@ -2511,12 +2885,36 @@
                     :on-click (lambda (_e) (egaf-telegram-api-toggle-voice cl app v-msg))
             (egaf-icon (if v-playing 'pause 'play) :size 10.0 :color "#FFFFFF"))
           (egaf-text (format "Voice · %s" (egaf-telegram-api-format-duration v-pos))
-                     :size 11.0 :font "tabular" :color (egaf-style-get st :accent)
+                     :size 11.0 :font (egaf-telegram-ui--num-font st) :color (egaf-style-get st :accent)
                      :ellipsis nil)
           (egaf-box :width 18.0 :height 18.0 :radius 999.0 :cursor 'hand
                     :align 'center :justify 'center
                     :on-click (lambda (_e) (egaf-telegram-api-stop-voice cl app))
             (egaf-icon 'close :size 9.5 :color ic-col)))))))
+
+(defun egaf-telegram-ui--pinned-banner-menu (app ev cl pinned-msg)
+  "Open popup actions for PINNED-MSG banner (`Jump', `Unpin', `View All')."
+  (let ((pmid (plist-get pinned-msg :id))
+        (cid (egaf-untracked (egaf-get app :active-chat-id))))
+    (egaf-ui-popup-menu
+     app ev
+     (list
+      (list "Jump to Pinned Message"
+            (lambda ()
+              (when (and cid pmid)
+                (egaf-telegram-api-jump-to-message cl app cid pmid)))
+            :icon 'arrow-right)
+      (list "Unpin Message in Chat"
+            (lambda ()
+              (egaf-telegram-api-pin-message cl app pinned-msg t))
+            :icon 'star :shortcut "C-c p")
+      (list "View All Pinned Messages…"
+            (lambda ()
+              (egaf-telegram-api-open-pinned-list cl app))
+            :icon 'list :shortcut "C-c P")
+      (list "Hide Pinned Banner"
+            (lambda () (egaf-set app :pinned-hidden t))
+            :icon 'close)))))
 
 (egaf-defcomponent egaf-telegram-ui--conv-header-comp (&key st narrow-p)
   "Isolated `56px' Conversation Header, Topics, Search, Pinned & Batch Bar."
@@ -2600,6 +2998,16 @@
          (unless narrow-p
            (egaf-telegram-ui--voice-pill-comp :key 'tg-voice-pill :st st))
          (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+           (egaf-ui-typography-button
+            :app app :id 'tg-btn-font
+            :presets egaf-telegram-font-presets
+            :compact narrow-p :prefix "字 " :radius 8.0
+            :tooltip "切换中英文字体组合 (F)"
+            :on-select (lambda (pid lbl)
+                         (egaf-telegram-ui-apply-style app nil pid)
+                         (egaf-telegram-api-save-settings app)
+                         (egaf-telegram-api-notify
+                          app (format "Typography: %s" lbl) 'info 1.6)))
            (egaf-box
             :id 'tg-btn-chat-search :width 36.0 :height 36.0 :radius 8.0
             :align 'center :justify 'center :cursor 'hand
@@ -2632,41 +3040,83 @@
             :hover (list :bg (egaf-style-get st :surface-hover))
             :on-click
             (lambda (ev)
-              (egaf-ui-popup-menu
-               app ev
-               (list
-                (list "Open Shared Media Gallery"
-                      (lambda ()
-                        (when-let* ((mm (cl-find-if
-                                         (lambda (m)
-                                           (member (plist-get (plist-get m :content) :kind)
-                                                   '("photo" "video" "animation" "video_note" "album")))
-                                         (reverse (egaf-untracked (egaf-get app :messages))))))
-                          (egaf-telegram-api-open-media-viewer cl app mm 0)))
-                      :icon 'play)
-                (list (if auto-read "Enable Stealth Ghost Read" "Enable Auto-Read Receipts")
-                      (lambda ()
-                        (egaf-update app :auto-read #'not)
-                        (egaf-telegram-api-save-settings app))
-                      :icon 'info :shortcut "G")
-                (list "Mark All Messages Read"
-                      (lambda ()
-                        (egaf-telegram-api-call
-                         cl "mark_read" (list :chat_id cid)
-                         (lambda (_ok _d _e)
-                           (egaf-set app :last-read-inbox-id 0)
-                           (egaf-telegram-api-notify app "Marked as read" 'success 1.5))))
-                      :icon 'check :shortcut "R")
-                (list "Open Chat in Emacs Buffer"
-                      (lambda () (egaf-telegram-chat-buffer))
-                      :icon 'list :shortcut "E")
-                (list "Insert Org tg: Link"
-                      (lambda () (egaf-telegram-org-insert-link))
-                      :icon 'info :shortcut "O")
-                'separator
-                (list "Preferences & Proxy Settings"
-                      (lambda () (egaf-set app :settings-modal-open t))
-                      :icon 'sliders :shortcut "S"))))
+              (let* ((cur-c (egaf-untracked (egaf-get app :active-chat)))
+                     (ckind (or (plist-get cur-c :kind) "private"))
+                     (csaved (egaf-telegram-api--json-bool (plist-get cur-c :is_saved)))
+                     (cpinned (egaf-telegram-api--json-bool (plist-get cur-c :is_pinned)))
+                     (cmuted (egaf-telegram-api--json-bool (plist-get cur-c :is_muted)))
+                     (carch (egaf-telegram-api--json-bool (plist-get cur-c :is_archived))))
+                (egaf-ui-popup-menu
+                 app ev
+                 (delq
+                  nil
+                  (list
+                   (list (if cpinned "Unpin Chat from Top" "Pin Chat to Top")
+                         (lambda () (egaf-telegram-api-toggle-pin-chat cl app cid))
+                         :icon 'star :shortcut "p")
+                   (unless csaved
+                     (list (if cmuted "Unmute Notifications" "Mute Notifications")
+                           (lambda () (egaf-telegram-api-toggle-mute-chat cl app cid))
+                           :icon (if cmuted 'volume 'volume-mute) :shortcut "M-m"))
+                   (unless csaved
+                     (list (if carch "Unarchive Chat" "Archive Chat")
+                           (lambda () (egaf-telegram-api-toggle-archive-chat cl app cid))
+                           :icon 'list :shortcut "A"))
+                   (list "Mark All Messages Read"
+                         (lambda () (egaf-telegram-api-mark-chat-read cl app cid))
+                         :icon 'check :shortcut "R")
+                   (list (if auto-read "Enable Stealth Ghost Read" "Enable Auto-Read Receipts")
+                         (lambda ()
+                           (egaf-update app :auto-read #'not)
+                           (egaf-telegram-api-save-settings app))
+                         :icon 'info :shortcut "G")
+                   'separator
+                   (list "Pinned Messages…"
+                         (lambda () (egaf-telegram-api-open-pinned-list cl app))
+                         :icon 'star :shortcut "C-c P")
+                   (list "Jump to Date…"
+                         (lambda ()
+                           (egaf-batch
+                             (egaf-set app :jump-date-str (format-time-string "%Y-%m-%d"))
+                             (egaf-set app :jump-date-open t)))
+                         :icon 'clock :shortcut "C-c d")
+                   (list "Scheduled Messages…"
+                         (lambda () (egaf-telegram-api-open-scheduled-queue cl app))
+                         :icon 'clock :shortcut "C-c q")
+                   (list "Open Shared Media Gallery"
+                         (lambda ()
+                           (when-let* ((mm (cl-find-if
+                                            (lambda (m)
+                                              (member (plist-get (plist-get m :content) :kind)
+                                                      '("photo" "video" "animation" "video_note" "album")))
+                                            (reverse (egaf-untracked (egaf-get app :messages))))))
+                             (egaf-telegram-api-open-media-viewer cl app mm 0)))
+                         :icon 'play :shortcut "V")
+                   (list "Open Chat in Emacs Buffer"
+                         (lambda () (egaf-telegram-chat-buffer))
+                         :icon 'list :shortcut "E")
+                   (list "Insert Org tg: Link"
+                         (lambda () (egaf-telegram-org-insert-link))
+                         :icon 'info :shortcut "O")
+                   (list "Preferences & Proxy Settings"
+                         (lambda () (egaf-set app :settings-modal-open t))
+                         :icon 'sliders :shortcut "S")
+                   'separator
+                   (list "Clear Chat History…"
+                         (lambda ()
+                           (egaf-ui-confirm
+                            app :title (format "Clear history in %s?" title)
+                            :subtitle "Messages will be cleared from your local history."
+                            :confirm-label "Clear History" :danger t
+                            :on-confirm (lambda () (egaf-telegram-api-clear-history cl app cid))))
+                         :icon 'trash)
+                   (unless csaved
+                     (list (cond ((equal ckind "channel") "Leave Channel…")
+                                 ((member ckind '("group" "supergroup")) "Leave Group…")
+                                 (t "Delete Chat…"))
+                           (lambda ()
+                             (egaf-telegram-ui--confirm-leave-or-delete-chat app cl cur-c))
+                           :icon 'close :danger t)))))))
             (egaf-telegram-ui--icon-more-vert 18.5 ic-col 'tg-hdr-more)))))
       ;; 2. Forum Topics Strip
       (when (consp topics)
@@ -2691,7 +3141,12 @@
                               :badge (when (> tunread 0) tunread)
                               :on-click (lambda (_e)
                                           (egaf-telegram-api-select-chat cl app cid tid)))))
-          topics)))
+          topics)
+         (egaf-ui-button "+ Topic" :id 'tg-btn-new-topic :size 'xs :variant 'ghost
+                         :on-click (lambda (_e)
+                                     (egaf-batch
+                                       (egaf-set app :topic-new-name "")
+                                       (egaf-set app :topic-modal-open t))))))
       ;; 3. In-Chat Search Bar
       (when search-open
         (let* ((hits (egaf-get app :chat-search-hits))
@@ -2707,18 +3162,19 @@
             :bind :chat-search-query :flex 1.0 :height 28.0
             :placeholder "Find messages in this chat…"
             :keycap nil :debounce 0.15
-            :on-change (lambda (q) (egaf-telegram-api-search-in-chat cl app q)))
+            :on-change (lambda (q) (egaf-telegram-api-search-in-chat cl app q))
+            :on-submit (lambda (_q) (egaf-telegram-api-step-chat-search app 1)))
            (egaf-text (if (> hcnt 0) (format "%d / %d" (1+ hidx) hcnt) "0 results")
-                      :size 11.5 :font "tabular" :flex-shrink 0.0
+                      :size 11.5 :font (egaf-telegram-ui--num-font st) :flex-shrink 0.0
                       :color ic-col :ellipsis nil)
            (egaf-ui-icon-button
-            'chevron-up :size 26.0 :variant 'ghost
-            :on-click (lambda (_e)
-                        (when (> hcnt 0)
-                          (let* ((nxt (mod (1+ hidx) hcnt))
-                                 (mid (plist-get (nth nxt hits) :id)))
-                            (egaf-set app :chat-search-idx nxt)
-                            (egaf-telegram-api-flash-message app mid)))))
+            'chevron-up :id 'tg-btn-chat-search-prev :size 26.0 :variant 'ghost
+            :tooltip "Older match"
+            :on-click (lambda (_e) (egaf-telegram-api-step-chat-search app 1)))
+           (egaf-ui-icon-button
+            'chevron-down :id 'tg-btn-chat-search-next :size 26.0 :variant 'ghost
+            :tooltip "Newer match"
+            :on-click (lambda (_e) (egaf-telegram-api-step-chat-search app -1)))
            (egaf-ui-icon-button
             'close :size 26.0 :variant 'ghost
             :on-click (lambda (_e) (egaf-set app :chat-search-open nil))))))
@@ -2732,8 +3188,10 @@
            :border-bottom (egaf-telegram-ui--border-col app st) :border-width 1.0
            :cursor 'hand
            :on-click (lambda (_e)
-                       (when pmid
-                         (egaf-telegram-api-flash-message app pmid)))
+                       (when (and cid pmid)
+                         (egaf-telegram-api-jump-to-message cl app cid pmid)))
+           :on-context-menu (lambda (ev)
+                              (egaf-telegram-ui--pinned-banner-menu app ev cl pinned-msg))
            (egaf-vstack :gap 2.5 :flex-shrink 0.0 :align 'center
              (egaf-box :width 2.5 :height 13.0 :radius 1.5 :bg ac)
              (egaf-box :width 2.5 :height 11.0 :radius 1.5 :bg (egaf-color-alpha ac 0.35)))
@@ -2744,13 +3202,14 @@
                         :size 12.5 :color (egaf-telegram-ui--text-col app st)
                         :max-lines 1 :ellipsis t))
            (egaf-box
+            :id 'tg-btn-pinned-menu
             :width 26.0 :height 26.0 :radius 6.0 :flex-shrink 0.0
             :align 'center :justify 'center :cursor 'hand
-            :tooltip "Hide pinned banner"
+            :tooltip "Unpin or hide pinned message"
             :hover (list :bg (egaf-telegram-ui--hover-bg app st))
             :on-click (lambda (ev)
                         (egaf-stop-propagation ev)
-                        (egaf-set app :pinned-hidden t))
+                        (egaf-telegram-ui--pinned-banner-menu app ev cl pinned-msg))
             (egaf-telegram-ui--icon-pin 14.5 ic-col 'tg-pin-ban-ic))))))))
 
 (egaf-defcomponent egaf-telegram-ui--timeline-comp (&key st pane-w)
@@ -2761,7 +3220,7 @@
          (chat-kind (or (plist-get chat :kind) "private"))
          (me (egaf-get app :me))
          (theme (egaf-get app :theme 'emacs))
-         (font-preset (egaf-get app :font-preset 'system))
+         (font-preset (egaf-get app :font-preset 'wenkai))
          (all-msgs (egaf-get app :messages))
          (msg-limit (max 16 (or (egaf-get app :msg-limit) 60)))
          (total-msgs (length all-msgs))
@@ -2774,7 +3233,13 @@
          (marked-ids (egaf-get app :marked-msg-ids))
          (select-mode-p (consp marked-ids))
          (revealed-spoilers (egaf-get app :revealed-spoilers))
+         (translations (egaf-get app :translations))
+         (transcriptions (egaf-get app :transcriptions))
          (scrolled-up (egaf-get app :scrolled-up))
+         (hist-slice (egaf-get app :viewing-history-slice))
+         (live-chat (or (cl-find (plist-get chat :id) (egaf-get app :chats)
+                                 :key (lambda (c) (plist-get c :id)) :test #'eql)
+                        chat))
          (v-msg (egaf-get app :voice-msg))
          (v-mid (and v-msg (plist-get v-msg :id)))
          (v-playing (when v-mid (egaf-get app :voice-playing)))
@@ -2859,7 +3324,9 @@
               revealed-spoilers
               (and v-mid (eql mid v-mid))
               v-playing v-pos v-spd
-              theme font-preset)
+              theme font-preset
+              (cdr (assq mid translations))
+              (cdr (assq mid transcriptions)))
              timeline-nodes)))
     (egaf-zstack :flex 1.0 :width 'fill
       (egaf-scroll :scroll-id 'tg-msg-scroll :width 'fill :height 'fill
@@ -2896,27 +3363,67 @@
                               (egaf-set app :selected-msg-id (plist-get m :id))
                               (egaf-set app :reply-to m)
                               (egaf-focus app 'tg-composer-input)))))))
-      ;; Floating Bottom-Right `↓' Scroll-to-Bottom FAB Button (`Telegram.app' 1:1!)
-      (when scrolled-up
-        (let ((unread (or (plist-get chat :unread_count) 0))
-              (ac (egaf-telegram-ui--accent-col app st)))
-          (egaf-zstack
-           :id 'tg-btn-scroll-bottom
-           :position 'absolute :right 22.0 :bottom 18.0 :z 40
-           :width 42.0 :height 42.0 :radius 999.0
-           :bg (egaf-telegram-ui--chrome-bg app st)
-           :border (egaf-telegram-ui--border-col app st) :border-width 1.0
-           :shadow '(:blur 14.0 :dy 3.0 :color "#00000048")
-           :align 'center :justify 'center :cursor 'hand
-           :tooltip "Jump to latest message"
-           :on-click (lambda (_e) (egaf-telegram-api-scroll-bottom app))
-           (egaf-icon 'chevron-down :size 18.0 :color (egaf-telegram-ui--text-col app st))
-           (when (> unread 0)
-             (egaf-box :position 'absolute :left 12.0 :top -8.0
-                       :min-width 19.0 :height 18.0 :padding '(0 5) :radius 999.0
-                       :bg ac :align 'center :justify 'center
-               (egaf-text (number-to-string unread) :size 10.0 :weight 'bold
-                          :font "tabular" :color "#FFFFFF" :ellipsis nil)))))))))
+      ;; Floating Bottom-Right `@' Mention, `♥' Reaction & `↓' Return-to-Latest FABs
+      (let* ((show-down (or scrolled-up hist-slice))
+             (unread (or (plist-get live-chat :unread_count) 0))
+             (mentions (or (plist-get live-chat :unread_mentions) 0))
+             (ureact (or (plist-get live-chat :unread_reactions) 0))
+             (ac (egaf-telegram-ui--accent-col app st))
+             (cbg (egaf-telegram-ui--chrome-bg app st))
+             (bd (egaf-telegram-ui--border-col app st))
+             (fg (egaf-telegram-ui--text-col app st))
+             (men-bot (if show-down 68.0 18.0))
+             (rx-bot (+ men-bot (if (> mentions 0) 50.0 0.0))))
+        (list
+         (when (> ureact 0)
+           (egaf-zstack
+            :id 'tg-btn-next-reaction
+            :position 'absolute :right 22.0 :bottom rx-bot :z 40
+            :width 42.0 :height 42.0 :radius 999.0
+            :bg cbg :border bd :border-width 1.0
+            :shadow '(:blur 14.0 :dy 3.0 :color "#00000048")
+            :align 'center :justify 'center :cursor 'hand
+            :tooltip "Jump to unread reaction"
+            :on-click (lambda (_e) (egaf-telegram-api-jump-next-reaction cl app))
+            (egaf-text "♥" :size 16.0 :color (egaf-style-get st :danger) :ellipsis nil)
+            (egaf-box :position 'absolute :left 14.0 :top -7.0
+                      :min-width 18.0 :height 17.0 :padding '(0 5) :radius 999.0
+                      :bg (egaf-style-get st :danger) :align 'center :justify 'center
+              (egaf-text (number-to-string ureact) :size 9.5 :weight 'bold
+                         :font (egaf-telegram-ui--num-font st) :color "#FFFFFF" :ellipsis nil))))
+         (when (> mentions 0)
+           (egaf-zstack
+            :id 'tg-btn-next-mention
+            :position 'absolute :right 22.0 :bottom men-bot :z 40
+            :width 42.0 :height 42.0 :radius 999.0
+            :bg cbg :border bd :border-width 1.0
+            :shadow '(:blur 14.0 :dy 3.0 :color "#00000048")
+            :align 'center :justify 'center :cursor 'hand
+            :tooltip "Jump to unread @mention (@)"
+            :on-click (lambda (_e) (egaf-telegram-api-jump-next-mention cl app))
+            (egaf-text "@" :size 16.0 :weight 'bold :color ac :ellipsis nil)
+            (egaf-box :position 'absolute :left 14.0 :top -7.0
+                      :min-width 18.0 :height 17.0 :padding '(0 5) :radius 999.0
+                      :bg ac :align 'center :justify 'center
+              (egaf-text (number-to-string mentions) :size 9.5 :weight 'bold
+                         :font (egaf-telegram-ui--num-font st) :color "#FFFFFF" :ellipsis nil))))
+         (when show-down
+           (egaf-zstack
+            :id 'tg-btn-scroll-bottom
+            :position 'absolute :right 22.0 :bottom 18.0 :z 40
+            :width 42.0 :height 42.0 :radius 999.0
+            :bg cbg :border bd :border-width 1.0
+            :shadow '(:blur 14.0 :dy 3.0 :color "#00000048")
+            :align 'center :justify 'center :cursor 'hand
+            :tooltip "Return to latest messages"
+            :on-click (lambda (_e) (egaf-telegram-api-return-to-latest cl app))
+            (egaf-icon 'chevron-down :size 18.0 :color fg)
+            (when (> unread 0)
+              (egaf-box :position 'absolute :left 12.0 :top -8.0
+                        :min-width 19.0 :height 18.0 :padding '(0 5) :radius 999.0
+                        :bg ac :align 'center :justify 'center
+                (egaf-text (number-to-string unread) :size 10.0 :weight 'bold
+                           :font (egaf-telegram-ui--num-font st) :color "#FFFFFF" :ellipsis nil))))))))))
 
 (defconst egaf-telegram-ui--emoji-catalog
   '("👍" "❤️" "🔥" "🎉" "😂" "🙏" "✨" "🚀" "👀" "💯" "🤔" "👏"
@@ -3041,19 +3548,16 @@
           (if is-muted "UNMUTE" "MUTE")
           :id 'tg-btn-channel-mute :variant 'ghost :size 'sm
           :on-click (lambda (_e)
-                      (egaf-telegram-api-call
-                       cl "toggle_mute_chat"
-                       (list :chat_id cid :mute (if is-muted :false t))
-                       (lambda (_ok _d _e)
-                         (when-let* ((chat (egaf-untracked (egaf-get app :active-chat))))
-                           (let ((cp (copy-sequence chat)))
-                             (plist-put cp :is_muted (not is-muted))
-                             (egaf-batch
-                               (egaf-telegram-api--sync-active-chat-meta app cp)))))))))
+                      (egaf-telegram-api-toggle-mute-chat cl app cid))))
       (let* ((rep (egaf-get app :reply-to))
              (edit-m (egaf-get app :editing-msg))
              (emoji-open (egaf-get app :emoji-open))
              (silent-p (egaf-get app :silent-send))
+             (rec-p (egaf-get app :recording-voice))
+             (rec-sec (if rec-p (or (egaf-get app :recording-sec) 0.0) 0.0))
+             (comp-open (egaf-get app :completion-open))
+             (comp-items (when comp-open (egaf-get app :completion-items)))
+             (comp-idx (if comp-open (or (egaf-get app :completion-idx) 0) 0))
              (draft-meta-sig
               (egaf-use-computed
                :draft-meta
@@ -3101,152 +3605,215 @@
                              (when is-ed
                                (egaf-set app :editing-msg nil)
                                (egaf-set app :draft ""))))))))
+         ;; 1b. `@mention' & `/command' Autocomplete Bar
+         (when (and comp-open (consp comp-items))
+           (egaf-scroll
+            :id 'tg-completion-bar :scroll-id 'tg-comp-scroll
+            :width 'fill :height (min 176.0 (* 36.0 (length comp-items)))
+            :border-bottom bd :border-width 1.0
+            (egaf-vstack :width 'fill :padding '(3 6) :gap 2.0
+              (cl-loop
+               for it in comp-items
+               for idx from 0
+               for act-p = (= idx comp-idx)
+               collect
+               (let* ((item it)
+                      (clbl (or (plist-get item :label)
+                                (plist-get item :command)
+                                (plist-get item :name)
+                                (plist-get item :insert)
+                                ""))
+                      (csub (or (plist-get item :subtitle)
+                                (plist-get item :description)
+                                (let ((un (or (plist-get item :username) "")))
+                                  (if (string-empty-p un) "" (concat "@" un))))))
+                 (egaf-hstack
+                  :key (format "cmp-%d" idx)
+                  :id (intern (format "tg-comp-item-%d" idx))
+                  :width 'fill :height 32.0 :padding '(0 10) :gap 10.0 :radius 6.0
+                  :align 'center :justify 'between :cursor 'hand
+                  :bg (when act-p (egaf-color-alpha ac 0.16))
+                  :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                  :on-click (lambda (_e)
+                              (egaf-telegram-api-accept-completion app item))
+                  (egaf-text clbl
+                             :size 12.8 :weight 'semibold :color (if act-p ac fg)
+                             :max-lines 1 :ellipsis t)
+                  (egaf-text csub
+                             :flex 1.0 :size 11.8 :color ic-col
+                             :align 'right :max-lines 1 :ellipsis t)))))))
          ;; 2. Tabbed `Emoji · Stickers · GIFs' Picker Panel
          (when emoji-open
            (egaf-telegram-ui--render-picker-panel app st cl))
-         ;; 3. Flush Borderless 51px Bar
-         (egaf-hstack
-          :width 'fill :min-height 51.0 :padding '(6 8) :gap 4.0 :align 'end
-          ;; Paperclip Attachment Menu (`📎')
-          (egaf-box
-           :id 'tg-btn-attach :width 38.0 :height 38.0 :radius 8.0 :flex-shrink 0.0
-           :align 'center :justify 'center :cursor 'hand
-           :tooltip "Attach Photo, File, Clipboard Image, Poll, or Dice"
-           :hover (list :bg (egaf-style-get st :surface-hover))
-           :on-click
-           (lambda (ev)
-             (egaf-ui-popup-menu
-              app ev
-              (list
-               (list "Send Photo or Video…"
-                     (lambda ()
-                       (let ((f (read-file-name "Send Telegram Photo/Video: " nil nil t)))
-                         (when (and f (file-regular-p f))
-                           (let ((ext (downcase (or (file-name-extension f) ""))))
-                             (egaf-telegram-api-send-file
-                              cl app f (egaf-untracked (egaf-get app :draft))
-                              (member ext '("jpg" "jpeg" "png" "webp"))))
-                           (egaf-set app :draft ""))))
-                     :icon 'plus)
-               (list "Send File / Document…"
-                     (lambda ()
-                       (let ((f (read-file-name "Send Telegram Document: " nil nil t)))
-                         (when (and f (file-regular-p f))
-                           (egaf-telegram-api-send-file cl app f (egaf-untracked (egaf-get app :draft)) nil)
-                           (egaf-set app :draft ""))))
-                     :icon 'download)
-               (list "Paste Image from Clipboard"
-                     (lambda () (egaf-telegram-api-paste-clipboard-image cl app))
-                     :icon 'sparkles :shortcut "C-c C-v")
-               (list "Create Poll…"
-                     (lambda ()
-                       (egaf-batch
-                         (egaf-set app :poll-question "")
-                         (egaf-set app :poll-opt-1 "")
-                         (egaf-set app :poll-opt-2 "")
-                         (egaf-set app :poll-opt-3 "")
-                         (egaf-set app :poll-opt-4 "")
-                         (egaf-set app :poll-modal-open t)))
-                     :icon 'list)
-               (list "Send Animated Dice 🎲"
-                     (lambda () (egaf-telegram-api-send-dice cl app "🎲"))
-                     :icon 'star)
-               'separator
-               (list "Edit Long Message in Emacs Buffer (C-c ')"
-                     (lambda ()
-                       (egaf-focus app 'tg-composer-input)
-                       (egaf-dispatch-key app "C-c '"))
-                     :icon 'sliders))))
-           (egaf-telegram-ui--icon-paperclip 20.5 ic-col 'tg-ic-clip))
-          ;; Public Supergroup `Send-As' User Avatar
-          (when (and (equal kind "supergroup")
-                     (not (string-empty-p uname))
-                     (egaf-get app :me))
-            (let ((me (egaf-get app :me)))
-              (egaf-box :height 38.0 :padding '(0 2) :align 'center :justify 'center :flex-shrink 0.0
-                (egaf-telegram-ui--avatar
-                 (plist-get me :id) (plist-get me :name) (plist-get me :avatar)
-                 28.0 st nil nil nil 'tg-send-as-av))))
-          ;; Multiline Composer Input
-          (egaf-box
-           :flex 1.0 :override-keymap (egaf-telegram-ui--composer-override-keymap app)
-           (egaf-editable
-            :key 'tg-composer-ed
-            :id 'tg-composer-input
-            :multiline t :rows line-cnt
-            :no-focus-ring t
-            :width 'fill :height ed-h :padding '(8 6)
-            :bind (egaf-bind app :draft)
-            :placeholder (if silent-p "Write a silent message…" "Write a message...")
-            :size 13.5 :color fg
-            :placeholder-color ic-col
-            :caret-color ac
-            :bg cbg
-            :border-width 0.0 :radius 0.0))
-          ;; `[/]' Bot Commands Keycap
-          (when (member kind '("group" "supergroup" "bot"))
+         ;; 3. Live Voice Recording Bar OR Flush Borderless 51px Composer Bar
+         (if rec-p
+             (egaf-hstack
+              :id 'tg-voice-rec-bar :width 'fill :height 51.0 :padding '(6 14) :gap 12.0
+              :align 'center :justify 'between
+              (egaf-hstack :gap 10.0 :align 'center
+                (egaf-telegram-ui--icon-mic 18.5 (egaf-style-get st :danger) 'tg-rec-mic)
+                (egaf-text "Recording Voice Note" :size 13.2 :weight 'semibold
+                           :color (egaf-style-get st :danger) :ellipsis nil)
+                (egaf-text (egaf-telegram-api-format-duration (round rec-sec))
+                           :size 13.0 :weight 'semibold
+                           :font (egaf-telegram-ui--num-font st) :color fg :ellipsis nil))
+              (egaf-hstack :gap 8.0 :align 'center
+                (egaf-ui-button
+                 "Cancel" :id 'tg-btn-rec-cancel :size 'sm :variant 'ghost
+                 :on-click (lambda (_e)
+                             (egaf-telegram-api-stop-voice-recording cl app nil)))
+                (egaf-ui-button
+                 "Send Voice" :id 'tg-btn-rec-send :size 'sm :variant 'primary
+                 :on-click (lambda (_e)
+                             (egaf-telegram-api-stop-voice-recording cl app t)))))
+           (egaf-hstack
+            :width 'fill :min-height 51.0 :padding '(6 8) :gap 4.0 :align 'end
+            ;; Paperclip Attachment Menu (`📎')
             (egaf-box
-             :id 'tg-btn-slash :width 36.0 :height 38.0 :radius 8.0 :flex-shrink 0.0
+             :id 'tg-btn-attach :width 38.0 :height 38.0 :radius 8.0 :flex-shrink 0.0
              :align 'center :justify 'center :cursor 'hand
-             :tooltip "Bot commands (/)"
-             :hover (list :bg (egaf-telegram-ui--hover-bg app st))
-             :on-click (lambda (_e)
+             :tooltip "Attach Photo, File, Clipboard Image, Poll, or Dice"
+             :hover (list :bg (egaf-style-get st :surface-hover))
+             :on-click
+             (lambda (ev)
+               (egaf-ui-popup-menu
+                app ev
+                (list
+                 (list "Send Photo or Video…"
+                       (lambda ()
+                         (let ((f (read-file-name "Send Telegram Photo/Video: " nil nil t)))
+                           (when (and f (file-regular-p f))
+                             (egaf-telegram-api-open-attach-preview app f t))))
+                       :icon 'plus)
+                 (list "Send File / Document…"
+                       (lambda ()
+                         (let ((f (read-file-name "Send Telegram Document: " nil nil t)))
+                           (when (and f (file-regular-p f))
+                             (egaf-telegram-api-open-attach-preview app f nil))))
+                       :icon 'download)
+                 (list "Paste Image from Clipboard"
+                       (lambda () (egaf-telegram-api-paste-clipboard-image cl app))
+                       :icon 'sparkles :shortcut "C-c C-v")
+                 (list "Create Poll…"
+                       (lambda ()
+                         (egaf-batch
+                           (egaf-set app :poll-question "")
+                           (egaf-set app :poll-opt-1 "")
+                           (egaf-set app :poll-opt-2 "")
+                           (egaf-set app :poll-opt-3 "")
+                           (egaf-set app :poll-opt-4 "")
+                           (egaf-set app :poll-modal-open t)))
+                       :icon 'list)
+                 (list "Send Animated Dice 🎲"
+                       (lambda () (egaf-telegram-api-send-dice cl app "🎲"))
+                       :icon 'star)
+                 (list "Scheduled Messages Queue…"
+                       (lambda () (egaf-telegram-api-open-scheduled-queue cl app))
+                       :icon 'clock :shortcut "C-c q")
+                 'separator
+                 (list "Edit Long Message in Emacs Buffer (C-c ')"
+                       (lambda ()
                          (egaf-focus app 'tg-composer-input)
-                         (when (string-empty-p (or (egaf-untracked (egaf-get app :draft)) ""))
-                           (egaf-set app :draft "/")))
-             (egaf-telegram-ui--icon-slash-box
-              24.0 ic-col (egaf-telegram-ui--search-bg app st) 'tg-ic-slash)))
-          ;; `☺' Emoji / Sticker / GIF Picker Toggle
-          (egaf-box
-           :id 'tg-btn-emoji :width 38.0 :height 38.0 :radius 8.0 :flex-shrink 0.0
-           :align 'center :justify 'center :cursor 'hand
-           :tooltip "Emoji, Stickers & GIFs"
-           :bg (when emoji-open (egaf-style-get st :surface-2))
-           :hover (list :bg (egaf-style-get st :surface-hover))
-           :on-click (lambda (_e)
-                       (let ((next (not (egaf-untracked (egaf-get app :emoji-open)))))
-                         (egaf-set app :emoji-open next)
-                         (when (and next
-                                    (null (egaf-untracked (egaf-get app :picker-stickers))))
-                           (egaf-telegram-api-load-picker-media cl app))))
-           (egaf-telegram-ui--icon-smile
-            20.5 (if emoji-open ac ic-col) 'tg-ic-smile))
-          ;; `🎤 / ➤' Send Button (Right-click opens Send Without Sound / Schedule!)
-          (egaf-box
-           :id 'tg-btn-send :width 40.0 :height 38.0 :radius 999.0 :flex-shrink 0.0
-           :align 'center :justify 'center :cursor 'hand
-           :tooltip (cond (edit-m "Save Edited Message")
-                          (has-draft "Send Message (Right-click for Silent / Schedule)")
-                          (t "Focus Composer (Right-click for Send Options)"))
-           :hover (list :bg (egaf-style-get st :surface-hover))
-           :on-click (lambda (_e)
-                       (if (or has-draft edit-m)
-                           (egaf-telegram-api-send-or-commit cl app)
-                         (egaf-focus app 'tg-composer-input)))
-           :on-context-menu
-           (lambda (ev)
-             (egaf-ui-popup-menu
-              app ev
-              (list
-               (list "Send Without Sound"
-                     (lambda ()
-                       (if has-draft
-                           (egaf-telegram-api-send-or-commit cl app nil t)
-                         (egaf-update app :silent-send #'not)))
-                     :icon 'volume-mute)
-               (list (if silent-p "Disable Default Silent Mode" "Always Send Silently in Session")
-                     (lambda () (egaf-update app :silent-send #'not))
-                     :icon 'volume)
-               (list "Schedule Message…"
-                     (lambda () (egaf-set app :schedule-modal-open t))
-                     :icon 'clock))))
-           (cond
-            (edit-m
-             (egaf-icon 'check :size 18.0 :color ac))
-            (has-draft
-             (egaf-telegram-ui--icon-plane 20.0 ac 'tg-send-ic))
-            (t
-             (egaf-telegram-ui--icon-mic 20.5 ic-col 'tg-mic-ic))))))))))
+                         (egaf-dispatch-key app "C-c '"))
+                       :icon 'sliders))))
+             (egaf-telegram-ui--icon-paperclip 20.5 ic-col 'tg-ic-clip))
+            ;; Public Supergroup `Send-As' User Avatar
+            (when (and (equal kind "supergroup")
+                       (not (string-empty-p uname))
+                       (egaf-get app :me))
+              (let ((me (egaf-get app :me)))
+                (egaf-box :height 38.0 :padding '(0 2) :align 'center :justify 'center :flex-shrink 0.0
+                  (egaf-telegram-ui--avatar
+                   (plist-get me :id) (plist-get me :name) (plist-get me :avatar)
+                   28.0 st nil nil nil 'tg-send-as-av))))
+            ;; Multiline Composer Input
+            (egaf-box
+             :flex 1.0 :override-keymap (egaf-telegram-ui--composer-override-keymap app)
+             (egaf-editable
+              :key 'tg-composer-ed
+              :id 'tg-composer-input
+              :multiline t :rows line-cnt
+              :no-focus-ring t
+              :width 'fill :height ed-h :padding '(8 6)
+              :bind (egaf-bind app :draft)
+              :on-change (lambda (txt)
+                           (egaf-telegram-api-on-composer-change cl app txt))
+              :placeholder (if silent-p "Write a silent message…" "Write a message...")
+              :size 13.5 :color fg
+              :placeholder-color ic-col
+              :caret-color ac
+              :bg cbg
+              :border-width 0.0 :radius 0.0))
+            ;; `[/]' Bot Commands Keycap
+            (when (member kind '("group" "supergroup" "bot"))
+              (egaf-box
+               :id 'tg-btn-slash :width 36.0 :height 38.0 :radius 8.0 :flex-shrink 0.0
+               :align 'center :justify 'center :cursor 'hand
+               :tooltip "Bot commands (/)"
+               :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+               :on-click (lambda (_e)
+                           (egaf-focus app 'tg-composer-input)
+                           (egaf-set app :draft "/")
+                           (egaf-telegram-api-on-composer-change cl app "/"))
+               (egaf-telegram-ui--icon-slash-box
+                24.0 ic-col (egaf-telegram-ui--search-bg app st) 'tg-ic-slash)))
+            ;; `☺' Emoji / Sticker / GIF Picker Toggle
+            (egaf-box
+             :id 'tg-btn-emoji :width 38.0 :height 38.0 :radius 8.0 :flex-shrink 0.0
+             :align 'center :justify 'center :cursor 'hand
+             :tooltip "Emoji, Stickers & GIFs"
+             :bg (when emoji-open (egaf-style-get st :surface-2))
+             :hover (list :bg (egaf-style-get st :surface-hover))
+             :on-click (lambda (_e)
+                         (let ((next (not (egaf-untracked (egaf-get app :emoji-open)))))
+                           (egaf-set app :emoji-open next)
+                           (when (and next
+                                      (null (egaf-untracked (egaf-get app :picker-stickers))))
+                             (egaf-telegram-api-load-picker-media cl app))))
+             (egaf-telegram-ui--icon-smile
+              20.5 (if emoji-open ac ic-col) 'tg-ic-smile))
+            ;; `🎤 / ➤' Send or Record Voice Button
+            (egaf-box
+             :id 'tg-btn-send :width 40.0 :height 38.0 :radius 999.0 :flex-shrink 0.0
+             :align 'center :justify 'center :cursor 'hand
+             :tooltip (cond (edit-m "Save Edited Message")
+                            (has-draft "Send Message (Right-click for Silent / Schedule)")
+                            (t "Record Voice Note (C-c r · Right-click for options)"))
+             :hover (list :bg (egaf-style-get st :surface-hover))
+             :on-click (lambda (_e)
+                         (if (or has-draft edit-m)
+                             (egaf-telegram-api-send-or-commit cl app)
+                           (egaf-telegram-api-start-voice-recording cl app)))
+             :on-context-menu
+             (lambda (ev)
+               (egaf-ui-popup-menu
+                app ev
+                (list
+                 (list "Record Voice Note"
+                       (lambda () (egaf-telegram-api-start-voice-recording cl app))
+                       :icon 'volume :shortcut "C-c r")
+                 (list "Send Without Sound"
+                       (lambda ()
+                         (if has-draft
+                             (egaf-telegram-api-send-or-commit cl app nil t)
+                           (egaf-update app :silent-send #'not)))
+                       :icon 'volume-mute)
+                 (list (if silent-p "Disable Default Silent Mode" "Always Send Silently in Session")
+                       (lambda () (egaf-update app :silent-send #'not))
+                       :icon 'volume)
+                 (list "Schedule Message…"
+                       (lambda () (egaf-set app :schedule-modal-open t))
+                       :icon 'clock)
+                 (list "Scheduled Messages Queue…"
+                       (lambda () (egaf-telegram-api-open-scheduled-queue cl app))
+                       :icon 'list :shortcut "C-c q"))))
+             (cond
+              (edit-m
+               (egaf-icon 'check :size 18.0 :color ac))
+              (has-draft
+               (egaf-telegram-ui--icon-plane 20.0 ac 'tg-send-ic))
+              (t
+               (egaf-telegram-ui--icon-mic 20.5 ic-col 'tg-mic-ic)))))))))))
 
 (defun egaf-telegram-ui--render-conversation-pane (app st pane-w narrow-p)
   "Compose isolated Header + Timeline + Composer for Conversation Canvas."
@@ -3274,19 +3841,28 @@
 ;;;; Right Chat Info, Bio, Shared Media & Members Inspector Component
 
 (defun egaf-telegram-ui--render-info-body (app st)
-  "Render 1:1 Telegram Right Profile, Quick Actions, Members & 3x Media Grid."
+  "Render 1:1 Telegram Right Profile, Admin Actions, Members & Media Grid."
   (let* ((cl (egaf-untracked (egaf-get app :client)))
          (chat (egaf-get app :active-chat))
          (prof (egaf-get app :chat-profile))
          (cid (and chat (plist-get chat :id)))
+         (kind (or (and chat (plist-get chat :kind)) "private"))
          (title (or (and chat (plist-get chat :title)) "Chat Info"))
          (sub (or (and chat (plist-get chat :subtitle)) ""))
          (uname (or (and chat (plist-get chat :username)) ""))
+         (is-saved (and chat (egaf-telegram-api--json-bool (plist-get chat :is_saved))))
+         (is-pinned (and chat (egaf-telegram-api--json-bool (plist-get chat :is_pinned))))
          (is-muted (and chat (egaf-telegram-api--json-bool (plist-get chat :is_muted))))
          (bio (or (plist-get prof :bio) ""))
          (phone (or (plist-get prof :phone) ""))
+         (inv-link (or (plist-get prof :invite_link) ""))
+         (can-manage (egaf-telegram-api--json-bool (plist-get prof :can_manage)))
+         (can-invite (egaf-telegram-api--json-bool (plist-get prof :can_invite)))
+         (is-blocked (egaf-telegram-api--json-bool (plist-get prof :is_blocked)))
+         (common-cnt (or (plist-get prof :common_groups_count) 0))
          (members (plist-get prof :members))
          (shared (egaf-get app :shared-items))
+         (common-chats (egaf-get app :common-groups))
          (itab (or (egaf-get app :info-tab) (if (consp members) 'members 'media)))
          (fg (egaf-telegram-ui--text-col app st))
          (muted (egaf-telegram-ui--muted-col app st))
@@ -3297,7 +3873,7 @@
         (egaf-vstack :width 'fill :gap 7.0 :align 'center
           (egaf-telegram-ui--avatar
            cid title (and chat (plist-get chat :avatar)) 72.0 st
-           (and chat (egaf-telegram-api--json-bool (plist-get chat :is_saved)))
+           is-saved
            (and chat (egaf-telegram-api--json-bool (plist-get chat :is_online)))
            nil "av-info")
           (egaf-text title :size 15.0 :weight 'bold :color fg
@@ -3309,9 +3885,11 @@
            (lambda (act)
              (let ((lbl (nth 0 act))
                    (ico (nth 1 act))
-                   (fn  (nth 2 act)))
+                   (fn  (nth 2 act))
+                   (aid (nth 3 act)))
                (egaf-vstack
                 :key (format "qa-%s" lbl)
+                :id aid
                 :flex 1.0 :padding '(7 4) :gap 4.0 :radius 10.0
                 :bg card-bg :align 'center :cursor 'hand
                 :hover (list :bg (egaf-telegram-ui--hover-bg app st))
@@ -3319,32 +3897,91 @@
                 (egaf-icon ico :size 15.5 :color ac)
                 (egaf-text lbl :size 10.5 :weight 'medium :color ac :ellipsis nil))))
            (list
+            (list (if is-pinned "Unpin" "Pin")
+                  'star
+                  (lambda (_e) (egaf-telegram-api-toggle-pin-chat cl app cid))
+                  'tg-info-btn-pin)
             (list (if is-muted "Unmute" "Mute")
                   (if is-muted 'volume 'volume-mute)
-                  (lambda (_e)
-                    (egaf-telegram-api-call
-                     cl "toggle_mute_chat"
-                     (list :chat_id cid :mute (if is-muted :false t))
-                     (lambda (_ok _d _e)
-                       (let ((cp (copy-sequence chat)))
-                         (plist-put cp :is_muted (not is-muted))
-                         (egaf-batch
-                           (egaf-telegram-api--sync-active-chat-meta app cp)))
-                       (egaf-telegram-api-load-chats cl app)))))
+                  (lambda (_e) (egaf-telegram-api-toggle-mute-chat cl app cid))
+                  'tg-info-btn-mute)
             (list "Search" 'search
                   (lambda (_e)
                     (egaf-set app :chat-search-open t)
-                    (egaf-focus app 'tg-in-chat-search)))
+                    (egaf-focus app 'tg-in-chat-search))
+                  'tg-info-btn-search)
             (list "Share" 'arrow-right
                   (lambda (_e)
-                    (let ((lnk (if (string-empty-p uname)
-                                   title
-                                 (format "https://t.me/%s" uname))))
+                    (let ((lnk (cond ((not (string-empty-p uname)) (format "https://t.me/%s" uname))
+                                     ((not (string-empty-p inv-link)) inv-link)
+                                     (t title))))
                       (kill-new lnk)
-                      (egaf-telegram-api-notify app (format "Copied %s" lnk) 'success 1.5))))
-            (list "Buffer" 'list
-                  (lambda (_e) (egaf-telegram-chat-buffer))))))
+                      (egaf-telegram-api-notify app (format "Copied %s" lnk) 'success 1.5)))
+                  'tg-info-btn-share))))
+        ;; Group / Channel Management OR 1:1 Block Action Row
+        (cond
+         ((member kind '("group" "supergroup" "channel"))
+          (egaf-hstack :width 'fill :gap 6.0 :wrap t
+            (when (or can-manage (member kind '("group" "supergroup")))
+              (egaf-ui-button
+               "Edit Info" :id 'tg-info-btn-edit-chat :size 'xs :variant 'secondary
+               :on-click (lambda (_e)
+                           (egaf-batch
+                             (egaf-set app :edit-chat-title title)
+                             (egaf-set app :edit-chat-desc bio)
+                             (egaf-set app :edit-chat-modal-open t)))))
+            (when (or can-invite (member kind '("group" "supergroup")))
+              (egaf-ui-button
+               "+ Add Member" :id 'tg-info-btn-invite :size 'xs :variant 'secondary
+               :on-click (lambda (_e)
+                           (egaf-batch
+                             (egaf-set app :invite-member-ids nil)
+                             (egaf-set app :invite-member-modal-open t))
+                           (when (null (egaf-untracked (egaf-get app :contacts)))
+                             (egaf-telegram-api-call
+                              cl "get_contacts" nil
+                              (lambda (ok data _e)
+                                (when (and ok (egaf-live-p app))
+                                  (egaf-set app :contacts (plist-get data :contacts)))))))))
+            (egaf-ui-button
+             "Invite Link" :id 'tg-info-btn-invlink :size 'xs :variant 'ghost
+             :on-click (lambda (_e)
+                         (if (not (string-empty-p inv-link))
+                             (progn
+                               (kill-new inv-link)
+                               (egaf-telegram-api-notify app (format "Copied %s" inv-link) 'success 1.6))
+                           (egaf-telegram-api-call
+                            cl "create_invite_link" (list :chat_id cid)
+                            (lambda (ok data err)
+                              (when (egaf-live-p app)
+                                (if (not ok)
+                                    (egaf-telegram-api-notify app (or err "Cannot generate invite link") 'warning)
+                                  (let ((lnk (or (plist-get data :invite_link) "")))
+                                    (unless (string-empty-p lnk)
+                                      (kill-new lnk)
+                                      (egaf-telegram-api-load-chat-info cl app cid)
+                                      (egaf-telegram-api-notify app (format "Copied %s" lnk) 'success 1.8))))))))))))
+         ((and (member kind '("private" "bot")) (not is-saved))
+          (egaf-hstack :width 'fill :gap 6.0
+            (egaf-ui-button
+             (if is-blocked "Unblock User" "Block User")
+             :id 'tg-info-btn-block :width 'fill :size 'xs
+             :variant (if is-blocked 'secondary 'danger)
+             :on-click (lambda (_e)
+                         (egaf-telegram-api-call
+                          cl "toggle_block_sender"
+                          (list :chat_id cid :block (if is-blocked :false t))
+                          (lambda (ok data err)
+                            (when (egaf-live-p app)
+                              (if (not ok)
+                                  (egaf-telegram-api-notify app (or err "Block action failed") 'danger)
+                                (let ((nb (egaf-telegram-api--json-bool (plist-get data :is_blocked)))
+                                      (cp (copy-sequence (egaf-untracked (egaf-get app :chat-profile)))))
+                                  (egaf-set app :chat-profile (plist-put cp :is_blocked nb))
+                                  (egaf-telegram-api-notify
+                                   app (if nb "User blocked" "User unblocked") 'info 1.6)))))))))))
         (when (or (not (string-empty-p uname))
+                  (not (string-empty-p inv-link))
                   (not (string-empty-p phone))
                   (not (string-empty-p bio)))
           (egaf-vstack :width 'fill :padding 11.0 :gap 9.0 :radius 10.0 :bg card-bg
@@ -3356,10 +3993,18 @@
                                         app (format "Copied t.me/%s" uname) 'success 1.5))
                 (egaf-text (format "t.me/%s" uname) :size 12.5 :weight 'medium
                            :color ac :ellipsis t)
-                (egaf-text "Share Link" :size 10.5 :color muted :ellipsis nil)))
+                (egaf-text "Public Username" :size 10.5 :color muted :ellipsis nil)))
+            (when (and (string-empty-p uname) (not (string-empty-p inv-link)))
+              (egaf-vstack :gap 2.0 :cursor 'hand
+                           :on-click (lambda (_e)
+                                       (kill-new inv-link)
+                                       (egaf-telegram-api-notify
+                                        app (format "Copied %s" inv-link) 'success 1.5))
+                (egaf-text inv-link :size 12.0 :weight 'medium :color ac :ellipsis t)
+                (egaf-text "Invite Link" :size 10.5 :color muted :ellipsis nil)))
             (unless (string-empty-p phone)
               (egaf-vstack :gap 2.0
-                (egaf-text phone :size 12.5 :font "tabular" :color fg :ellipsis t)
+                (egaf-text phone :size 12.5 :font (egaf-telegram-ui--num-font st) :color fg :ellipsis t)
                 (egaf-text "Mobile" :size 10.5 :color muted :ellipsis nil)))
             (unless (string-empty-p bio)
               (egaf-vstack :gap 2.0
@@ -3371,8 +4016,11 @@
                (list (when (consp members) '(members "Members"))
                      '(media "Media")
                      '(files "Files")
-                     '(links "Links")))
-         :id 'tg-info-tabs :bind :info-tab :item-width 62.0
+                     '(links "Links")
+                     '(voice "Voice")
+                     (when (or (equal kind "private") (> common-cnt 0))
+                       '(common "Groups"))))
+         :id 'tg-info-tabs :bind :info-tab :item-width 51.0
          :on-change (lambda (_v)
                       (egaf-telegram-api-load-chat-info cl app cid)))
         (cond
@@ -3398,6 +4046,28 @@
                     (unless (string-empty-p mrole)
                       (egaf-text mrole :size 10.5 :color ac :ellipsis nil))))))
              members)))
+         ((eq itab 'common)
+          (if (null common-chats)
+              (egaf-text "No groups in common."
+                         :size 12.0 :color muted :align 'center :width 'fill)
+            (egaf-vstack :width 'fill :gap 4.0
+              (mapcar
+               (lambda (cg)
+                 (let ((gcid (plist-get cg :id))
+                       (gttl (or (plist-get cg :title) "Group"))
+                       (gsub (or (plist-get cg :subtitle) "")))
+                   (egaf-hstack
+                    :key (format "cmg-%s" gcid)
+                    :width 'fill :padding '(6 8) :gap 10.0 :radius 8.0 :align 'center
+                    :cursor 'hand
+                    :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                    :on-click (lambda (_e) (egaf-telegram-api-select-chat cl app gcid))
+                    (egaf-telegram-ui--avatar gcid gttl (plist-get cg :avatar) 34.0 st)
+                    (egaf-vstack :flex 1.0 :gap 1.5 :overflow 'hidden
+                      (egaf-text gttl :size 12.8 :weight 'medium :color fg :max-lines 1 :ellipsis t)
+                      (unless (string-empty-p gsub)
+                        (egaf-text gsub :size 10.8 :color muted :max-lines 1 :ellipsis t))))))
+               common-chats))))
          ((null shared)
           (egaf-text "No shared items in this category yet."
                      :size 12.0 :color muted :align 'center :width 'fill))
@@ -3435,7 +4105,7 @@
                                :size 12.0 :weight 'medium :color fg
                                :max-lines 2 :ellipsis t)
                     (egaf-text (egaf-telegram-api-format-chat-time (plist-get sm :date))
-                               :size 10.5 :font "tabular" :color muted :ellipsis nil)))))
+                               :size 10.5 :font (egaf-telegram-ui--num-font st) :color muted :ellipsis nil)))))
              shared))))))))
 
 (egaf-defcomponent egaf-telegram-ui--info-dock-comp (&key st)
@@ -3630,7 +4300,7 @@
                                   (egaf-telegram-api-format-bytes dl-got)
                                   (egaf-telegram-api-format-bytes dl-sz))
                         "Downloading full media…")
-                      :size 12.0 :font "tabular" :color "#E2E8F0" :ellipsis nil)
+                      :size 12.0 :font (egaf-telegram-ui--num-font st) :color "#E2E8F0" :ellipsis nil)
            (when is-vid
              (egaf-text "Playback starts automatically when ready"
                         :size 11.0 :color "#94A3B8" :ellipsis nil))))
@@ -3681,7 +4351,7 @@
                    :on-click (lambda (_e) (egaf-telegram-api-video-toggle-play cl app))
            (egaf-icon (if v-playing 'pause 'play) :size 13.5 :color "#FFFFFF"))
          (egaf-text (egaf-telegram-api-format-duration v-pos)
-                    :size 11.5 :font "tabular" :color "#E2E8F0"
+                    :size 11.5 :font (egaf-telegram-ui--num-font st) :color "#E2E8F0"
                     :flex-shrink 0.0 :ellipsis nil)
          (egaf-ui-slider
           :id 'tg-video-scrubber
@@ -3692,7 +4362,7 @@
           :on-commit (lambda (sec) (egaf-telegram-api-video-seek cl app sec))
           :style st)
          (egaf-text (egaf-telegram-api-format-duration v-dur)
-                    :size 11.5 :font "tabular" :color "#94A3B8"
+                    :size 11.5 :font (egaf-telegram-ui--num-font st) :color "#94A3B8"
                     :flex-shrink 0.0 :ellipsis nil)
          (egaf-box :id 'tg-btn-video-mute
                    :width 30.0 :height 28.0 :radius 6.0 :flex-shrink 0.0
@@ -3708,7 +4378,7 @@
                    :hover '(:bg "#FFFFFF24")
                    :tooltip "Playback Speed (v)"
                    :on-click (lambda (_e) (egaf-telegram-api-video-cycle-speed cl app))
-           (egaf-text (format "%.2gx" v-spd) :size 11.0 :weight 'bold :font "tabular"
+           (egaf-text (format "%.2gx" v-spd) :size 11.0 :weight 'bold :font (egaf-telegram-ui--num-font st)
                       :color "#F8FAFC" :ellipsis nil))
          (egaf-box :id 'tg-btn-video-loop
                    :height 24.0 :padding '(0 8) :radius 999.0 :flex-shrink 0.0
@@ -3769,7 +4439,7 @@
                                  (if (> n-items 1)
                                      (format " · %d / %d" (1+ idx) n-items)
                                    ""))
-                         :size 10.0 :weight 'bold :font "tabular"
+                         :size 10.0 :weight 'bold :font (egaf-telegram-ui--num-font st)
                          :color "#93C5FD" :ellipsis nil)))
           (egaf-text (format "%s · %dx%d"
                              (if (> date 0)
@@ -3777,7 +4447,7 @@
                                "Media")
                              (or (plist-get it :width) 0)
                              (or (plist-get it :height) 0))
-                     :size 11.2 :font "tabular" :color "#94A3B8"
+                     :size 11.2 :font (egaf-telegram-ui--num-font st) :color "#94A3B8"
                      :max-lines 1 :ellipsis t)))
       ;; Top-Right Cinema Controls: Zoom -/100%/+, Rotate, Save, Copy, External, Fullscreen, Close
       (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
@@ -3795,7 +4465,7 @@
                   :tooltip "Reset Zoom (0)"
                   :on-click (lambda (_e) (egaf-telegram-api-media-zoom app 0))
           (egaf-text (format "%d%%" (round (* zoom 100.0)))
-                     :size 11.0 :weight 'bold :font "tabular"
+                     :size 11.0 :weight 'bold :font (egaf-telegram-ui--num-font st)
                      :color "#F1F5F9" :ellipsis nil))
         (egaf-box :id 'tg-btn-media-zoom-in
                   :width 30.0 :height 30.0 :radius 7.0 :bg "#FFFFFF12"
@@ -3923,7 +4593,7 @@
        (egaf-box :min-width 21.0 :height 20.0 :padding '(0 6) :radius 999.0
                  :bg ac :align 'center :justify 'center :flex-shrink 0.0
          (egaf-text (number-to-string badge) :size 11.0 :weight 'bold
-                    :font "tabular" :color "#FFFFFF" :ellipsis nil)))
+                    :font (egaf-telegram-ui--num-font st) :color "#FFFFFF" :ellipsis nil)))
      right-node)))
 
 (defun egaf-telegram-ui--render-nav-drawer (app st vh)
@@ -3987,19 +4657,11 @@
             (egaf-telegram-ui--nav-row
              app st 'tg-nav-new-group "New Group" 'group
              (lambda (_e)
-               (egaf-batch
-                 (egaf-set app :nav-drawer-open nil)
-                 (egaf-set app :create-chat-title "")
-                 (egaf-set app :create-chat-desc "")
-                 (egaf-set app :create-chat-kind 'group))))
+               (egaf-telegram-ui--prepare-create-chat app cl 'group)))
             (egaf-telegram-ui--nav-row
              app st 'tg-nav-new-channel "New Channel" 'channel
              (lambda (_e)
-               (egaf-batch
-                 (egaf-set app :nav-drawer-open nil)
-                 (egaf-set app :create-chat-title "")
-                 (egaf-set app :create-chat-desc "")
-                 (egaf-set app :create-chat-kind 'channel))))
+               (egaf-telegram-ui--prepare-create-chat app cl 'channel)))
             (egaf-telegram-ui--nav-row
              app st 'tg-nav-join "Join by Link / @username" 'arrow-right
              (lambda (_e)
@@ -4058,7 +4720,7 @@
                         :flex-shrink 0.0 :bg "#FFFFFF")))))
         (egaf-vstack :width 'fill :padding '(12 18 14 18) :gap 2.0
           (egaf-text "Telegram Desktop" :size 12.0 :weight 'semibold :color muted)
-          (egaf-text "Version 7.5.4 · EGAF GPU" :size 11.0 :font "tabular"
+          (egaf-text "Version 7.5.4 · EGAF GPU" :size 11.0 :font (egaf-telegram-ui--num-font st)
                      :color (egaf-color-alpha muted 0.80))))))))
 
 (cl-defun egaf-telegram-ui--floating-modal (app st open-p &key key id close-id
@@ -4116,7 +4778,17 @@
   "Render Forward Message destination picker modal when `:forward-msg' is set."
   (let* ((fmsg (egaf-get app :forward-msg))
          (cl (egaf-untracked (egaf-get app :client)))
-         (chats (when fmsg (egaf-get app :chats))))
+         (fq (if fmsg (downcase (string-trim (or (egaf-get app :forward-search) ""))) ""))
+         (all-chats (when fmsg (egaf-get app :chats)))
+         (chats (if (or (null fmsg) (string-empty-p fq))
+                    all-chats
+                  (cl-remove-if-not
+                   (lambda (c)
+                     (or (string-match-p (regexp-quote fq)
+                                         (downcase (or (plist-get c :title) "")))
+                         (string-match-p (regexp-quote fq)
+                                         (downcase (or (plist-get c :username) "")))))
+                   all-chats))))
     (egaf-ui-modal
      (not (null fmsg))
      :key 'tg-forward-modal
@@ -4126,30 +4798,44 @@
                               (length (egaf-get app :marked-msg-ids))))
                      (fmsg (or (plist-get fmsg :preview) ""))
                      (t ""))
-     :width 400.0
-     :on-close (lambda () (egaf-set app :forward-msg nil))
+     :width 420.0
+     :on-close (lambda ()
+                 (egaf-batch
+                   (egaf-set app :forward-msg nil)
+                   (egaf-set app :forward-search "")))
      :body
      (when fmsg
-       (egaf-scroll :scroll-id 'tg-fwd-scroll :width 'fill :height 280.0
-         (egaf-vstack :width 'fill :gap 4.0
-           (mapcar
-            (lambda (ch)
-              (let ((cid (plist-get ch :id))
-                    (title (or (plist-get ch :title) "Chat")))
-                (egaf-hstack
-                 :key (format "fwd-%s" cid)
-                 :width 'fill :height 46.0 :padding '(0 10) :gap 10.0 :radius 8.0
-                 :align 'center :cursor 'hand
-                 :hover (list :bg (egaf-style-get st :surface-hover))
-                 :on-click (lambda (_e)
-                             (egaf-set app :forward-msg nil)
-                             (egaf-telegram-api-forward-message cl app fmsg cid))
-                 (egaf-telegram-ui--avatar
-                  cid title (plist-get ch :avatar) 32.0 st
-                  (egaf-telegram-api--json-bool (plist-get ch :is_saved)))
-                 (egaf-text title :flex 1.0 :size 13.0 :weight 'medium
-                            :color (egaf-style-get st :text) :max-lines 1 :ellipsis t))))
-            chats)))))))
+       (egaf-vstack :width 'fill :gap 10.0
+         (egaf-ui-input :id 'tg-fwd-search :bind :forward-search :width 'fill
+                        :placeholder "Filter destination chat…")
+         (egaf-hstack :width 'fill :justify 'between :align 'center
+           (egaf-text "Hide sender name (Forward without quote)"
+                      :size 12.2 :color (egaf-style-get st :text-secondary))
+           (egaf-ui-toggle :id 'tg-fwd-no-quote :bind :forward-no-quote))
+         (egaf-scroll :scroll-id 'tg-fwd-scroll :width 'fill :height 260.0
+           (egaf-vstack :width 'fill :gap 4.0
+             (mapcar
+              (lambda (ch)
+                (let ((cid (plist-get ch :id))
+                      (title (or (plist-get ch :title) "Chat")))
+                  (egaf-hstack
+                   :key (format "fwd-%s" cid)
+                   :id (intern (format "tg-fwd-target-%s" cid))
+                   :width 'fill :height 46.0 :padding '(0 10) :gap 10.0 :radius 8.0
+                   :align 'center :cursor 'hand
+                   :hover (list :bg (egaf-style-get st :surface-hover))
+                   :on-click (lambda (_e)
+                               (let ((no-q (egaf-untracked (egaf-get app :forward-no-quote))))
+                                 (egaf-batch
+                                   (egaf-set app :forward-msg nil)
+                                   (egaf-set app :forward-search ""))
+                                 (egaf-telegram-api-forward-message cl app fmsg cid no-q)))
+                   (egaf-telegram-ui--avatar
+                    cid title (plist-get ch :avatar) 32.0 st
+                    (egaf-telegram-api--json-bool (plist-get ch :is_saved)))
+                   (egaf-text title :flex 1.0 :size 13.0 :weight 'medium
+                              :color (egaf-style-get st :text) :max-lines 1 :ellipsis t))))
+              chats))))))))
 
 (defun egaf-telegram-ui--render-my-profile-modal (app st)
   "Render My Profile viewer & editor modal."
@@ -4187,30 +4873,70 @@
            (egaf-ui-button "Save Profile" :id 'tg-btn-save-profile :variant 'primary :size 'sm
                            :on-click (lambda (_e) (egaf-telegram-api-save-my-profile cl app)))))))))
 
-(defun egaf-telegram-ui--render-create-chat-modal (app _st)
-  "Render New Group / New Channel modal."
+(defun egaf-telegram-ui--render-create-chat-modal (app st)
+  "Render New Group (with Forum toggle & member picker) or New Channel modal."
   (let* ((ckind (egaf-get app :create-chat-kind))
          (cl (egaf-untracked (egaf-get app :client)))
-         (is-chan (eq ckind 'channel)))
+         (is-chan (eq ckind 'channel))
+         (contacts (when (and ckind (not is-chan)) (egaf-get app :contacts)))
+         (sel-uids (when (and ckind (not is-chan)) (egaf-get app :create-chat-member-ids)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st))
+         (ac (egaf-telegram-ui--accent-col app st)))
     (egaf-ui-modal
      (not (null ckind))
      :key 'tg-create-chat-modal
      :title (if is-chan "New Channel" "New Group")
      :subtitle (if is-chan
-                   "Channels are for broadcasting messages to unlimited audiences."
-                 "Groups are great for communities and team discussions.")
-     :width 400.0
+                   "Channels broadcast messages to unlimited subscribers."
+                 "Create a group or supergroup forum and invite members.")
+     :width 420.0
      :on-close (lambda () (egaf-set app :create-chat-kind nil))
      :body
      (when ckind
-       (egaf-vstack :width 'fill :gap 12.0
+       (egaf-vstack :id 'tg-create-chat-modal :width 'fill :gap 10.0
          (egaf-ui-input :id 'tg-create-title :bind :create-chat-title :width 'fill
                         :label (if is-chan "Channel Name" "Group Name")
                         :placeholder (if is-chan "e.g. My Dev Notes" "e.g. Project Team"))
-         (when is-chan
-           (egaf-ui-input :id 'tg-create-desc :bind :create-chat-desc :width 'fill
-                          :label "Description (optional)"
-                          :placeholder "What is this channel about?"))
+         (egaf-ui-input :id 'tg-create-desc :bind :create-chat-desc :width 'fill
+                        :label "Description (optional)"
+                        :placeholder "Topic or purpose…")
+         (unless is-chan
+           (egaf-hstack :width 'fill :justify 'between :align 'center
+             (egaf-text "Enable Forum Topics (Supergroup)" :size 12.5 :color fg)
+             (egaf-ui-toggle :id 'tg-create-forum :bind :create-chat-is-forum)))
+         (when (and (not is-chan) (consp contacts))
+           (egaf-vstack :width 'fill :gap 5.0
+             (egaf-text (format "Invite Contacts (%d selected)" (length sel-uids))
+                        :size 11.8 :weight 'semibold :color muted)
+             (egaf-scroll :scroll-id 'tg-create-mem-sc :width 'fill :height 150.0
+               (egaf-vstack :width 'fill :gap 3.0
+                 (mapcar
+                  (lambda (c)
+                    (let* ((uid (plist-get c :id))
+                           (nm (or (plist-get c :name) "Contact"))
+                           (picked (memql uid sel-uids)))
+                      (egaf-hstack
+                       :key (format "cmem-%s" uid)
+                       :id (intern (format "tg-create-mem-%s" uid))
+                       :width 'fill :height 36.0 :padding '(0 8) :gap 9.0 :radius 7.0
+                       :align 'center :cursor 'hand
+                       :bg (when picked (egaf-color-alpha ac 0.14))
+                       :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                       :on-click (lambda (_e)
+                                   (let ((cur (egaf-untracked (egaf-get app :create-chat-member-ids))))
+                                     (egaf-set app :create-chat-member-ids
+                                               (if (memql uid cur)
+                                                   (remq uid cur)
+                                                 (cons uid cur)))))
+                       (egaf-box :width 17.0 :height 17.0 :radius 5.0 :flex-shrink 0.0
+                                 :bg (if picked ac 'transparent)
+                                 :border (if picked ac muted) :border-width 1.3
+                                 :align 'center :justify 'center
+                         (when picked (egaf-icon 'check :size 10.0 :color "#FFFFFF")))
+                       (egaf-text nm :flex 1.0 :size 12.6 :weight 'medium :color fg
+                                  :max-lines 1 :ellipsis t))))
+                  contacts)))))
          (egaf-hstack :width 'fill :gap 8.0 :justify 'end
            (egaf-ui-button "Cancel" :variant 'secondary :size 'sm
                            :on-click (lambda (_e) (egaf-set app :create-chat-kind nil)))
@@ -4305,7 +5031,12 @@
             (list (cons "In 10 Minutes" (+ now 600))
                   (cons "In 1 Hour" (+ now 3600))
                   (cons "In 3 Hours" (+ now 10800))
-                  (cons "Tomorrow (+24 Hours)" (+ now 86400))))))))))
+                  (cons "Tomorrow (+24 Hours)" (+ now 86400))))
+           (egaf-ui-button
+            "View Scheduled Queue…" :id 'tg-btn-open-sched-queue
+            :width 'fill :variant 'ghost :size 'sm
+            :on-click (lambda (_e)
+                        (egaf-telegram-api-open-scheduled-queue cl app)))))))))
 
 (defun egaf-telegram-ui--render-thread-modal (app st vw vh)
   "Render centered Thread / Replies Inspector modal (`↩ N Replies')."
@@ -4348,7 +5079,7 @@
                   (egaf-text (or (plist-get m :sender_name) "Member")
                              :size 12.0 :weight 'bold :color ac :max-lines 1 :ellipsis t)
                   (egaf-text (egaf-telegram-api-format-clock (plist-get m :date))
-                             :size 11.0 :font "tabular" :color muted :ellipsis nil))
+                             :size 11.0 :font (egaf-telegram-ui--num-font st) :color muted :ellipsis nil))
                 (egaf-text (or (plist-get (plist-get m :content) :text)
                                (plist-get m :preview) "")
                            :width 'fill :size 13.0 :color fg :wrap t)))
@@ -4429,11 +5160,7 @@
       (egaf-ui-button
        "New Group" :id 'tg-btn-contacts-new-group :variant 'ghost :size 'sm
        :on-click (lambda (_e)
-                   (egaf-batch
-                     (egaf-set app :contacts-modal-open nil)
-                     (egaf-set app :create-chat-title "")
-                     (egaf-set app :create-chat-desc "")
-                     (egaf-set app :create-chat-kind 'group))))
+                   (egaf-telegram-ui--prepare-create-chat app cl 'group)))
       (egaf-ui-button
        "Close" :id 'tg-btn-contacts-done :variant 'secondary :size 'sm
        :on-click (lambda (_e) (egaf-set app :contacts-modal-open nil)))))))
@@ -4490,7 +5217,7 @@
                                         ""))
                               :size 12.0 :color muted :max-lines 1 :ellipsis t))
                  (egaf-text (egaf-telegram-api-format-chat-time (plist-get c :date))
-                            :size 11.5 :font "tabular" :color muted :ellipsis nil))))
+                            :size 11.5 :font (egaf-telegram-ui--num-font st) :color muted :ellipsis nil))))
             calls))))
      :footer
      (list
@@ -4595,19 +5322,72 @@
                               (or (egaf-style-get st :accent) "#5A9EE6"))
                         (list 'tg-night "Night" "#1E2126" "#252930" "#21374F")
                         (list 'tg-day   "Day"   "#F8F9FB" "#FFFFFF" "#DFECFA"))))
-               (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0 :wrap t
-                 (egaf-text "UI Font" :size 12.8 :weight 'medium :color fg)
-                 (egaf-ui-segmented
-                  '((system "SF × 苹方") (wenkai "霞鹜文楷") (sarasa-geek "更纱黑体"))
-                  :id 'tg-set-font :bind :font-preset :item-width 74.0
-                  :on-change (lambda (v)
-                               (egaf-telegram-ui-apply-style app nil v)
-                               (egaf-telegram-api-save-settings app))))
+               (let* ((cur-fp (or (egaf-get app :font-preset)
+                                  egaf-telegram-default-font
+                                  'wenkai))
+                      (cur-fmeta (alist-get cur-fp egaf-telegram-font-presets))
+                      (cur-fdesc (or (plist-get cur-fmeta :desc) "")))
+                 (egaf-vstack :id 'tg-set-font :width 'fill :gap 7.0
+                   (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0
+                     (egaf-text "UI Font (Latin × CJK)" :size 12.8 :weight 'medium :color fg)
+                     (unless (string-empty-p cur-fdesc)
+                       (egaf-text cur-fdesc :size 11.5 :color muted :ellipsis t)))
+                   (egaf-hstack :width 'fill :gap 6.0 :wrap t :align 'center
+                     (mapcar
+                      (lambda (entry)
+                        (let* ((fp-id (car entry))
+                               (fpl (cdr entry))
+                               (flbl (or (plist-get fpl :label) (symbol-name fp-id)))
+                               (act-p (eq cur-fp fp-id)))
+                          (egaf-ui-button
+                           flbl
+                           :key (format "fp-%s" fp-id)
+                           :id (intern (format "tg-font-%s" fp-id))
+                           :size 'xs
+                           :variant (if act-p 'secondary 'ghost)
+                           :active act-p
+                           :tooltip (plist-get fpl :desc)
+                           :on-click (lambda (_e)
+                                       (egaf-telegram-ui-apply-style app nil fp-id)
+                                       (egaf-telegram-api-save-settings app)))))
+                      egaf-telegram-font-presets))))
                (egaf-hstack :width 'fill :justify 'between :align 'center
                  (egaf-text "Show Chat Folders Rail" :size 12.8 :weight 'medium :color fg)
                  (egaf-ui-toggle
                   :id 'tg-set-rail :bind :folder-rail-open
                   :on-change (lambda (_v) (egaf-telegram-api-save-settings app)))))
+
+             (let ((folders (egaf-get app :folders)))
+               (egaf-vstack :width 'fill :padding '(12 14) :gap 9.0 :radius 12.0 :bg card-bg
+                 (egaf-hstack :width 'fill :justify 'between :align 'center
+                   (egaf-text "Chat Folders" :size 12.0 :weight 'bold :color ac)
+                   (egaf-ui-button
+                    "+ New Folder" :id 'tg-btn-settings-new-folder :size 'xs :variant 'secondary
+                    :on-click (lambda (_e) (egaf-telegram-api-open-folder-editor cl app 0))))
+                 (if (null folders)
+                     (egaf-text "Built-in categories active (Personal, Groups, Channels, Bots)."
+                                :width 'fill :size 11.8 :color muted :wrap t)
+                   (egaf-vstack :width 'fill :gap 5.0
+                     (mapcar
+                      (lambda (f)
+                        (let ((fid (plist-get f :id))
+                              (fttl (or (plist-get f :title) "Folder")))
+                          (egaf-hstack
+                           :key (format "sfld-%s" fid)
+                           :width 'fill :justify 'between :align 'center :gap 8.0
+                           (egaf-text fttl :flex 1.0 :size 12.6 :weight 'medium :color fg :ellipsis t)
+                           (egaf-hstack :gap 4.0 :align 'center
+                             (egaf-ui-button
+                              "Edit" :id (intern (format "tg-btn-edit-folder-%s" fid))
+                              :size 'xs :variant 'ghost
+                              :on-click (lambda (_e)
+                                          (egaf-telegram-api-open-folder-editor cl app fid)))
+                             (egaf-ui-button
+                              "Delete" :id (intern (format "tg-btn-del-folder-%s" fid))
+                              :size 'xs :variant 'ghost
+                              :on-click (lambda (_e)
+                                          (egaf-telegram-api-delete-folder cl app fid)))))))
+                      folders)))))
 
              (egaf-vstack :width 'fill :padding '(12 14) :gap 10.0 :radius 12.0 :bg card-bg
                (egaf-text "Chat & Privacy" :size 12.0 :weight 'bold :color ac)
@@ -4624,23 +5404,81 @@
                               :size 11.0 :color muted :wrap t))
                  (egaf-ui-toggle
                   :id 'tg-set-autoread :bind :auto-read
+                  :on-change (lambda (_v) (egaf-telegram-api-save-settings app))))
+               (egaf-hstack :width 'fill :justify 'between :align 'center
+                 (egaf-vstack :flex 1.0 :gap 1.5
+                   (egaf-text "Incoming Mention & DM Alerts" :size 12.8 :weight 'medium :color fg)
+                   (egaf-text "Show alerts when mentioned or messaged in unmuted chats"
+                              :size 11.0 :color muted :wrap t))
+                 (egaf-ui-toggle
+                  :id 'tg-set-notify :bind :notify-mentions
                   :on-change (lambda (_v) (egaf-telegram-api-save-settings app)))))
 
-             (egaf-vstack :width 'fill :padding '(12 14) :gap 10.0 :radius 12.0 :bg card-bg
-               (egaf-text "Connection & Proxy" :size 12.0 :weight 'bold :color ac)
-               (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0 :wrap t
-                 (egaf-text "Proxy" :size 12.8 :weight 'medium :color fg)
+             (let ((pmode (or (egaf-get app :proxy-mode) "direct"))
+                   (plat (or (egaf-get app :proxy-latency) "")))
+               (egaf-vstack :width 'fill :padding '(12 14) :gap 10.0 :radius 12.0 :bg card-bg
+                 (egaf-hstack :width 'fill :justify 'between :align 'center
+                   (egaf-text "Connection & Proxy" :size 12.0 :weight 'bold :color ac)
+                   (unless (string-empty-p plat)
+                     (egaf-text plat :size 11.5 :weight 'semibold
+                                :font (egaf-telegram-ui--num-font st) :color ac :ellipsis nil)))
                  (egaf-ui-segmented
-                  '(("direct" "Direct") ("socks5" "SOCKS5 :7890") ("http" "HTTP :7890"))
-                  :id 'tg-set-proxy :bind :proxy-mode :item-width 86.0
-                  :on-change (lambda (v)
-                               (egaf-telegram-api-save-settings app)
-                               (egaf-telegram-api-call
-                                cl "set_proxy"
-                                (list :mode v
-                                      :server (or (egaf-untracked (egaf-get app :proxy-server)) "127.0.0.1")
-                                      :port (or (egaf-untracked (egaf-get app :proxy-port)) 7890))
-                                nil)))))
+                  '(("direct" "Direct") ("socks5" "SOCKS5") ("http" "HTTP") ("mtproto" "MTProto"))
+                  :id 'tg-set-proxy :bind :proxy-mode :item-width 74.0
+                  :on-change (lambda (_v) (egaf-telegram-api-save-settings app)))
+                 (unless (equal pmode "direct")
+                   (egaf-vstack :width 'fill :gap 8.0
+                     (egaf-hstack :width 'fill :gap 8.0
+                       (egaf-box :flex 1.0
+                         (egaf-ui-input :id 'tg-proxy-host-input :bind :proxy-server :width 'fill
+                                        :label "Host" :placeholder "127.0.0.1"))
+                       (egaf-ui-input :id 'tg-proxy-port-input :bind :proxy-port-str :width 96.0
+                                      :label "Port" :placeholder "7890"))
+                     (if (equal pmode "mtproto")
+                         (egaf-ui-input :id 'tg-proxy-secret-input :bind :proxy-secret :width 'fill
+                                        :label "MTProto Secret (Hex / Base64)"
+                                        :placeholder "ee...")
+                       (egaf-hstack :width 'fill :gap 8.0
+                         (egaf-box :flex 1.0
+                           (egaf-ui-input :id 'tg-proxy-user-input :bind :proxy-username :width 'fill
+                                          :label "Username (optional)" :placeholder "user"))
+                         (egaf-box :flex 1.0
+                           (egaf-ui-input :id 'tg-proxy-pass-input :bind :proxy-password :width 'fill
+                                          :label "Password (optional)" :placeholder "pass"))))))
+                 (egaf-hstack :width 'fill :gap 8.0 :justify 'end
+                   (egaf-ui-button
+                    "Ping" :id 'tg-btn-ping-proxy :size 'xs :variant 'secondary
+                    :on-click (lambda (_e) (egaf-telegram-api-apply-proxy cl app t)))
+                   (egaf-ui-button
+                    "Apply & Ping" :id 'tg-btn-apply-proxy :size 'xs :variant 'primary
+                    :on-click (lambda (_e) (egaf-telegram-api-apply-proxy cl app nil))))))
+
+             (let ((sstats (egaf-get app :storage-stats)))
+               (egaf-vstack :width 'fill :padding '(12 14) :gap 10.0 :radius 12.0 :bg card-bg
+                 (egaf-text "Storage & Active Devices" :size 12.0 :weight 'bold :color ac)
+                 (egaf-text
+                  (if (consp sstats)
+                      (format "Media Cache: %s (%d files) · Database: %s"
+                              (egaf-telegram-api-format-bytes (or (plist-get sstats :files_size) 0))
+                              (or (plist-get sstats :file_count) 0)
+                              (egaf-telegram-api-format-bytes
+                               (or (plist-get sstats :database_size)
+                                   (plist-get sstats :db_size)
+                                   0)))
+                    "Manage local TDLib media cache and signed-in Telegram sessions.")
+                  :width 'fill :size 11.8 :color muted :wrap t)
+                 (egaf-hstack :width 'fill :gap 6.0 :wrap t
+                   (egaf-ui-button
+                    "Refresh Stats" :id 'tg-btn-storage-refresh :size 'xs :variant 'secondary
+                    :on-click (lambda (_e) (egaf-telegram-api-refresh-storage-stats cl app)))
+                   (egaf-ui-button
+                    "Clear Media Cache" :id 'tg-btn-clear-cache :size 'xs :variant 'secondary
+                    :on-click (lambda (_e) (egaf-telegram-api-clear-media-cache cl app)))
+                   (egaf-ui-button
+                    "Active Devices…" :id 'tg-btn-open-sessions :size 'xs :variant 'secondary
+                    :on-click (lambda (_e)
+                                (funcall close-fn)
+                                (egaf-telegram-api-open-active-sessions cl app)))))))
 
              (egaf-hstack :width 'fill :padding '(10 14) :radius 12.0 :bg card-bg
                           :justify 'between :align 'center
@@ -4664,7 +5502,617 @@
                                   cl "auth_logout" nil
                                   (lambda (ok data _e)
                                     (when ok
-                                      (egaf-telegram-api--apply-auth-snapshot app data)))))))))))))))))
+                                      (egaf-telegram-api--apply-auth-snapshot app data))))))))))))))))
+
+(defun egaf-telegram-ui--render-attach-modal (app st)
+  "Render pre-send Attachment Preview modal (Photo/File, Spoiler, Caption)."
+  (let* ((open-p (egaf-get app :attach-modal-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (fpath (if open-p (or (egaf-get app :attach-path) "") ""))
+         (fname (if (string-empty-p fpath) "Attachment" (file-name-nondirectory fpath)))
+         (ext (downcase (or (file-name-extension fname) "")))
+         (is-img (and (member ext '("jpg" "jpeg" "png" "webp"))
+                      (egaf-telegram-api-file-exists-p fpath)))
+         (as-ph (when open-p (egaf-get app :attach-as-photo)))
+         (spoil (when open-p (egaf-get app :attach-spoiler)))
+         (fg (egaf-telegram-ui--text-col app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-attach-modal
+     :title "Send Attachment"
+     :subtitle fname
+     :width 420.0
+     :on-close (lambda () (egaf-set app :attach-modal-open nil))
+     :body
+     (when open-p
+       (egaf-vstack :id 'tg-attach-modal :width 'fill :gap 10.0
+         (when is-img
+           (egaf-box :width 'fill :height 180.0 :radius 10.0 :clip t
+                     :bg (egaf-style-get st :surface-2)
+                     :align 'center :justify 'center
+             (egaf-image fpath :width 'fill :height 180.0 :fit 'contain
+                         :blur (when (and as-ph spoil) 18.0))))
+         (egaf-hstack :width 'fill :justify 'between :align 'center
+           (egaf-text "Compress Media (Photo / Streaming Video)" :size 12.5 :color fg)
+           (egaf-ui-toggle :id 'tg-attach-as-photo :bind :attach-as-photo))
+         (when as-ph
+           (egaf-hstack :width 'fill :justify 'between :align 'center
+             (egaf-text "Hide with Spoiler Blur" :size 12.5 :color fg)
+             (egaf-ui-toggle :id 'tg-attach-spoiler :bind :attach-spoiler)))
+         (egaf-hstack :width 'fill :justify 'between :align 'center
+           (egaf-text "Send Without Notification Sound" :size 12.5 :color fg)
+           (egaf-ui-toggle :id 'tg-attach-silent :bind :attach-silent))
+         (egaf-ui-input :id 'tg-attach-caption :bind :attach-caption :width 'fill
+                        :label "Caption (optional)" :placeholder "Add a caption…")
+         (egaf-hstack :width 'fill :gap 8.0 :justify 'end
+           (egaf-ui-button
+            "Schedule (+1h)" :id 'tg-btn-attach-schedule :variant 'ghost :size 'sm
+            :on-click (lambda (_e)
+                        (egaf-telegram-api-confirm-attach-send
+                         cl app (+ (round (float-time)) 3600))))
+           (egaf-ui-button
+            "Cancel" :variant 'secondary :size 'sm
+            :on-click (lambda (_e) (egaf-set app :attach-modal-open nil)))
+           (egaf-ui-button
+            "Send" :id 'tg-btn-attach-send :variant 'primary :size 'sm
+            :on-click (lambda (_e)
+                        (egaf-telegram-api-confirm-attach-send cl app)))))))))
+
+(defun egaf-telegram-ui--render-scheduled-queue-modal (app st)
+  "Render Scheduled Messages Queue modal (`Send Now' / `Delete')."
+  (let* ((open-p (egaf-get app :scheduled-queue-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (cid (egaf-untracked (egaf-get app :active-chat-id)))
+         (items (when open-p (egaf-get app :scheduled-messages)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st))
+         (card-bg (egaf-telegram-ui--search-bg app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-scheduled-queue-modal
+     :title "Scheduled Messages"
+     :subtitle "Pending scheduled messages in this conversation."
+     :width 440.0
+     :on-close (lambda () (egaf-set app :scheduled-queue-open nil))
+     :body
+     (when open-p
+       (if (null items)
+           (egaf-box :id 'tg-scheduled-queue-modal :width 'fill :padding '(20 8) :align 'center :justify 'center
+             (egaf-text "No scheduled messages in this chat." :size 12.6 :color muted))
+         (egaf-scroll :id 'tg-scheduled-queue-modal :scroll-id 'tg-sched-q-sc :width 'fill :height 260.0
+           (egaf-vstack :width 'fill :gap 7.0
+             (mapcar
+              (lambda (m)
+                (let ((mid (plist-get m :id))
+                      (dt (or (plist-get m :date) 0)))
+                  (egaf-vstack
+                   :key (format "schm-%s" mid)
+                   :width 'fill :padding '(9 11) :gap 6.0 :radius 9.0 :bg card-bg
+                   (egaf-hstack :width 'fill :justify 'between :align 'center
+                     (egaf-text (if (> dt 0)
+                                    (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time dt))
+                                  "Scheduled")
+                                :size 11.5 :weight 'semibold
+                                :font (egaf-telegram-ui--num-font st) :color muted)
+                     (egaf-hstack :gap 6.0 :align 'center
+                       (egaf-ui-button
+                        "Send Now" :id (intern (format "tg-btn-sched-now-%s" mid))
+                        :size 'xs :variant 'primary
+                        :on-click (lambda (_e)
+                                    (egaf-telegram-api-call
+                                     cl "send_scheduled_now"
+                                     (list :chat_id cid :message_id mid)
+                                     (lambda (ok data _e)
+                                       (when (and ok (egaf-live-p app))
+                                         (when-let* ((sent (plist-get data :message)))
+                                           (egaf-telegram-api--append-sent-msg cl app sent))
+                                         (egaf-telegram-api-open-scheduled-queue cl app))))))
+                       (egaf-ui-button
+                        "Delete" :id (intern (format "tg-btn-sched-del-%s" mid))
+                        :size 'xs :variant 'danger
+                        :on-click (lambda (_e)
+                                    (egaf-telegram-api-call
+                                     cl "delete_scheduled_messages"
+                                     (list :chat_id cid :message_ids (vector mid))
+                                     (lambda (ok _d _e)
+                                       (when (and ok (egaf-live-p app))
+                                         (egaf-telegram-api-open-scheduled-queue cl app))))))))
+                   (egaf-text (or (plist-get m :preview) "")
+                              :width 'fill :size 12.8 :color fg :max-lines 2 :ellipsis t))))
+              items))))))))
+
+(defun egaf-telegram-ui--render-pinned-list-modal (app st)
+  "Render All Pinned Messages modal with 1-click history context jump."
+  (let* ((open-p (egaf-get app :pinned-list-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (cid (egaf-untracked (egaf-get app :active-chat-id)))
+         (items (when open-p (egaf-get app :pinned-list-items)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st))
+         (ac (egaf-telegram-ui--accent-col app st))
+         (card-bg (egaf-telegram-ui--search-bg app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-pinned-list-modal
+     :title "Pinned Messages"
+     :subtitle "Click any pinned message to jump to its context in history."
+     :width 440.0
+     :on-close (lambda () (egaf-set app :pinned-list-open nil))
+     :body
+     (when open-p
+       (if (null items)
+           (egaf-box :id 'tg-pinned-list-modal :width 'fill :padding '(20 8) :align 'center :justify 'center
+             (egaf-text "No pinned messages in this conversation." :size 12.6 :color muted))
+         (egaf-scroll :id 'tg-pinned-list-modal :scroll-id 'tg-pin-list-sc :width 'fill :height 280.0
+           (egaf-vstack :width 'fill :gap 6.0
+             (mapcar
+              (lambda (m)
+                (let ((mid (plist-get m :id)))
+                  (egaf-hstack
+                   :key (format "pinl-%s" mid)
+                   :id (intern (format "tg-pin-item-%s" mid))
+                   :width 'fill :padding '(8 11) :gap 10.0 :radius 9.0
+                   :bg card-bg :align 'center :cursor 'hand
+                   :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                   :on-click (lambda (_e)
+                               (egaf-set app :pinned-list-open nil)
+                               (egaf-telegram-api-jump-to-message cl app cid mid))
+                   (egaf-vstack :flex 1.0 :gap 2.5 :overflow 'hidden
+                     (egaf-hstack :width 'fill :justify 'between :align 'center
+                       (egaf-text (or (plist-get m :sender_name) "Pinned")
+                                  :size 12.0 :weight 'bold :color ac :max-lines 1 :ellipsis t)
+                       (egaf-text (egaf-telegram-api-format-chat-time (plist-get m :date))
+                                  :size 11.0 :font (egaf-telegram-ui--num-font st) :color muted))
+                     (egaf-text (or (plist-get m :preview) "")
+                                :size 12.6 :color fg :max-lines 2 :ellipsis t))
+                   (egaf-ui-button
+                    "Unpin" :id (intern (format "tg-btn-unpin-item-%s" mid))
+                    :size 'xs :variant 'ghost
+                    :on-click (lambda (ev)
+                                (egaf-stop-propagation ev)
+                                (egaf-telegram-api-pin-message cl app m t)
+                                (egaf-set app :pinned-list-items
+                                          (cl-remove-if (lambda (x) (eql (plist-get x :id) mid))
+                                                        (egaf-untracked (egaf-get app :pinned-list-items)))))))))
+              items))))))))
+
+(defun egaf-telegram-ui--render-jump-date-modal (app _st)
+  "Render Jump to Date (`YYYY-MM-DD') modal (`getChatMessageByDate')."
+  (let ((open-p (egaf-get app :jump-date-open))
+        (cl (egaf-untracked (egaf-get app :client))))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-jump-date-modal
+     :title "Jump to Date"
+     :subtitle "Enter a calendar date (`YYYY-MM-DD') to view messages from that day."
+     :width 380.0
+     :on-close (lambda () (egaf-set app :jump-date-open nil))
+     :body
+     (when open-p
+       (let ((now (float-time)))
+         (egaf-vstack :id 'tg-jump-date-modal :width 'fill :gap 10.0
+           (egaf-ui-input :id 'tg-jump-date-input :bind :jump-date-str :width 'fill
+                          :label "Date (YYYY-MM-DD)" :placeholder "2026-12-28"
+                          :on-submit (lambda (v) (egaf-telegram-api-jump-to-date cl app v)))
+           (egaf-hstack :width 'fill :gap 6.0
+             (mapcar
+              (lambda (p)
+                (let ((lbl (car p))
+                      (dstr (cdr p)))
+                  (egaf-box :flex 1.0
+                    (egaf-ui-button
+                     lbl :width 'fill :size 'xs :variant 'secondary
+                     :on-click (lambda (_e)
+                                 (egaf-set app :jump-date-str dstr)
+                                 (egaf-telegram-api-jump-to-date cl app dstr))))))
+              (list (cons "Today" (format-time-string "%Y-%m-%d" (seconds-to-time now)))
+                    (cons "-7 Days" (format-time-string "%Y-%m-%d" (seconds-to-time (- now (* 7 86400)))))
+                    (cons "-30 Days" (format-time-string "%Y-%m-%d" (seconds-to-time (- now (* 30 86400))))))))
+           (egaf-hstack :width 'fill :gap 8.0 :justify 'end
+             (egaf-ui-button "Cancel" :variant 'secondary :size 'sm
+                             :on-click (lambda (_e) (egaf-set app :jump-date-open nil)))
+             (egaf-ui-button "Jump" :id 'tg-btn-confirm-jump-date :variant 'primary :size 'sm
+                             :on-click (lambda (_e)
+                                         (egaf-telegram-api-jump-to-date cl app))))))))))
+
+(defun egaf-telegram-ui--render-reaction-picker-modal (app st)
+  "Render 36-Emoji Full Reaction Picker modal for `:reaction-picker-msg'."
+  (let* ((rmsg (egaf-get app :reaction-picker-msg))
+         (cl (egaf-untracked (egaf-get app :client))))
+    (egaf-ui-modal
+     (not (null rmsg))
+     :key 'tg-reaction-picker-modal
+     :title "Add Reaction"
+     :subtitle (if rmsg (or (plist-get rmsg :preview) "") "")
+     :width 364.0
+     :on-close (lambda () (egaf-set app :reaction-picker-msg nil))
+     :body
+     (when rmsg
+       (egaf-hstack :id 'tg-reaction-picker-modal :width 'fill :gap 6.0 :wrap t :align 'center :justify 'center
+         (cl-loop
+          for em in (seq-take egaf-telegram-ui--emoji-catalog 36)
+          for idx from 0
+          collect
+          (let ((emoji em))
+            (egaf-box
+             :key (format "rxp-%d" idx)
+             :id (intern (format "tg-rx-pick-%d" idx))
+             :width 36.0 :height 34.0 :radius 8.0
+             :align 'center :justify 'center :cursor 'hand
+             :hover (list :bg (egaf-style-get st :surface-hover))
+             :on-click (lambda (_e)
+                         (egaf-set app :reaction-picker-msg nil)
+                         (egaf-telegram-api-toggle-reaction cl app rmsg emoji))
+             (egaf-text emoji :size 18.0 :ellipsis nil)))))))))
+
+(defun egaf-telegram-ui--render-who-reacted-modal (app st)
+  "Render Who Reacted modal (`getMessageAddedReactions')."
+  (let* ((open-p (egaf-get app :reaction-who-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (items (when open-p (egaf-get app :reaction-who-items)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-reaction-who-modal
+     :title "Message Reactions"
+     :subtitle "Members who reacted to this message."
+     :width 360.0
+     :on-close (lambda () (egaf-set app :reaction-who-open nil))
+     :body
+     (when open-p
+       (if (null items)
+           (egaf-box :id 'tg-reaction-who-modal :width 'fill :padding '(18 8) :align 'center :justify 'center
+             (egaf-text "No individual reaction details available." :size 12.5 :color muted))
+         (egaf-scroll :id 'tg-reaction-who-modal :scroll-id 'tg-rx-who-sc :width 'fill :height 230.0
+           (egaf-vstack :width 'fill :gap 4.0
+             (cl-loop
+              for r in items
+              for idx from 0
+              for uid = (or (plist-get r :user_id) 0)
+              for nm = (or (plist-get r :name) "Member")
+              for em = (or (plist-get r :emoji) "👍")
+              collect
+              (let ((target-uid uid))
+                (egaf-hstack
+                 :key (format "rxw-%d" idx)
+                 :width 'fill :height 44.0 :padding '(0 8) :gap 10.0 :radius 8.0
+                 :align 'center :cursor (when (> target-uid 0) 'hand)
+                 :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                 :on-click (lambda (_e)
+                             (when (> target-uid 0)
+                               (egaf-set app :reaction-who-open nil)
+                               (egaf-telegram-api-open-user-chat cl app target-uid)))
+                 (egaf-telegram-ui--avatar target-uid nm (plist-get r :avatar) 32.0 st)
+                 (egaf-text nm :flex 1.0 :size 13.0 :weight 'medium :color fg
+                            :max-lines 1 :ellipsis t)
+                 (egaf-text em :size 16.0 :ellipsis nil)))))))))))
+
+(defun egaf-telegram-ui--render-folder-modal (app st)
+  "Render TDLib Chat Folder Creator & Editor modal."
+  (let* ((open-p (egaf-get app :folder-modal-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (fid (or (and open-p (egaf-get app :folder-edit-id)) 0))
+         (chats (when open-p (egaf-get app :chats)))
+         (inc-cids (when open-p (egaf-get app :folder-inc-cids)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st))
+         (ac (egaf-telegram-ui--accent-col app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-folder-modal
+     :title (if (> fid 0) "Edit Chat Folder" "New Chat Folder")
+     :subtitle "Filter conversations by peer categories or pin specific chats."
+     :width 430.0
+     :on-close (lambda () (egaf-set app :folder-modal-open nil))
+     :body
+     (when open-p
+       (egaf-vstack :id 'tg-folder-modal :width 'fill :gap 9.0
+         (egaf-ui-input :id 'tg-folder-title-input :bind :folder-edit-title :width 'fill
+                        :label "Folder Name (max 12 chars)" :placeholder "e.g. Work / OpenSource")
+         (egaf-hstack :width 'fill :gap 14.0
+           (egaf-vstack :flex 1.0 :gap 6.0
+             (egaf-text "Include Types" :size 11.2 :weight 'bold :color ac)
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Contacts" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-contacts :bind :folder-inc-contacts))
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Non-Contacts" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-noncontacts :bind :folder-inc-non-contacts))
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Groups" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-groups :bind :folder-inc-groups))
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Channels" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-channels :bind :folder-inc-channels))
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Bots" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-bots :bind :folder-inc-bots)))
+           (egaf-vstack :flex 1.0 :gap 6.0
+             (egaf-text "Exclude Rules" :size 11.2 :weight 'bold :color muted)
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Muted Chats" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-exc-muted :bind :folder-exc-muted))
+             (egaf-hstack :width 'fill :justify 'between :align 'center
+               (egaf-text "Read Chats" :size 12.2 :color fg)
+               (egaf-ui-toggle :id 'tg-fld-exc-read :bind :folder-exc-read))))
+         (when (consp chats)
+           (egaf-vstack :width 'fill :gap 4.0
+             (egaf-text (format "Explicitly Included Chats (%d)" (length inc-cids))
+                        :size 11.5 :weight 'semibold :color muted)
+             (egaf-scroll :scroll-id 'tg-fld-chats-sc :width 'fill :height 128.0
+               (egaf-vstack :width 'fill :gap 3.0
+                 (mapcar
+                  (lambda (ch)
+                    (let* ((cid (plist-get ch :id))
+                           (ttl (or (plist-get ch :title) "Chat"))
+                           (picked (memql cid inc-cids)))
+                      (egaf-hstack
+                       :key (format "fch-%s" cid)
+                       :id (intern (format "tg-folder-chat-%s" cid))
+                       :width 'fill :height 32.0 :padding '(0 8) :gap 8.0 :radius 6.0
+                       :align 'center :cursor 'hand
+                       :bg (when picked (egaf-color-alpha ac 0.14))
+                       :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                       :on-click (lambda (_e)
+                                   (let ((cur (egaf-untracked (egaf-get app :folder-inc-cids))))
+                                     (egaf-set app :folder-inc-cids
+                                               (if (memql cid cur)
+                                                   (remq cid cur)
+                                                 (cons cid cur)))))
+                       (egaf-box :width 16.0 :height 16.0 :radius 4.0 :flex-shrink 0.0
+                                 :bg (if picked ac 'transparent)
+                                 :border (if picked ac muted) :border-width 1.3
+                                 :align 'center :justify 'center
+                         (when picked (egaf-icon 'check :size 9.5 :color "#FFFFFF")))
+                       (egaf-text ttl :flex 1.0 :size 12.2 :color fg :max-lines 1 :ellipsis t))))
+                  (seq-take chats 25))))))
+         (egaf-hstack :width 'fill :gap 8.0 :justify 'between
+           (if (> fid 0)
+               (egaf-ui-button
+                "Delete Folder" :id 'tg-btn-modal-del-folder :variant 'danger :size 'sm
+                :on-click (lambda (_e)
+                            (egaf-set app :folder-modal-open nil)
+                            (egaf-telegram-api-delete-folder cl app fid)))
+             (egaf-spacer))
+           (egaf-hstack :gap 8.0 :align 'center
+             (egaf-ui-button "Cancel" :variant 'secondary :size 'sm
+                             :on-click (lambda (_e) (egaf-set app :folder-modal-open nil)))
+             (egaf-ui-button "Save Folder" :id 'tg-btn-save-folder :variant 'primary :size 'sm
+                             :on-click (lambda (_e)
+                                         (egaf-telegram-api-save-folder cl app))))))))))
+
+(defun egaf-telegram-ui--render-edit-chat-modal (app _st)
+  "Render Edit Group / Channel Title & Description modal."
+  (let ((open-p (egaf-get app :edit-chat-modal-open))
+        (cl (egaf-untracked (egaf-get app :client))))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-edit-chat-modal
+     :title "Edit Group / Channel Info"
+     :subtitle "Update conversation title and description."
+     :width 410.0
+     :on-close (lambda () (egaf-set app :edit-chat-modal-open nil))
+     :body
+     (when open-p
+       (egaf-vstack :id 'tg-edit-chat-modal :width 'fill :gap 10.0
+         (egaf-ui-input :id 'tg-edit-chat-title :bind :edit-chat-title :width 'fill
+                        :label "Title" :placeholder "Group or Channel Title")
+         (egaf-ui-input :id 'tg-edit-chat-desc :bind :edit-chat-desc :width 'fill
+                        :label "Description" :placeholder "Description…")
+         (egaf-hstack :width 'fill :gap 8.0 :justify 'end
+           (egaf-ui-button "Cancel" :variant 'secondary :size 'sm
+                           :on-click (lambda (_e) (egaf-set app :edit-chat-modal-open nil)))
+           (egaf-ui-button
+            "Save" :id 'tg-btn-save-chat-info :variant 'primary :size 'sm
+            :on-click
+            (lambda (_e)
+              (let ((cid (egaf-untracked (egaf-get app :active-chat-id)))
+                    (nt (string-trim (or (egaf-untracked (egaf-get app :edit-chat-title)) "")))
+                    (nd (string-trim (or (egaf-untracked (egaf-get app :edit-chat-desc)) ""))))
+                (when (and cid (not (string-empty-p nt)))
+                  (egaf-telegram-api-call
+                   cl "set_chat_title_and_desc"
+                   (list :chat_id cid :title nt :description nd)
+                   (lambda (ok _d err)
+                     (when (egaf-live-p app)
+                       (if (not ok)
+                           (egaf-telegram-api-notify app (or err "Failed to update chat info") 'danger)
+                         (egaf-set app :edit-chat-modal-open nil)
+                         (let ((cur-c (egaf-untracked (egaf-get app :active-chat))))
+                           (when cur-c
+                             (let ((cp (copy-sequence cur-c)))
+                               (plist-put cp :title nt)
+                               (egaf-telegram-api--sync-active-chat-meta app cp))))
+                         (egaf-set app :chats
+                                   (mapcar (lambda (c)
+                                             (if (eql (plist-get c :id) cid)
+                                                 (let ((cp (copy-sequence c)))
+                                                   (plist-put cp :title nt)
+                                                   cp)
+                                               c))
+                                           (egaf-untracked (egaf-get app :chats))))
+                         (egaf-telegram-api-load-chat-info cl app cid)
+                         (egaf-telegram-api-notify app "Chat info updated" 'success 1.6)))))))))))))))
+
+(defun egaf-telegram-ui--render-invite-member-modal (app st)
+  "Render Invite Contacts to Group/Channel modal (`addChatMembers')."
+  (let* ((open-p (egaf-get app :invite-member-modal-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (contacts (when open-p (egaf-get app :contacts)))
+         (sel-uids (when open-p (egaf-get app :invite-member-ids)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st))
+         (ac (egaf-telegram-ui--accent-col app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-invite-member-modal
+     :title "Add Members"
+     :subtitle "Select contacts to add to this conversation."
+     :width 400.0
+     :on-close (lambda () (egaf-set app :invite-member-modal-open nil))
+     :body
+     (when open-p
+       (egaf-vstack :id 'tg-invite-member-modal :width 'fill :gap 10.0
+         (if (null contacts)
+             (egaf-box :width 'fill :padding '(18 8) :align 'center :justify 'center
+               (egaf-text "No contacts available to add." :size 12.5 :color muted))
+           (egaf-scroll :scroll-id 'tg-inv-mem-sc :width 'fill :height 220.0
+             (egaf-vstack :width 'fill :gap 4.0
+               (mapcar
+                (lambda (c)
+                  (let* ((uid (plist-get c :id))
+                         (nm (or (plist-get c :name) "Contact"))
+                         (picked (memql uid sel-uids)))
+                    (egaf-hstack
+                     :key (format "invm-%s" uid)
+                     :id (intern (format "tg-inv-mem-%s" uid))
+                     :width 'fill :height 38.0 :padding '(0 8) :gap 10.0 :radius 7.0
+                     :align 'center :cursor 'hand
+                     :bg (when picked (egaf-color-alpha ac 0.14))
+                     :hover (list :bg (egaf-telegram-ui--hover-bg app st))
+                     :on-click (lambda (_e)
+                                 (let ((cur (egaf-untracked (egaf-get app :invite-member-ids))))
+                                   (egaf-set app :invite-member-ids
+                                             (if (memql uid cur) (remq uid cur) (cons uid cur)))))
+                     (egaf-box :width 17.0 :height 17.0 :radius 5.0 :flex-shrink 0.0
+                               :bg (if picked ac 'transparent)
+                               :border (if picked ac muted) :border-width 1.3
+                               :align 'center :justify 'center
+                       (when picked (egaf-icon 'check :size 10.0 :color "#FFFFFF")))
+                     (egaf-text nm :flex 1.0 :size 12.8 :weight 'medium :color fg :ellipsis t))))
+                contacts))))
+         (egaf-hstack :width 'fill :gap 8.0 :justify 'end
+           (egaf-ui-button "Cancel" :variant 'secondary :size 'sm
+                           :on-click (lambda (_e) (egaf-set app :invite-member-modal-open nil)))
+           (egaf-ui-button
+            "Add Selected" :id 'tg-btn-confirm-invite :variant 'primary :size 'sm
+            :on-click
+            (lambda (_e)
+              (let ((cid (egaf-untracked (egaf-get app :active-chat-id)))
+                    (uids (egaf-untracked (egaf-get app :invite-member-ids))))
+                (when (and cid (consp uids))
+                  (egaf-telegram-api-call
+                   cl "add_chat_members"
+                   (list :chat_id cid :user_ids (vconcat uids))
+                   (lambda (ok _d err)
+                     (when (egaf-live-p app)
+                       (if (not ok)
+                           (egaf-telegram-api-notify app (or err "Failed to add members") 'danger)
+                         (egaf-set app :invite-member-modal-open nil)
+                         (egaf-telegram-api-load-chat-info cl app cid)
+                         (egaf-telegram-api-notify
+                          app (format "Added %d member(s)" (length uids)) 'success 1.6)))))))))))))))
+
+(defun egaf-telegram-ui--render-topic-modal (app _st)
+  "Render Create Supergroup Forum Topic modal (`createForumTopic')."
+  (let ((open-p (egaf-get app :topic-modal-open))
+        (cl (egaf-untracked (egaf-get app :client))))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-topic-modal
+     :title "New Forum Topic"
+     :subtitle "Create a dedicated discussion topic thread in this forum group."
+     :width 380.0
+     :on-close (lambda () (egaf-set app :topic-modal-open nil))
+     :body
+     (when open-p
+       (egaf-vstack :id 'tg-topic-modal :width 'fill :gap 10.0
+         (egaf-ui-input :id 'tg-topic-name-input :bind :topic-new-name :width 'fill
+                        :label "Topic Name" :placeholder "e.g. Architecture & RFCs")
+         (egaf-hstack :width 'fill :gap 8.0 :justify 'end
+           (egaf-ui-button "Cancel" :variant 'secondary :size 'sm
+                           :on-click (lambda (_e) (egaf-set app :topic-modal-open nil)))
+           (egaf-ui-button
+            "Create Topic" :id 'tg-btn-confirm-topic :variant 'primary :size 'sm
+            :on-click
+            (lambda (_e)
+              (let ((cid (egaf-untracked (egaf-get app :active-chat-id)))
+                    (nm (string-trim (or (egaf-untracked (egaf-get app :topic-new-name)) ""))))
+                (when (and cid (not (string-empty-p nm)))
+                  (egaf-telegram-api-call
+                   cl "create_forum_topic"
+                   (list :chat_id cid :name nm)
+                   (lambda (ok data err)
+                     (when (egaf-live-p app)
+                       (if (not ok)
+                           (egaf-telegram-api-notify app (or err "Failed to create topic") 'danger)
+                         (egaf-set app :topic-modal-open nil)
+                         (let ((tps (plist-get data :topics))
+                               (tid (or (plist-get data :topic_id) 0))
+                               (tnm (or (plist-get data :name) nm)))
+                           (cond
+                            (tps (egaf-set app :topics tps))
+                            ((> tid 0)
+                             (egaf-set app :topics
+                                       (append (egaf-untracked (egaf-get app :topics))
+                                               (list (list :id tid :name tnm :unread_count 0)))))))
+                         (egaf-telegram-api-notify
+                          app (format "Created topic #%s" nm) 'success 1.6)))))))))))))))
+
+(defun egaf-telegram-ui--render-sessions-modal (app st)
+  "Render Active Devices session manager modal (`getActiveSessions')."
+  (let* ((open-p (egaf-get app :sessions-modal-open))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (sessions (when open-p (egaf-get app :active-sessions)))
+         (fg (egaf-telegram-ui--text-col app st))
+         (muted (egaf-telegram-ui--muted-col app st))
+         (ac (egaf-telegram-ui--accent-col app st))
+         (card-bg (egaf-telegram-ui--search-bg app st)))
+    (egaf-ui-modal
+     open-p
+     :key 'tg-sessions-modal
+     :title "Active Devices"
+     :subtitle "Signed-in Telegram devices on your account."
+     :width 450.0
+     :on-close (lambda () (egaf-set app :sessions-modal-open nil))
+     :body
+     (when open-p
+       (if (null sessions)
+           (egaf-box :id 'tg-sessions-modal :width 'fill :padding '(20 8) :align 'center :justify 'center
+             (egaf-text "Loading active devices…" :size 12.6 :color muted))
+         (egaf-scroll :id 'tg-sessions-modal :scroll-id 'tg-sessions-sc :width 'fill :height 290.0
+           (egaf-vstack :width 'fill :gap 7.0
+             (mapcar
+              (lambda (s)
+                (let* ((sid (plist-get s :id))
+                       (cur-p (egaf-telegram-api--json-bool (plist-get s :is_current)))
+                       (dev (or (plist-get s :device_model) "Device"))
+                       (app-nm (format "%s %s"
+                                       (or (plist-get s :application_name) "Telegram")
+                                       (or (plist-get s :application_version) "")))
+                       (plat (string-join
+                              (delq nil (list (plist-get s :platform)
+                                              (or (plist-get s :location) (plist-get s :country))
+                                              (plist-get s :ip)))
+                              " · ")))
+                  (egaf-hstack
+                   :key (format "sess-%s" sid)
+                   :width 'fill :padding '(10 12) :gap 10.0 :radius 10.0
+                   :bg card-bg :align 'center :justify 'between
+                   (egaf-vstack :flex 1.0 :gap 2.5 :overflow 'hidden
+                     (egaf-text (format "%s · %s" dev (string-trim app-nm))
+                                :size 12.8 :weight 'bold :color fg :max-lines 1 :ellipsis t)
+                     (egaf-text plat :size 11.5 :color muted :max-lines 1 :ellipsis t))
+                   (if cur-p
+                       (egaf-text "Current session" :size 11.5 :weight 'semibold
+                                  :color ac :ellipsis nil)
+                     (egaf-ui-button
+                      "Terminate" :id (intern (format "tg-btn-kill-session-%s" sid))
+                      :size 'xs :variant 'danger
+                      :on-click
+                      (lambda (_e)
+                        (egaf-telegram-api-call
+                         cl "terminate_session" (list :session_id sid)
+                         (lambda (ok _d err)
+                           (when (egaf-live-p app)
+                             (if (not ok)
+                                 (egaf-telegram-api-notify app (or err "Failed to terminate session") 'danger)
+                               (egaf-set app :active-sessions
+                                         (cl-remove-if (lambda (x) (equal (plist-get x :id) sid))
+                                                       (egaf-untracked (egaf-get app :active-sessions))))
+                               (egaf-telegram-api-notify app "Terminated remote session" 'info 1.6)))))))))))
+              sessions))))))))
 
 (egaf-defcomponent egaf-telegram-ui--overlays-comp (&key st vw vh)
   "Isolated host for slide-out Navigation Drawer and Centered Floating Modals."
@@ -4691,6 +6139,17 @@
       (egaf-telegram-ui--render-create-poll-modal app st)
       (egaf-telegram-ui--render-join-chat-modal app st)
       (egaf-telegram-ui--render-schedule-modal app st)
+      (egaf-telegram-ui--render-attach-modal app st)
+      (egaf-telegram-ui--render-scheduled-queue-modal app st)
+      (egaf-telegram-ui--render-pinned-list-modal app st)
+      (egaf-telegram-ui--render-jump-date-modal app st)
+      (egaf-telegram-ui--render-reaction-picker-modal app st)
+      (egaf-telegram-ui--render-who-reacted-modal app st)
+      (egaf-telegram-ui--render-folder-modal app st)
+      (egaf-telegram-ui--render-edit-chat-modal app st)
+      (egaf-telegram-ui--render-invite-member-modal app st)
+      (egaf-telegram-ui--render-topic-modal app st)
+      (egaf-telegram-ui--render-sessions-modal app st)
       (egaf-telegram-ui--render-thread-modal app st vw vh)
       (egaf-telegram-ui--render-forward-modal app st))))
 
@@ -4725,6 +6184,14 @@
                (egaf-text aerr :width 'fill :size 12.0
                           :color (egaf-style-get st :danger) :wrap t)))
            (pcase astate
+             ('initializing
+              (egaf-vstack :id 'tg-auth-connecting :width 'fill :gap 8.0 :padding '(8 4) :align 'center
+                (egaf-text "Connecting to Telegram…"
+                           :size 16.0 :weight 'bold :color (egaf-style-get st :text)
+                           :align 'center)
+                (egaf-text "Opening isolated local TDLib session…"
+                           :width 'fill :size 12.5 :color (egaf-style-get st :text-muted)
+                           :align 'center :wrap t)))
              ('missing-tdlib
               (egaf-vstack :width 'fill :gap 10.0 :align 'center
                 (egaf-text "TDLib Dynamic Library Not Found"
@@ -4922,9 +6389,10 @@ underneath so 24 FPS video frames and photo zoom run in < 0.3 ms!"
       (if (egaf-get app :media-open)
           (egaf-telegram-ui--media-viewer-comp
            :key 'tg-media-viewer-comp :st st :vw vw :vh vh)
-        (let* ((has-folders (egaf-get app :has-folders))
-               (show-rail (and has-folders (>= vw 920.0) (egaf-get app :folder-rail-open)))
-               (show-compact-folders (and has-folders (not show-rail)))
+        (let* ((rail-pref (egaf-get app :folder-rail-open))
+               (show-rail (and (>= vw 920.0) rail-pref))
+               (show-compact-folders (and (not show-rail)
+                                          (or rail-pref (egaf-get app :has-folders))))
                (narrow-p (< vw 680.0))
                (wide-info-p (and (>= vw 1060.0)
                                  (egaf-get app :info-open)

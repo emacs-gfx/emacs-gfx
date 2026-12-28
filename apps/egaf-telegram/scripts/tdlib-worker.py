@@ -396,6 +396,76 @@ def write_qr_png(text: str, out_path: Path, scale: int = 8, quiet: int = 3) -> s
 # ---------------------------------------------------------------------------
 
 
+def encode_tdlib_waveform(bars: Sequence[int]) -> str:
+    """Pack 5-bit waveform integer bars (`0..31`) into TDLib base64 string."""
+    vals = [max(0, min(31, int(v))) for v in (bars or [8] * 63)]
+    total_bits = len(vals) * 5
+    out = bytearray((total_bits + 7) // 8)
+    for idx, v in enumerate(vals):
+        bit_pos = idx * 5
+        byte_idx = bit_pos // 8
+        shift = bit_pos % 8
+        out[byte_idx] |= (v << shift) & 0xFF
+        if shift > 3 and byte_idx + 1 < len(out):
+            out[byte_idx + 1] |= (v >> (8 - shift)) & 0xFF
+    return base64.b64encode(bytes(out)).decode("ascii")
+
+
+def extract_audio_waveform(file_path: str, num_bars: int = 63) -> Tuple[str, List[int]]:
+    """Extract 5-bit waveform base64 + 36-bar UI list from audio FILE_PATH via ffmpeg."""
+    import subprocess as _sp
+
+    ffmpeg_bin = "ffmpeg"
+    for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            ffmpeg_bin = cand
+            break
+    bars_63: List[int] = []
+    try:
+        proc = _sp.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                file_path,
+                "-f",
+                "s16le",
+                "-ac",
+                "1",
+                "-ar",
+                "4000",
+                "-",
+            ],
+            stdout=_sp.PIPE,
+            stderr=_sp.DEVNULL,
+            timeout=4.0,
+            check=False,
+        )
+        pcm = proc.stdout or b""
+        n_samples = len(pcm) // 2
+        if n_samples >= num_bars:
+            samples = struct.unpack(f"<{n_samples}h", pcm[: n_samples * 2])
+            peaks: List[int] = []
+            for i in range(num_bars):
+                s0 = int(i * n_samples / num_bars)
+                s1 = max(s0 + 1, int((i + 1) * n_samples / num_bars))
+                pk = max(abs(x) for x in samples[s0:s1])
+                peaks.append(pk)
+            max_pk = max(peaks) if peaks else 1
+            if max_pk < 200:
+                max_pk = 200
+            bars_63 = [max(1, min(31, int(round((p / max_pk) * 31.0)))) for p in peaks]
+    except Exception:
+        bars_63 = []
+    if not bars_63:
+        bars_63 = [6, 12, 19, 14, 25, 29, 18, 11, 22, 27, 15, 9, 20] * 5
+        bars_63 = bars_63[:num_bars]
+    b64 = encode_tdlib_waveform(bars_63)
+    return b64, decode_tdlib_waveform(b64, 36)
+
+
 def decode_tdlib_waveform(b64_str: str, target_bars: int = 40) -> List[int]:
     """Decode TDLib base64 5-bit voice waveform into `target_bars` integers (2..32)."""
     if not b64_str:
@@ -608,6 +678,7 @@ class TelegramWorker:
         self.chat_actions: Dict[int, str] = {}
         self.messages_by_chat: Dict[int, Dict[int, Dict[str, Any]]] = {}
         self.active_chat_id: int = 0
+        self.active_list_spec: str = "main"
 
         self._td_seq = 0
         self._td_waiters: Dict[str, Callable[[Dict[str, Any]], None]] = {}
@@ -1079,6 +1150,15 @@ class TelegramWorker:
             dur = int(vn.get("duration") or 0)
             wf = decode_tdlib_waveform(str(vn.get("waveform") or ""), 36)
             finfo = self._register_file(vn.get("voice"), auto_dl_limit=0)
+            sr = vn.get("speech_recognition_result") or {}
+            sr_type = sr.get("@type", "")
+            transcript = ""
+            transcript_pending = False
+            if sr_type == "speechRecognitionResultText":
+                transcript = str(sr.get("text") or "")
+            elif sr_type == "speechRecognitionResultPending":
+                transcript = str(sr.get("partial_text") or "")
+                transcript_pending = True
             return f"Voice message ({dur}s)", {
                 "kind": "voice",
                 "text": cap,
@@ -1086,6 +1166,8 @@ class TelegramWorker:
                 "duration": dur,
                 "waveform": wf,
                 "is_listened": bool(content.get("is_listened")),
+                "transcript": transcript,
+                "transcript_pending": transcript_pending,
                 "file": finfo,
             }
 
@@ -1796,6 +1878,13 @@ class TelegramWorker:
         archived_unread = 0
         archived_total = 0
         main_unread = 0
+        cat_unreads = {
+            "unread": 0,
+            "personal": 0,
+            "groups": 0,
+            "channels": 0,
+            "bots": 0,
+        }
 
         for ch in all_chats:
             arch_ord, _ = self._chat_position_in(ch, "archive")
@@ -1803,8 +1892,30 @@ class TelegramWorker:
                 archived_total += 1
                 archived_unread += int(ch.get("unread_count") or 0)
             main_ord, _ = self._chat_position_in(ch, "main")
-            if main_ord > 0 and int((ch.get("notification_settings") or {}).get("mute_for") or 0) == 0:
-                main_unread += int(ch.get("unread_count") or 0)
+            u_cnt = int(ch.get("unread_count") or 0)
+            is_unmuted = int((ch.get("notification_settings") or {}).get("mute_for") or 0) == 0
+            if main_ord > 0:
+                if is_unmuted:
+                    main_unread += u_cnt
+                if u_cnt > 0 or bool(ch.get("is_marked_as_unread")):
+                    cat_unreads["unread"] += 1
+                if u_cnt > 0 and is_unmuted:
+                    ct_o = ch.get("type") or {}
+                    ct_k = ct_o.get("@type", "")
+                    if ct_k == "chatTypePrivate":
+                        uid_c = int(ct_o.get("user_id") or 0)
+                        u_c = self.users.get(uid_c) or {}
+                        if (u_c.get("type") or {}).get("@type") == "userTypeBot":
+                            cat_unreads["bots"] += u_cnt
+                        else:
+                            cat_unreads["personal"] += u_cnt
+                    elif ct_k == "chatTypeBasicGroup":
+                        cat_unreads["groups"] += u_cnt
+                    elif ct_k == "chatTypeSupergroup":
+                        if ct_o.get("is_channel"):
+                            cat_unreads["channels"] += u_cnt
+                        else:
+                            cat_unreads["groups"] += u_cnt
 
             if list_spec == "unread":
                 eff_ord = main_ord
@@ -1830,7 +1941,7 @@ class TelegramWorker:
                 if ord_val > 0:
                     rows.append((ord_val, self._normalize_chat(ch, list_spec)))
 
-        rows.sort(key=lambda pair: pair[0], reverse=True)
+        rows.sort(key=lambda pair: (1 if pair[1].get("is_pinned") else 0, pair[0]), reverse=True)
 
         # Compute unread counts per folder
         enriched_folders: List[Dict[str, Any]] = []
@@ -1852,6 +1963,7 @@ class TelegramWorker:
             "main_unread": main_unread,
             "archived_total": archived_total,
             "archived_unread": archived_unread,
+            "category_unreads": cat_unreads,
         }
 
     def auth_snapshot(self) -> Dict[str, Any]:
@@ -1911,7 +2023,6 @@ class TelegramWorker:
                     "application_version": "0.1.0",
                 }
             )
-            self._init_done.set()
             return
 
         self._init_done.set()
@@ -2535,8 +2646,9 @@ class TelegramWorker:
                         self._chats_dirty = False
                         self._patched_chats.clear()
                         self._status_patched_chats.clear()
+                        cur_spec = self.active_list_spec or "main"
                     self._last_chats_push = now
-                    snap = self.snapshot_chats("main")
+                    snap = self.snapshot_chats(cur_spec)
                     fp = json.dumps(snap, ensure_ascii=False, sort_keys=True)
                     if fp != self._last_chats_fp:
                         self._last_chats_fp = fp
@@ -2705,14 +2817,17 @@ class TelegramWorker:
             self._init_done.wait(3.0)
 
         if op == "bootstrap":
+            spec = str(params.get("list_spec") or "main")
+            with self._state_lock:
+                self.active_list_spec = spec
             if self.td is not None:
-                self._init_done.wait(1.5)
+                self._init_done.wait(2.5)
                 pmode = str(params.get("proxy_mode") or "").strip()
                 if pmode:
                     self._auto_heal_dead_local_proxy(pmode)
             snap = self.auth_snapshot()
             if self.auth_state == "ready":
-                snap.update(self.snapshot_chats(str(params.get("list_spec") or "main")))
+                snap.update(self.snapshot_chats(spec))
             self.reply_ok(req_id, snap)
             return
 
@@ -2807,15 +2922,24 @@ class TelegramWorker:
                     self.td_call_sync({"@type": "removeProxy", "proxy_id": pid})
             if mode == "direct":
                 self.td_call_sync({"@type": "disableProxy"})
-                self.reply_ok(req_id, {"mode": "direct"})
+                self.reply_ok(req_id, {"mode": "direct", "latency_ms": 0})
                 return
-            host = str(params.get("server") or "127.0.0.1").strip()
+            host = str(params.get("server") or "127.0.0.1").strip() or "127.0.0.1"
             port = int(params.get("port") or 7890)
-            ptype = (
-                {"@type": "proxyTypeHttp", "username": "", "password": "", "http_only": False}
-                if mode == "http"
-                else {"@type": "proxyTypeSocks5", "username": "", "password": ""}
-            )
+            uname = str(params.get("username") or "").strip()
+            pwd = str(params.get("password") or "")
+            secret = str(params.get("secret") or "").strip()
+            if mode == "mtproto":
+                ptype: Dict[str, Any] = {"@type": "proxyTypeMtproto", "secret": secret}
+            elif mode == "http":
+                ptype = {
+                    "@type": "proxyTypeHttp",
+                    "username": uname,
+                    "password": pwd,
+                    "http_only": False,
+                }
+            else:
+                ptype = {"@type": "proxyTypeSocks5", "username": uname, "password": pwd}
             res = self.td_call_sync(
                 {
                     "@type": "addProxy",
@@ -2825,13 +2949,79 @@ class TelegramWorker:
                 }
             )
             if res.get("@type") == "error":
+                # Older TDLib flat addProxy fallback
+                res = self.td_call_sync(
+                    {
+                        "@type": "addProxy",
+                        "server": host,
+                        "port": port,
+                        "enable": True,
+                        "type": ptype,
+                    }
+                )
+            if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "代理设置失败"))
             else:
-                self.reply_ok(req_id, {"mode": mode, "server": host, "port": port})
+                pid_new = int(res.get("id") or 0)
+                lat_ms = -1.0
+                if pid_new > 0:
+                    pres = self.td_call_sync({"@type": "pingProxy", "proxy_id": pid_new}, timeout=4.0)
+                    if pres.get("@type") == "seconds":
+                        lat_ms = round(float(pres.get("seconds") or 0.0) * 1000.0, 1)
+                self.reply_ok(
+                    req_id,
+                    {"mode": mode, "server": host, "port": port, "proxy_id": pid_new, "latency_ms": lat_ms},
+                )
+            return
+
+        if op == "ping_proxy":
+            import socket as _socket
+
+            mode = str(params.get("mode") or "direct")
+            host = str(params.get("server") or "127.0.0.1").strip() or "127.0.0.1"
+            port = int(params.get("port") or 7890)
+            if mode == "direct":
+                pres = self.td_call_sync({"@type": "pingProxy", "proxy_id": 0}, timeout=4.0)
+                if pres.get("@type") == "seconds":
+                    self.reply_ok(
+                        req_id,
+                        {"mode": "direct", "latency_ms": round(float(pres.get("seconds") or 0.0) * 1000.0, 1)},
+                    )
+                    return
+                self.reply_ok(req_id, {"mode": "direct", "latency_ms": 0.0})
+                return
+            existing = self.td_call_sync({"@type": "getProxies"}, timeout=3.0)
+            target_pid = 0
+            for p in existing.get("proxies") or []:
+                if p.get("is_enabled"):
+                    target_pid = int(p.get("id") or 0)
+                    break
+            if target_pid > 0:
+                pres = self.td_call_sync({"@type": "pingProxy", "proxy_id": target_pid}, timeout=5.0)
+                if pres.get("@type") == "seconds":
+                    self.reply_ok(
+                        req_id,
+                        {
+                            "mode": mode,
+                            "server": host,
+                            "port": port,
+                            "latency_ms": round(float(pres.get("seconds") or 0.0) * 1000.0, 1),
+                        },
+                    )
+                    return
+            t0 = time.time()
+            try:
+                with _socket.create_connection((host, port), timeout=3.0):
+                    dt = round((time.time() - t0) * 1000.0, 1)
+                self.reply_ok(req_id, {"mode": mode, "server": host, "port": port, "latency_ms": dt})
+            except OSError as exc:
+                self.reply_err(req_id, f"代理不可达 ({host}:{port}): {exc}")
             return
 
         if op == "get_chats":
             spec = str(params.get("list_spec") or "main")
+            with self._state_lock:
+                self.active_list_spec = spec
             if spec == "archive":
                 self.td_call({"@type": "loadChats", "chat_list": {"@type": "chatListArchive"}, "limit": 50})
             elif spec.startswith("folder:"):
@@ -3020,7 +3210,14 @@ class TelegramWorker:
                         "force_read": True,
                     }
                 )
-            self.reply_ok(req_id, {"chat_id": cid, "marked": len(mids)})
+            with self._state_lock:
+                ch = self.chats.get(cid)
+                if ch is not None:
+                    ch["unread_count"] = 0
+                    ch["is_marked_as_unread"] = False
+                    ch["unread_mention_count"] = 0
+                    ch["unread_reaction_count"] = 0
+            self.reply_ok(req_id, {"chat_id": cid, "marked": len(mids), **self.snapshot_chats(self.active_list_spec)})
             return
 
         if op == "send_text":
@@ -3078,23 +3275,35 @@ class TelegramWorker:
             reply_id = int(params.get("reply_to_message_id") or 0)
             topic_id = int(params.get("topic_id") or 0)
             as_photo = bool(params.get("as_photo"))
+            force_doc = bool(params.get("force_document"))
+            has_spoiler = bool(params.get("has_spoiler"))
+            silent = bool(params.get("disable_notification"))
+            sched_date = int(params.get("schedule_date") or 0)
             if not os.path.isfile(fpath):
                 self.reply_err(req_id, f"文件不存在: {fpath}")
                 return
             ext = os.path.splitext(fpath)[1].lower()
             fmt_cap = self._build_formatted_text(caption, True)
             local_f = {"@type": "inputFileLocal", "path": fpath}
-            if as_photo or ext in (".jpg", ".jpeg", ".png", ".webp"):
+            if force_doc:
                 content: Dict[str, Any] = {
+                    "@type": "inputMessageDocument",
+                    "document": {"@type": "inputDocument", "document": local_f},
+                    "caption": fmt_cap,
+                }
+            elif as_photo or ext in (".jpg", ".jpeg", ".png", ".webp"):
+                content = {
                     "@type": "inputMessagePhoto",
                     "photo": {"@type": "inputPhoto", "photo": local_f},
                     "caption": fmt_cap,
+                    "has_spoiler": has_spoiler,
                 }
             elif ext in (".mp4", ".mov", ".mkv", ".webm"):
                 content = {
                     "@type": "inputMessageVideo",
                     "video": {"@type": "inputVideo", "video": local_f},
                     "caption": fmt_cap,
+                    "has_spoiler": has_spoiler,
                 }
             elif ext in (".mp3", ".m4a", ".flac", ".ogg", ".wav"):
                 content = {
@@ -3109,22 +3318,94 @@ class TelegramWorker:
                     "caption": fmt_cap,
                 }
             q = {"@type": "sendMessage", "chat_id": cid, "input_message_content": content}
+            if silent or sched_date > 0:
+                opts_f: Dict[str, Any] = {
+                    "@type": "messageSendOptions",
+                    "disable_notification": silent,
+                    "from_background": False,
+                }
+                if sched_date > 0:
+                    opts_f["scheduling_state"] = {
+                        "@type": "messageSchedulingStateSendAtDate",
+                        "send_date": sched_date,
+                    }
+                q["options"] = opts_f
             if reply_id > 0:
                 q["reply_to"] = {"@type": "inputMessageReplyToMessage", "message_id": reply_id}
             if topic_id > 0:
                 q["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": topic_id}
             res = self.td_call_sync(q)
             if res.get("@type") == "error":
-                # Fallback for older TDLib direct InputFile layout if needed
-                fallback_content = {
-                    "@type": "inputMessageDocument",
-                    "document": local_f,
-                    "caption": fmt_cap,
-                }
+                # Fallback for TDLib direct InputFile layout (non-nested inputPhoto/inputDocument)
+                if force_doc or ext not in (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".mkv", ".webm"):
+                    fallback_content: Dict[str, Any] = {
+                        "@type": "inputMessageDocument",
+                        "document": local_f,
+                        "caption": fmt_cap,
+                    }
+                elif ext in (".mp4", ".mov", ".mkv", ".webm"):
+                    fallback_content = {
+                        "@type": "inputMessageVideo",
+                        "video": local_f,
+                        "caption": fmt_cap,
+                        "has_spoiler": has_spoiler,
+                    }
+                else:
+                    fallback_content = {
+                        "@type": "inputMessagePhoto",
+                        "photo": local_f,
+                        "caption": fmt_cap,
+                        "has_spoiler": has_spoiler,
+                    }
                 q["input_message_content"] = fallback_content
                 res = self.td_call_sync(q)
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发送附件失败"))
+            else:
+                if sched_date <= 0:
+                    with self._state_lock:
+                        self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
+                self.reply_ok(req_id, {"message": self._normalize_message(res), "scheduled": sched_date > 0})
+            return
+
+        if op == "send_voice":
+            cid = int(params.get("chat_id") or 0)
+            fpath = os.path.expanduser(str(params.get("path") or ""))
+            dur = max(1, int(round(float(params.get("duration") or 1))))
+            caption = str(params.get("caption") or "")
+            reply_id = int(params.get("reply_to_message_id") or 0)
+            topic_id = int(params.get("topic_id") or 0)
+            silent = bool(params.get("disable_notification"))
+            if not os.path.isfile(fpath):
+                self.reply_err(req_id, f"语音文件不存在: {fpath}")
+                return
+            wf_b64, _ = extract_audio_waveform(fpath)
+            fmt_cap = self._build_formatted_text(caption, True)
+            local_f = {"@type": "inputFileLocal", "path": fpath}
+            q_v: Dict[str, Any] = {
+                "@type": "sendMessage",
+                "chat_id": cid,
+                "input_message_content": {
+                    "@type": "inputMessageVoiceNote",
+                    "voice_note": local_f,
+                    "duration": dur,
+                    "waveform": wf_b64,
+                    "caption": fmt_cap,
+                },
+            }
+            if silent:
+                q_v["options"] = {
+                    "@type": "messageSendOptions",
+                    "disable_notification": True,
+                    "from_background": False,
+                }
+            if reply_id > 0:
+                q_v["reply_to"] = {"@type": "inputMessageReplyToMessage", "message_id": reply_id}
+            if topic_id > 0:
+                q_v["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": topic_id}
+            res = self.td_call_sync(q_v)
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "发送语音失败"))
             else:
                 with self._state_lock:
                     self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
@@ -3174,20 +3455,22 @@ class TelegramWorker:
             to_cid = int(params.get("to_chat_id") or 0)
             from_cid = int(params.get("from_chat_id") or 0)
             mids = [int(x) for x in (params.get("message_ids") or [])]
+            send_copy = bool(params.get("send_copy", False))
+            rem_cap = bool(params.get("remove_caption", False))
             res = self.td_call_sync(
                 {
                     "@type": "forwardMessages",
                     "chat_id": to_cid,
                     "from_chat_id": from_cid,
                     "message_ids": mids,
-                    "send_copy": False,
-                    "remove_caption": False,
+                    "send_copy": send_copy,
+                    "remove_caption": rem_cap,
                 }
             )
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "转发失败"))
             else:
-                self.reply_ok(req_id, {"to_chat_id": to_cid, "count": len(mids)})
+                self.reply_ok(req_id, {"to_chat_id": to_cid, "count": len(mids), "send_copy": send_copy})
             return
 
         if op == "toggle_reaction":
@@ -3226,15 +3509,21 @@ class TelegramWorker:
                     "@type": "pinChatMessage",
                     "chat_id": cid,
                     "message_id": mid,
-                    "disable_notification": False,
+                    "disable_notification": bool(params.get("disable_notification", False)),
                     "only_for_self": False,
                 }
             )
             res = self.td_call_sync(q)
             if res.get("@type") == "error":
-                self.reply_err(req_id, str(res.get("message") or "置顶操作失败"))
+                self.reply_err(req_id, str(res.get("message") or "置顶消息失败"))
             else:
-                self.reply_ok(req_id, {"ok": True})
+                norm_m: Optional[Dict[str, Any]] = None
+                with self._state_lock:
+                    m_raw = (self.messages_by_chat.get(cid) or {}).get(mid)
+                    if m_raw is not None:
+                        m_raw["is_pinned"] = not unpin
+                        norm_m = self._normalize_message(m_raw, self.chats.get(cid), auto_media=False)
+                self.reply_ok(req_id, {"ok": True, "unpin": unpin, "message": norm_m})
             return
 
         if op == "answer_poll":
@@ -3258,7 +3547,7 @@ class TelegramWorker:
         if op == "toggle_pin_chat":
             cid = int(params.get("chat_id") or 0)
             pinned = bool(params.get("is_pinned"))
-            spec = str(params.get("list_spec") or "main")
+            spec = str(params.get("list_spec") or self.active_list_spec or "main")
             cl: Dict[str, Any] = {"@type": "chatListMain"}
             if spec == "archive":
                 cl = {"@type": "chatListArchive"}
@@ -3270,6 +3559,24 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "置顶会话失败"))
             else:
+                with self._state_lock:
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        updated_pos = []
+                        matched = False
+                        for p in ch.get("positions") or []:
+                            if (p.get("list") or {}) == cl:
+                                cp = dict(p)
+                                cp["is_pinned"] = pinned
+                                updated_pos.append(cp)
+                                matched = True
+                            else:
+                                updated_pos.append(p)
+                        if not matched and pinned:
+                            updated_pos.append(
+                                {"list": cl, "order": str(int(time.time() * 1000000)), "is_pinned": True}
+                            )
+                        ch["positions"] = updated_pos
                 self.reply_ok(req_id, self.snapshot_chats(spec))
             return
 
@@ -3290,18 +3597,40 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "静音设置失败"))
             else:
-                self.reply_ok(req_id, {"chat_id": cid, "is_muted": mute_p})
+                with self._state_lock:
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        ns = dict(ch.get("notification_settings") or {})
+                        ns["use_default_mute_for"] = False
+                        ns["mute_for"] = 2147483647 if mute_p else 0
+                        ch["notification_settings"] = ns
+                    cur_spec = self.active_list_spec or "main"
+                self.reply_ok(req_id, {"chat_id": cid, "is_muted": mute_p, **self.snapshot_chats(cur_spec)})
             return
 
         if op == "toggle_archive_chat":
             cid = int(params.get("chat_id") or 0)
             archive_p = bool(params.get("archive"))
+            spec = str(params.get("list_spec") or self.active_list_spec or "main")
             cl = {"@type": "chatListArchive"} if archive_p else {"@type": "chatListMain"}
+            other_cl = {"@type": "chatListMain"} if archive_p else {"@type": "chatListArchive"}
             res = self.td_call_sync({"@type": "addChatToList", "chat_id": cid, "chat_list": cl})
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "归档操作失败"))
             else:
-                self.reply_ok(req_id, self.snapshot_chats("main"))
+                with self._state_lock:
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        old_ord = "1"
+                        kept = []
+                        for p in ch.get("positions") or []:
+                            if (p.get("list") or {}) == other_cl:
+                                old_ord = str(p.get("order") or old_ord)
+                            elif (p.get("list") or {}) != cl:
+                                kept.append(p)
+                        kept.append({"list": cl, "order": old_ord, "is_pinned": False})
+                        ch["positions"] = kept
+                self.reply_ok(req_id, self.snapshot_chats(spec))
             return
 
         if op == "search_chat_messages":
@@ -3350,18 +3679,38 @@ class TelegramWorker:
             ct = ct_obj.get("@type", "")
             bio = ""
             phone = ""
+            invite_link = ""
+            can_manage = False
+            can_invite = False
+            is_blocked = False
+            common_groups_count = 0
             members: List[Dict[str, Any]] = []
+            folder_ids: List[int] = []
+            for p_pos in ch.get("positions") or []:
+                p_cl = p_pos.get("list") or {}
+                if p_cl.get("@type") == "chatListFolder" and int(p_pos.get("order") or 0) > 0:
+                    folder_ids.append(int(p_cl.get("chat_folder_id") or 0))
             if ct == "chatTypePrivate":
                 uid = int(ct_obj.get("user_id") or 0)
                 with self._state_lock:
                     u = self.users.get(uid) or {}
                 phone = str(u.get("phone_number") or "")
                 fi = self.td_call_sync({"@type": "getUserFullInfo", "user_id": uid}, timeout=5.0)
-                bio = str((fi.get("bio") or {}).get("text") or "")
+                bio = str((fi.get("bio") or {}).get("text") or fi.get("bio") or "")
+                is_blocked = isinstance(fi.get("block_list"), dict) or bool(fi.get("is_blocked"))
+                common_groups_count = int(fi.get("group_in_common_count") or 0)
             elif ct == "chatTypeSupergroup":
                 sgid = int(ct_obj.get("supergroup_id") or 0)
+                with self._state_lock:
+                    sg_obj = self.supergroups.get(sgid) or {}
+                st_t = str((sg_obj.get("status") or {}).get("@type") or "")
+                can_manage = st_t in ("chatMemberStatusCreator", "chatMemberStatusAdministrator")
+                can_invite = can_manage or bool((ch.get("permissions") or {}).get("can_invite_users"))
                 fi = self.td_call_sync({"@type": "getSupergroupFullInfo", "supergroup_id": sgid}, timeout=5.0)
                 bio = str(fi.get("description") or "")
+                inv_o = fi.get("invite_link")
+                if isinstance(inv_o, dict):
+                    invite_link = str(inv_o.get("invite_link") or "")
                 if not ct_obj.get("is_channel"):
                     mres = self.td_call_sync(
                         {
@@ -3369,7 +3718,7 @@ class TelegramWorker:
                             "supergroup_id": sgid,
                             "filter": {"@type": "supergroupMembersFilterRecent"},
                             "offset": 0,
-                            "limit": 25,
+                            "limit": 30,
                         },
                         timeout=5.0,
                     )
@@ -3379,9 +3728,17 @@ class TelegramWorker:
                         members.append({"id": sid, "name": sname, "avatar": savatar, "role": role})
             elif ct == "chatTypeBasicGroup":
                 gid = int(ct_obj.get("basic_group_id") or 0)
+                with self._state_lock:
+                    bg_obj = self.basic_groups.get(gid) or {}
+                st_t = str((bg_obj.get("status") or {}).get("@type") or "")
+                can_manage = st_t in ("chatMemberStatusCreator", "chatMemberStatusAdministrator")
+                can_invite = can_manage or bool((ch.get("permissions") or {}).get("can_invite_users"))
                 fi = self.td_call_sync({"@type": "getBasicGroupFullInfo", "basic_group_id": gid}, timeout=5.0)
                 bio = str(fi.get("description") or "")
-                for mem in (fi.get("members") or [])[:25]:
+                inv_o = fi.get("invite_link")
+                if isinstance(inv_o, dict):
+                    invite_link = str(inv_o.get("invite_link") or "")
+                for mem in (fi.get("members") or [])[:30]:
                     sid, sname, savatar = self._sender_info(mem.get("member_id"))
                     role = str((mem.get("status") or {}).get("@type") or "").replace("chatMemberStatus", "")
                     members.append({"id": sid, "name": sname, "avatar": savatar, "role": role})
@@ -3392,6 +3749,12 @@ class TelegramWorker:
                     "chat": norm,
                     "bio": bio,
                     "phone": phone,
+                    "invite_link": invite_link,
+                    "can_manage": can_manage,
+                    "can_invite": can_invite,
+                    "is_blocked": is_blocked,
+                    "common_groups_count": common_groups_count,
+                    "folder_ids": folder_ids,
                     "members": members,
                 },
             )
@@ -3440,6 +3803,12 @@ class TelegramWorker:
                             "message_id": reply_id,
                         }
                 self.td_call({"@type": "setChatDraftMessage", "chat_id": cid, "draft_message": draft_obj})
+                with self._state_lock:
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        ch["draft_message"] = draft_obj
+                        if self._should_track_chat(cid, ch):
+                            self._patched_chats[cid] = True
             self.reply_ok(req_id, {"ok": True})
             return
 
@@ -3612,15 +3981,36 @@ class TelegramWorker:
 
         if op == "create_group":
             title = str(params.get("title") or "").strip()
+            desc = str(params.get("description") or "").strip()
+            is_forum = bool(params.get("is_forum", False))
             uids = [int(x) for x in (params.get("user_ids") or []) if int(x) > 0]
             if not title:
                 self.reply_err(req_id, "请输入群组名称")
                 return
-            res = self.td_call_sync(
-                {"@type": "createNewBasicGroupChat", "user_ids": uids, "title": title, "message_auto_delete_time": 0},
-                timeout=6.0,
-            )
-            cid = int(res.get("chat_id") or res.get("id") or 0)
+            if is_forum:
+                res = self.td_call_sync(
+                    {
+                        "@type": "createNewSupergroupChat",
+                        "title": title,
+                        "is_forum": True,
+                        "is_channel": False,
+                        "description": desc,
+                        "message_auto_delete_time": 0,
+                        "for_import": False,
+                    },
+                    timeout=6.0,
+                )
+                cid = int(res.get("id") or 0)
+                if cid != 0 and uids:
+                    self.td_call_sync({"@type": "addChatMembers", "chat_id": cid, "user_ids": uids}, timeout=5.0)
+            else:
+                res = self.td_call_sync(
+                    {"@type": "createNewBasicGroupChat", "user_ids": uids, "title": title, "message_auto_delete_time": 0},
+                    timeout=6.0,
+                )
+                cid = int(res.get("chat_id") or res.get("id") or 0)
+                if cid != 0 and desc:
+                    self.td_call_sync({"@type": "setChatDescription", "chat_id": cid, "description": desc}, timeout=3.0)
             if cid != 0:
                 ch = self.td_call_sync({"@type": "getChat", "chat_id": cid}, timeout=3.0)
                 if ch.get("@type") == "chat":
@@ -3953,7 +4343,15 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "操作失败"))
             else:
-                self.reply_ok(req_id, {"chat_id": cid, "is_marked_unread": unread_p})
+                with self._state_lock:
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        ch["is_marked_as_unread"] = unread_p
+                    cur_spec = self.active_list_spec or "main"
+                self.reply_ok(
+                    req_id,
+                    {"chat_id": cid, "is_marked_unread": unread_p, **self.snapshot_chats(cur_spec)},
+                )
             return
 
         if op == "join_chat":
@@ -3992,8 +4390,40 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "退出失败"))
             else:
+                with self._state_lock:
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        ch["positions"] = []
+                    cur_spec = self.active_list_spec or "main"
                 self._chats_dirty = True
-                self.reply_ok(req_id, {"chat_id": cid})
+                self.reply_ok(req_id, {"chat_id": cid, **self.snapshot_chats(cur_spec)})
+            return
+
+        if op == "delete_chat":
+            cid = int(params.get("chat_id") or 0)
+            revoke = bool(params.get("revoke", False))
+            res = self.td_call_sync(
+                {
+                    "@type": "deleteChatHistory",
+                    "chat_id": cid,
+                    "remove_from_chat_list": True,
+                    "revoke": revoke,
+                },
+                timeout=6.0,
+            )
+            if res.get("@type") == "error":
+                res = self.td_call_sync({"@type": "deleteChat", "chat_id": cid}, timeout=5.0)
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "删除会话失败"))
+            else:
+                with self._state_lock:
+                    self.messages_by_chat.pop(cid, None)
+                    ch = self.chats.get(cid)
+                    if ch is not None:
+                        ch["positions"] = []
+                    cur_spec = self.active_list_spec or "main"
+                self._chats_dirty = True
+                self.reply_ok(req_id, {"chat_id": cid, **self.snapshot_chats(cur_spec)})
             return
 
         if op == "clear_history":
@@ -4013,6 +4443,925 @@ class TelegramWorker:
                 with self._state_lock:
                     self.messages_by_chat.pop(cid, None)
                 self.reply_ok(req_id, {"chat_id": cid})
+            return
+
+        if op == "load_around_message":
+            cid = int(params.get("chat_id") or 0)
+            mid = int(params.get("message_id") or 0)
+            lim = int(params.get("limit") or 45)
+            if cid == 0 or mid <= 0:
+                self.reply_err(req_id, "无效的消息定位参数")
+                return
+            raw_list: List[Dict[str, Any]] = []
+            exact = self.td_call_sync({"@type": "getMessage", "chat_id": cid, "message_id": mid}, timeout=5.0)
+            if exact.get("@type") == "message":
+                raw_list.append(exact)
+            around = self.td_call_sync(
+                {
+                    "@type": "getChatHistory",
+                    "chat_id": cid,
+                    "from_message_id": mid,
+                    "offset": -20,
+                    "limit": lim,
+                    "only_local": False,
+                },
+                timeout=8.0,
+            )
+            raw_list.extend(around.get("messages") or [])
+            if len(raw_list) <= 1:
+                older_b = self.td_call_sync(
+                    {
+                        "@type": "getChatHistory",
+                        "chat_id": cid,
+                        "from_message_id": mid,
+                        "offset": 0,
+                        "limit": 24,
+                        "only_local": False,
+                    },
+                    timeout=6.0,
+                )
+                raw_list.extend(older_b.get("messages") or [])
+            seen_m: Dict[int, Dict[str, Any]] = {}
+            with self._state_lock:
+                bucket = self.messages_by_chat.setdefault(cid, {})
+                ch_ref = self.chats.get(cid)
+                for rm in raw_list:
+                    rmid = int(rm.get("id") or 0)
+                    if rmid > 0:
+                        bucket[rmid] = rm
+                        if rmid not in seen_m:
+                            seen_m[rmid] = self._normalize_message(rm, ch_ref)
+            ordered = sorted(seen_m.values(), key=lambda x: (x["date"], x["id"]))
+            grouped = self._group_album_messages(ordered)
+            resolved_id = mid
+            for gm in grouped:
+                if gm["id"] == mid:
+                    resolved_id = gm["id"]
+                    break
+                for it in ((gm.get("content") or {}).get("items") or []):
+                    if int(it.get("message_id") or 0) == mid:
+                        resolved_id = gm["id"]
+                        break
+            self.reply_ok(
+                req_id,
+                {
+                    "chat_id": cid,
+                    "target_id": resolved_id,
+                    "messages": grouped,
+                    "has_older": len(grouped) >= 2,
+                },
+            )
+            return
+
+        if op == "get_pinned_messages":
+            cid = int(params.get("chat_id") or 0)
+            res = self.td_call_sync(
+                {
+                    "@type": "searchChatMessages",
+                    "chat_id": cid,
+                    "query": "",
+                    "from_message_id": 0,
+                    "offset": 0,
+                    "limit": int(params.get("limit") or 50),
+                    "filter": {"@type": "searchMessagesFilterPinned"},
+                },
+                timeout=6.0,
+            )
+            with self._state_lock:
+                ch_ref = self.chats.get(cid)
+            msgs = [self._normalize_message(m, ch_ref, auto_media=False) for m in (res.get("messages") or [])]
+            self.reply_ok(req_id, {"chat_id": cid, "messages": msgs})
+            return
+
+        if op == "jump_to_date":
+            cid = int(params.get("chat_id") or 0)
+            ts = int(params.get("timestamp") or 0)
+            res = self.td_call_sync({"@type": "getChatMessageByDate", "chat_id": cid, "date": ts}, timeout=6.0)
+            if res.get("@type") != "message":
+                # Fallback to earliest/latest boundary near date
+                hres = self.td_call_sync(
+                    {
+                        "@type": "getChatHistory",
+                        "chat_id": cid,
+                        "from_message_id": 0,
+                        "offset": 0,
+                        "limit": 30,
+                        "only_local": False,
+                    },
+                    timeout=5.0,
+                )
+                cand_list = hres.get("messages") or []
+                if not cand_list:
+                    self.reply_err(req_id, "该日期附近未找到消息")
+                    return
+                res = cand_list[-1]
+            mid = int(res.get("id") or 0)
+            self.handle_rpc(req_id, "load_around_message", {"chat_id": cid, "message_id": mid, "limit": 45})
+            return
+
+        if op in ("next_unread_mention", "next_unread_reaction"):
+            cid = int(params.get("chat_id") or 0)
+            is_mention = op == "next_unread_mention"
+            flt_t = "searchMessagesFilterUnreadMention" if is_mention else "searchMessagesFilterUnreadReaction"
+            cnt_key = "unread_mention_count" if is_mention else "unread_reaction_count"
+            clear_op = "readAllChatMentions" if is_mention else "readAllChatReactions"
+            res = self.td_call_sync(
+                {
+                    "@type": "searchChatMessages",
+                    "chat_id": cid,
+                    "query": "",
+                    "from_message_id": 0,
+                    "offset": 0,
+                    "limit": 5,
+                    "filter": {"@type": flt_t},
+                },
+                timeout=5.0,
+            )
+            hits = res.get("messages") or []
+            if not hits:
+                self.td_call({"@type": clear_op, "chat_id": cid})
+                with self._state_lock:
+                    ch_u = self.chats.get(cid)
+                    if ch_u is not None:
+                        ch_u[cnt_key] = 0
+                        self._patched_chats[cid] = True
+                self.reply_ok(req_id, {"chat_id": cid, "target_id": 0, "remaining": 0, "messages": []})
+                return
+            target_m = hits[0]
+            tmid = int(target_m.get("id") or 0)
+            self.td_call_sync(
+                {
+                    "@type": "viewMessages",
+                    "chat_id": cid,
+                    "message_ids": [tmid],
+                    "force_read": True,
+                },
+                timeout=3.0,
+            )
+            if len(hits) <= 1:
+                self.td_call({"@type": clear_op, "chat_id": cid})
+            with self._state_lock:
+                ch_u = self.chats.get(cid)
+                rem = 0
+                if ch_u is not None:
+                    rem = max(0, int(ch_u.get(cnt_key) or 1) - 1)
+                    if len(hits) <= 1:
+                        rem = 0
+                    ch_u[cnt_key] = rem
+                    self._patched_chats[cid] = True
+            self.handle_rpc(req_id, "load_around_message", {"chat_id": cid, "message_id": tmid, "limit": 45})
+            return
+
+        if op == "get_chat_completions":
+            cid = int(params.get("chat_id") or 0)
+            kind = str(params.get("kind") or "mentions")
+            q = str(params.get("query") or "").strip().lower()
+            with self._state_lock:
+                ch = self.chats.get(cid)
+            if not ch:
+                self.reply_ok(req_id, {"items": []})
+                return
+            ct_obj = ch.get("type") or {}
+            ct = ct_obj.get("@type", "")
+            items: List[Dict[str, Any]] = []
+            if kind == "mentions":
+                seen_u: Dict[int, bool] = {}
+                my_uid = int((self.me or {}).get("id") or 0)
+
+                def _push_uid(uid: int) -> None:
+                    if uid <= 0 or uid == my_uid or uid in seen_u:
+                        return
+                    with self._state_lock:
+                        u = self.users.get(uid) or {}
+                    nm = self._user_display_name(uid)
+                    un = self._user_username(u)
+                    if q and (q not in nm.lower() and q not in un.lower()):
+                        return
+                    seen_u[uid] = True
+                    av = ""
+                    if isinstance(u.get("profile_photo"), dict):
+                        finf = self._register_file(u["profile_photo"].get("small"), auto_dl_limit=0)
+                        if finf:
+                            av = finf["path"]
+                    items.append(
+                        {
+                            "user_id": uid,
+                            "name": nm,
+                            "username": un,
+                            "avatar": av,
+                            "insert": f"@{un} " if un else f"{nm} ",
+                        }
+                    )
+
+                if ct in ("chatTypeSupergroup", "chatTypeBasicGroup"):
+                    sres = self.td_call_sync(
+                        {
+                            "@type": "searchChatMembers",
+                            "chat_id": cid,
+                            "query": q,
+                            "limit": 16,
+                        },
+                        timeout=3.5,
+                    )
+                    for mem in sres.get("members") or []:
+                        mid_o = mem.get("member_id") or {}
+                        if mid_o.get("@type") == "messageSenderUser":
+                            _push_uid(int(mid_o.get("user_id") or 0))
+                with self._state_lock:
+                    recent_msgs = sorted(
+                        (self.messages_by_chat.get(cid) or {}).values(),
+                        key=lambda m: int(m.get("id") or 0),
+                        reverse=True,
+                    )[:40]
+                for rm in recent_msgs:
+                    s_o = rm.get("sender_id") or {}
+                    if s_o.get("@type") == "messageSenderUser":
+                        _push_uid(int(s_o.get("user_id") or 0))
+                        if len(items) >= 16:
+                            break
+                self.reply_ok(req_id, {"kind": "mentions", "items": items[:16]})
+                return
+
+            # kind == "commands"
+            bot_uids: List[int] = []
+            if ct == "chatTypePrivate":
+                puid = int(ct_obj.get("user_id") or 0)
+                with self._state_lock:
+                    pu = self.users.get(puid) or {}
+                if (pu.get("type") or {}).get("@type") == "userTypeBot":
+                    bot_uids.append(puid)
+            elif ct in ("chatTypeSupergroup", "chatTypeBasicGroup"):
+                bres = self.td_call_sync(
+                    {
+                        "@type": "searchChatMembers",
+                        "chat_id": cid,
+                        "query": "",
+                        "limit": 8,
+                        "filter": {"@type": "chatMembersFilterBots"},
+                    },
+                    timeout=3.5,
+                )
+                for mem in bres.get("members") or []:
+                    mid_o = mem.get("member_id") or {}
+                    if mid_o.get("@type") == "messageSenderUser":
+                        bot_uids.append(int(mid_o.get("user_id") or 0))
+            multi_bot = len(bot_uids) > 1 or ct != "chatTypePrivate"
+            for buid in bot_uids[:6]:
+                with self._state_lock:
+                    bu = self.users.get(buid) or {}
+                buname = self._user_username(bu)
+                bfi = self.td_call_sync({"@type": "getUserFullInfo", "user_id": buid}, timeout=3.0)
+                binfo = bfi.get("bot_info") or {}
+                for cmd_o in binfo.get("commands") or []:
+                    raw_c = str(cmd_o.get("command") or "").lstrip("/").strip()
+                    desc = str(cmd_o.get("description") or "").strip()
+                    if not raw_c:
+                        continue
+                    full_c = f"/{raw_c}@{buname}" if (multi_bot and buname) else f"/{raw_c}"
+                    if q and (q not in raw_c.lower() and q not in desc.lower()):
+                        continue
+                    items.append(
+                        {
+                            "command": f"/{raw_c}",
+                            "bot": buname,
+                            "description": desc,
+                            "insert": f"{full_c} ",
+                        }
+                    )
+            self.reply_ok(req_id, {"kind": "commands", "items": items[:24]})
+            return
+
+        if op == "get_scheduled_messages":
+            cid = int(params.get("chat_id") or 0)
+            res = self.td_call_sync({"@type": "getChatScheduledMessages", "chat_id": cid}, timeout=5.0)
+            with self._state_lock:
+                ch_ref = self.chats.get(cid)
+            out_s: List[Dict[str, Any]] = []
+            for m in res.get("messages") or []:
+                nm = self._normalize_message(m, ch_ref, auto_media=False)
+                st_s = (m.get("scheduling_state") or {})
+                nm["send_date"] = int(st_s.get("send_date") or m.get("date") or 0)
+                out_s.append(nm)
+            out_s.sort(key=lambda x: x.get("send_date") or 0)
+            self.reply_ok(req_id, {"chat_id": cid, "messages": out_s})
+            return
+
+        if op == "send_scheduled_now":
+            cid = int(params.get("chat_id") or 0)
+            mid = int(params.get("message_id") or 0)
+            res = self.td_call_sync(
+                {
+                    "@type": "editMessageSchedulingState",
+                    "chat_id": cid,
+                    "message_id": mid,
+                    "scheduling_state": None,
+                },
+                timeout=5.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "立即发送失败"))
+            else:
+                self.reply_ok(req_id, {"ok": True})
+            return
+
+        if op == "delete_scheduled_messages":
+            cid = int(params.get("chat_id") or 0)
+            mids = [int(x) for x in (params.get("message_ids") or []) if int(x) > 0]
+            res = self.td_call_sync(
+                {"@type": "deleteMessages", "chat_id": cid, "message_ids": mids, "revoke": True},
+                timeout=5.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "取消定时消息失败"))
+            else:
+                self.reply_ok(req_id, {"deleted": mids})
+            return
+
+        if op == "translate_text":
+            import urllib.parse as _uparse
+            import urllib.request as _ureq
+
+            raw_text = str(params.get("text") or "").strip()
+            cid = int(params.get("chat_id") or 0)
+            mid = int(params.get("message_id") or 0)
+            if not raw_text:
+                self.reply_err(req_id, "没有可翻译的文本")
+                return
+            cjk_cnt = sum(1 for ch in raw_text if "\u4e00" <= ch <= "\u9fff")
+            auto_to = "en" if (cjk_cnt > max(2, len(raw_text) // 5)) else "zh"
+            to_lang = str(params.get("to_lang") or auto_to)
+
+            # 1. Try native TDLib `translateText` / `translateMessageText`
+            td_tr = self.td_call_sync(
+                {
+                    "@type": "translateText",
+                    "text": {"@type": "formattedText", "text": raw_text, "entities": []},
+                    "to_language_code": to_lang,
+                },
+                timeout=5.0,
+            )
+            if td_tr.get("@type") == "formattedText" and str(td_tr.get("text") or "").strip():
+                self.reply_ok(
+                    req_id,
+                    {
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "text": str(td_tr.get("text")).strip(),
+                        "to_lang": to_lang,
+                        "provider": "Telegram",
+                    },
+                )
+                return
+            if cid != 0 and mid != 0:
+                td_mtr = self.td_call_sync(
+                    {
+                        "@type": "translateMessageText",
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "to_language_code": to_lang,
+                    },
+                    timeout=5.0,
+                )
+                if td_mtr.get("@type") == "formattedText" and str(td_mtr.get("text") or "").strip():
+                    self.reply_ok(
+                        req_id,
+                        {
+                            "chat_id": cid,
+                            "message_id": mid,
+                            "text": str(td_mtr.get("text")).strip(),
+                            "to_lang": to_lang,
+                            "provider": "Telegram",
+                        },
+                    )
+                    return
+
+            # 2. Universal HTTPS fallback (honoring local proxy if reachable)
+            tl_code = "zh-CN" if to_lang == "zh" else to_lang
+            url = (
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto"
+                f"&tl={_uparse.quote(tl_code)}&dt=t&q={_uparse.quote(raw_text)}"
+            )
+            try:
+                handlers = []
+                p_list = (self.td_call_sync({"@type": "getProxies"}, timeout=2.0).get("proxies") or [])
+                for p in p_list:
+                    if p.get("is_enabled"):
+                        inn = p.get("proxy") or p
+                        psrv = str(inn.get("server") or "")
+                        pprt = int(inn.get("port") or 0)
+                        if psrv and pprt > 0:
+                            handlers.append(
+                                _ureq.ProxyHandler(
+                                    {"http": f"http://{psrv}:{pprt}", "https": f"http://{psrv}:{pprt}"}
+                                )
+                            )
+                        break
+                opener = _ureq.build_opener(*handlers)
+                req = _ureq.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with opener.open(req, timeout=6.0) as resp:
+                    arr = json.loads(resp.read().decode("utf-8", errors="replace"))
+                segs = arr[0] if isinstance(arr, list) and arr else []
+                tr_out = "".join(str(seg[0]) for seg in (segs or []) if isinstance(seg, list) and seg and seg[0])
+                if tr_out.strip():
+                    self.reply_ok(
+                        req_id,
+                        {
+                            "chat_id": cid,
+                            "message_id": mid,
+                            "text": tr_out.strip(),
+                            "to_lang": to_lang,
+                            "provider": "Translate",
+                        },
+                    )
+                    return
+            except Exception as exc:
+                self.reply_err(req_id, f"翻译失败: {exc}")
+                return
+            self.reply_err(req_id, "翻译服务未返回结果")
+            return
+
+        if op == "transcribe_voice":
+            import subprocess as _sp
+            import tempfile as _tf
+
+            cid = int(params.get("chat_id") or 0)
+            mid = int(params.get("message_id") or 0)
+            msg_res = self.td_call_sync({"@type": "getMessage", "chat_id": cid, "message_id": mid}, timeout=5.0)
+            if msg_res.get("@type") != "message":
+                self.reply_err(req_id, "未找到语音消息")
+                return
+            cnt = msg_res.get("content") or {}
+            vn = cnt.get("voice_note") or cnt.get("video_note") or cnt.get("audio") or {}
+            sr = vn.get("speech_recognition_result") or {}
+            if sr.get("@type") == "speechRecognitionResultText" and sr.get("text"):
+                self.reply_ok(
+                    req_id,
+                    {"chat_id": cid, "message_id": mid, "text": str(sr["text"]), "provider": "TDLib"},
+                )
+                return
+
+            # 1. Try native TDLib `recognizeSpeech`
+            rec_res = self.td_call_sync(
+                {"@type": "recognizeSpeech", "chat_id": cid, "message_id": mid},
+                timeout=5.0,
+            )
+            if rec_res.get("@type") != "error":
+                for _ in range(16):
+                    time.sleep(0.3)
+                    poll_m = self.td_call_sync(
+                        {"@type": "getMessage", "chat_id": cid, "message_id": mid},
+                        timeout=3.0,
+                    )
+                    p_vn = ((poll_m.get("content") or {}).get("voice_note") or (poll_m.get("content") or {}).get("video_note") or {})
+                    p_sr = p_vn.get("speech_recognition_result") or {}
+                    if p_sr.get("@type") == "speechRecognitionResultText":
+                        self.reply_ok(
+                            req_id,
+                            {
+                                "chat_id": cid,
+                                "message_id": mid,
+                                "text": str(p_sr.get("text") or ""),
+                                "provider": "TDLib",
+                            },
+                        )
+                        return
+                    if p_sr.get("@type") == "speechRecognitionResultError":
+                        break
+
+            # 2. Local audio download + macOS SFSpeechRecognizer / Whisper fallback!
+            f_raw = vn.get("voice") or vn.get("video") or vn.get("audio") or {}
+            fid = int(f_raw.get("id") or 0)
+            fpath = str((f_raw.get("local") or {}).get("path") or "")
+            if (not fpath or not os.path.isfile(fpath)) and fid > 0:
+                dl_r = self.td_call_sync(
+                    {
+                        "@type": "downloadFile",
+                        "file_id": fid,
+                        "priority": 32,
+                        "offset": 0,
+                        "limit": 0,
+                        "synchronous": True,
+                    },
+                    timeout=15.0,
+                )
+                fpath = str((dl_r.get("local") or {}).get("path") or "")
+            if not fpath or not os.path.isfile(fpath):
+                self.reply_err(req_id, str(rec_res.get("message") or "语音文件尚未下载完成"))
+                return
+
+            if platform.system().lower() == "darwin" and os.path.isfile("/usr/bin/swift"):
+                ffmpeg_bin = "ffmpeg"
+                for cand in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+                    if os.path.isfile(cand):
+                        ffmpeg_bin = cand
+                        break
+                with _tf.TemporaryDirectory(prefix="egaf-tg-stt-") as tmpd:
+                    wav_p = os.path.join(tmpd, "speech.wav")
+                    _sp.run(
+                        [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y", "-i", fpath, "-ar", "16000", "-ac", "1", wav_p],
+                        timeout=10.0,
+                        check=False,
+                    )
+                    if os.path.isfile(wav_p):
+                        swift_code = (
+                            "import Foundation\nimport Speech\n"
+                            "let url = URL(fileURLWithPath: CommandLine.arguments[1])\n"
+                            "for locId in [\"zh-CN\", \"en-US\"] {\n"
+                            "  guard let rec = SFSpeechRecognizer(locale: Locale(identifier: locId)), rec.isAvailable else { continue }\n"
+                            "  let req = SFSpeechURLRecognitionRequest(url: url)\n"
+                            "  let sem = DispatchSemaphore(value: 0)\n"
+                            "  var best = \"\"\n"
+                            "  rec.recognitionTask(with: req) { res, err in\n"
+                            "    if let r = res { best = r.bestTranscription.formattedString; if r.isFinal { sem.signal() } }\n"
+                            "    else if err != nil { sem.signal() }\n"
+                            "  }\n"
+                            "  _ = sem.wait(timeout: .now() + 12.0)\n"
+                            "  if !best.isEmpty { print(best); exit(0) }\n"
+                            "}\nexit(1)\n"
+                        )
+                        try:
+                            sr_p = _sp.run(
+                                ["/usr/bin/swift", "-e", swift_code, wav_p],
+                                stdout=_sp.PIPE,
+                                stderr=_sp.DEVNULL,
+                                timeout=16.0,
+                                check=False,
+                            )
+                            out_txt = (sr_p.stdout or b"").decode("utf-8", errors="replace").strip()
+                            if sr_p.returncode == 0 and out_txt:
+                                self.reply_ok(
+                                    req_id,
+                                    {
+                                        "chat_id": cid,
+                                        "message_id": mid,
+                                        "text": out_txt,
+                                        "provider": "Apple Speech",
+                                    },
+                                )
+                                return
+                        except Exception:
+                            pass
+            self.reply_err(
+                req_id,
+                str(rec_res.get("message") or "语音转文字需要 Telegram Premium 或开启系统听写权限"),
+            )
+            return
+
+        if op == "get_message_reactions":
+            cid = int(params.get("chat_id") or 0)
+            mid = int(params.get("message_id") or 0)
+            res = self.td_call_sync(
+                {
+                    "@type": "getMessageAddedReactions",
+                    "chat_id": cid,
+                    "message_id": mid,
+                    "offset": "",
+                    "limit": 40,
+                },
+                timeout=5.0,
+            )
+            out_r: List[Dict[str, Any]] = []
+            for ar in res.get("reactions") or []:
+                rt = ar.get("type") or {}
+                em = str(rt.get("emoji") or "👍")
+                sid, sname, sav = self._sender_info(ar.get("sender_id"), auto_media=False)
+                out_r.append(
+                    {
+                        "user_id": sid,
+                        "name": sname or "User",
+                        "avatar": sav,
+                        "emoji": em,
+                        "date": int(ar.get("date") or 0),
+                    }
+                )
+            self.reply_ok(req_id, {"chat_id": cid, "message_id": mid, "reactions": out_r})
+            return
+
+        if op == "get_folder_info":
+            fid = int(params.get("folder_id") or 0)
+            res = self.td_call_sync({"@type": "getChatFolder", "chat_folder_id": fid}, timeout=4.0)
+            if res.get("@type") != "chatFolder":
+                self.reply_err(req_id, str(res.get("message") or "读取文件夹失败"))
+                return
+            nm_obj = res.get("name") or {}
+            title = str((nm_obj.get("text") or {}).get("text") or res.get("title") or "")
+            self.reply_ok(
+                req_id,
+                {
+                    "id": fid,
+                    "title": title,
+                    "included_chat_ids": [int(x) for x in (res.get("included_chat_ids") or [])],
+                    "include_contacts": bool(res.get("include_contacts")),
+                    "include_non_contacts": bool(res.get("include_non_contacts")),
+                    "include_bots": bool(res.get("include_bots")),
+                    "include_groups": bool(res.get("include_groups")),
+                    "include_channels": bool(res.get("include_channels")),
+                    "exclude_muted": bool(res.get("exclude_muted")),
+                    "exclude_read": bool(res.get("exclude_read")),
+                },
+            )
+            return
+
+        if op == "save_folder":
+            fid = int(params.get("folder_id") or 0)
+            title = str(params.get("title") or "").strip()[:12]
+            if not title:
+                self.reply_err(req_id, "文件夹名称不能为空（最多 12 字符）")
+                return
+            inc_cids = [int(x) for x in (params.get("included_chat_ids") or []) if int(x) != 0]
+            inc_contacts = bool(params.get("include_contacts", False))
+            inc_non_contacts = bool(params.get("include_non_contacts", False))
+            inc_bots = bool(params.get("include_bots", False))
+            inc_groups = bool(params.get("include_groups", False))
+            inc_channels = bool(params.get("include_channels", False))
+            exc_muted = bool(params.get("exclude_muted", False))
+            exc_read = bool(params.get("exclude_read", False))
+            if not (inc_cids or inc_contacts or inc_non_contacts or inc_bots or inc_groups or inc_channels):
+                inc_groups = True
+            folder_obj: Dict[str, Any] = {
+                "@type": "chatFolder",
+                "name": {
+                    "@type": "chatFolderName",
+                    "text": {"@type": "formattedText", "text": title, "entities": []},
+                    "animate_custom_emoji": True,
+                },
+                "pinned_chat_ids": [],
+                "included_chat_ids": inc_cids,
+                "excluded_chat_ids": [],
+                "exclude_muted": exc_muted,
+                "exclude_read": exc_read,
+                "exclude_archived": True,
+                "include_contacts": inc_contacts,
+                "include_non_contacts": inc_non_contacts,
+                "include_bots": inc_bots,
+                "include_groups": inc_groups,
+                "include_channels": inc_channels,
+            }
+            q_f = (
+                {"@type": "editChatFolder", "chat_folder_id": fid, "folder": folder_obj}
+                if fid > 0
+                else {"@type": "createChatFolder", "folder": folder_obj}
+            )
+            res = self.td_call_sync(q_f, timeout=5.0)
+            if res.get("@type") == "error":
+                # Fallback for older TDLib string `title` field on chatFolder
+                folder_obj.pop("name", None)
+                folder_obj["title"] = title
+                res = self.td_call_sync(q_f, timeout=5.0)
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "保存文件夹失败"))
+            else:
+                new_fid = int(res.get("id") or fid or 0)
+                time.sleep(0.15)
+                self.reply_ok(req_id, {"folder_id": new_fid, **self.snapshot_chats(self.active_list_spec or "main")})
+            return
+
+        if op == "delete_folder":
+            fid = int(params.get("folder_id") or 0)
+            res = self.td_call_sync(
+                {"@type": "deleteChatFolder", "chat_folder_id": fid, "leave_chat_ids": []},
+                timeout=5.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "删除文件夹失败"))
+            else:
+                with self._state_lock:
+                    self.folders = [f for f in self.folders if int(f.get("id") or 0) != fid]
+                    if self.active_list_spec == f"folder:{fid}":
+                        self.active_list_spec = "main"
+                self.reply_ok(req_id, self.snapshot_chats("main"))
+            return
+
+        if op == "add_chat_to_folder":
+            cid = int(params.get("chat_id") or 0)
+            fid = int(params.get("folder_id") or 0)
+            res = self.td_call_sync(
+                {
+                    "@type": "addChatToList",
+                    "chat_id": cid,
+                    "chat_list": {"@type": "chatListFolder", "chat_folder_id": fid},
+                },
+                timeout=5.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "加入文件夹失败"))
+            else:
+                self.reply_ok(req_id, self.snapshot_chats(self.active_list_spec or "main"))
+            return
+
+        if op == "set_chat_title_and_desc":
+            cid = int(params.get("chat_id") or 0)
+            title = str(params.get("title") or "").strip()
+            desc = str(params.get("description") or "").strip()
+            if title:
+                r1 = self.td_call_sync({"@type": "setChatTitle", "chat_id": cid, "title": title}, timeout=5.0)
+                if r1.get("@type") == "error":
+                    self.reply_err(req_id, str(r1.get("message") or "修改名称失败"))
+                    return
+                with self._state_lock:
+                    if cid in self.chats:
+                        self.chats[cid]["title"] = title
+            if "description" in params:
+                r2 = self.td_call_sync(
+                    {"@type": "setChatDescription", "chat_id": cid, "description": desc},
+                    timeout=5.0,
+                )
+                if r2.get("@type") == "error":
+                    self.reply_err(req_id, str(r2.get("message") or "修改简介失败"))
+                    return
+            self.handle_rpc(req_id, "get_chat_info", {"chat_id": cid})
+            return
+
+        if op == "create_invite_link":
+            cid = int(params.get("chat_id") or 0)
+            res = self.td_call_sync(
+                {
+                    "@type": "createChatInviteLink",
+                    "chat_id": cid,
+                    "name": "EGAF Invite",
+                    "expiration_date": 0,
+                    "member_limit": 0,
+                    "creates_join_request": False,
+                },
+                timeout=5.0,
+            )
+            if res.get("@type") == "chatInviteLink":
+                self.reply_ok(req_id, {"invite_link": str(res.get("invite_link") or "")})
+            else:
+                self.reply_err(req_id, str(res.get("message") or "生成邀请链接失败"))
+            return
+
+        if op == "add_chat_members":
+            cid = int(params.get("chat_id") or 0)
+            uids = [int(x) for x in (params.get("user_ids") or []) if int(x) > 0]
+            if not uids:
+                self.reply_err(req_id, "请选择要邀请的联系人")
+                return
+            res = self.td_call_sync({"@type": "addChatMembers", "chat_id": cid, "user_ids": uids}, timeout=6.0)
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "邀请成员失败"))
+            else:
+                self.handle_rpc(req_id, "get_chat_info", {"chat_id": cid})
+            return
+
+        if op == "create_forum_topic":
+            cid = int(params.get("chat_id") or 0)
+            name = str(params.get("name") or "").strip()
+            if not name:
+                self.reply_err(req_id, "请输入话题名称")
+                return
+            res = self.td_call_sync(
+                {
+                    "@type": "createForumTopic",
+                    "chat_id": cid,
+                    "name": name,
+                    "icon": {"@type": "forumTopicIcon", "color": 7322096, "custom_emoji_id": 0},
+                },
+                timeout=5.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "创建话题失败"))
+            else:
+                info = res.get("info") or {}
+                tid = int(info.get("forum_topic_id") or 0)
+                self.reply_ok(req_id, {"topic_id": tid, "name": str(info.get("name") or name)})
+            return
+
+        if op == "toggle_block_sender":
+            cid = int(params.get("chat_id") or 0)
+            block_p = bool(params.get("block", True))
+            with self._state_lock:
+                ch = self.chats.get(cid) or {}
+            ct_o = ch.get("type") or {}
+            uid = int(ct_o.get("user_id") or params.get("user_id") or 0)
+            sender = (
+                {"@type": "messageSenderUser", "user_id": uid}
+                if uid > 0
+                else {"@type": "messageSenderChat", "chat_id": cid}
+            )
+            res = self.td_call_sync(
+                {
+                    "@type": "setMessageSenderBlockList",
+                    "sender_id": sender,
+                    "block_list": {"@type": "blockListMain"} if block_p else None,
+                },
+                timeout=5.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "操作失败"))
+            else:
+                self.reply_ok(req_id, {"chat_id": cid, "is_blocked": block_p})
+            return
+
+        if op == "get_common_groups":
+            cid = int(params.get("chat_id") or 0)
+            with self._state_lock:
+                ch = self.chats.get(cid) or {}
+            uid = int((ch.get("type") or {}).get("user_id") or params.get("user_id") or 0)
+            if uid <= 0:
+                self.reply_ok(req_id, {"chats": []})
+                return
+            res = self.td_call_sync(
+                {"@type": "getGroupsInCommon", "user_id": uid, "offset_chat_id": 0, "limit": 30},
+                timeout=5.0,
+            )
+            out_g: List[Dict[str, Any]] = []
+            for gcid in res.get("chat_ids") or []:
+                iv = int(gcid)
+                with self._state_lock:
+                    gch = self.chats.get(iv)
+                if gch is None:
+                    gres = self.td_call_sync({"@type": "getChat", "chat_id": iv}, timeout=2.0)
+                    if gres.get("@type") == "chat":
+                        with self._state_lock:
+                            self.chats[iv] = gres
+                        gch = gres
+                if gch is not None:
+                    out_g.append(self._normalize_chat(gch, "main"))
+            self.reply_ok(req_id, {"chats": out_g})
+            return
+
+        if op == "get_storage_stats":
+            res = self.td_call_sync({"@type": "getStorageStatisticsFast"}, timeout=4.0)
+            if res.get("@type") == "error":
+                res = self.td_call_sync({"@type": "getStorageStatistics", "chat_limit": 5}, timeout=5.0)
+            self.reply_ok(
+                req_id,
+                {
+                    "files_size": int(res.get("files_size") or res.get("size") or 0),
+                    "file_count": int(res.get("file_count") or res.get("count") or 0),
+                    "database_size": int(res.get("database_size") or 0),
+                },
+            )
+            return
+
+        if op == "optimize_storage":
+            res = self.td_call_sync(
+                {
+                    "@type": "optimizeStorage",
+                    "size": 0,
+                    "ttl": 0,
+                    "count": 0,
+                    "immunity_delay": 0,
+                    "file_types": [
+                        {"@type": "fileTypePhoto"},
+                        {"@type": "fileTypeVideo"},
+                        {"@type": "fileTypeAnimation"},
+                        {"@type": "fileTypeDocument"},
+                        {"@type": "fileTypeAudio"},
+                        {"@type": "fileTypeVoiceNote"},
+                        {"@type": "fileTypeVideoNote"},
+                    ],
+                    "chat_ids": [],
+                    "exclude_chat_ids": [],
+                    "return_deleted_file_statistics": False,
+                    "chat_limit": 5,
+                },
+                timeout=12.0,
+            )
+            fast = self.td_call_sync({"@type": "getStorageStatisticsFast"}, timeout=4.0)
+            self.reply_ok(
+                req_id,
+                {
+                    "freed_size": int(res.get("size") or 0),
+                    "files_size": int(fast.get("files_size") or fast.get("size") or 0),
+                    "file_count": int(fast.get("file_count") or fast.get("count") or 0),
+                    "database_size": int(fast.get("database_size") or 0),
+                },
+            )
+            return
+
+        if op == "get_active_sessions":
+            res = self.td_call_sync({"@type": "getActiveSessions"}, timeout=5.0)
+            sessions: List[Dict[str, Any]] = []
+            for s in res.get("sessions") or []:
+                sessions.append(
+                    {
+                        "id": str(s.get("id") or ""),
+                        "is_current": bool(s.get("is_current")),
+                        "application_name": str(s.get("application_name") or "Telegram"),
+                        "application_version": str(s.get("application_version") or ""),
+                        "device_model": str(s.get("device_model") or "Device"),
+                        "platform": str(s.get("platform") or ""),
+                        "system_version": str(s.get("system_version") or ""),
+                        "ip": str(s.get("ip_address") or s.get("ip") or ""),
+                        "location": str(s.get("location") or s.get("country") or ""),
+                        "last_active_date": int(s.get("last_active_date") or 0),
+                    }
+                )
+            self.reply_ok(req_id, {"sessions": sessions})
+            return
+
+        if op == "terminate_session":
+            sid_str = str(params.get("session_id") or "").strip()
+            if not sid_str:
+                self.reply_err(req_id, "无效的设备会话 ID")
+                return
+            res = self.td_call_sync({"@type": "terminateSession", "session_id": sid_str}, timeout=5.0)
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "注销设备失败"))
+            else:
+                self.handle_rpc(req_id, "get_active_sessions", {})
             return
 
         self.reply_err(req_id, f"Unknown worker op: {op}")

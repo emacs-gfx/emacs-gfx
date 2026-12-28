@@ -25,6 +25,7 @@
 (declare-function egaf-telegram "egaf-telegram" ())
 (declare-function egaf-telegram-sidebar "egaf-telegram" ())
 (declare-function org-link-set-parameters "ol" (type &rest parameters))
+(declare-function dired-get-filename "dired" (&optional localp no-error))
 
 (defcustom egaf-telegram-mode-line-max-width 28
   "Maximum character width of the `egaf-telegram-mode-line-mode' indicator."
@@ -123,14 +124,14 @@ When ENSURE is any other non-nil value (such as t), silently starts
             (lambda (ok data _err)
               (funcall done (if ok (plist-get data :chats) nil)))))))
      :render-item
-     (lambda (ch selected-p st)
+     (lambda (ch _ri _selected-p st &rest _)
        (let ((title (or (plist-get ch :title) "Chat"))
              (sub (or (plist-get ch :last_preview) (plist-get ch :subtitle) ""))
+             (pinned (egaf-telegram-api--json-bool (plist-get ch :is_pinned)))
              (unread (or (plist-get ch :unread_count) 0)))
          (egaf-hstack
-          :width 'fill :height 38.0 :padding '(0 10) :gap 10.0 :radius 7.0
+          :width 'fill :height 38.0 :gap 10.0
           :align 'center :overflow 'hidden
-          :bg (when selected-p (egaf-style-get st :surface-active))
           (egaf-telegram-ui--avatar
            (plist-get ch :id) title (plist-get ch :avatar) 26.0 st
            (egaf-telegram-api--json-bool (plist-get ch :is_saved)))
@@ -138,13 +139,130 @@ When ENSURE is any other non-nil value (such as t), silently starts
                      :color (egaf-style-get st :text) :ellipsis nil)
           (egaf-text sub :flex 1.0 :size 12.0
                      :color (egaf-style-get st :text-muted) :max-lines 1 :ellipsis t)
-          (when (> unread 0)
-            (egaf-ui-badge (number-to-string unread) :variant 'accent :size 'xs :style st)))))
+          (cond
+           ((> unread 0)
+            (egaf-ui-badge (number-to-string unread) :variant 'accent :size 'xs :style st))
+           (pinned
+            (egaf-telegram-ui--icon-pin 12.5 (egaf-style-get st :text-muted)))))))
      :on-select
-     (lambda (ch)
+     (lambda (ch &rest _)
        (when (and ch (plist-get ch :id))
          (egaf-set app :tab 'chats)
          (egaf-telegram-api-select-chat cl app (plist-get ch :id)))))))
+
+(defun egaf-telegram--mode-lang-tag (mode)
+  "Map Emacs major MODE symbol to Markdown code-fence language identifier."
+  (let ((s (symbol-name (or mode 'fundamental-mode))))
+    (cond
+     ((string-match-p "emacs-lisp\\|lisp-interaction" s) "elisp")
+     ((string-match-p "python" s) "python")
+     ((string-match-p "rust" s) "rust")
+     ((string-match-p "typescript" s) "ts")
+     ((string-match-p "js-json\\|json" s) "json")
+     ((string-match-p "js\\|javascript" s) "js")
+     ((string-match-p "c\\+\\+" s) "cpp")
+     ((string-match-p "\\`c-\\|\\`c-ts" s) "c")
+     ((string-match-p "sh-mode\\|bash" s) "sh")
+     ((string-match-p "go-mode\\|go-ts" s) "go")
+     ((string-match-p "java" s) "java")
+     ((string-match-p "sql" s) "sql")
+     ((string-match-p "org" s) "org")
+     (t ""))))
+
+(defun egaf-telegram--pick-chat-and-run (prompt-str on-picked)
+  "Pick a Telegram chat via GPU Omnibox (PROMPT-STR) and invoke ON-PICKED."
+  (let* ((app (egaf-telegram-app (if (or noninteractive (eq egfx-default-backend 'mock)) t 'gui)))
+         (cl (egaf-telegram--client app))
+         (seed (egaf-untracked (egaf-get app :chats))))
+    (if (or noninteractive (eq egfx-default-backend 'mock))
+        (let ((cid (or (egaf-untracked (egaf-get app :active-chat-id))
+                       (plist-get (car seed) :id))))
+          (when cid
+            (funcall on-picked app cl cid)))
+      (egaf-ui-omnibox-open
+       :name 'egaf-telegram-send-picker
+       :host-app app
+       :items seed
+       :placeholder (or prompt-str "Choose Telegram chat to send to…")
+       :empty-text "No matching Telegram conversations"
+       :item-height 40.0
+       :width 600 :height 400
+       :query-fn
+       (lambda (q done)
+         (let ((trimmed (string-trim (or q ""))))
+           (if (string-empty-p trimmed)
+               (funcall done (egaf-untracked (egaf-get app :chats)))
+             (egaf-telegram-api-call
+              cl "search_chats" (list :query trimmed)
+              (lambda (ok data _err)
+                (funcall done (if ok (plist-get data :chats) nil)))))))
+       :render-item
+       (lambda (ch _ri _selected-p st &rest _)
+         (let ((title (or (plist-get ch :title) "Chat"))
+               (sub (or (plist-get ch :subtitle) "")))
+           (egaf-hstack
+            :width 'fill :height 38.0 :gap 10.0 :align 'center :overflow 'hidden
+            (egaf-telegram-ui--avatar
+             (plist-get ch :id) title (plist-get ch :avatar) 26.0 st
+             (egaf-telegram-api--json-bool (plist-get ch :is_saved)))
+            (egaf-text title :size 13.0 :weight 'semibold :flex-shrink 0.0
+                       :color (egaf-style-get st :text) :ellipsis nil)
+            (egaf-text sub :flex 1.0 :size 12.0
+                       :color (egaf-style-get st :text-muted) :max-lines 1 :ellipsis t))))
+       :on-select
+       (lambda (ch &rest _)
+         (when-let* ((cid (and ch (plist-get ch :id))))
+           (funcall on-picked app cl cid)))))))
+
+(defun egaf-telegram-send-region (beg end)
+  "Send active Emacs buffer region `[BEG..END)' to a chosen Telegram chat."
+  (interactive "r")
+  (let* ((raw (buffer-substring-no-properties beg end))
+         (lang (when (derived-mode-p 'prog-mode)
+                 (egaf-telegram--mode-lang-tag major-mode)))
+         (payload (if (and lang (string-match-p "\n" raw))
+                      (format "```%s\n%s\n```" lang (string-trim-right raw))
+                    (string-trim raw))))
+    (if (string-empty-p payload)
+        (user-error "Selected region is empty")
+      (egaf-telegram--pick-chat-and-run
+       "Send region to Telegram chat…"
+       (lambda (app cl cid)
+         (egaf-telegram-api-select-chat cl app cid)
+         (egaf-telegram-api-call
+          cl "send_text"
+          (list :chat_id cid :text payload :parse_markdown t)
+          (lambda (ok data err)
+            (if (not ok)
+                (egaf-telegram-api-notify app (or err "Failed to send region") 'danger)
+              (egaf-telegram-api--append-sent-msg cl app (plist-get data :message))
+              (egaf-telegram-api-notify app "Sent Emacs region to Telegram" 'success 1.8)))))))))
+
+(defun egaf-telegram-send-buffer ()
+  "Send current Emacs buffer text or visited file to a chosen Telegram chat."
+  (interactive)
+  (let ((bfile (buffer-file-name)))
+    (if (and bfile (file-regular-p bfile) (> (buffer-size) 3500))
+        (egaf-telegram-send-file bfile)
+      (egaf-telegram-send-region (point-min) (point-max)))))
+
+(defun egaf-telegram-send-file (file)
+  "Send local FILE (or Dired file at point) to a chosen Telegram chat."
+  (interactive
+   (list (or (and (derived-mode-p 'dired-mode)
+                  (fboundp 'dired-get-filename)
+                  (dired-get-filename nil t))
+             (read-file-name "Send file to Telegram: " nil nil t))))
+  (unless (and (stringp file) (file-regular-p file))
+    (user-error "Not a regular file: %s" file))
+  (let ((exp (expand-file-name file)))
+    (egaf-telegram--pick-chat-and-run
+     (format "Send %s to Telegram chat…" (file-name-nondirectory exp))
+     (lambda (app cl cid)
+       (egaf-telegram-api-select-chat cl app cid)
+       (if (or noninteractive (eq egfx-default-backend 'mock))
+           (egaf-telegram-api-send-file cl app exp "" nil)
+         (egaf-telegram-api-open-attach-preview app exp))))))
 
 (defun egaf-telegram-send-message (chat-id text)
   "Send TEXT to Telegram CHAT-ID asynchronously."
@@ -168,22 +286,9 @@ When ENSURE is any other non-nil value (such as t), silently starts
   "Send explicit read receipt (`viewMessages') for the active conversation."
   (interactive)
   (when-let* ((a (egaf-telegram-app nil))
-              (cid (egaf-untracked (egaf-get a :active-chat-id)))
-              (cl (egaf-telegram--client a)))
-    (egaf-telegram-api-call
-     cl "mark_read" (list :chat_id cid)
-     (lambda (ok _d _e)
-       (when ok
-         (egaf-set a :chats
-                   (mapcar (lambda (c)
-                             (if (eql (plist-get c :id) cid)
-                                 (let ((cp (copy-sequence c)))
-                                   (plist-put cp :unread_count 0)
-                                   (plist-put cp :is_marked_unread nil)
-                                   cp)
-                               c))
-                           (egaf-untracked (egaf-get a :chats))))
-         (egaf-telegram-api-notify a "Marked conversation as read" 'success 1.5))))))
+              (cl (egaf-telegram--client a))
+              (cid (egaf-telegram--target-chat-id a)))
+    (egaf-telegram-api-mark-chat-read cl a cid)))
 
 (defun egaf-telegram-quit ()
   "Stop TDLib worker, video/voice players, and close `egaf-telegram' buffers."
@@ -294,15 +399,9 @@ When ENSURE is any other non-nil value (such as t), silently starts
            (app (egaf-telegram-app 'gui))
            (cl (egaf-telegram--client app)))
       (egaf-set app :tab 'chats)
-      (egaf-telegram-api-select-chat cl app cid)
-      (when mid
-        (run-at-time
-         0.25 nil
-         (lambda ()
-           (when (egaf-live-p app)
-             (egaf-set app :selected-msg-id mid)
-             (egaf-scroll-into-view
-              app 'tg-msg-scroll (intern (format "tg-msg-%s" mid)) 24.0 t))))))))
+      (if mid
+          (egaf-telegram-api-jump-to-message cl app cid mid)
+        (egaf-telegram-api-select-chat cl app cid)))))
 
 (with-eval-after-load 'ol
   (when (fboundp 'org-link-set-parameters)
@@ -379,21 +478,36 @@ When ENSURE is any other non-nil value (such as t), silently starts
           (egaf-telegram-api-select-chat
            (egaf-telegram--client app) app (plist-get nxt :id)))))))
 
+(defun egaf-telegram--target-chat-id (app)
+  "Return chat ID at Spatial DOM point on `chats', else `:active-chat-id'."
+  (let ((buf (egaf-app-buffer app)))
+    (or (and (buffer-live-p buf)
+             (eq (egaf-dom-collection-at nil buf) 'chats)
+             (let ((obj (egaf-dom-object-at nil buf)))
+               (and (consp obj) (plist-get obj :id))))
+        (egaf-untracked (egaf-get app :active-chat-id)))))
+
 (defun egaf-telegram--selected-or-last-message (app &optional own-only media-only)
-  "Return currently selected message (or latest matching message) in APP."
+  "Return currently selected, Spatial-DOM-pointed, or latest matching message."
   (let ((sel-id (egaf-untracked (egaf-get app :selected-msg-id)))
+        (buf (egaf-app-buffer app))
         (msgs (egaf-untracked (egaf-get app :messages))))
     (cl-labels ((ok-p (m)
-                  (let ((k (plist-get (plist-get m :content) :kind)))
-                    (and (or (not own-only)
-                             (and (egaf-telegram-api--json-bool (plist-get m :is_outgoing))
-                                  (equal k "text")))
-                         (or (not media-only)
-                             (member k '("photo" "video" "animation" "video_note" "album")))))))
+                  (and (consp m)
+                       (let ((k (plist-get (plist-get m :content) :kind)))
+                         (and (or (not own-only)
+                                  (and (egaf-telegram-api--json-bool (plist-get m :is_outgoing))
+                                       (equal k "text")))
+                              (or (not media-only)
+                                  (member k '("photo" "video" "animation" "video_note" "album"))))))))
       (or (and sel-id
                (cl-find-if (lambda (m)
                              (and (eql (plist-get m :id) sel-id) (ok-p m)))
                            msgs))
+          (and (buffer-live-p buf)
+               (eq (egaf-dom-collection-at nil buf) 'messages)
+               (let ((dom-m (egaf-dom-object-at nil buf)))
+                 (and (ok-p dom-m) dom-m)))
           (car (last (cl-remove-if-not #'ok-p msgs)))))))
 
 (defun egaf-telegram--actions ()
@@ -404,6 +518,21 @@ When ENSURE is any other non-nil value (such as t), silently starts
    (list :next-unread
          (lambda (a) (egaf-telegram-api-next-unread-chat (egaf-telegram--client a) a))
          :doc "Jump directly to the next unread conversation" :keys "u")
+   (list :toggle-pin-chat
+         (lambda (a)
+           (egaf-telegram-api-toggle-pin-chat
+            (egaf-telegram--client a) a (egaf-telegram--target-chat-id a)))
+         :doc "Pin or unpin target or active conversation to top" :keys "p")
+   (list :toggle-mute-chat
+         (lambda (a)
+           (egaf-telegram-api-toggle-mute-chat
+            (egaf-telegram--client a) a (egaf-telegram--target-chat-id a)))
+         :doc "Mute or unmute notifications for target or active chat" :keys "M-m")
+   (list :toggle-archive-chat
+         (lambda (a)
+           (egaf-telegram-api-toggle-archive-chat
+            (egaf-telegram--client a) a (egaf-telegram--target-chat-id a)))
+         :doc "Archive or unarchive target or active conversation" :keys "A")
    (list :focus-composer (lambda (a) (egaf-focus a 'tg-composer-input))
          :doc "Focus message composer input" :keys "c")
    (list :open-media
@@ -421,6 +550,14 @@ When ENSURE is any other non-nil value (such as t), silently starts
                (egaf-set a :reply-to m))
              (egaf-focus a 'tg-composer-input)))
          :doc "Reply to selected or latest message" :keys "r")
+   (list :copy-text
+         (lambda (a)
+           (when-let* ((m (egaf-telegram--selected-or-last-message a nil)))
+             (let ((txt (or (plist-get (plist-get m :content) :text)
+                            (plist-get m :preview) "")))
+               (kill-new txt)
+               (egaf-telegram-api-notify a "Copied message text" 'success 1.5))))
+         :doc "Copy selected or latest message text to kill-ring" :keys "w")
    (list :edit-last
          (lambda (a)
            (when-let* ((m (egaf-telegram--selected-or-last-message a t)))
@@ -433,8 +570,81 @@ When ENSURE is any other non-nil value (such as t), silently starts
    (list :forward
          (lambda (a)
            (when-let* ((m (egaf-telegram--selected-or-last-message a nil)))
-             (egaf-set a :forward-msg m)))
+             (egaf-batch
+               (egaf-set a :forward-no-quote nil)
+               (egaf-set a :forward-search "")
+               (egaf-set a :forward-msg m))))
          :doc "Forward selected or latest message" :keys "f")
+   (list :pin-message
+         (lambda (a)
+           (when-let* ((m (egaf-telegram--selected-or-last-message a nil)))
+             (egaf-telegram-api-pin-message (egaf-telegram--client a) a m)))
+         :doc "Pin or unpin selected or latest message in chat" :keys "C-c p")
+   (list :translate-message
+         (lambda (a)
+           (when-let* ((m (egaf-telegram--selected-or-last-message a nil)))
+             (egaf-telegram-api-translate-message (egaf-telegram--client a) a m)))
+         :doc "Translate selected or latest message inline" :keys "T")
+   (list :transcribe-voice
+         (lambda (a)
+           (let ((m (or (cl-find-if
+                         (lambda (x)
+                           (and (eql (plist-get x :id)
+                                     (egaf-untracked (egaf-get a :selected-msg-id)))
+                                (member (plist-get (plist-get x :content) :kind)
+                                        '("voice" "video_note" "audio"))))
+                         (egaf-untracked (egaf-get a :messages)))
+                        (cl-find-if
+                         (lambda (x)
+                           (member (plist-get (plist-get x :content) :kind)
+                                   '("voice" "video_note" "audio")))
+                         (reverse (egaf-untracked (egaf-get a :messages)))))))
+             (if m
+                 (egaf-telegram-api-transcribe-voice (egaf-telegram--client a) a m)
+               (egaf-telegram-api-notify a "No voice message found" 'warning 1.5))))
+         :doc "Transcribe voice message into text inline" :keys "X")
+   (list :record-voice
+         (lambda (a)
+           (let ((cl (egaf-telegram--client a)))
+             (if (egaf-untracked (egaf-get a :recording-voice))
+                 (egaf-telegram-api-stop-voice-recording cl a t)
+               (egaf-telegram-api-start-voice-recording cl a))))
+         :doc "Start or send live Opus voice note recording" :keys "C-c r")
+   (list :jump-to-date
+         (lambda (a)
+           (egaf-batch
+             (egaf-set a :jump-date-str (format-time-string "%Y-%m-%d"))
+             (egaf-set a :jump-date-open t)))
+         :doc "Jump conversation timeline to a specific date" :keys "C-c d")
+   (list :pinned-messages
+         (lambda (a)
+           (egaf-telegram-api-open-pinned-list (egaf-telegram--client a) a))
+         :doc "Open list of all pinned messages in conversation" :keys "C-c P")
+   (list :scheduled-messages
+         (lambda (a)
+           (egaf-telegram-api-open-scheduled-queue (egaf-telegram--client a) a))
+         :doc "Open scheduled messages queue for active chat" :keys "C-c q")
+   (list :next-mention
+         (lambda (a)
+           (egaf-telegram-api-jump-next-mention (egaf-telegram--client a) a))
+         :doc "Jump to next unread @mention in conversation" :keys "@")
+   (list :manage-folders
+         (lambda (a)
+           (egaf-telegram-api-open-folder-editor (egaf-telegram--client a) a 0))
+         :doc "Create or edit Telegram Chat Folders" :keys "C-c f")
+   (list :delete-message
+         (lambda (a)
+           (when-let* ((m (egaf-telegram--selected-or-last-message a nil)))
+             (let ((cl (egaf-telegram--client a)))
+               (egaf-ui-confirm
+                a
+                :title "Delete this message?"
+                :subtitle "This will delete the message from the conversation."
+                :confirm-label "Delete"
+                :danger t
+                :on-confirm (lambda ()
+                              (egaf-telegram-api-delete-message cl a m))))))
+         :doc "Delete selected or latest message" :keys "D")
    (list :save-message
          (lambda (a)
            (when-let* ((m (egaf-telegram--selected-or-last-message a nil)))
@@ -577,15 +787,29 @@ When ENSURE is any other non-nil value (such as t), silently starts
     ("u"     "Jump to Next Unread Chat"    :action :next-unread :transient t)
     ("["     "Previous Chat"               :action :prev-chat :transient t)
     ("]"     "Next Chat"                   :action :next-chat :transient t)
+    ("p"     "Pin / Unpin Chat"            :action :toggle-pin-chat :transient t)
+    ("M-m"   "Mute / Unmute Chat"          :action :toggle-mute-chat :transient t)
+    ("A"     "Archive / Unarchive Chat"    :action :toggle-archive-chat :transient t)
+    ("@"     "Next Unread @Mention"        :action :next-mention :transient t)
+    ("C-c d" "Jump to Date…"               :action :jump-to-date)
+    ("C-c P" "All Pinned Messages…"        :action :pinned-messages)
+    ("C-c f" "New Chat Folder…"            :action :manage-folders)
     ("1"     "All Chats Folder"            :action :folder :args ("main"))
     ("2"     "Unread Folder"               :action :folder :args ("unread"))
     ("3"     "Archived Chats"              :action :folder :args ("archive")))
    ("Messaging, Media & Voice"
     ("c"     "Focus Message Composer"      :action :focus-composer)
+    ("C-c r" "Record / Send Voice Note"    :action :record-voice)
     ("V"     "Fullscreen Media & Video"    :action :open-media)
     ("r"     "Reply to Message"            :action :reply)
+    ("w"     "Copy Message Text"           :action :copy-text)
+    ("T"     "Translate Message"           :action :translate-message)
+    ("X"     "Transcribe Voice to Text"    :action :transcribe-voice)
     ("e"     "Edit Outgoing Message"       :action :edit-last)
     ("f"     "Forward Message…"            :action :forward)
+    ("C-c p" "Pin / Unpin Message"         :action :pin-message)
+    ("C-c q" "Scheduled Messages Queue…"   :action :scheduled-messages)
+    ("D"     "Delete Message…"             :action :delete-message)
     ("B"     "Save to Saved Messages"      :action :save-message)
     ("m"     "Select / Mark Message"       :action :mark-message :transient t)
     ("L"     "Copy Message Link"           :action :copy-link)

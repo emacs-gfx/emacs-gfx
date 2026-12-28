@@ -34,7 +34,7 @@
 ;; Alist of CJK x Latin typography combinations available in `egaf-telegram'.
 ;;
 ;; Variable: egaf-telegram-default-font
-;; Default typography preset symbol (`system', `wenkai', `sarasa-geek', etc.).
+;; Default typography preset symbol (`wenkai', `modern-kai', `sarasa-geek', etc.).
 ;;
 ;; Variable: egaf-telegram-ret-behavior
 ;; Composer `RET' key behavior (`send' directly or `newline').
@@ -111,6 +111,18 @@
 ;; Send TEXT to Telegram CHAT-ID asynchronously.
 ;;;###autoload (autoload 'egaf-telegram-send-message "egaf-telegram" nil t)
 ;;
+;; Function: egaf-telegram-send-region (beg end)
+;; Send active Emacs buffer region `[BEG..END)' to a chosen Telegram chat.
+;;;###autoload (autoload 'egaf-telegram-send-region "egaf-telegram" nil t)
+;;
+;; Function: egaf-telegram-send-buffer ()
+;; Send current Emacs buffer text or visited file to a chosen Telegram chat.
+;;;###autoload (autoload 'egaf-telegram-send-buffer "egaf-telegram" nil t)
+;;
+;; Function: egaf-telegram-send-file (file)
+;; Send local FILE (or Dired file at point) to a chosen Telegram chat.
+;;;###autoload (autoload 'egaf-telegram-send-file "egaf-telegram" nil t)
+;;
 ;; Function: egaf-telegram-mark-read ()
 ;; Send explicit read receipt (`viewMessages') for the active conversation.
 ;;;###autoload (autoload 'egaf-telegram-mark-read "egaf-telegram" nil t)
@@ -173,33 +185,54 @@ Telegram Desktop `tg-night' and `tg-day' palettes."
   :group 'egaf-telegram)
 
 (defcustom egaf-telegram-font-presets
-  '((system
-     :label "原生苹方"
-     :desc "SF Pro × PingFang SC"
-     :sans "SF Pro Text, Helvetica Neue, PingFang SC, Segoe UI, Microsoft YaHei UI, Inter, Noto Sans CJK SC"
-     :num "SF Pro Text, Helvetica Neue, PingFang SC, Segoe UI, Inter"
-     :mono "SF Mono, JetBrains Mono, PragmataPro, Menlo")
-    (wenkai
+  '((wenkai
      :label "霞鹜文楷"
-     :desc "Avenir × 霞鹜文楷"
-     :sans "Avenir Next, Helvetica Neue, LXGW WenKai@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "Avenir Next, Helvetica Neue, LXGW WenKai@1.04, PingFang SC"
-     :mono "PragmataPro, LXGW WenKai Mono, JetBrains Mono, Menlo")
+     :desc "PragmataPro × 霞鹜文楷"
+     :sans "PragmataPro, Avenir Next, Segoe UI, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "PragmataPro, JetBrains Mono, Consolas, LXGW WenKai Mono@1.04, 霞鹜文楷等宽@1.04, PingFang SC"
+     :mono "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, JetBrains Mono, Menlo, Consolas, DejaVu Sans Mono")
+    (modern-kai
+     :label "几何文楷"
+     :desc "Avenir Next × 霞鹜文楷"
+     :sans "Avenir Next, Segoe UI, Inter, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "Avenir Next, Segoe UI, Inter, LXGW WenKai@1.04, PingFang SC"
+     :mono "PragmataPro, LXGW WenKai Mono, JetBrains Mono, Menlo, Consolas")
     (sarasa-geek
      :label "极客更纱"
-     :desc "Inter × 更纱黑体"
-     :sans "Inter, Helvetica Neue, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Noto Sans CJK SC"
-     :num "Inter, Helvetica Neue, Sarasa UI SC, PingFang SC"
-     :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo"))
-  "Curated proportional CJK × Latin typography stacks for `egaf-telegram'."
+     :desc "JetBrains Mono × 更纱黑体"
+     :sans "JetBrains Mono, PragmataPro, Consolas, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "JetBrains Mono, PragmataPro, Consolas, Sarasa Mono SC, PingFang SC"
+     :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas, DejaVu Sans Mono")
+    (editorial
+     :label "人文宋体"
+     :desc "Charter × 思源宋体"
+     :sans "Charter, Georgia, Source Han Serif SC, Noto Serif CJK SC, Songti SC, STSong, SimSun, PingFang SC"
+     :num "Charter, Georgia, Source Han Serif SC, Songti SC, PingFang SC"
+     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas, Songti SC")
+    (modern-round
+     :label "几何黑体"
+     :desc "Avenir Next × 思源黑体"
+     :sans "Avenir Next, Segoe UI, Inter, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "Avenir Next, Segoe UI, Inter, Source Han Sans SC VF, PingFang SC"
+     :mono "JetBrains Mono, PragmataPro, SF Mono, Menlo, Consolas")
+    (system
+     :label "系统原生"
+     :desc "SF Pro × 苹方"
+     :sans "SF Pro Text, -apple-system, Segoe UI, Inter, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "tabular"
+     :mono "SF Mono, JetBrains Mono, PragmataPro, Menlo, Consolas"))
+  "Curated CJK × Latin typography stacks for `egaf-telegram'."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egaf-telegram)
 
-(defcustom egaf-telegram-default-font 'system
+(defcustom egaf-telegram-default-font 'wenkai
   "Default typography preset symbol from `egaf-telegram-font-presets'."
-  :type '(choice (const :tag "原生苹方" system)
-                 (const :tag "霞鹜文楷" wenkai)
-                 (const :tag "极客更纱" sarasa-geek)
+  :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "几何文楷 (Avenir Next × 霞鹜文楷)" modern-kai)
+                 (const :tag "极客更纱 (JetBrains Mono × 更纱黑体)" sarasa-geek)
+                 (const :tag "人文宋体 (Charter × 思源宋体)" editorial)
+                 (const :tag "几何黑体 (Avenir Next × 思源黑体)" modern-round)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
                  symbol)
   :group 'egaf-telegram)
 
@@ -265,9 +298,43 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
       (not (memq (plist-get saved key) '(nil :false)))
     default))
 
+(defun egaf-telegram--startup-palette ()
+  "Resolve persisted or default palette before Frame 0 mounts."
+  (let* ((saved (egaf-telegram-api-load-settings))
+         (s-th (and (stringp (plist-get saved :theme))
+                    (intern (plist-get saved :theme))))
+         (th (if (memq s-th '(emacs tg-night tg-day))
+                 s-th
+               egaf-telegram-default-theme)))
+    (egaf-telegram-ui-palette th)))
+
+(defun egaf-telegram--startup-typography ()
+  "Resolve persisted or default typography before Frame 0 mounts."
+  (let* ((saved (egaf-telegram-api-load-settings))
+         (s-fp (and (stringp (plist-get saved :font_preset))
+                    (intern (plist-get saved :font_preset))))
+         (fp (if (and s-fp (assq s-fp egaf-telegram-font-presets))
+                 s-fp
+               egaf-telegram-default-font)))
+    (egaf-telegram-ui-typography-spec fp)))
+
 (defun egaf-telegram--initial-state ()
   "Construct initial reactive state plist for `egaf-telegram'."
   (let* ((mock-p (or noninteractive (eq egfx-default-backend 'mock)))
+         (has-session (and (not mock-p) (egaf-telegram-api-has-local-session-p)))
+         (ui-cache (and has-session (egaf-telegram-api-load-ui-cache)))
+         (c-chats (plist-get ui-cache :chats))
+         (c-folders (plist-get ui-cache :folders))
+         (c-cid (plist-get ui-cache :active-chat-id))
+         (c-chat (or (plist-get ui-cache :active-chat)
+                     (and c-cid
+                          (cl-find c-cid c-chats
+                                   :key (lambda (c) (plist-get c :id))
+                                   :test #'eql))))
+         (c-tid (or (plist-get ui-cache :active-topic-id) 0))
+         (c-msgs (plist-get ui-cache :messages))
+         (c-pinned (plist-get ui-cache :pinned-message))
+         (c-topics (plist-get ui-cache :topics))
          (saved (egaf-telegram-api-load-settings))
          (s-th (and (stringp (plist-get saved :theme))
                     (intern (plist-get saved :theme))))
@@ -285,10 +352,21 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
          (auto-r (egaf-telegram--saved-bool saved :auto_read egaf-telegram-auto-read))
          (rail-open (egaf-telegram--saved-bool saved :folder_rail_open t))
          (info-open (egaf-telegram--saved-bool saved :info_open nil))
+         (notify-m (egaf-telegram--saved-bool saved :notify_mentions egaf-telegram-notify-mentions))
          (pmode (or (plist-get saved :proxy_mode) "direct"))
          (pserver (or (plist-get saved :proxy_server) "127.0.0.1"))
          (pport (or (plist-get saved :proxy_port) 7890))
+         (puser (or (plist-get saved :proxy_username) ""))
+         (ppass (or (plist-get saved :proxy_password) ""))
+         (psec  (or (plist-get saved :proxy_secret) ""))
          (client (egaf-telegram-client-create :mock-p mock-p)))
+    (when (and c-cid c-msgs)
+      (puthash (cons c-cid c-tid)
+               (list :messages c-msgs
+                     :has-older (> (length c-msgs) 5)
+                     :pinned-message c-pinned
+                     :topics c-topics)
+               (egaf-telegram-client-chat-cache client)))
     (list :client client
           :theme th
           :font-preset fp
@@ -297,9 +375,15 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :folder-rail-open rail-open
           :info-open info-open
           :info-tab 'media
+          :notify-mentions notify-m
           :proxy-mode pmode
           :proxy-server pserver
           :proxy-port pport
+          :proxy-port-str (number-to-string pport)
+          :proxy-username puser
+          :proxy-password ppass
+          :proxy-secret psec
+          :proxy-latency ""
           :demo-mode nil
           :tab 'chats
           :settings-modal-open nil
@@ -319,8 +403,33 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :create-chat-kind nil
           :create-chat-title ""
           :create-chat-desc ""
-          :mobile-pane 'chats
-          :auth-state (if mock-p 'ready 'initializing)
+          :create-chat-is-forum nil
+          :create-chat-member-ids nil
+          :edit-chat-modal-open nil
+          :edit-chat-title ""
+          :edit-chat-desc ""
+          :invite-member-modal-open nil
+          :invite-member-ids nil
+          :topic-modal-open nil
+          :topic-new-name ""
+          :common-groups nil
+          :folder-modal-open nil
+          :folder-edit-id 0
+          :folder-edit-title ""
+          :folder-inc-contacts nil
+          :folder-inc-non-contacts nil
+          :folder-inc-groups t
+          :folder-inc-channels nil
+          :folder-inc-bots nil
+          :folder-exc-muted nil
+          :folder-exc-read nil
+          :folder-inc-cids nil
+          :category-unreads (plist-get ui-cache :category-unreads)
+          :storage-stats nil
+          :sessions-modal-open nil
+          :active-sessions nil
+          :mobile-pane (if c-chat 'conversation 'chats)
+          :auth-state (if (or mock-p has-session) 'ready 'initializing)
           :auth-error ""
           :auth-phone ""
           :auth-code ""
@@ -329,39 +438,65 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :qr-link ""
           :qr-path ""
           :connection-state 'ready
-          :me nil
+          :me (plist-get ui-cache :me)
           :active-folder "main"
-          :folders nil
-          :has-folders nil
-          :chats nil
-          :main-unread 0
-          :archived-total 0
-          :archived-unread 0
+          :folders c-folders
+          :has-folders (not (null c-folders))
+          :chats c-chats
+          :main-unread (or (plist-get ui-cache :main-unread) 0)
+          :archived-total (or (plist-get ui-cache :archived-total) 0)
+          :archived-unread (or (plist-get ui-cache :archived-unread) 0)
           :chat-search ""
-          :active-chat-id nil
-          :active-chat nil
-          :has-active-chat nil
-          :active-chat-can-send t
-          :active-chat-kind "private"
-          :active-chat-muted nil
-          :active-chat-username ""
-          :active-topic-id 0
-          :topics nil
-          :messages nil
+          :active-chat-id (and c-chat (plist-get c-chat :id))
+          :active-chat c-chat
+          :has-active-chat (not (null c-chat))
+          :active-chat-can-send
+          (if c-chat (egaf-telegram-api--json-bool (plist-get c-chat :can_send)) t)
+          :active-chat-kind (or (and c-chat (plist-get c-chat :kind)) "private")
+          :active-chat-muted
+          (and c-chat (egaf-telegram-api--json-bool (plist-get c-chat :is_muted)))
+          :active-chat-username (or (and c-chat (plist-get c-chat :username)) "")
+          :active-topic-id c-tid
+          :topics c-topics
+          :messages c-msgs
           :msg-limit 60
           :messages-loading nil
           :last-read-inbox-id 0
-          :has-older nil
+          :has-older (> (length c-msgs) 5)
           :older-loading nil
           :scrolled-up nil
-          :pinned-message nil
+          :viewing-history-slice nil
+          :pinned-message c-pinned
           :pinned-hidden nil
+          :pinned-list-open nil
+          :pinned-list-items nil
+          :jump-date-open nil
+          :jump-date-str ""
           :selected-msg-id nil
           :flash-msg-id nil
           :marked-msg-ids nil
           :revealed-spoilers nil
-          :draft ""
+          :translations nil
+          :transcriptions nil
+          :reaction-picker-msg nil
+          :reaction-who-open nil
+          :reaction-who-items nil
+          :draft (or (and c-chat (plist-get c-chat :draft)) "")
           :silent-send nil
+          :recording-voice nil
+          :recording-sec 0.0
+          :completion-open nil
+          :completion-prefix ""
+          :completion-items nil
+          :completion-idx 0
+          :attach-modal-open nil
+          :attach-path ""
+          :attach-caption ""
+          :attach-as-photo t
+          :attach-spoiler nil
+          :attach-silent nil
+          :scheduled-queue-open nil
+          :scheduled-messages nil
           :reply-to nil
           :editing-msg nil
           :emoji-open nil
@@ -389,6 +524,8 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :chat-profile nil
           :shared-items nil
           :forward-msg nil
+          :forward-no-quote nil
+          :forward-search ""
           :media-open nil
           :media-items nil
           :media-idx 0
@@ -413,14 +550,16 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :voice-pos 0.0
           :voice-dur 0.0
           :voice-speed 1.0
-          :loading t)))
+          :loading (not (consp c-chats)))))
 
 (defun egaf-telegram--on-mount (app)
-  "Apply configured palette/typography and bootstrap TDLib worker for APP."
-  (egaf-telegram-ui-apply-style
-   app
-   (egaf-untracked (egaf-get app :theme))
-   (egaf-untracked (egaf-get app :font-preset)))
+  "Ensure configured palette/typography and bootstrap TDLib worker for APP."
+  (let ((th (egaf-untracked (egaf-get app :theme)))
+        (fp (egaf-untracked (egaf-get app :font-preset))))
+    (unless (eq (egaf-style-get (egaf-style app) :typography) fp)
+      (egaf-telegram-ui-apply-style app th fp)))
+  (when (consp (egaf-untracked (egaf-get app :messages)))
+    (egaf-telegram-api-scroll-bottom app))
   (egaf-telegram-api-bootstrap (egaf-untracked (egaf-get app :client)) app))
 
 (defun egaf-telegram--on-unmount (app)
@@ -439,6 +578,48 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
         (egaf-untracked (egaf-get app :lightbox-msg)))
     (egaf-telegram-api-close-media-viewer app)
     t)
+   ((egaf-untracked (egaf-get app :reaction-picker-msg))
+    (egaf-set app :reaction-picker-msg nil)
+    t)
+   ((egaf-untracked (egaf-get app :reaction-who-open))
+    (egaf-set app :reaction-who-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :attach-modal-open))
+    (egaf-set app :attach-modal-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :scheduled-queue-open))
+    (egaf-set app :scheduled-queue-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :pinned-list-open))
+    (egaf-set app :pinned-list-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :jump-date-open))
+    (egaf-set app :jump-date-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :folder-modal-open))
+    (egaf-set app :folder-modal-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :edit-chat-modal-open))
+    (egaf-set app :edit-chat-modal-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :invite-member-modal-open))
+    (egaf-set app :invite-member-modal-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :topic-modal-open))
+    (egaf-set app :topic-modal-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :sessions-modal-open))
+    (egaf-set app :sessions-modal-open nil)
+    t)
+   ((egaf-untracked (egaf-get app :recording-voice))
+    (egaf-telegram-api-stop-voice-recording
+     (egaf-untracked (egaf-get app :client)) app nil)
+    t)
+   ((egaf-untracked (egaf-get app :completion-open))
+    (egaf-batch
+      (egaf-set app :completion-open nil)
+      (egaf-set app :completion-items nil))
+    t)
    ((egaf-untracked (egaf-get app :schedule-modal-open))
     (egaf-set app :schedule-modal-open nil)
     t)
@@ -455,7 +636,9 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
       (egaf-set app :thread-messages nil))
     t)
    ((egaf-untracked (egaf-get app :forward-msg))
-    (egaf-set app :forward-msg nil)
+    (egaf-batch
+      (egaf-set app :forward-msg nil)
+      (egaf-set app :forward-search ""))
     t)
    ((egaf-untracked (egaf-get app :profile-modal-open))
     (egaf-set app :profile-modal-open nil)
@@ -536,7 +719,8 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
   :doc "Open the graphical Telegram Desktop client inside Emacs."
   :buffer "*egaf-telegram*"
   :width 1240 :height 800
-  :palette (egaf-telegram-ui-palette egaf-telegram-default-theme)
+  :palette (egaf-telegram--startup-palette)
+  :typography (egaf-telegram--startup-typography)
   :keymap egaf-telegram-map
   :actions (egaf-telegram--actions)
   :queries (egaf-telegram--queries)
@@ -555,7 +739,8 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
   :side 'right
   :side-width egaf-telegram-sidebar-columns
   :toggle t
-  :palette (egaf-telegram-ui-palette egaf-telegram-default-theme)
+  :palette (egaf-telegram--startup-palette)
+  :typography (egaf-telegram--startup-typography)
   :keymap egaf-telegram-map
   :actions (egaf-telegram--actions)
   :queries (egaf-telegram--queries)
