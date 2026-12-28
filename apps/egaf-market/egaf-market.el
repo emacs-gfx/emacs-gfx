@@ -278,6 +278,25 @@ runtime (`M-x egaf-nodejs-install')."
          (cs (cond ((memq s-cs '(cn intl)) s-cs)
                    ((eq egaf-market-color-scheme 'intl) 'intl)
                    (t 'cn)))
+         (s-usc (plist-get saved :ui_scale))
+         (ui-scale-spec
+          (cond
+           ((and (numberp s-usc) (>= s-usc 0.5) (<= s-usc 3.0))
+            (cons :fixed (float s-usc)))
+           ((and (stringp s-usc)
+                 (not (equal s-usc "auto"))
+                 (let ((v (string-to-number s-usc)))
+                   (and (> v 0)
+                        (let ((r (if (> v 10.0) (/ v 100.0) (float v))))
+                          (and (>= r 0.5) (<= r 3.0) r)))))
+            (let* ((v (string-to-number s-usc))
+                   (r (if (> v 10.0) (/ v 100.0) (float v))))
+              (cons :fixed r)))
+           (t 'auto)))
+         (ui-scale-draft
+          (if (and (consp ui-scale-spec) (eq (car ui-scale-spec) :fixed))
+              (format "%d" (round (* 100.0 (cdr ui-scale-spec))))
+            ""))
          (s-bms (cl-remove-if-not
                  (lambda (s) (and (stringp s) (assoc s egaf-market-api-benchmark-catalog)))
                  (plist-get saved :benchmark_symbols)))
@@ -419,6 +438,8 @@ runtime (`M-x egaf-nodejs-install')."
           :theme th
           :font-preset fp
           :color-scheme cs
+          :ui-scale-spec ui-scale-spec
+          :ui-scale-draft ui-scale-draft
           :tab 'terminal
           :prev-tab 'terminal
           :benchmark-symbols bm-syms
@@ -639,6 +660,10 @@ runtime (`M-x egaf-nodejs-install')."
       (egaf-set-palette app th)))
   (egaf-market-ui-apply-font-preset
    app (egaf-untracked (egaf-get app :font-preset egaf-market-font-preset)) t)
+  (let ((sc-spec (egaf-untracked (egaf-get app :ui-scale-spec 'auto))))
+    (egaf-set-scale app (if (or (null sc-spec) (eq sc-spec 'auto))
+                            'inherit
+                          sc-spec)))
   ;; Flush stashed background updates synchronously on Frame 0 when user switches
   ;; back to `*egaf-market*' so numbers never flash stale or jump.
   (when-let* ((client (egaf-untracked (egaf-get app :client))))

@@ -3081,7 +3081,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
     (unless (equal (egaf-app-scale-spec app) scale)
       (setf (egaf-app-scale-spec app) scale)
       (when (egaf-live-p app)
-        (egaf-refresh app)))
+        (egaf-refresh app))
+      (run-hooks 'egaf-scale-change-hook))
     (egaf-app-effective-scale app)))
 
 (defun egaf--refresh-all-scales ()

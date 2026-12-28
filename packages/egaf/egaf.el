@@ -1567,7 +1567,7 @@
 ;; Return the Emacs window that was active when `egaf-popup' CL-X opened.
 ;;;###autoload (autoload 'egaf-popup-source-window "egaf" nil nil)
 ;;
-;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles palette aesthetic typography style-overrides (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) modeless scrim-app backend headless parent-frame)
+;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles palette aesthetic typography style-overrides scale (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) modeless scrim-app backend headless parent-frame)
 ;; Open or reuse a pooled floating `child-frame' EGAF popup surface.
 ;;;###autoload (autoload 'egaf-popup-open "egaf" nil nil)
 ;;

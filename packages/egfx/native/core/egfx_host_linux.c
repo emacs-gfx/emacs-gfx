@@ -1753,6 +1753,7 @@ typedef struct {
 	bool wheel_pending;
 	bool wheel_has_v120_x, wheel_has_v120_y;
 	double wheel_dx, wheel_dy;
+	uint32_t pressed_button;
 	uint32_t last_click_btn;
 	uint32_t last_click_time;
 	double last_click_x, last_click_y;
@@ -1985,6 +1986,7 @@ lx_wl_ptr_leave (void *data, struct wl_proxy *ptr, uint32_t serial,
 {
 	(void) data; (void) ptr; (void) serial;
 	lx_wl_flush_wheel();
+	g_wl.pressed_button = 0u;
 	egfx_host_t *h = g_wl.focus_host;
 	if (h && (!surface || h->wl_surf == surface)) {
 		if (h->surf) {
@@ -2013,6 +2015,7 @@ lx_wl_ptr_motion (void *data, struct wl_proxy *ptr, uint32_t time,
 	egfx_input_event_t ev;
 	memset(&ev, 0, sizeof ev);
 	ev.type = EGFX_EV_POINTER_MOVE;
+	ev.code = g_wl.pressed_button;
 	ev.x = lx + h->wl_sub_ox;
 	ev.y = ly + h->wl_sub_oy;
 	ev.modifiers = lx_wl_current_mods();
@@ -2049,6 +2052,7 @@ lx_wl_ptr_button (void *data, struct wl_proxy *ptr, uint32_t serial,
 	ev.y = g_wl.last_sy + h->wl_sub_oy;
 	ev.modifiers = lx_wl_current_mods();
 	if (state == 1u) {
+		g_wl.pressed_button = b;
 		if (g_wl.last_click_btn == b
 		    && (time - g_wl.last_click_time) <= 400u
 		    && fabs(ev.x - g_wl.last_click_x) <= 6.0
@@ -2062,6 +2066,8 @@ lx_wl_ptr_button (void *data, struct wl_proxy *ptr, uint32_t serial,
 		g_wl.last_click_y = ev.y;
 		ev.clicks = g_wl.click_streak;
 		egfx_gamepad_mark_focused(h->surf);
+	} else if (g_wl.pressed_button == b) {
+		g_wl.pressed_button = 0u;
 	}
 	egfx_mutex_lock(&h->surf->mu);
 	h->surf->mouse_x = ev.x;
@@ -2484,13 +2490,18 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 		ev.y = (double) xev.in.y / sc;
 		ev.modifiers = lx_x11_mods(xev.in.state);
 		if (xev.type == LX_LEAVE_NOTIFY) {
-			egfx_mutex_lock(&h->surf->mu);
-			h->surf->mouse_down = false;
-			egfx_mutex_unlock(&h->surf->mu);
+			if ((xev.in.state & ((1u << 8) | (1u << 9) | (1u << 10))) == 0) {
+				egfx_mutex_lock(&h->surf->mu);
+				h->surf->mouse_down = false;
+				egfx_mutex_unlock(&h->surf->mu);
+			}
 			continue;
 		}
 		if (xev.type == LX_MOTION_NOTIFY) {
 			ev.type = EGFX_EV_POINTER_MOVE;
+			if (xev.in.state & (1u << 8))      ev.code = 1u;
+			else if (xev.in.state & (1u << 9)) ev.code = 2u;
+			else if (xev.in.state & (1u << 10)) ev.code = 3u;
 			egfx_mutex_lock(&h->surf->mu);
 			ev.dx = ev.x - h->surf->mouse_x;
 			ev.dy = ev.y - h->surf->mouse_y;

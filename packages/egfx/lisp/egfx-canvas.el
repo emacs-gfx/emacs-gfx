@@ -786,9 +786,15 @@ preserve the O(1) group-transform update fast path."
          (mods (plist-get raw-ev :modifiers)))
     (pcase ty
       ('pointer-move
-       ;; Native `mouseMoved:' always sets `:button nil'; clear any stale press
-       ;; state if a previous `mouseUp:' was lost across a resize or focus shift.
-       (when (and (egfx-canvas-press-button canvas)
+       ;; Native `mouseMoved:' on macOS AppKit (`ns') always sets `:button nil'
+       ;; while `mouseDragged:' sets `:button' to the held button; clear any
+       ;; stale press state if a previous `mouseUp:' was lost across a resize.
+       ;; On Win32 (`w32') and X11/Wayland (`x'/`pgtk'), older prebuilt native
+       ;; modules may still emit `:button nil' on `WM_MOUSEMOVE'/`MotionNotify'
+       ;; during captured drags, while `focus-out'/`WM_CAPTURECHANGED' clears
+       ;; interrupted drags reliably.
+       (when (and (eq window-system 'ns)
+                  (egfx-canvas-press-button canvas)
                   (plist-member raw-ev :button)
                   (null (plist-get raw-ev :button)))
          (setf (egfx-canvas-press-id canvas) nil

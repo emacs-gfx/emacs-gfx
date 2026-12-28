@@ -2564,7 +2564,7 @@ d2_render_impl (d2_state_t *st, int phys_w, int phys_h, uint8_t *grab_dst_rgba)
 			clear_rgba[0] = ss.bg_rgba[0];
 			clear_rgba[1] = ss.bg_rgba[1];
 			clear_rgba[2] = ss.bg_rgba[2];
-			clear_rgba[3] = ss.transparent ? 0.0f : ss.bg_rgba[3];
+			clear_rgba[3] = ss.transparent ? 0.0f : 1.0f;
 		}
 
 		int total_labels = 0;
@@ -2671,7 +2671,7 @@ d2_render_impl (d2_state_t *st, int phys_w, int phys_h, uint8_t *grab_dst_rgba)
 		clear_rgba[0] = ss.bg_rgba[0];
 		clear_rgba[1] = ss.bg_rgba[1];
 		clear_rgba[2] = ss.bg_rgba[2];
-		clear_rgba[3] = ss.transparent ? 0.0f : ss.bg_rgba[3];
+		clear_rgba[3] = ss.transparent ? 0.0f : 1.0f;
 	}
 
 	d2_z_batch_t imm_batch = {

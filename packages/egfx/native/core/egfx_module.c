@@ -345,8 +345,14 @@ egfx_surface_push_event (egfx_surface_t *s, const egfx_input_event_t *ev)
 		int last = (s->ev_tail - 1 + EGFX_EVENT_QUEUE_CAP) % EGFX_EVENT_QUEUE_CAP;
 		egfx_queued_event_t *prev = &s->ev_queue[last];
 		if (!prev->is_custom && prev->input.type == ev->type) {
-			if (ev->type == EGFX_EV_POINTER_MOVE) {
+			if (ev->type == EGFX_EV_POINTER_MOVE
+			    && prev->input.code == ev->code
+			    && prev->input.modifiers == ev->modifiers) {
+				double acc_dx = prev->input.dx + ev->dx;
+				double acc_dy = prev->input.dy + ev->dy;
 				prev->input = *ev;
+				prev->input.dx = acc_dx;
+				prev->input.dy = acc_dy;
 				egfx_mutex_unlock(&s->mu);
 				egfx_notify_event_channel();
 				return;

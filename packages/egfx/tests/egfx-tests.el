@@ -2796,5 +2796,62 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
         (when (buffer-live-p buf) (kill-buffer buf))
         (when (buffer-live-p other) (kill-buffer other))))))
 
+(ert-deftest egfx-test-win32-linux-pointer-move-drag-and-coalescing ()
+  "Verify Win32/Linux pointer-move button coalescing, delta accumulation, and drag lifecycle."
+  ;; 1. Batch coalescing must NOT merge hover (`code=0') into drag (`code=1')
+  ;;    and must accumulate `:dx'/`:dy' across consecutive drag moves.
+  (let ((batch (egfx--coalesce-event-batch
+                '((:type pointer-move :x 10.0 :y 20.0 :dx 2.0 :dy 1.0 :code 0)
+                  (:type pointer-move :x 14.0 :y 22.0 :dx 4.0 :dy 2.0 :code 0)
+                  (:type pointer-move :x 25.0 :y 22.0 :dx 11.0 :dy 0.0 :code 1)
+                  (:type pointer-move :x 40.0 :y 25.0 :dx 15.0 :dy 3.0 :code 1)))))
+    (should (= (length batch) 2))
+    (should (null (plist-get (nth 0 batch) :button)))
+    (should (= (plist-get (nth 0 batch) :dx) 6.0))
+    (should (= (plist-get (nth 0 batch) :dy) 3.0))
+    (should (eq (plist-get (nth 1 batch) :button) 'left))
+    (should (= (plist-get (nth 1 batch) :dx) 26.0))
+    (should (= (plist-get (nth 1 batch) :dy) 3.0)))
+  ;; 2. On Win32 (`w32') and Linux (`x'), drag gestures complete cleanly both
+  ;;    with `:button left' (updated DLL) and `:button nil' (prebuilt DLL), and
+  ;;    `focus-out' (`WM_CAPTURECHANGED') resets interrupted drags.
+  (let ((phases nil))
+    (egfx-with-canvas (cv :in 'detached :backend 'mock :width 300 :height 200
+                          :on-drag (lambda (ev)
+                                     (push (list (plist-get ev :type)
+                                                 (round (plist-get ev :x)))
+                                           phases)))
+      (egfx-add cv 'bar :box :at '(10 10) :size '(200 32))
+      (let ((surf (egfx-canvas-surface cv)))
+        (dolist (ws '(w32 x))
+          (dolist (move-btn '(left nil))
+            (setq phases nil)
+            (let ((window-system ws))
+              (egfx--canvas-handle-event
+               cv surf '(:type pointer-down :button left :x 30.0 :y 20.0 :clicks 1))
+              (egfx--canvas-handle-event
+               cv surf (list :type 'pointer-move :button move-btn :x 60.0 :y 20.0 :dx 30.0 :dy 0.0))
+              (egfx--canvas-handle-event
+               cv surf (list :type 'pointer-move :button move-btn :x 95.0 :y 20.0 :dx 35.0 :dy 0.0))
+              (egfx--canvas-handle-event
+               cv surf '(:type pointer-up :button left :x 95.0 :y 20.0 :clicks 1)))
+            (should (equal (nreverse phases)
+                           '((drag-start 30) (drag-move 60) (drag-move 95) (drag-end 95))))))
+        ;; Interrupted capture (`focus-out') clears press state immediately.
+        (let ((window-system 'w32))
+          (egfx--canvas-handle-event
+           cv surf '(:type pointer-down :button left :x 30.0 :y 20.0 :clicks 1))
+          (should (eq (egfx-canvas-press-button cv) 'left))
+          (egfx--canvas-handle-event cv surf '(:type focus-out))
+          (should (null (egfx-canvas-press-button cv)))
+          (should (null (egfx-canvas-dragging-p cv))))
+        ;; On macOS (`ns'), unpressed `mouseMoved:' (`:button nil') clears stale press.
+        (let ((window-system 'ns))
+          (egfx--canvas-handle-event
+           cv surf '(:type pointer-down :button left :x 30.0 :y 20.0 :clicks 1))
+          (egfx--canvas-handle-event
+           cv surf '(:type pointer-move :button nil :x 60.0 :y 20.0 :dx 30.0 :dy 0.0))
+          (should (null (egfx-canvas-press-button cv))))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

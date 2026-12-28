@@ -1358,6 +1358,62 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
 
 ;;;; Workspace 6 (`设置'): Interactive Live-Persisted Preferences & Customization
 
+(defvar egaf-market-ui--float-popup)
+
+(defun egaf-market-ui--parse-scale-input (raw)
+  "Parse user UI scale string RAW (`\"125\"', `\"125%\"', `\"1.25\"', `\"auto\"').
+Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid."
+  (let ((s (downcase (string-trim (or raw "")))))
+    (cond
+     ((member s '("auto" "自动" "default" "默认"))
+      'auto)
+     ((string-match
+       "\\`\\([0-9]+\\(?:\\.[0-9]+\\)?\\)[ \t]*\\(%\\|x\\|倍\\)?\\'"
+       s)
+      (let* ((num (string-to-number (match-string 1 s)))
+             (unit (match-string 2 s))
+             (pct-p (or (equal unit "%")
+                        (and (null unit) (> num 10.0))))
+             (ratio (if pct-p (/ (float num) 100.0) (float num))))
+        (when (and (> ratio 0.0) (<= ratio 10.0))
+          (cons :fixed (/ (float (round (* (max 0.50 (min 3.00 ratio)) 100.0)))
+                          100.0)))))
+     (t nil))))
+
+(defun egaf-market-ui--apply-scale (app spec &optional quiet)
+  "Apply UI scale SPEC (`'auto' or `'(:fixed . RATIO)') to APP and persist."
+  (when (egaf-live-p app)
+    (let* ((norm (if (and (consp spec) (eq (car spec) :fixed)
+                          (numberp (cdr spec)) (> (cdr spec) 0))
+                     (cons :fixed (/ (float (round (* (max 0.50 (min 3.00 (float (cdr spec)))) 100.0)))
+                                     100.0))
+                   'auto))
+           (eff-spec (if (eq norm 'auto) 'inherit norm)))
+      (egaf-batch
+        (egaf-set app :ui-scale-spec norm)
+        (egaf-set app :ui-scale-draft
+                  (if (eq norm 'auto)
+                      ""
+                    (format "%d" (round (* 100.0 (cdr norm)))))))
+      (egaf-set-scale app eff-spec)
+      (when (egaf-market-ui-float-active-p)
+        (let* ((fpop egaf-market-ui--float-popup)
+               (fapp (and fpop (egaf-popup-app fpop))))
+          (when (egaf-live-p fapp)
+            (egaf-set-scale fapp eff-spec))
+          (when fpop
+            (egaf-popup-resize fpop
+                               (egaf-popup-width fpop)
+                               (egaf-popup-height fpop)))))
+      (egaf-market-api-save-settings-async app)
+      (unless quiet
+        (let ((pct (round (* 100.0 (egaf-app-effective-scale app)))))
+          (egaf-ui-notify app
+                          (if (eq norm 'auto)
+                              (format "已恢复自动系统 DPI 缩放 (当前 %d%%)" pct)
+                            (format "界面缩放已设为 %d%% 并自动保存" pct))
+                          :variant 'info :duration 1.8 :placement 'top-center))))))
+
 (defun egaf-market-ui--toggle-benchmark (app sym)
   "Toggle benchmark index SYM in APP's top ticker bar and persist live."
   (let* ((cur (or (egaf-untracked (egaf-get app :benchmark-symbols))
@@ -1403,8 +1459,11 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
       (egaf-set app :ai-include-holdings nil)
       (egaf-set app :ai-include-notes t)
       (egaf-set app :ai-wide nil)
+      (egaf-set app :ui-scale-spec 'auto)
+      (egaf-set app :ui-scale-draft "")
       (egaf-set app :refresh-interval 5.0)
       (egaf-set app :paused nil))
+    (egaf-set-scale app 'inherit)
     (egaf-market-ui-set-theme app 'emacs)
     (egaf-market-ui-apply-font-preset app 'quant t)
     (egaf-market-api-save-settings app)
@@ -1536,22 +1595,68 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
               egaf-market-ui-font-presets))
            :description "报价、盘口与财务表格全程启用等宽对齐数字，消除实时跳价时的水平抖动 (快捷键 F)"
            :style st)
-          (egaf-ui-settings-row
-           "界面矢量缩放比例"
-           (egaf-hstack :gap 6.0 :align 'center
-             (egaf-ui-button "−" :id 'mkt-set-zoom-out :variant 'secondary :size 'xs :width 28.0
-                          :on-click (lambda (_e) (egaf-zoom-out app)))
-             (egaf-box :width 54.0 :height 24.0 :radius 4.0 :align 'center :justify 'center
-                       :bg (egaf-style-get st :bg-subtle)
-                       :border (list 1.0 (egaf-style-get st :border-subtle))
-               (egaf-text (format "%d%%" ui-pct) :size 11.0 :font nfont :weight 'bold
-                          :color (egaf-style-get st :text)))
-             (egaf-ui-button "+" :id 'mkt-set-zoom-in :variant 'secondary :size 'xs :width 28.0
-                          :on-click (lambda (_e) (egaf-zoom-in app)))
-             (egaf-ui-button "自动" :id 'mkt-set-zoom-reset :variant 'ghost :size 'xs
-                          :on-click (lambda (_e) (egaf-zoom-reset app))))
-           :description "独立调节 GPU 渲染比例，不影响普通代码缓冲区字号 (C-x C-+ / C-x C-- / C-x C-0)"
-           :style st))
+          (let* ((sc-spec (egaf-get app :ui-scale-spec 'auto))
+                 (auto-p (or (null sc-spec) (eq sc-spec 'auto)))
+                 (submit-custom-scale
+                  (lambda ()
+                    (let* ((raw (egaf-untracked (egaf-get app :ui-scale-draft "")))
+                           (parsed (egaf-market-ui--parse-scale-input raw)))
+                      (if parsed
+                          (egaf-market-ui--apply-scale app parsed)
+                        (egaf-ui-notify app "请输入 50~300 百分比 (如 115 / 125%) 或 0.5~3.0 倍率"
+                                        :variant 'warning :placement 'top-center))))))
+            (egaf-ui-settings-row
+             "界面矢量缩放比例"
+             (egaf-hstack :gap 6.0 :align 'center :wrap t
+               (egaf-market-ui--chip
+                (if auto-p (format "自动 (%d%%)" ui-pct) "自动")
+                :id 'mkt-set-zoom-reset :st st
+                :active auto-p :filled-idle t
+                :height 26.0 :pad-x 9.0 :radius 5.0 :font-size 11.0
+                :tooltip "跟随当前屏幕系统 DPI 与 Emacs 基准字号自动缩放"
+                :on-click (lambda (_e)
+                            (egaf-market-ui--apply-scale app 'auto)))
+               (cl-loop
+                for pct in '(85 100 125 150 175)
+                collect
+                (let ((p pct)
+                      (act (and (not auto-p) (= ui-pct pct))))
+                  (egaf-market-ui--chip
+                   (format "%d%%" p)
+                   :id (intern (format "mkt-set-zoom-%d" p)) :st st
+                   :active act :filled-idle t
+                   :height 26.0 :pad-x 8.5 :radius 5.0 :font-size 11.0
+                   :on-click (lambda (_e)
+                               (egaf-market-ui--apply-scale
+                                app (cons :fixed (/ (float p) 100.0)))))))
+               (egaf-ui-button "−" :id 'mkt-set-zoom-out :variant 'secondary :size 'xs
+                               :width 26.0 :radius 5.0
+                               :tooltip "缩小 5%"
+                               :on-click
+                               (lambda (_e)
+                                 (let* ((cur (round (* 100.0 (egaf-app-effective-scale app))))
+                                        (nxt (max 50 (* 5 (floor (- cur 1) 5)))))
+                                   (egaf-market-ui--apply-scale
+                                    app (cons :fixed (/ (float nxt) 100.0)) t))))
+               (egaf-ui-button "+" :id 'mkt-set-zoom-in :variant 'secondary :size 'xs
+                               :width 26.0 :radius 5.0
+                               :tooltip "放大 5%"
+                               :on-click
+                               (lambda (_e)
+                                 (let* ((cur (round (* 100.0 (egaf-app-effective-scale app))))
+                                        (nxt (min 300 (* 5 (ceiling (+ cur 1) 5)))))
+                                   (egaf-market-ui--apply-scale
+                                    app (cons :fixed (/ (float nxt) 100.0)) t))))
+               (egaf-ui-input :bind :ui-scale-draft :id 'mkt-set-zoom-input
+                              :width 72.0 :height 26.0 :radius 5.0 :font-size 11.0
+                              :padding '(0 8)
+                              :placeholder (format "%d%%" ui-pct)
+                              :on-submit (lambda (_v) (funcall submit-custom-scale)))
+               (egaf-ui-button "设定" :id 'mkt-set-zoom-apply :variant 'secondary :size 'xs
+                               :radius 5.0
+                               :on-click (lambda (_e) (funcall submit-custom-scale))))
+             :description "支持一键预设、5% 微调或自由输入任意比例 (50%~300%，回车立即生效并持久化，不影响代码缓冲区字号)"
+             :style st)))
 
          ;; Section 2: Top Global Benchmark Ticker Tape Customization
          (egaf-ui-settings-section
@@ -3078,6 +3183,8 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                :palette pal
                :aesthetic 'modern
                :style-overrides ovr
+               :scale (let ((sc (egaf-untracked (egaf-get app :ui-scale-spec))))
+                        (if (or (null sc) (eq sc 'auto)) 'inherit sc))
                :backend (when mock-p 'mock)
                :on-close (lambda (_p _aborted)
                            (setq egaf-market-ui--float-popup nil)

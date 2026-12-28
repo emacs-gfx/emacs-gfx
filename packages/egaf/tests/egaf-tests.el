@@ -5127,5 +5127,54 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
         (when (buffer-live-p buf) (kill-buffer buf))
         (when (buffer-live-p other) (kill-buffer other))))))
 
+(ert-deftest egaf-test-popup-opacity-guards-and-app-scale-sync ()
+  "Verify `egaf-popup' strips injected frame alpha and syncs per-app UI scale."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-scale 'auto)
+         (buf (generate-new-buffer " *egaf-popup-scale-host*"))
+         (host (egaf-mount :name 'egaf-test-popup-scale-host
+                           :buffer buf :in 'detached :backend 'mock
+                           :width 800 :height 600
+                           :render (lambda (_a _s vw vh)
+                                     (egaf-box :width vw :height vh)))))
+    (unwind-protect
+        (progn
+          ;; 1. Frame theme sync strips injected `alpha' / `alpha-background'
+          ;;    and composites 8-digit `#RRGGBBAA' onto opaque `#RRGGBB'.
+          (let ((params '((alpha . (85 . 70)) (alpha-background . 80))))
+            (cl-letf (((symbol-function 'framep) (lambda (_f) t))
+                      ((symbol-function 'frame-live-p) (lambda (_f) t))
+                      ((symbol-function 'frame-parameter)
+                       (lambda (_f k) (alist-get k params)))
+                      ((symbol-function 'set-frame-parameter)
+                       (lambda (_f k v) (setf (alist-get k params) v)))
+                      ((symbol-function 'set-face-background) #'ignore))
+              (egaf--popup-apply-frame-theme 'fake-cf "#161b26cc" "#e6ecf5" "#37455e80")
+              (should (null (alist-get 'alpha params)))
+              (should (null (alist-get 'alpha-background params)))
+              (should (= (length (alist-get 'background-color params)) 7))))
+          ;; 2. Popup inherits `host-app' scale and updates live on `egaf-set-scale'.
+          (egaf-set-scale host '(:fixed . 1.25))
+          (let* ((pop (egaf-popup-open
+                       :name 'egaf-test-scaled-pop
+                       :scrim-app host
+                       :backend 'mock
+                       :width 400 :height 300
+                       :render (lambda (_a _s vw vh)
+                                 (egaf-box :id 'pop-root :width vw :height vh))))
+                 (papp (egaf-popup-app pop)))
+            (unwind-protect
+                (progn
+                  (should (< (abs (- (egaf-app-effective-scale papp) 1.25)) 1e-4))
+                  (should (equal (egfx-canvas-size (egaf-canvas-of papp))
+                                 '(500.0 . 375.0)))
+                  (egaf-set-scale host '(:fixed . 1.5))
+                  (should (< (abs (- (egaf-app-effective-scale papp) 1.5)) 1e-4))
+                  (should (equal (egfx-canvas-size (egaf-canvas-of papp))
+                                 '(600.0 . 450.0))))
+              (egaf-popup-destroy pop))))
+      (when (egaf-live-p host) (egaf-unmount host))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

@@ -340,6 +340,8 @@ win32_mods (void)
 	return m;
 }
 
+static atomic_int g_w32_pointer_captured = 0;
+
 static void
 w32_set_pointer_lock (egfx_host_t *h, HWND hwnd, bool lock)
 {
@@ -358,6 +360,7 @@ w32_set_pointer_lock (egfx_host_t *h, HWND hwnd, bool lock)
 		RECT sr = { tl.x, tl.y, br.x, br.y };
 		ClipCursor(&sr);
 		ShowCursor(FALSE);
+		atomic_store_explicit(&g_w32_pointer_captured, 1, memory_order_release);
 		SetCapture(hwnd);
 		h->lock_center_client.x = (cr.left + cr.right) / 2;
 		h->lock_center_client.y = (cr.top + cr.bottom) / 2;
@@ -373,8 +376,10 @@ w32_set_pointer_lock (egfx_host_t *h, HWND hwnd, bool lock)
 		h->pointer_locked = false;
 		ClipCursor(NULL);
 		ShowCursor(TRUE);
-		if (hwnd && GetCapture() == hwnd)
+		if (hwnd && GetCapture() == hwnd) {
+			atomic_store_explicit(&g_w32_pointer_captured, 0, memory_order_release);
 			ReleaseCapture();
+		}
 	}
 }
 
@@ -384,6 +389,8 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	egfx_host_t *h = (egfx_host_t *) GetWindowLongPtrW(hwnd, GWLP_USERDATA);
 	switch (msg) {
 	case WM_NCDESTROY:
+		if (GetCapture() == hwnd)
+			atomic_store_explicit(&g_w32_pointer_captured, 0, memory_order_release);
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
 		return DefWindowProcW(hwnd, msg, wp, lp);
 	case WM_NCHITTEST:
@@ -461,7 +468,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_MOUSELEAVE:
 		if (h) {
 			h->mouse_tracking = false;
-			if (h->surf) {
+			if (h->surf && GetCapture() != hwnd) {
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_down = false;
 				egfx_mutex_unlock(&h->surf->mu);
@@ -469,13 +476,23 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		}
 		return 0;
 	case WM_CAPTURECHANGED:
-		if (h) {
+		if ((HWND) lp != hwnd)
+			atomic_store_explicit(&g_w32_pointer_captured, 0, memory_order_release);
+		if (h && (HWND) lp != hwnd) {
 			if (h->pointer_locked)
 				w32_set_pointer_lock(h, hwnd, false);
 			if (h->surf) {
+				bool was_down = false;
 				egfx_mutex_lock(&h->surf->mu);
+				was_down = h->surf->mouse_down;
 				h->surf->mouse_down = false;
 				egfx_mutex_unlock(&h->surf->mu);
+				if (was_down && !h->native_container) {
+					egfx_input_event_t fev;
+					memset(&fev, 0, sizeof fev);
+					fev.type = EGFX_EV_FOCUS_OUT;
+					egfx_surface_push_event(h->surf, &fev);
+				}
 			}
 		}
 		return 0;
@@ -508,6 +525,9 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				if (h->warping_cursor)
 					return 0;
 				ev.type = EGFX_EV_POINTER_MOVE;
+				ev.code = (wp & MK_LBUTTON) ? 1u
+				        : (wp & MK_MBUTTON) ? 2u
+				        : (wp & MK_RBUTTON) ? 3u : 0u;
 				if (h->pointer_locked) {
 					int cx = (short) LOWORD(lp);
 					int cy = (short) HIWORD(lp);
@@ -538,34 +558,48 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				ev.type = EGFX_EV_POINTER_DOWN;
 				ev.code = (msg == WM_LBUTTONDOWN) ? 1u : (msg == WM_MBUTTONDOWN) ? 2u : 3u;
 				ev.clicks = 1u;
-				if (pmode == EGFX_POINTER_LOCK && msg == WM_LBUTTONDOWN)
-					w32_set_pointer_lock(h, hwnd, true);
-				else if (pmode == EGFX_POINTER_CAPTURE)
-					SetCapture(hwnd);
-				if (atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_RAW
-				    || atomic_load_explicit(&h->keyboard_mode, memory_order_acquire) == EGFX_KEYBOARD_IME
+				int kmode = atomic_load_explicit(&h->keyboard_mode, memory_order_acquire);
+				/* Never post cross-thread `w32_focus_emacs_parent' (`SendNotifyMessageW'
+				   -> `SetFocus' on Emacs's GUI thread) during `EGFX_POINTER_CAPTURE'
+				   button-down: an async `SetFocus' on another thread cancels Win32
+				   `SetCapture(hwnd)' (`WM_CAPTURECHANGED') mid-drag.  Defer parent
+				   Emacs focus transfer to `WM_*BUTTONUP' after `ReleaseCapture()'. */
+				if (kmode == EGFX_KEYBOARD_RAW
+				    || kmode == EGFX_KEYBOARD_IME
 				    || pmode == EGFX_POINTER_LOCK)
 					SetFocus(hwnd);
-				else
+				else if (pmode != EGFX_POINTER_CAPTURE)
 					w32_focus_emacs_parent(h, true);
+				if (pmode == EGFX_POINTER_LOCK && msg == WM_LBUTTONDOWN)
+					w32_set_pointer_lock(h, hwnd, true);
+				else if (pmode == EGFX_POINTER_CAPTURE) {
+					atomic_store_explicit(&g_w32_pointer_captured, 1, memory_order_release);
+					SetCapture(hwnd);
+				}
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
 				h->surf->mouse_y = ev.y;
 				h->surf->mouse_down = true;
 				egfx_mutex_unlock(&h->surf->mu);
 			} else {
+				bool all_up = (wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0;
 				ev.type = EGFX_EV_POINTER_UP;
 				ev.code = (msg == WM_LBUTTONUP) ? 1u : (msg == WM_MBUTTONUP) ? 2u : 3u;
-				if (!h->pointer_locked
-				    && (wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0
-				    && GetCapture() == hwnd)
-					ReleaseCapture();
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
 				h->surf->mouse_y = ev.y;
-				if ((wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0)
+				if (all_up)
 					h->surf->mouse_down = false;
 				egfx_mutex_unlock(&h->surf->mu);
+				if (!h->pointer_locked && all_up && GetCapture() == hwnd) {
+					atomic_store_explicit(&g_w32_pointer_captured, 0, memory_order_release);
+					ReleaseCapture();
+				}
+				if (all_up && pmode == EGFX_POINTER_CAPTURE) {
+					int kmode = atomic_load_explicit(&h->keyboard_mode, memory_order_acquire);
+					if (kmode != EGFX_KEYBOARD_RAW && kmode != EGFX_KEYBOARD_IME)
+						w32_focus_emacs_parent(h, true);
+				}
 			}
 			egfx_surface_push_event(h->surf, &ev);
 			return 0;
@@ -1567,9 +1601,42 @@ egfx_host_configure (egfx_host_t *h,
 	if (!parent) return false;
 	HWND root_owner = w32_popup_owner(parent);
 
+	/* Promote Emacs `child-frame' surfaces (`egaf-popup' modals & floating
+	   monitors) to owned `WS_POPUP' DirectComposition windows whenever an
+	   ancestor frame carries `WS_EX_LAYERED' (`alpha' frame transparency), so
+	   popups and floats stay 100% crisp and opaque regardless of parent active
+	   or inactive opacity. */
+	bool parent_is_cf = w32_is_emacs_child_frame(parent);
+	bool host_layered =
+		(root_owner && (GetWindowLongPtrW(root_owner, GWL_EXSTYLE) & WS_EX_LAYERED) != 0)
+		|| (parent_is_cf && (GetWindowLongPtrW(parent, GWL_EXSTYLE) & WS_EX_LAYERED) != 0);
+	bool want_popup = !h->native_container && g_dcomp_dev != NULL
+		&& (cfg->transparent || (parent_is_cf && host_layered));
+	if (h->hwnd && IsWindow(h->hwnd) && want_popup != h->is_popup) {
+		if (h->pointer_locked)
+			w32_set_pointer_lock(h, h->hwnd, false);
+		if (h->using_dcomp && g_dcomp_dev && g_dcomp_mu_init) {
+			EnterCriticalSection(&g_dcomp_mu);
+			if (h->dcomp_target) {
+				h->dcomp_target->lpVtbl->SetRoot(h->dcomp_target, NULL);
+				g_dcomp_dev->lpVtbl->Commit(g_dcomp_dev);
+				h->dcomp_target->lpVtbl->Release(h->dcomp_target);
+				h->dcomp_target = NULL;
+			}
+			LeaveCriticalSection(&g_dcomp_mu);
+		}
+		SetWindowLongPtrW(h->hwnd, GWLP_USERDATA, 0);
+		DestroyWindow(h->hwnd);
+		h->hwnd = NULL;
+		h->parent_hwnd = NULL;
+		h->popup_owner_hwnd = NULL;
+		h->has_last_cfg = false;
+	}
+
 	/* Recover cleanly if a previous parent Emacs frame was deleted and Windows
 	   destroyed our child HWND underneath us (`DestroyWindow' is recursive). */
 	if (!h->hwnd || !IsWindow(h->hwnd)) {
+		h->is_popup = want_popup;
 		egfx_host_fsm_invalidate_parent(&h->fsm);
 		if (h->native_container) {
 			h->hwnd = NULL;
@@ -2374,7 +2441,8 @@ w32_emacs_ime_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	LeaveCriticalSection(&g_w32_ime_mu);
 
 	if (g_w32_ime_sync_msg != 0 && msg == g_w32_ime_sync_msg) {
-		if (wp == 1u) {
+		if (wp == 1u
+		    && atomic_load_explicit(&g_w32_pointer_captured, memory_order_acquire) == 0) {
 			HWND root = GetAncestor(hwnd, GA_ROOT);
 			HWND top = (root && IsWindow(root)) ? root : hwnd;
 			if (GetForegroundWindow() != top)
@@ -2524,9 +2592,14 @@ w32_focus_emacs_parent (egfx_host_t *h, bool activate_window)
 {
 	if (!h || !h->parent_hwnd || !IsWindow(h->parent_hwnd))
 		return;
+	if (atomic_load_explicit(&g_w32_pointer_captured, memory_order_acquire) != 0)
+		return;
 	HWND target = h->parent_hwnd;
 	HWND root = GetAncestor(target, GA_ROOT);
 	HWND top = (root && IsWindow(root)) ? root : target;
+	if (target != top
+	    && (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_NOACTIVATE) != 0)
+		target = top;
 	DWORD target_tid = GetWindowThreadProcessId(target, NULL);
 	GUITHREADINFO gti;
 	memset(&gti, 0, sizeof gti);
