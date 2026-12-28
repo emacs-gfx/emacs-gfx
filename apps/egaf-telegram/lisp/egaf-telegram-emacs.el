@@ -323,9 +323,23 @@ When ENSURE is any other non-nil value (such as t), silently starts
           (egaf-telegram-api-open-attach-preview
            app files nil (egaf-untracked (egaf-get app :attach-modal-open))))))))
 
+(defun egaf-telegram--dnd-uri-to-file (uri)
+  "Resolve `file:' drag-and-drop URI to a normalized local file path."
+  (when (and (stringp uri) (string-match-p "\\`file:" uri))
+    (let ((f (or (ignore-errors (dnd-get-local-file-name uri t))
+                 (decode-coding-string
+                  (url-unhex-string
+                   (replace-regexp-in-string
+                    "\\`file:\\(?://\\(?:localhost\\)?\\)?" "" uri))
+                  'utf-8))))
+      (when (stringp f)
+        (when (string-match "\\`/\\([A-Za-z]:[/\\]\\)" f)
+          (setq f (substring f 1)))
+        f))))
+
 (defun egaf-telegram--handle-dnd-uri (app uri _action)
   "Accept OS drag-and-drop file URI onto APP and coalesce multi-file albums."
-  (let ((local (dnd-get-local-file-name uri t)))
+  (let ((local (egaf-telegram--dnd-uri-to-file uri)))
     (if (not (and (stringp local) (file-regular-p local)))
         nil
       (when (egaf-live-p app)

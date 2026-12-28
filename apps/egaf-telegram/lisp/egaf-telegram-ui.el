@@ -2568,7 +2568,11 @@
              (av-title (if (and out-p me)
                            (or (plist-get me :name) "Me")
                          (or (plist-get msg :sender_name) "Peer")))
+             (avail-bw (max 168.0 (- pane-w
+                                     (if show-av-col 82.0 40.0)
+                                     (if select-mode-p 30.0 0.0))))
              (max-bw (min (if chan-p 540.0 496.0)
+                          avail-bw
                           (max 210.0 (* pane-w (if (< pane-w 560.0) 0.84 0.68)))))
              (sticker-p (member kind '("sticker" "animated_emoji")))
              (vnote-p (equal kind "video_note"))
@@ -5876,10 +5880,15 @@ updating unread badges touches zero message bubbles."
                                     (when ok
                                       (egaf-telegram-api--apply-auth-snapshot app data))))))))))))))))
 
-(defun egaf-telegram-ui--render-attach-modal (app st)
+(defun egaf-telegram-ui--render-attach-modal (app st &optional vh)
   "Render pre-send Attachment / Multi-File Album Preview modal."
   (let* ((open-p (egaf-get app :attach-modal-open))
          (cl (egaf-untracked (egaf-get app :client)))
+         (eff-vh (float (or vh (cdr (egaf-use-viewport)) 680.0)))
+         (compact-vh (< eff-vh 520.0))
+         (img-h (min 172.0 (max 92.0 (- eff-vh 310.0))))
+         (strip-h (min 136.0 (max 76.0 (- eff-vh 290.0))))
+         (form-sc-h (max 116.0 (- eff-vh 198.0)))
          (paths (when open-p
                   (or (egaf-get app :attach-paths)
                       (let ((p (egaf-get app :attach-path)))
@@ -5911,93 +5920,101 @@ updating unread badges touches zero message bubbles."
                    (egaf-set app :attach-path "")))
      :body
      (when open-p
-       (egaf-vstack :id 'tg-attach-modal :width 'fill :gap 10.0
-         (when is-img
-           (egaf-box :width 'fill :height 172.0 :radius 10.0 :clip t
-                     :bg (egaf-style-get st :surface-2)
-                     :align 'center :justify 'center
-             (egaf-image fpath :width 'fill :height 172.0 :fit 'contain
-                         :blur (when (and as-ph spoil) 18.0))))
-         (when (> cnt 1)
-           (egaf-scroll :id 'tg-attach-album-strip :scroll-id 'tg-att-alb-sc
-                        :width 'fill :height 136.0
-             (egaf-vstack :width 'fill :gap 5.0
-               (cl-loop
-                for p in paths
-                for idx from 0
-                for pnm = (file-name-nondirectory p)
-                for pext = (downcase (or (file-name-extension pnm) ""))
-                for pimg = (and (member pext '("jpg" "jpeg" "png" "webp"))
-                                (egaf-telegram-api-file-exists-p p))
-                collect
-                (let ((rm-idx idx))
-                  (egaf-hstack
-                   :key (format "att-it-%d" rm-idx)
-                   :width 'fill :height 40.0 :padding '(4 8) :gap 8.0 :radius 8.0
-                   :bg card-bg :align 'center :overflow 'hidden
-                   (if pimg
-                       (egaf-image p :width 32.0 :height 32.0 :radius 5.0
-                                   :fit 'cover :flex-shrink 0.0)
-                     (egaf-box :width 32.0 :height 32.0 :radius 5.0 :flex-shrink 0.0
-                               :bg (egaf-style-get st :surface-2)
-                               :align 'center :justify 'center
-                       (egaf-text (upcase (substring (or (and (not (string-empty-p pext)) pext) "FILE")
-                                                     0 (min 4 (max 1 (length pext)))))
-                                  :size 9.5 :weight 'bold :color muted :ellipsis nil)))
-                   (egaf-text pnm :flex 1.0 :size 12.2 :weight 'medium :color fg
-                              :max-lines 1 :ellipsis t)
-                   (egaf-ui-icon-button
-                    'close :id (intern (format "tg-attach-rm-%d" rm-idx))
-                    :size 24.0 :variant 'ghost
-                    :on-click (lambda (_e)
-                                (egaf-telegram-api-remove-attach-file app rm-idx)))))))))
-         (egaf-hstack :width 'fill :justify 'between :align 'center
-           (egaf-text (if (> cnt 1)
-                          "Group as Media Album (Photo / Video)"
-                        "Compress Media (Photo / Streaming Video)")
-                      :size 12.5 :color fg)
-           (egaf-ui-toggle :id 'tg-attach-as-photo :bind :attach-as-photo))
-         (when as-ph
-           (egaf-hstack :width 'fill :justify 'between :align 'center
-             (egaf-text "Hide with Spoiler Blur" :size 12.5 :color fg)
-             (egaf-ui-toggle :id 'tg-attach-spoiler :bind :attach-spoiler)))
-         (egaf-hstack :width 'fill :justify 'between :align 'center
-           (egaf-text "Send Without Notification Sound" :size 12.5 :color fg)
-           (egaf-ui-toggle :id 'tg-attach-silent :bind :attach-silent))
-         (egaf-ui-input :id 'tg-attach-caption :bind :attach-caption :width 'fill
-                        :label "Caption (optional)" :placeholder "Add a caption…")
-         (egaf-hstack :width 'fill :gap 8.0 :justify 'between :align 'center
-           (if (< cnt 10)
+       (let ((fields
+              (egaf-vstack :width 'fill :gap 10.0
+                (when is-img
+                  (egaf-box :width 'fill :height img-h :radius 10.0 :clip t
+                            :bg (egaf-style-get st :surface-2)
+                            :align 'center :justify 'center
+                    (egaf-image fpath :width 'fill :height img-h :fit 'contain
+                                :blur (when (and as-ph spoil) 18.0))))
+                (when (> cnt 1)
+                  (egaf-scroll :id 'tg-attach-album-strip :scroll-id 'tg-att-alb-sc
+                               :width 'fill :height strip-h
+                    (egaf-vstack :width 'fill :gap 5.0
+                      (cl-loop
+                       for p in paths
+                       for idx from 0
+                       for pnm = (file-name-nondirectory p)
+                       for pext = (downcase (or (file-name-extension pnm) ""))
+                       for pimg = (and (member pext '("jpg" "jpeg" "png" "webp"))
+                                       (egaf-telegram-api-file-exists-p p))
+                       collect
+                       (let ((rm-idx idx))
+                         (egaf-hstack
+                          :key (format "att-it-%d" rm-idx)
+                          :width 'fill :height 40.0 :padding '(4 8) :gap 8.0 :radius 8.0
+                          :bg card-bg :align 'center :overflow 'hidden
+                          (if pimg
+                              (egaf-image p :width 32.0 :height 32.0 :radius 5.0
+                                          :fit 'cover :flex-shrink 0.0)
+                            (egaf-box :width 32.0 :height 32.0 :radius 5.0 :flex-shrink 0.0
+                                      :bg (egaf-style-get st :surface-2)
+                                      :align 'center :justify 'center
+                              (egaf-text (upcase (substring (or (and (not (string-empty-p pext)) pext) "FILE")
+                                                            0 (min 4 (max 1 (length pext)))))
+                                         :size 9.5 :weight 'bold :color muted :ellipsis nil)))
+                          (egaf-text pnm :flex 1.0 :size 12.2 :weight 'medium :color fg
+                                     :max-lines 1 :ellipsis t)
+                          (egaf-ui-icon-button
+                           'close :id (intern (format "tg-attach-rm-%d" rm-idx))
+                           :size 24.0 :variant 'ghost
+                           :on-click (lambda (_e)
+                                       (egaf-telegram-api-remove-attach-file app rm-idx)))))))))
+                (egaf-hstack :width 'fill :justify 'between :align 'center
+                  (egaf-text (if (> cnt 1)
+                                 "Group as Media Album (Photo / Video)"
+                               "Compress Media (Photo / Streaming Video)")
+                             :size 12.5 :color fg)
+                  (egaf-ui-toggle :id 'tg-attach-as-photo :bind :attach-as-photo))
+                (when as-ph
+                  (egaf-hstack :width 'fill :justify 'between :align 'center
+                    (egaf-text "Hide with Spoiler Blur" :size 12.5 :color fg)
+                    (egaf-ui-toggle :id 'tg-attach-spoiler :bind :attach-spoiler)))
+                (egaf-hstack :width 'fill :justify 'between :align 'center
+                  (egaf-text "Send Without Notification Sound" :size 12.5 :color fg)
+                  (egaf-ui-toggle :id 'tg-attach-silent :bind :attach-silent))
+                (egaf-ui-input :id 'tg-attach-caption :bind :attach-caption :width 'fill
+                               :label "Caption (optional)" :placeholder "Add a caption…"))))
+         (egaf-vstack :id 'tg-attach-modal :width 'fill :gap 10.0
+           (if compact-vh
+               (egaf-scroll :scroll-id 'tg-att-form-sc :width 'fill :height form-sc-h
+                 fields)
+             fields)
+           (egaf-hstack :width 'fill :gap 8.0 :justify 'between :align 'center
+             (if (< cnt 10)
+                 (egaf-ui-button
+                  "+ Add File…" :id 'tg-btn-attach-add :variant 'secondary :size 'sm
+                  :on-click (lambda (_e)
+                              (let ((f (read-file-name "Add file to Telegram album: " nil nil t)))
+                                (when (and f (file-regular-p f))
+                                  (egaf-telegram-api-open-attach-preview app f nil t)))))
+               (egaf-spacer))
+             (egaf-hstack :gap 8.0 :align 'center
                (egaf-ui-button
-                "+ Add File…" :id 'tg-btn-attach-add :variant 'secondary :size 'sm
+                "Schedule (+1h)" :id 'tg-btn-attach-schedule :variant 'ghost :size 'sm
                 :on-click (lambda (_e)
-                            (let ((f (read-file-name "Add file to Telegram album: " nil nil t)))
-                              (when (and f (file-regular-p f))
-                                (egaf-telegram-api-open-attach-preview app f nil t)))))
-             (egaf-spacer))
-           (egaf-hstack :gap 8.0 :align 'center
-             (egaf-ui-button
-              "Schedule (+1h)" :id 'tg-btn-attach-schedule :variant 'ghost :size 'sm
-              :on-click (lambda (_e)
-                          (egaf-telegram-api-confirm-attach-send
-                           cl app (+ (round (float-time)) 3600))))
-             (egaf-ui-button
-              "Cancel" :variant 'secondary :size 'sm
-              :on-click (lambda (_e)
-                          (egaf-batch
-                            (egaf-set app :attach-modal-open nil)
-                            (egaf-set app :attach-paths nil)
-                            (egaf-set app :attach-path ""))))
-             (egaf-ui-button
-              (if (> cnt 1) (format "Send (%d)" cnt) "Send")
-              :id 'tg-btn-attach-send :variant 'primary :size 'sm
-              :on-click (lambda (_e)
-                          (egaf-telegram-api-confirm-attach-send cl app))))))))))
+                            (egaf-telegram-api-confirm-attach-send
+                             cl app (+ (round (float-time)) 3600))))
+               (egaf-ui-button
+                "Cancel" :variant 'secondary :size 'sm
+                :on-click (lambda (_e)
+                            (egaf-batch
+                              (egaf-set app :attach-modal-open nil)
+                              (egaf-set app :attach-paths nil)
+                              (egaf-set app :attach-path ""))))
+               (egaf-ui-button
+                (if (> cnt 1) (format "Send (%d)" cnt) "Send")
+                :id 'tg-btn-attach-send :variant 'primary :size 'sm
+                :on-click (lambda (_e)
+                            (egaf-telegram-api-confirm-attach-send cl app)))))))))))
 
-(defun egaf-telegram-ui--render-sticker-set-modal (app st)
+(defun egaf-telegram-ui--render-sticker-set-modal (app st &optional vh)
   "Render Sticker Pack Preview, Install/Remove & Favorite Stickers modal."
   (let* ((open-p (egaf-get app :sticker-set-open))
          (cl (egaf-untracked (egaf-get app :client)))
+         (eff-vh (float (or vh (cdr (egaf-use-viewport)) 680.0)))
+         (grid-h (min 252.0 (max 100.0 (- eff-vh 198.0))))
          (sdata (when open-p (egaf-get app :sticker-set-data)))
          (loading (and (consp sdata) (plist-get sdata :loading)))
          (title (or (plist-get sdata :title) "Sticker Pack"))
@@ -6021,10 +6038,10 @@ updating unread badges touches zero message bubbles."
      (when open-p
        (egaf-vstack :id 'tg-sticker-set-modal :width 'fill :gap 10.0
          (if (or loading (null stickers))
-             (egaf-box :width 'fill :height 180.0 :align 'center :justify 'center
+             (egaf-box :width 'fill :height (min 180.0 grid-h) :align 'center :justify 'center
                (egaf-text (if loading "Loading stickers…" "No stickers in this pack.")
                           :size 12.6 :color muted))
-           (egaf-scroll :scroll-id 'tg-stkset-sc :width 'fill :height 252.0
+           (egaf-scroll :scroll-id 'tg-stkset-sc :width 'fill :height grid-h
              (egaf-hstack :width 'fill :padding '(6 4) :gap 8.0 :wrap t
                (cl-loop
                 for stk in stickers
@@ -6650,7 +6667,7 @@ updating unread badges touches zero message bubbles."
     (egaf-box :position 'absolute :left 0.0 :top 0.0 :width 0.0 :height 0.0
       (egaf-ui-drawer
        drawer-info-p
-       :key 'tg-info-drawer :side 'right
+       :key 'tg-info-drawer :id 'tg-info-drawer :side 'right
        :width (min 310.0 (max 240.0 (- vw 48.0)))
        :title "Chat Info"
        :on-close (lambda () (egaf-set app :info-open nil))
@@ -6666,8 +6683,8 @@ updating unread badges touches zero message bubbles."
       (egaf-telegram-ui--render-create-poll-modal app st)
       (egaf-telegram-ui--render-join-chat-modal app st)
       (egaf-telegram-ui--render-schedule-modal app st)
-      (egaf-telegram-ui--render-attach-modal app st)
-      (egaf-telegram-ui--render-sticker-set-modal app st)
+      (egaf-telegram-ui--render-attach-modal app st vh)
+      (egaf-telegram-ui--render-sticker-set-modal app st vh)
       (egaf-telegram-ui--render-scheduled-queue-modal app st)
       (egaf-telegram-ui--render-pinned-list-modal app st)
       (egaf-telegram-ui--render-jump-date-modal app st)

@@ -348,10 +348,19 @@ Optional REJECT-FN filters out unusable matches (such as 0-byte Windows Store
          (names (if (and (eq system-type 'windows-nt) (equal prog "python3"))
                     '("python3" "python")
                   (list prog))))
-    (cl-loop for name in names
-             for hit = (egaf-telegram-api--find-executable
-                        name win-dirs #'egaf-telegram-api--windows-store-stub-p)
-             when hit return hit)))
+    (or (when (not (file-name-directory prog))
+          (cl-loop for name in names
+                   for hit = (locate-file
+                              name exec-path exec-suffixes
+                              (lambda (f)
+                                (and (file-regular-p f)
+                                     (file-executable-p f)
+                                     (not (egaf-telegram-api--windows-store-stub-p f)))))
+                   when hit return hit))
+        (cl-loop for name in names
+                 for hit = (egaf-telegram-api--find-executable
+                            name win-dirs #'egaf-telegram-api--windows-store-stub-p)
+                 when hit return hit))))
 
 (defun egaf-telegram-api--mpv-executable ()
   "Locate `mpv' executable for voice & video audio playback."
@@ -3321,11 +3330,13 @@ re-renders and atomically preserves the exact pixel scroll anchor."
                      (push m merged))))
                (setq merged (nreverse merged))
                (let* ((added-cnt (max 0 (- (length merged) (length existing))))
+                      (prev-has-older (egaf-telegram-api--json-bool
+                                       (egaf-untracked (egaf-get app :has-older))))
                       (prev-win (egaf-untracked (egaf-get app :msg-win-range)))
                       (old-n (length existing))
                       (w0 (if (consp prev-win) (car prev-win) (max 0 (- old-n 36))))
                       (w1 (if (consp prev-win) (cdr prev-win) old-n)))
-                 (when (> added-cnt 0)
+                 (when (or (> added-cnt 0) (not (eq has-older prev-has-older)))
                    (egaf-preserve-scroll-anchor app 'tg-msg-scroll))
                  (when-let* ((ce (gethash (cons cid tid)
                                           (egaf-telegram-client-chat-cache client))))
