@@ -131,6 +131,10 @@
 ;; Project active Telegram conversation into a native Emacs buffer (`RET' replies).
 ;;;###autoload (autoload 'egaf-telegram-chat-buffer "egaf-telegram" nil t)
 ;;
+;; Function: egaf-telegram-export-chat (&optional file format-kind only-marked)
+;; Export active Telegram conversation (or marked messages) to Org or Markdown.
+;;;###autoload (autoload 'egaf-telegram-export-chat "egaf-telegram" nil t)
+;;
 ;; Function: egaf-telegram-org-insert-link (&optional msg)
 ;; Insert or copy an Org `[[tg:chat:<cid>/msg:<mid>][...]]' link for MSG.
 ;;;###autoload (autoload 'egaf-telegram-org-insert-link "egaf-telegram" nil t)
@@ -351,7 +355,12 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
          (ret-b (if (memq s-ret '(send newline)) s-ret egaf-telegram-ret-behavior))
          (auto-r (egaf-telegram--saved-bool saved :auto_read egaf-telegram-auto-read))
          (rail-open (egaf-telegram--saved-bool saved :folder_rail_open t))
-         (info-open (egaf-telegram--saved-bool saved :info_open nil))
+         (win-w (or (and (not noninteractive)
+                         (window-live-p (selected-window))
+                         (window-pixel-width (selected-window)))
+                    (frame-pixel-width)))
+         (info-open (and (>= (or win-w 0) 1060)
+                         (egaf-telegram--saved-bool saved :info_open nil)))
          (notify-m (egaf-telegram--saved-bool saved :notify_mentions egaf-telegram-notify-mentions))
          (pmode (or (plist-get saved :proxy_mode) "direct"))
          (pserver (or (plist-get saved :proxy_server) "127.0.0.1"))
@@ -460,6 +469,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :topics c-topics
           :messages c-msgs
           :msg-limit 60
+          :msg-win-range nil
           :messages-loading nil
           :last-read-inbox-id 0
           :has-older (> (length c-msgs) 5)
@@ -490,11 +500,14 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :completion-items nil
           :completion-idx 0
           :attach-modal-open nil
+          :attach-paths nil
           :attach-path ""
           :attach-caption ""
           :attach-as-photo t
           :attach-spoiler nil
           :attach-silent nil
+          :sticker-set-open nil
+          :sticker-set-data nil
           :scheduled-queue-open nil
           :scheduled-messages nil
           :reply-to nil
@@ -558,6 +571,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
         (fp (egaf-untracked (egaf-get app :font-preset))))
     (unless (eq (egaf-style-get (egaf-style app) :typography) fp)
       (egaf-telegram-ui-apply-style app th fp)))
+  (egaf-telegram--setup-dnd app)
   (when (consp (egaf-untracked (egaf-get app :messages)))
     (egaf-telegram-api-scroll-bottom app))
   (egaf-telegram-api-bootstrap (egaf-untracked (egaf-get app :client)) app))
@@ -584,8 +598,14 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
    ((egaf-untracked (egaf-get app :reaction-who-open))
     (egaf-set app :reaction-who-open nil)
     t)
+   ((egaf-untracked (egaf-get app :sticker-set-open))
+    (egaf-set app :sticker-set-open nil)
+    t)
    ((egaf-untracked (egaf-get app :attach-modal-open))
-    (egaf-set app :attach-modal-open nil)
+    (egaf-batch
+      (egaf-set app :attach-modal-open nil)
+      (egaf-set app :attach-paths nil)
+      (egaf-set app :attach-path ""))
     t)
    ((egaf-untracked (egaf-get app :scheduled-queue-open))
     (egaf-set app :scheduled-queue-open nil)

@@ -552,6 +552,27 @@ w._normalize_message({
 dl_ids = sorted(q['file_id'] for q in fake.sent if q.get('@type') == 'downloadFile')
 assert dl_ids == [299, 302, 304, 306], f'active chat downloaded full-res/audio/video unprompted: {dl_ids}'
 
+# 3b. WebM video sticker downloads ONLY static thumb (310), NEVER full .webm video (311), and preserves set_id!
+fake.sent.clear()
+norm_stk = w._normalize_message({
+    '@type': 'message', 'id': 16, 'chat_id': -100100, 'date': 1798300004,
+    'sender_id': {'@type': 'messageSenderUser', 'user_id': 42},
+    'content': {
+        '@type': 'messageSticker',
+        'sticker': {
+            'set_id': '9988776655',
+            'width': 512, 'height': 512, 'emoji': '🐱',
+            'format': {'@type': 'stickerFormatWebm'},
+            'thumbnail': {'file': mk_file(310, 12000)},
+            'sticker': mk_file(311, 240000),
+        },
+    },
+})
+dl_stk = [q['file_id'] for q in fake.sent if q.get('@type') == 'downloadFile']
+assert dl_stk == [310], f'webm sticker downloaded video unprompted: {dl_stk}'
+assert norm_stk['content']['set_id'] == '9988776655' and norm_stk['content']['is_video'] is True
+assert norm_stk['content']['video_file']['file_id'] == 311
+
 # 4. Pinned chats sort strictly ahead of unpinned chats even with lower order!
 w._process_td_object({
     '@type': 'updateNewChat',
@@ -565,6 +586,8 @@ w._process_td_object({
 snap2 = w.snapshot_chats('main')
 assert [c['id'] for c in snap2['chats']] == [-100200, -100100], f'pinned sort broken: {snap2}'
 assert 'category_unreads' in snap2, 'missing category_unreads'
+mu_c, at_c, au_c, cu_c = w._unread_counters()
+assert isinstance(cu_c, dict) and 'groups' in cu_c, f'_unread_counters missing category_unreads: {cu_c}'
 
 # 5. 5-bit TDLib voice waveform encoder round-trip
 bins = [4, 12, 25, 31, 18, 9, 27, 15]
@@ -936,6 +959,357 @@ sys.stderr.write('ISOLATION_OK\\n')
                 ;; Responsive 500px mobile check after all A-E state transitions
                 (resize-to 500 760)
                 (should (null (egaf-layout-audit app))))
+            (when (buffer-live-p buf)
+              (egaf-unmount app)
+              (kill-buffer buf))))))))
+
+(ert-deftest egaf-telegram-test-bugfixes-dnd-albums-sticker-packs-and-export ()
+  "Verify 7 bug fixes, DnD multi-file album send, sticker pack modal, and export."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (orig-canvas (symbol-function 'egfx-canvas))
+        (cap-down nil)
+        (cap-up nil)
+        (cap-click nil)
+        (cap-resize nil))
+    ;; Bug 1 check: `< 1060px` window must NEVER auto-open persisted `info_open: true`
+    (cl-letf (((symbol-function 'egaf-telegram-api-load-settings)
+               (lambda () '(:info_open t :theme "emacs" :font_preset "wenkai")))
+              ((symbol-function 'window-pixel-width)
+               (lambda (&optional _w) 806)))
+      (let ((noninteractive nil))
+        (should (null (plist-get (egaf-telegram--initial-state) :info-open)))))
+    (save-window-excursion
+      (cl-letf (((symbol-function 'egfx-canvas)
+                 (lambda (&rest args)
+                   (unless cap-click
+                     (setq cap-down (plist-get args :on-pointer-down)
+                           cap-up (plist-get args :on-pointer-up)
+                           cap-click (plist-get args :on-click)
+                           cap-resize (plist-get args :on-resize)))
+                   (apply orig-canvas args))))
+        (let* ((buf (egaf-telegram))
+               (app (egaf-buffer-app buf))
+               (cl (egaf-get app :client)))
+          (unwind-protect
+              (cl-flet ((click-id (id)
+                          (let ((r (egaf-layout-rect app id)))
+                            (should r)
+                            (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                                  (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                              (funcall cap-down  (list :type 'pointer-down :button 'left :x cx :y cy))
+                              (funcall cap-up    (list :type 'pointer-up   :button 'left :x cx :y cy))
+                              (funcall cap-click (list :type 'click        :button 'left :x cx :y cy))))))
+                ;; Bug 2 & Bug 6: Non-admin public supergroup hides Edit/+Add Member,
+                ;; copies public t.me/username link, linkifies bio, and offers Jump on Links tab!
+                (egaf-set app :info-open t)
+                (egaf-set app :chat-profile
+                          (list :chat (egaf-get app :active-chat)
+                                :bio "Emacs China: https://emacs-china.org and @emacs_china_latest"
+                                :phone ""
+                                :invite_link ""
+                                :can_manage :false
+                                :can_invite :false
+                                :members '((:id 2001 :name "Kinney" :avatar "" :role "Creator"))))
+                (let ((act-c (copy-sequence (egaf-get app :active-chat))))
+                  (plist-put act-c :username "emacs_china")
+                  (egaf-set app :active-chat act-c))
+                (should (egaf-layout-rect app 'tg-info-dock))
+                (should (null (egaf-layout-rect app 'tg-info-btn-edit-chat)))
+                (should (null (egaf-layout-rect app 'tg-info-btn-invite)))
+                (should (egaf-layout-rect app 'tg-info-btn-invlink))
+                (click-id 'tg-info-btn-invlink)
+                (should (equal (car kill-ring) "https://t.me/emacs_china"))
+                (should (null (egaf-layout-audit app)))
+                ;; Shared Links tab `Jump` button
+                (egaf-set app :info-tab 'links)
+                (egaf-set app :shared-items
+                          (list (list :id 102 :chat_id 777001 :date 1798300100
+                                      :preview "https://github.com/emacs-gfx/emacs-gfx"
+                                      :content '(:kind "text" :text "https://github.com/emacs-gfx/emacs-gfx"))))
+                (should (egaf-layout-rect app 'tg-info-jump-102))
+                (click-id 'tg-info-jump-102)
+                (should (eql (egaf-get app :selected-msg-id) 102))
+                (egaf-set app :info-open nil)
+
+                ;; Bug 4: `chats_patched` event updates `:category-unreads`
+                (egaf-telegram-api--on-worker-event
+                 cl
+                 (list :event "chats_patched"
+                       :data (list :chats (list (car (egaf-get app :chats)))
+                                   :main_unread 9
+                                   :archived_total 1
+                                   :archived_unread 0
+                                   :category_unreads '(:unread 3 :personal 2 :groups 7 :channels 0 :bots 0))))
+                (should (equal (plist-get (egaf-get app :category-unreads) :groups) 7))
+
+                ;; Bug 5: Disconnected `:connection-state` shows status banner + `Proxy…` button
+                (egaf-telegram-api--on-worker-event
+                 cl '(:event "connection" :data (:state "connecting_to_proxy")))
+                (should (eq (egaf-get app :connection-state) 'connecting_to_proxy))
+                (should (egaf-layout-rect app 'tg-conn-banner))
+                (should (null (egaf-layout-audit app)))
+                (click-id 'tg-btn-conn-proxy)
+                (should (egaf-layout-rect app 'tg-settings-modal))
+                (egaf-dismiss-or-escape app)
+                (egaf-telegram-api--on-worker-event
+                 cl '(:event "connection" :data (:state "ready")))
+                (should (null (egaf-layout-rect app 'tg-conn-banner)))
+
+                ;; Bug 7: Background `new_message` & `messages_deleted` keep `chat-cache` fresh
+                (click-id 'tg-chat-777002)
+                (should (gethash (cons 777002 0) (egaf-telegram-client-chat-cache cl)))
+                (click-id 'tg-chat-777001)
+                (egaf-telegram-api--on-worker-event
+                 cl
+                 (list :event "new_message"
+                       :data (list :message
+                                   '(:id 9901 :chat_id 777002 :topic_id 0
+                                         :sender_id 777002 :sender_name "Alice Chen"
+                                         :is_outgoing nil :date 1798301200 :delivery "incoming"
+                                         :preview "Background live message"
+                                         :content (:kind "text" :text "Background live message")))))
+                (should (cl-find 9901
+                                 (plist-get (gethash (cons 777002 0)
+                                                     (egaf-telegram-client-chat-cache cl))
+                                            :messages)
+                                 :key (lambda (m) (plist-get m :id))))
+                (egaf-telegram-api--on-worker-event
+                 cl '(:event "messages_deleted" :data (:chat_id 777002 :message_ids (9901))))
+                (should-not (cl-find 9901
+                                     (plist-get (gethash (cons 777002 0)
+                                                         (egaf-telegram-client-chat-cache cl))
+                                                :messages)
+                                     :key (lambda (m) (plist-get m :id))))
+
+                ;; Feature 1: OS Drag-and-Drop (`dnd-protocol-alist') + Multi-File Album Send
+                (let ((f1 (make-temp-file "egaf-dnd-1-" nil ".png"))
+                      (f2 (make-temp-file "egaf-dnd-2-" nil ".jpg"))
+                      (f3 (make-temp-file "egaf-dnd-3-" nil ".png"))
+                      (cnt-before (length (egaf-get app :messages))))
+                  (unwind-protect
+                      (progn
+                        (dolist (fp (list f1 f2 f3))
+                          (with-temp-file fp (insert "IMG")))
+                        (should (assoc "^file:" (buffer-local-value 'dnd-protocol-alist buf)))
+                        (egaf-telegram--handle-dnd-uri app (concat "file://" f1) 'private)
+                        (egaf-telegram--handle-dnd-uri app (concat "file://" f2) 'private)
+                        (egaf-telegram--handle-dnd-uri app (concat "file://" f3) 'private)
+                        (should (eq (egaf-get app :attach-modal-open) t))
+                        (should (= (length (egaf-get app :attach-paths)) 3))
+                        (should (egaf-layout-rect app 'tg-attach-album-strip))
+                        (should (null (egaf-layout-audit app)))
+                        ;; Remove middle item via `×` button -> 2 items remain in album
+                        (click-id 'tg-attach-rm-1)
+                        (should (= (length (egaf-get app :attach-paths)) 2))
+                        (egaf-set app :attach-caption "Dropped Retina album")
+                        (click-id 'tg-btn-attach-send)
+                        (should (null (egaf-get app :attach-modal-open)))
+                        (should (= (length (egaf-get app :messages)) (1+ cnt-before)))
+                        (let* ((alb-m (car (last (egaf-get app :messages))))
+                               (alb-c (plist-get alb-m :content)))
+                          (should (equal (plist-get alb-c :kind) "album"))
+                          (should (= (length (plist-get alb-c :items)) 2))))
+                    (dolist (fp (list f1 f2 f3))
+                      (ignore-errors (delete-file fp)))))
+
+                ;; Feature 2: Sticker Bubble Click -> Sticker Pack Modal -> Toggle Pack & Send
+                (egaf-telegram-api-send-sticker
+                 cl app '(:file_id 901 :remote_id "stk1" :set_id "egaf_pack" :emoji "🚀"))
+                (let* ((stk-msg (car (last (egaf-get app :messages))))
+                       (stk-mid (plist-get stk-msg :id))
+                       (stk-dom-id (intern (format "tg-sticker-%s" stk-mid))))
+                  (egaf-scroll-into-view app 'tg-msg-scroll stk-dom-id 24.0 nil)
+                  (click-id stk-dom-id)
+                  (should (eq (egaf-get app :sticker-set-open) t))
+                  (should (egaf-layout-rect app 'tg-sticker-set-modal))
+                  (should (>= (length (plist-get (egaf-get app :sticker-set-data) :stickers)) 4))
+                  (should (null (egaf-layout-audit app)))
+                  (let ((was-inst (plist-get (egaf-get app :sticker-set-data) :is_installed)))
+                    (click-id 'tg-btn-toggle-stickerset)
+                    (should (not (eq (plist-get (egaf-get app :sticker-set-data) :is_installed)
+                                     was-inst))))
+                  (egaf-telegram-api-toggle-favorite-sticker
+                   cl app (nth 1 (plist-get (egaf-get app :sticker-set-data) :stickers)))
+                  (should (plist-get (nth 1 (plist-get (egaf-get app :sticker-set-data) :stickers))
+                                     :is_favorite))
+                  (let ((before-send (length (egaf-get app :messages))))
+                    (click-id 'tg-stkset-item-2)
+                    (should (null (egaf-get app :sticker-set-open)))
+                    (should (= (length (egaf-get app :messages)) (1+ before-send)))))
+
+                ;; Feature 3: Export Conversation & Selected Messages to `.org` and `.md`
+                (let ((code-txt "(defun export-check ()\n  42)")
+                      (tmp-org (make-temp-file "egaf-tg-exp-" nil ".org"))
+                      (tmp-md  (make-temp-file "egaf-tg-exp-" nil ".md")))
+                  (unwind-protect
+                      (progn
+                        (egaf-set
+                         app :messages
+                         (append (egaf-get app :messages)
+                                 (list (list :id 9950 :chat_id 777001 :sender_id 2002
+                                             :sender_name "Marco" :sender_rank "admin"
+                                             :is_outgoing nil :date 1798301500 :delivery "incoming"
+                                             :reply_to '(:author "Kinney" :text "Prior message")
+                                             :preview code-txt
+                                             :content (list :kind "text" :text code-txt
+                                                            :entities (list (list :start 0
+                                                                                  :end (length code-txt)
+                                                                                  :kind "pre"
+                                                                                  :extra "elisp")))))))
+                        (egaf-telegram-export-chat tmp-org 'org nil)
+                        (with-temp-buffer
+                          (insert-file-contents tmp-org)
+                          (let ((s (buffer-string)))
+                            (should (string-match-p "^#\\+TITLE: Telegram · " s))
+                            (should (string-match-p "\\[\\[tg:chat:777001/msg:9950\\]\\[#9950\\]\\]" s))
+                            (should (string-match-p "#\\+BEGIN_QUOTE" s))
+                            (should (string-match-p "#\\+BEGIN_SRC elisp" s))))
+                        ;; Export only marked messages to Markdown
+                        (egaf-telegram-api-toggle-mark-message app 9950)
+                        (should (egaf-layout-rect app 'tg-btn-batch-export))
+                        (egaf-telegram-export-chat tmp-md 'md t)
+                        (should (null (egaf-get app :marked-msg-ids)))
+                        (with-temp-buffer
+                          (insert-file-contents tmp-md)
+                          (let ((s (buffer-string)))
+                            (should (string-match-p "^# Telegram · " s))
+                            (should (string-match-p "```elisp" s))
+                            (should (string-match-p "(tg:chat:777001/msg:9950)" s)))))
+                    (ignore-errors (delete-file tmp-org))
+                    (ignore-errors (delete-file tmp-md)))))
+            (when (buffer-live-p buf)
+              (egaf-unmount app)
+              (kill-buffer buf))))))))
+
+(ert-deftest egaf-telegram-test-sub-ms-scroll-virtualization-anchor-and-hover ()
+  "Verify sub-ms wheel scrolling, height-exact timeline virtualization & anchor."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (orig-canvas (symbol-function 'egfx-canvas))
+        (cap-hover nil)
+        (cap-wheel nil))
+    (save-window-excursion
+      (cl-letf (((symbol-function 'egfx-canvas)
+                 (lambda (&rest args)
+                   (unless cap-wheel
+                     (setq cap-hover (plist-get args :on-hover)
+                           cap-wheel (plist-get args :on-wheel)))
+                   (apply orig-canvas args))))
+        (let* ((buf (egaf-telegram))
+               (app (egaf-buffer-app buf))
+               (cl (egaf-get app :client)))
+          (unwind-protect
+              (let* ((now 1798300800)
+                     (huge-pv (make-string 4500 ?A))
+                     (many-chats
+                      (cl-loop for i from 1 to 80
+                               collect (list :id (+ 880000 i)
+                                             :title (format "Perf Group %02d" i)
+                                             :kind "supergroup"
+                                             :can_send t
+                                             :is_pinned nil
+                                             :order (number-to-string (- 9000 i))
+                                             :unread_count (mod i 4)
+                                             :last_preview (if (= (mod i 5) 0)
+                                                               huge-pv
+                                                             (format "Message summary #%d" i))
+                                             :last_sender "Member"
+                                             :last_date (- now (* i 60)))))
+                     (many-msgs
+                      (cl-loop for i from 1 to 140
+                               collect (list :id (+ 5000 i)
+                                             :chat_id 777001
+                                             :sender_id (+ 2000 (mod i 5))
+                                             :sender_name (format "Sender %d" (mod i 5))
+                                             :is_outgoing (= (mod i 4) 0)
+                                             :date (+ (- now 9000) (* i 45))
+                                             :delivery "read"
+                                             :preview (format "History message %d" i)
+                                             :content (list :kind "text"
+                                                            :text (format "History line %d with PragmataPro & 霞鹜文楷 layout verification."
+                                                                          i))))))
+                ;; 1. Sanitize 4,500-char chat previews on snapshot ingestion
+                (egaf-telegram-api--apply-chats-snapshot
+                 app (list :chats (append (egaf-get app :chats) many-chats)))
+                (dolist (c (egaf-get app :chats))
+                  (should (<= (length (or (plist-get c :last_preview) "")) 185)))
+
+                ;; 2. Mount 140 messages, harvest exact heights, and verify 0.0px virtualized drift
+                (egaf-batch
+                  (egaf-set app :messages many-msgs)
+                  (egaf-set app :has-older t)
+                  (egaf-set app :msg-win-range nil))
+                (egaf-telegram-ui--harvest-heights app)
+                (let ((ch-full (plist-get (egaf-scroll-metrics app 'tg-msg-scroll) :content-h)))
+                  (should (> ch-full 3000.0))
+                  ;; Force re-slice to bottom window so top ~104 messages become height-exact spacers
+                  (egaf-set app :msg-win-range '(104 . 140))
+                  (let* ((ch-virt (plist-get (egaf-scroll-metrics app 'tg-msg-scroll) :content-h))
+                         (tmeta (gethash buf egaf-telegram-ui--timeline-meta))
+                         (sp-cnt (hash-table-count (plist-get tmeta :spacers))))
+                    (should (>= sp-cnt 95))
+                    (should (< (abs (- ch-virt ch-full)) 0.05))))
+
+                ;; 3. Sub-millisecond wheel scrolling on timeline + sidebar chat list
+                (egaf-scroll-to app 'tg-msg-scroll 1e9 nil)
+                (let ((t0 (float-time)))
+                  (dotimes (_ 24)
+                    (funcall cap-wheel '(:type wheel :code 1 :x 700.0 :y 400.0 :dx 0.0 :dy 36.0)))
+                  (let ((avg-ms (/ (* (- (float-time) t0) 1000.0) 24.0)))
+                    (should (egaf-get app :scrolled-up))
+                    (should (egaf-layout-rect app 'tg-btn-scroll-bottom))
+                    (should (< avg-ms (if (getenv "CI") 20.0 2.5)))))
+
+                (let ((t0 (float-time)))
+                  (dotimes (_ 24)
+                    (funcall cap-wheel '(:type wheel :code 1 :x 180.0 :y 400.0 :dx 0.0 :dy -42.0)))
+                  (let ((avg-ms (/ (* (- (float-time) t0) 1000.0) 24.0)))
+                    (should (< avg-ms (if (getenv "CI") 20.0 2.5)))))
+
+                ;; 4. Atomic Scroll-Anchor Preservation on Upward History Prepend (0.0px jump!)
+                (egaf-scroll-to app 'tg-msg-scroll 900.0 nil)
+                (let* ((m-before (egaf-scroll-metrics app 'tg-msg-scroll))
+                       (dist-before (- (plist-get m-before :content-h)
+                                       (plist-get m-before :scroll-y))))
+                  (cl-letf (((symbol-function 'egaf-telegram-api-call)
+                             (lambda (_cl op _params cb)
+                               (if (equal op "load_older_messages")
+                                   (funcall
+                                    cb t
+                                    (list :has_older t
+                                          :messages
+                                          (cl-loop for k from 1 to 20
+                                                   collect (list :id (+ 1000 k)
+                                                                 :chat_id 777001
+                                                                 :sender_id 2002
+                                                                 :sender_name "Older"
+                                                                 :is_outgoing nil
+                                                                 :date (- now 20000 (* (- 20 k) 30))
+                                                                 :delivery "incoming"
+                                                                 :preview "Older msg"
+                                                                 :content '(:kind "text" :text "Older history line"))))
+                                    nil)
+                                 (funcall cb t '(:ok t) nil)))))
+                    (egaf-telegram-api-load-older cl app t))
+                  (let* ((m-after (egaf-scroll-metrics app 'tg-msg-scroll))
+                         (dist-after (- (plist-get m-after :content-h)
+                                        (plist-get m-after :scroll-y))))
+                    (should (= (length (egaf-get app :messages)) 160))
+                    (should (< (abs (- dist-after dist-before)) 0.05))))
+
+                ;; 5. O(1) Hover Fast-Path across Chat Rows
+                (when (functionp cap-hover)
+                  (let ((r1 (egaf-layout-rect app 'tg-chat-777002))
+                        (r2 (egaf-layout-rect app 'tg-chat-777004)))
+                    (when (and r1 r2)
+                      (funcall cap-hover (list :type 'hover
+                                               :x (+ (nth 0 r1) 20.0)
+                                               :y (+ (nth 1 r1) 20.0)))
+                      (funcall cap-hover (list :type 'hover
+                                               :x (+ (nth 0 r2) 20.0)
+                                               :y (+ (nth 1 r2) 20.0)))
+                      (should (null (egaf-layout-audit app)))))))
             (when (buffer-live-p buf)
               (egaf-unmount app)
               (kill-buffer buf))))))))

@@ -1131,17 +1131,27 @@ class TelegramWorker:
             emoji = str(st.get("emoji") or "✨")
             fmt = (st.get("format") or {}).get("@type", "")
             is_static = fmt in ("stickerFormatWebp", "")
+            is_webm = fmt == "stickerFormatWebm"
+            sf_raw = st.get("sticker") or {}
             finfo = self._register_file(
-                st.get("sticker") if is_static else (st.get("thumbnail") or {}).get("file"),
+                sf_raw if is_static else (st.get("thumbnail") or {}).get("file"),
                 auto_dl_limit=524288 if auto_media else 0,
             )
+            vid_f = self._register_file(sf_raw, auto_dl_limit=0) if is_webm else None
             return f"{emoji} Sticker", {
                 "kind": "sticker",
                 "emoji": emoji,
+                "set_id": str(st.get("set_id") or ""),
+                "format": fmt,
+                "sticker_file_id": int(sf_raw.get("id") or 0),
+                "remote_id": str((sf_raw.get("remote") or {}).get("id") or ""),
                 "width": int(st.get("width") or 160),
                 "height": int(st.get("height") or 160),
                 "is_animated": not is_static,
+                "is_video": is_webm,
+                "thumb": finfo,
                 "file": finfo,
+                "video_file": vid_f,
             }
 
         if ctype == "messageVoiceNote":
@@ -1836,6 +1846,11 @@ class TelegramWorker:
         elif "can_send_basic_messages" in perms:
             can_send = bool(perms.get("can_send_basic_messages", True))
 
+        if last_preview:
+            last_preview = " ".join(str(last_preview).split())
+            if len(last_preview) > 180:
+                last_preview = last_preview[:180] + "…"
+
         return {
             "id": cid,
             "title": title,
@@ -2415,7 +2430,11 @@ class TelegramWorker:
                         bucket.pop(m, None)
                 self.emit_event("messages_deleted", {"chat_id": cid, "message_ids": mids})
 
-    def _auto_heal_dead_local_proxy(self, desired_mode: Optional[str] = None) -> None:
+    def _auto_heal_dead_local_proxy(
+        self,
+        desired_mode: Optional[str] = None,
+        desired_cfg: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Sync or heal persisted TDLib proxy (`addedProxy.proxy.{server,port}`)."""
         import socket as _socket
 
@@ -2426,6 +2445,60 @@ class TelegramWorker:
                     if p.get("is_enabled"):
                         self.td_call({"@type": "disableProxy"})
                         break
+                return
+            if desired_mode in ("socks5", "http", "mtproto") and isinstance(desired_cfg, dict):
+                dsrv = str(desired_cfg.get("server") or "127.0.0.1").strip() or "127.0.0.1"
+                dprt = int(desired_cfg.get("port") or 7890)
+                dusr = str(desired_cfg.get("username") or "").strip()
+                dpwd = str(desired_cfg.get("password") or "")
+                dsec = str(desired_cfg.get("secret") or "").strip()
+                if dsrv in ("127.0.0.1", "localhost", "::1") and dprt > 0:
+                    try:
+                        with _socket.create_connection((dsrv, dprt), timeout=0.15):
+                            pass
+                    except OSError:
+                        for p in plist:
+                            if p.get("is_enabled"):
+                                self.td_call({"@type": "disableProxy"})
+                                break
+                        return
+                exp_t = (
+                    "proxyTypeMtproto"
+                    if desired_mode == "mtproto"
+                    else ("proxyTypeHttp" if desired_mode == "http" else "proxyTypeSocks5")
+                )
+                for p in plist:
+                    if not p.get("is_enabled"):
+                        continue
+                    inn = p.get("proxy") or {}
+                    psrv = str(inn.get("server") or p.get("server") or "")
+                    pprt = int(inn.get("port") or p.get("port") or 0)
+                    pt = str((inn.get("type") or {}).get("@type") or "")
+                    if psrv == dsrv and pprt == dprt and pt == exp_t:
+                        return
+                for p in plist:
+                    pid = int(p.get("id") or 0)
+                    if pid > 0:
+                        self.td_call({"@type": "removeProxy", "proxy_id": pid})
+                if desired_mode == "mtproto":
+                    ptype_obj: Dict[str, Any] = {"@type": "proxyTypeMtproto", "secret": dsec}
+                elif desired_mode == "http":
+                    ptype_obj = {
+                        "@type": "proxyTypeHttp",
+                        "username": dusr,
+                        "password": dpwd,
+                        "http_only": False,
+                    }
+                else:
+                    ptype_obj = {"@type": "proxyTypeSocks5", "username": dusr, "password": dpwd}
+                self.td_call(
+                    {
+                        "@type": "addProxy",
+                        "proxy": {"@type": "proxy", "server": dsrv, "port": dprt, "type": ptype_obj},
+                        "enable": True,
+                        "comment": "egaf-telegram",
+                    }
+                )
                 return
             for p in plist:
                 if not p.get("is_enabled"):
@@ -2604,21 +2677,51 @@ class TelegramWorker:
             _on_local_hist,
         )
 
-    def _unread_counters(self) -> Tuple[int, int, int]:
+    def _unread_counters(self) -> Tuple[int, int, int, Dict[str, int]]:
         with self._state_lock:
             all_chats = list(self.chats.values())
+            users_ref = dict(self.users)
         archived_unread = 0
         archived_total = 0
         main_unread = 0
+        cat_unreads = {
+            "unread": 0,
+            "personal": 0,
+            "groups": 0,
+            "channels": 0,
+            "bots": 0,
+        }
         for ch in all_chats:
             arch_ord, _ = self._chat_position_in(ch, "archive")
             if arch_ord > 0:
                 archived_total += 1
                 archived_unread += int(ch.get("unread_count") or 0)
             main_ord, _ = self._chat_position_in(ch, "main")
-            if main_ord > 0 and int((ch.get("notification_settings") or {}).get("mute_for") or 0) == 0:
-                main_unread += int(ch.get("unread_count") or 0)
-        return main_unread, archived_total, archived_unread
+            u_cnt = int(ch.get("unread_count") or 0)
+            is_unmuted = int((ch.get("notification_settings") or {}).get("mute_for") or 0) == 0
+            if main_ord > 0:
+                if is_unmuted:
+                    main_unread += u_cnt
+                if u_cnt > 0 or bool(ch.get("is_marked_as_unread")):
+                    cat_unreads["unread"] += 1
+                if u_cnt > 0 and is_unmuted:
+                    ct_o = ch.get("type") or {}
+                    ct_k = ct_o.get("@type", "")
+                    if ct_k == "chatTypePrivate":
+                        uid_c = int(ct_o.get("user_id") or 0)
+                        u_c = users_ref.get(uid_c) or {}
+                        if (u_c.get("type") or {}).get("@type") == "userTypeBot":
+                            cat_unreads["bots"] += u_cnt
+                        else:
+                            cat_unreads["personal"] += u_cnt
+                    elif ct_k == "chatTypeBasicGroup":
+                        cat_unreads["groups"] += u_cnt
+                    elif ct_k == "chatTypeSupergroup":
+                        if ct_o.get("is_channel"):
+                            cat_unreads["channels"] += u_cnt
+                        else:
+                            cat_unreads["groups"] += u_cnt
+        return main_unread, archived_total, archived_unread, cat_unreads
 
     def receive_loop(self) -> None:
         if self.td is None:
@@ -2667,7 +2770,7 @@ class TelegramWorker:
                     self._last_patch_push = now
                     patched = [self._normalize_chat(c, "main") for c in raw_list if c is not None]
                     if patched:
-                        mu, at, au = self._unread_counters()
+                        mu, at, au, cu = self._unread_counters()
                         self.emit_event(
                             "chats_patched",
                             {
@@ -2675,6 +2778,7 @@ class TelegramWorker:
                                 "main_unread": mu,
                                 "archived_total": at,
                                 "archived_unread": au,
+                                "category_unreads": cu,
                             },
                         )
                 elif self._status_patched_chats and (now - self._last_status_push) >= 3.0:
@@ -2689,7 +2793,7 @@ class TelegramWorker:
                     self._last_status_push = now
                     spatched = [self._normalize_chat(c, "main") for c in raw_s if c is not None]
                     if spatched:
-                        mu, at, au = self._unread_counters()
+                        mu, at, au, cu = self._unread_counters()
                         self.emit_event(
                             "chats_patched",
                             {
@@ -2697,6 +2801,7 @@ class TelegramWorker:
                                 "main_unread": mu,
                                 "archived_total": at,
                                 "archived_unread": au,
+                                "category_unreads": cu,
                             },
                         )
 
@@ -2824,7 +2929,18 @@ class TelegramWorker:
                 self._init_done.wait(2.5)
                 pmode = str(params.get("proxy_mode") or "").strip()
                 if pmode:
-                    self._auto_heal_dead_local_proxy(pmode)
+                    pcfg = (
+                        {
+                            "server": params.get("proxy_server") or "127.0.0.1",
+                            "port": int(params.get("proxy_port") or 7890),
+                            "username": params.get("proxy_username") or "",
+                            "password": params.get("proxy_password") or "",
+                            "secret": params.get("proxy_secret") or "",
+                        }
+                        if "proxy_server" in params or "proxy_port" in params
+                        else None
+                    )
+                    self._auto_heal_dead_local_proxy(pmode, pcfg)
             snap = self.auth_snapshot()
             if self.auth_state == "ready":
                 snap.update(self.snapshot_chats(spec))
@@ -3366,6 +3482,137 @@ class TelegramWorker:
                     with self._state_lock:
                         self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
                 self.reply_ok(req_id, {"message": self._normalize_message(res), "scheduled": sched_date > 0})
+            return
+
+        if op == "send_album":
+            cid = int(params.get("chat_id") or 0)
+            raw_paths = [
+                os.path.expanduser(str(p))
+                for p in (params.get("paths") or [])
+                if str(p).strip()
+            ]
+            valid_paths = [p for p in raw_paths if os.path.isfile(p)][:10]
+            if not valid_paths:
+                self.reply_err(req_id, "所选附件文件不存在")
+                return
+            if len(valid_paths) == 1:
+                single_p = dict(params)
+                single_p["path"] = valid_paths[0]
+                self.handle_rpc(req_id, "send_file", single_p)
+                return
+            caption = str(params.get("caption") or "")
+            reply_id = int(params.get("reply_to_message_id") or 0)
+            topic_id = int(params.get("topic_id") or 0)
+            as_photo = bool(params.get("as_photo", True))
+            force_doc = bool(params.get("force_document", False))
+            has_spoiler = bool(params.get("has_spoiler", False))
+            silent = bool(params.get("disable_notification", False))
+            sched_date = int(params.get("schedule_date") or 0)
+            media_exts = (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".mkv", ".webm")
+            all_visual = as_photo and (not force_doc) and all(
+                os.path.splitext(p)[1].lower() in media_exts for p in valid_paths
+            )
+            fmt_cap = self._build_formatted_text(caption, True)
+            empty_cap = {"@type": "formattedText", "text": "", "entities": []}
+
+            def _make_contents(direct_input: bool) -> List[Dict[str, Any]]:
+                out_c: List[Dict[str, Any]] = []
+                for idx, fp in enumerate(valid_paths):
+                    lf = {"@type": "inputFileLocal", "path": fp}
+                    cap_i = fmt_cap if idx == 0 else empty_cap
+                    ext_i = os.path.splitext(fp)[1].lower()
+                    if not all_visual:
+                        out_c.append(
+                            {
+                                "@type": "inputMessageDocument",
+                                "document": lf if direct_input else {"@type": "inputDocument", "document": lf},
+                                "caption": cap_i,
+                            }
+                        )
+                    elif ext_i in (".mp4", ".mov", ".mkv", ".webm"):
+                        out_c.append(
+                            {
+                                "@type": "inputMessageVideo",
+                                "video": lf if direct_input else {"@type": "inputVideo", "video": lf},
+                                "caption": cap_i,
+                                "has_spoiler": has_spoiler,
+                            }
+                        )
+                    else:
+                        out_c.append(
+                            {
+                                "@type": "inputMessagePhoto",
+                                "photo": lf if direct_input else {"@type": "inputPhoto", "photo": lf},
+                                "caption": cap_i,
+                                "has_spoiler": has_spoiler,
+                            }
+                        )
+                return out_c
+
+            q_alb: Dict[str, Any] = {
+                "@type": "sendMessageAlbum",
+                "chat_id": cid,
+                "input_message_contents": _make_contents(False),
+            }
+            if silent or sched_date > 0:
+                opts_a: Dict[str, Any] = {
+                    "@type": "messageSendOptions",
+                    "disable_notification": silent,
+                    "from_background": False,
+                }
+                if sched_date > 0:
+                    opts_a["scheduling_state"] = {
+                        "@type": "messageSchedulingStateSendAtDate",
+                        "send_date": sched_date,
+                    }
+                q_alb["options"] = opts_a
+            if reply_id > 0:
+                q_alb["reply_to"] = {"@type": "inputMessageReplyToMessage", "message_id": reply_id}
+            if topic_id > 0:
+                q_alb["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": topic_id}
+            res = self.td_call_sync(q_alb, timeout=15.0)
+            if res.get("@type") == "error":
+                q_alb["input_message_contents"] = _make_contents(True)
+                res = self.td_call_sync(q_alb, timeout=15.0)
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "发送多图相册失败"))
+            else:
+                raw_msgs = [m for m in (res.get("messages") or []) if isinstance(m, dict)]
+                if sched_date <= 0:
+                    with self._state_lock:
+                        bucket = self.messages_by_chat.setdefault(cid, {})
+                        for rm in raw_msgs:
+                            rmid = int(rm.get("id") or 0)
+                            if rmid > 0:
+                                bucket[rmid] = rm
+                norm_list = [self._normalize_message(m) for m in raw_msgs]
+                self.reply_ok(
+                    req_id,
+                    {"messages": self._group_album_messages(norm_list), "scheduled": sched_date > 0},
+                )
+            return
+
+        if op == "send_chat_action":
+            cid = int(params.get("chat_id") or 0)
+            tid = int(params.get("topic_id") or 0)
+            act_name = str(params.get("action") or "typing")
+            act_map = {
+                "typing": {"@type": "chatActionTyping"},
+                "record_voice": {"@type": "chatActionRecordingVoiceNote"},
+                "upload_photo": {"@type": "chatActionUploadingPhoto", "progress": 50},
+                "upload_document": {"@type": "chatActionUploadingDocument", "progress": 50},
+                "cancel": {"@type": "chatActionCancel"},
+            }
+            if cid != 0 and self.td is not None:
+                q_act: Dict[str, Any] = {
+                    "@type": "sendChatAction",
+                    "chat_id": cid,
+                    "action": act_map.get(act_name, {"@type": "chatActionTyping"}),
+                }
+                if tid > 0:
+                    q_act["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": tid}
+                self.td_call(q_act)
+            self.reply_ok(req_id, {"ok": True})
             return
 
         if op == "send_voice":
@@ -4076,12 +4323,16 @@ class TelegramWorker:
 
         if op == "get_stickers_and_gifs":
             stickers_out: List[Dict[str, Any]] = []
+            fres = self.td_call_sync({"@type": "getFavoriteStickers"}, timeout=3.0)
+            fav_stickers = list(fres.get("stickers") or [])
+            fav_ids = {
+                int(((s.get("sticker") or {}).get("id") or 0))
+                for s in fav_stickers
+                if isinstance(s, dict)
+            }
             sres = self.td_call_sync({"@type": "getRecentStickers", "is_attached": False}, timeout=4.0)
-            raw_stickers = list(sres.get("stickers") or [])
-            if len(raw_stickers) < 8:
-                fres = self.td_call_sync({"@type": "getFavoriteStickers"}, timeout=3.0)
-                raw_stickers.extend(fres.get("stickers") or [])
-            if len(raw_stickers) < 8:
+            raw_stickers = fav_stickers + list(sres.get("stickers") or [])
+            if len(raw_stickers) < 12:
                 sets = self.td_call_sync(
                     {
                         "@type": "getInstalledStickerSets",
@@ -4095,8 +4346,8 @@ class TelegramWorker:
                         full_set = self.td_call_sync({"@type": "getStickerSet", "set_id": sid}, timeout=3.5)
                         raw_stickers.extend((full_set.get("stickers") or [])[:16])
             seen_sids: Dict[int, bool] = {}
-            for st in raw_stickers[:32]:
-                if not isinstance(st, dict):
+            for st in raw_stickers:
+                if not isinstance(st, dict) or len(stickers_out) >= 36:
                     continue
                 sf = st.get("sticker") or {}
                 fid = int(sf.get("id") or 0)
@@ -4115,11 +4366,14 @@ class TelegramWorker:
                     {
                         "file_id": fid,
                         "remote_id": str((sf.get("remote") or {}).get("id") or ""),
+                        "set_id": str(st.get("set_id") or ""),
+                        "format": fmt,
                         "emoji": str(st.get("emoji") or "✨"),
                         "width": int(st.get("width") or 128),
                         "height": int(st.get("height") or 128),
+                        "is_favorite": fid in fav_ids,
                         "thumb": finfo,
-                        "file": full_sf or finfo,
+                        "file": (full_sf if is_static else finfo) or finfo,
                     }
                 )
             gifs_out: List[Dict[str, Any]] = []
@@ -4145,6 +4399,124 @@ class TelegramWorker:
                     }
                 )
             self.reply_ok(req_id, {"stickers": stickers_out, "gifs": gifs_out})
+            return
+
+        if op == "get_sticker_set":
+            raw_sid = str(params.get("set_id") or "").strip()
+            set_name = str(params.get("name") or "").strip()
+            q_set: Dict[str, Any] = (
+                {"@type": "searchStickerSet", "name": set_name, "ignore_cache": False}
+                if (not raw_sid or raw_sid == "0") and set_name
+                else {"@type": "getStickerSet", "set_id": raw_sid}
+            )
+            res = self.td_call_sync(q_set, timeout=6.0)
+            if res.get("@type") == "error" and raw_sid.isdigit():
+                res = self.td_call_sync({"@type": "getStickerSet", "set_id": int(raw_sid)}, timeout=5.0)
+            if res.get("@type") != "stickerSet":
+                self.reply_err(req_id, str(res.get("message") or "无法加载贴纸包"))
+                return
+            fres = self.td_call_sync({"@type": "getFavoriteStickers"}, timeout=2.5)
+            fav_ids = {
+                int(((s.get("sticker") or {}).get("id") or 0))
+                for s in (fres.get("stickers") or [])
+                if isinstance(s, dict)
+            }
+            raw_list = res.get("stickers") or []
+            pack_items: List[Dict[str, Any]] = []
+            for st in raw_list[:60]:
+                if not isinstance(st, dict):
+                    continue
+                sf = st.get("sticker") or {}
+                fid = int(sf.get("id") or 0)
+                if fid <= 0:
+                    continue
+                fmt = (st.get("format") or {}).get("@type", "")
+                is_static = fmt in ("stickerFormatWebp", "")
+                th_f = self._register_file(
+                    sf if is_static else (st.get("thumbnail") or {}).get("file"),
+                    auto_dl_limit=262144,
+                    priority=22,
+                )
+                full_sf = self._register_file(sf, auto_dl_limit=262144 if is_static else 0)
+                pack_items.append(
+                    {
+                        "file_id": fid,
+                        "remote_id": str((sf.get("remote") or {}).get("id") or ""),
+                        "set_id": str(st.get("set_id") or res.get("id") or raw_sid),
+                        "format": fmt,
+                        "emoji": str(st.get("emoji") or "✨"),
+                        "width": int(st.get("width") or 128),
+                        "height": int(st.get("height") or 128),
+                        "is_favorite": fid in fav_ids,
+                        "thumb": th_f,
+                        "file": (full_sf if is_static else th_f) or th_f,
+                    }
+                )
+            self.reply_ok(
+                req_id,
+                {
+                    "id": str(res.get("id") or raw_sid),
+                    "title": str(res.get("title") or "Sticker Pack"),
+                    "name": str(res.get("name") or ""),
+                    "is_installed": bool(res.get("is_installed")),
+                    "is_official": bool(res.get("is_official")),
+                    "count": len(raw_list),
+                    "stickers": pack_items,
+                },
+            )
+            return
+
+        if op == "toggle_sticker_set":
+            raw_sid = str(params.get("set_id") or "").strip()
+            install_p = bool(params.get("install", True))
+            if not raw_sid or raw_sid == "0":
+                self.reply_err(req_id, "无效的贴纸包 ID")
+                return
+            res = self.td_call_sync(
+                {
+                    "@type": "changeStickerSet",
+                    "set_id": raw_sid,
+                    "is_installed": install_p,
+                    "is_archived": False,
+                },
+                timeout=5.0,
+            )
+            if res.get("@type") == "error" and raw_sid.isdigit():
+                res = self.td_call_sync(
+                    {
+                        "@type": "changeStickerSet",
+                        "set_id": int(raw_sid),
+                        "is_installed": install_p,
+                        "is_archived": False,
+                    },
+                    timeout=5.0,
+                )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "操作贴纸包失败"))
+            else:
+                self.reply_ok(req_id, {"set_id": raw_sid, "is_installed": install_p})
+            return
+
+        if op == "toggle_favorite_sticker":
+            fid = int(params.get("file_id") or 0)
+            rem_id = str(params.get("remote_id") or "").strip()
+            remove_p = bool(params.get("remove", False))
+            inp_f: Dict[str, Any] = (
+                {"@type": "inputFileRemote", "id": rem_id}
+                if rem_id
+                else {"@type": "inputFileId", "id": fid}
+            )
+            res = self.td_call_sync(
+                {
+                    "@type": "removeFavoriteSticker" if remove_p else "addFavoriteSticker",
+                    "sticker": inp_f,
+                },
+                timeout=4.0,
+            )
+            if res.get("@type") == "error":
+                self.reply_err(req_id, str(res.get("message") or "收藏贴纸失败"))
+            else:
+                self.reply_ok(req_id, {"file_id": fid, "remote_id": rem_id, "is_favorite": not remove_p})
             return
 
         if op in ("send_sticker", "send_animation"):

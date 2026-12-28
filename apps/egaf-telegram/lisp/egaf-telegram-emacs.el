@@ -17,6 +17,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'dnd)
 (require 'subr-x)
 (require 'egaf)
 (require 'egaf-telegram-api)
@@ -44,6 +45,7 @@
 Bindings added here via `keymap-set' take precedence over built-in shortcuts."
   "?" #'egaf-telegram-dispatch
   "E" #'egaf-telegram-chat-buffer
+  "C-c e" #'egaf-telegram-export-chat
   "O" #'egaf-telegram-org-insert-link
   "R" #'egaf-telegram-mark-read
   "Q" #'egaf-telegram-quit)
@@ -305,6 +307,235 @@ When ENSURE is any other non-nil value (such as t), silently starts
           (when (buffer-live-p buf)
             (kill-buffer buf)))))
     (message "Closed egaf-telegram and stopped TDLib worker")))
+
+;;;; OS File Drag-and-Drop (`dnd-protocol-alist') & Org / Markdown Chat Export
+
+(defun egaf-telegram--flush-dnd-queue (app)
+  "Open Attachment or Album Preview modal for coalesced dropped files on APP."
+  (when (egaf-live-p app)
+    (let* ((cl (egaf-telegram--client app))
+           (files (nreverse (egaf-telegram-client-dnd-queue cl))))
+      (setf (egaf-telegram-client-dnd-timer cl) nil
+            (egaf-telegram-client-dnd-queue cl) nil)
+      (when (consp files)
+        (if (not (egaf-untracked (egaf-get app :active-chat-id)))
+            (egaf-telegram-api-notify app "Select a conversation before dropping files" 'warning 2.0)
+          (egaf-telegram-api-open-attach-preview
+           app files nil (egaf-untracked (egaf-get app :attach-modal-open))))))))
+
+(defun egaf-telegram--handle-dnd-uri (app uri _action)
+  "Accept OS drag-and-drop file URI onto APP and coalesce multi-file albums."
+  (let ((local (dnd-get-local-file-name uri t)))
+    (if (not (and (stringp local) (file-regular-p local)))
+        nil
+      (when (egaf-live-p app)
+        (let ((cl (egaf-telegram--client app))
+              (exp (expand-file-name local)))
+          (unless (member exp (egaf-telegram-client-dnd-queue cl))
+            (push exp (egaf-telegram-client-dnd-queue cl)))
+          (if (or noninteractive (eq egfx-default-backend 'mock))
+              (egaf-telegram--flush-dnd-queue app)
+            (when (timerp (egaf-telegram-client-dnd-timer cl))
+              (ignore-errors (cancel-timer (egaf-telegram-client-dnd-timer cl))))
+            (setf (egaf-telegram-client-dnd-timer cl)
+                  (run-at-time 0.06 nil #'egaf-telegram--flush-dnd-queue app)))))
+      'private)))
+
+(defun egaf-telegram--setup-dnd (app)
+  "Install `dnd-protocol-alist' handler on APP's buffer for multi-file drops."
+  (let ((buf (egaf-app-buffer app)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (setq-local dnd-protocol-alist
+                    (cons (cons "^file:"
+                                (lambda (uri action)
+                                  (egaf-telegram--handle-dnd-uri app uri action)))
+                          (cl-remove-if (lambda (cell) (equal (car-safe cell) "^file:"))
+                                        dnd-protocol-alist)))))))
+
+(defun egaf-telegram--format-export-body (msg org-p)
+  "Format message plist MSG body text, fenced code, and media tag for export."
+  (let* ((cnt (plist-get msg :content))
+         (kind (or (plist-get cnt :kind) "text"))
+         (txt (or (plist-get cnt :text) ""))
+         (ents (plist-get cnt :entities))
+         (pre-ents
+          (sort (copy-sequence
+                 (cl-remove-if-not (lambda (e) (equal (plist-get e :kind) "pre")) ents))
+                (lambda (a b)
+                  (< (or (plist-get a :start) 0) (or (plist-get b :start) 0)))))
+         (media-tag
+          (pcase kind
+            ("text" nil)
+            ("album" (format "[Album: %d items]" (length (plist-get cnt :items))))
+            ("photo" "[Photo]")
+            ("video" (format "[Video %s]"
+                             (egaf-telegram-api-format-duration (plist-get cnt :duration))))
+            ("animation" "[GIF]")
+            ("video_note" (format "[Video Message %s]"
+                                  (egaf-telegram-api-format-duration (plist-get cnt :duration))))
+            ("voice" (format "[Voice %s]"
+                             (egaf-telegram-api-format-duration (plist-get cnt :duration))))
+            ("audio" (format "[Audio: %s]" (or (plist-get cnt :title) "Audio")))
+            ("document" (format "[Document: %s]" (or (plist-get cnt :file_name) "File")))
+            ("sticker" (format "[Sticker %s]" (or (plist-get cnt :emoji) "✨")))
+            ("poll" (format "[Poll: %s]" (or (plist-get cnt :question) "Poll")))
+            (_ (format "[%s]" (upcase kind)))))
+         (rendered-txt
+          (if (or (string-empty-p txt) (null pre-ents))
+              (string-trim-right txt)
+            (let ((parts nil)
+                  (pos 0)
+                  (len (length txt)))
+              (dolist (pe pre-ents)
+                (let ((s (max pos (min len (or (plist-get pe :start) 0))))
+                      (e (max pos (min len (or (plist-get pe :end) 0))))
+                      (lang (string-trim (or (plist-get pe :extra) ""))))
+                  (when (> s pos)
+                    (let ((plain (string-trim (substring txt pos s) "\n" "\n")))
+                      (unless (string-empty-p plain)
+                        (push plain parts))))
+                  (when (> e s)
+                    (let ((code (string-trim-right (substring txt s e) "\n")))
+                      (push (if org-p
+                                (format "#+BEGIN_SRC %s\n%s\n#+END_SRC"
+                                        (if (string-empty-p lang) "text" lang)
+                                        code)
+                              (format "```%s\n%s\n```" lang code))
+                            parts)))
+                  (setq pos (if (and (< e len) (eq (aref txt e) ?\n)) (1+ e) e))))
+              (when (< pos len)
+                (let ((tail (string-trim (substring txt pos len) "\n" "\n")))
+                  (unless (string-empty-p tail)
+                    (push tail parts))))
+              (string-join (nreverse parts) "\n\n")))))
+    (string-join
+     (delq nil
+           (list media-tag
+                 (unless (string-empty-p rendered-txt) rendered-txt)))
+     "\n")))
+
+(defun egaf-telegram--build-export-document (app chat msgs fmt)
+  "Render MESSAGES of CHAT on APP into an Org (`org') or Markdown (`md') string."
+  (let* ((org-p (not (memq fmt '(md markdown))))
+         (cid (or (plist-get chat :id) 0))
+         (title (or (plist-get chat :title) "Telegram"))
+         (now-str (format-time-string "%Y-%m-%d %H:%M"))
+         (translations (and app (egaf-untracked (egaf-get app :translations))))
+         (transcriptions (and app (egaf-untracked (egaf-get app :transcriptions))))
+         (hdr (if org-p
+                  (format "#+TITLE: Telegram · %s\n#+DATE: %s\n#+PROPERTY: CHAT_ID %s\n\n* Messages (%d)\n\n"
+                          title now-str cid (length msgs))
+                (format "# Telegram · %s\n\n- **Chat ID**: `%s`\n- **Exported**: %s\n- **Messages**: %d\n\n---\n\n"
+                        title cid now-str (length msgs))))
+         (entries
+          (mapcar
+           (lambda (m)
+             (let* ((mid (or (plist-get m :id) 0))
+                    (out-p (egaf-telegram-api--json-bool (plist-get m :is_outgoing)))
+                    (sender (if out-p "You" (or (plist-get m :sender_name) "Peer")))
+                    (rank (or (plist-get m :sender_rank) ""))
+                    (who (if (or out-p (string-empty-p rank))
+                             sender
+                           (format "%s (%s)" sender rank)))
+                    (dt (or (plist-get m :date) 0))
+                    (ts (if (> dt 0)
+                            (format-time-string "%Y-%m-%d %H:%M" (seconds-to-time dt))
+                          "00:00"))
+                    (plink (format "tg:chat:%s/msg:%s" cid mid))
+                    (fwd (or (plist-get m :forward_from) ""))
+                    (rep (plist-get m :reply_to))
+                    (body (egaf-telegram--format-export-body m org-p))
+                    (tx (let ((v (cdr (assq mid transcriptions))))
+                          (or (and (stringp v) (not (string-empty-p v)) v)
+                              (let ((bt (plist-get (plist-get m :content) :transcript)))
+                                (and (stringp bt) (not (string-empty-p bt)) bt)))))
+                    (tr (let ((v (cdr (assq mid translations))))
+                          (and (consp v) (stringp (plist-get v :text))
+                               (not (string-empty-p (plist-get v :text)))
+                               (plist-get v :text)))))
+               (string-join
+                (delq
+                 nil
+                 (list
+                  (if org-p
+                      (format "** [%s] %s ([[%s][#%s]])" ts who plink mid)
+                    (format "### [%s] %s ([#%s](%s))" ts who mid plink))
+                  (unless (string-empty-p fwd)
+                    (if org-p
+                        (format "- Forwarded from :: %s" fwd)
+                      (format "_Forwarded from %s_" fwd)))
+                  (when (consp rep)
+                    (let ((ra (or (plist-get rep :author) "Reply"))
+                          (rt (or (plist-get rep :text) "")))
+                      (if org-p
+                          (format "#+BEGIN_QUOTE\n%s: %s\n#+END_QUOTE" ra rt)
+                        (format "> **%s**: %s" ra rt))))
+                  (unless (string-empty-p body) body)
+                  (when tx
+                    (if org-p
+                        (format "- Transcript :: %s" tx)
+                      (format "> _Transcript_: %s" tx)))
+                  (when tr
+                    (if org-p
+                        (format "- Translation :: %s" tr)
+                      (format "> _Translation_: %s" tr)))))
+                "\n")))
+           msgs)))
+    (concat hdr (string-join entries "\n\n") "\n")))
+
+(defun egaf-telegram-export-chat (&optional file format-kind only-marked)
+  "Export active Telegram conversation (or marked messages) to Org or Markdown."
+  (interactive
+   (let* ((a (egaf-telegram-app nil))
+          (ch (and a (egaf-untracked (egaf-get a :active-chat))))
+          (_ (unless ch (user-error "No active Telegram conversation to export")))
+          (marked (egaf-untracked (egaf-get a :marked-msg-ids)))
+          (fmt-s (completing-read "Export format (org / md): " '("org" "md") nil t nil nil "org"))
+          (fmt (if (equal fmt-s "md") 'md 'org))
+          (ext (if (eq fmt 'md) "md" "org"))
+          (raw-slug (replace-regexp-in-string
+                     "[^[:alnum:]\u4e00-\u9fff_-]+" "-"
+                     (string-trim (or (plist-get ch :title) "telegram"))))
+          (slug (let ((s (string-trim raw-slug "-")))
+                  (if (string-empty-p s) "chat" s)))
+          (def-name (format "telegram-%s-%s.%s" slug (format-time-string "%Y%m%d") ext))
+          (dl-dir (file-name-as-directory (expand-file-name "~/Downloads")))
+          (out (read-file-name
+                (format "Export %s to file: "
+                        (if (consp marked)
+                            (format "%d selected messages" (length marked))
+                          "conversation"))
+                dl-dir (expand-file-name def-name dl-dir) nil def-name)))
+     (list out fmt (consp marked))))
+  (let* ((a (egaf-telegram-app nil))
+         (chat (and a (egaf-untracked (egaf-get a :active-chat))))
+         (all-msgs (and a (egaf-untracked (egaf-get a :messages))))
+         (marked (and a (egaf-untracked (egaf-get a :marked-msg-ids))))
+         (use-marked (if (null only-marked) (consp marked) only-marked))
+         (msgs (if (and use-marked (consp marked))
+                   (cl-remove-if-not (lambda (m) (memql (plist-get m :id) marked)) all-msgs)
+                 all-msgs)))
+    (unless chat
+      (user-error "No active Telegram conversation to export"))
+    (let* ((out-path (expand-file-name (or file "~/Downloads/telegram-export.org")))
+           (fmt (cond
+                 ((memq format-kind '(md markdown)) 'md)
+                 ((eq format-kind 'org) 'org)
+                 ((string-match-p "\\.\\(?:md\\|markdown\\)\\'" (downcase out-path)) 'md)
+                 (t 'org)))
+           (doc (egaf-telegram--build-export-document a chat msgs fmt)))
+      (make-directory (file-name-directory out-path) t)
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region doc nil out-path nil 'silent))
+      (when (and a use-marked (consp marked))
+        (egaf-set a :marked-msg-ids nil))
+      (when a
+        (egaf-telegram-api-notify
+         a (format "Exported %d messages to %s"
+                   (length msgs) (abbreviate-file-name out-path))
+         'success 2.4))
+      out-path)))
 
 ;;;; Native Emacs Chat Text Buffer, Org `tg:` Links & Mode-Line
 
@@ -740,6 +971,8 @@ When ENSURE is any other non-nil value (such as t), silently starts
          :doc "Cycle video/voice playback speed (1.0x..2.0x)" :keys "v")
    (list :chat-buffer (lambda (_a) (egaf-telegram-chat-buffer))
          :doc "Project conversation into native Emacs buffer")
+   (list :export-chat (lambda (_a) (call-interactively #'egaf-telegram-export-chat))
+         :doc "Export conversation or marked messages to Org or Markdown" :keys "C-c e")
    (list :org-link (lambda (_a) (egaf-telegram-org-insert-link))
          :doc "Copy or insert Org `tg:' link to active message")))
 
@@ -826,6 +1059,7 @@ When ENSURE is any other non-nil value (such as t), silently starts
     ("t"     "Cycle Theme (Emacs/TG)"      :action :cycle-theme :transient t)
     ("F"     "Cycle Font Preset"           :action :cycle-font :transient t)
     ("E"     "Open Chat in Emacs Buffer"   #'egaf-telegram-chat-buffer)
+    ("C-c e" "Export Chat to Org / MD…"    #'egaf-telegram-export-chat)
     ("O"     "Copy / Insert Org tg: Link"  #'egaf-telegram-org-insert-link)
     ("M"     "Toggle Mode-Line Unread"     #'egaf-telegram-mode-line-mode :transient t)
     ("b"     "Toggle Mini Sidebar"         #'egaf-telegram-sidebar))))
