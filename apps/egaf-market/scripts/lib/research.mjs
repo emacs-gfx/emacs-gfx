@@ -991,6 +991,29 @@ async function fetchScreener(stateDir, params = {}) {
   const peFilter = String(params.pe || 'all');
   const chgFilter = String(params.chg || 'all');
   const turnFilter = String(params.turn || 'all');
+  const minPe = toNum(params.min_pe);
+  const maxPe = toNum(params.max_pe);
+  const minPb = toNum(params.min_pb);
+  const maxPb = toNum(params.max_pb);
+  const minRoe = toNum(params.min_roe);
+  const minMcap = toNum(params.min_mcap);
+  const maxMcap = toNum(params.max_mcap);
+  const minChg = toNum(params.min_chg);
+  const maxChg = toNum(params.max_chg);
+  const minTurn = toNum(params.min_turn);
+  const maxTurn = toNum(params.max_turn);
+  const minInflowWan = toNum(params.min_inflow_wan);
+  const sortBy = typeof params.sort_by === 'string' ? params.sort_by.trim() : '';
+  const kwList = Array.isArray(params.keywords)
+    ? params.keywords.map((s) => String(s || '').trim()).filter(Boolean)
+    : typeof params.keywords === 'string' && params.keywords.trim()
+      ? params.keywords.trim().split(/[\s,，、|/]+/).filter(Boolean)
+      : [];
+  const hasQuantFilters =
+    minPe !== null || maxPe !== null || minPb !== null || maxPb !== null ||
+    minRoe !== null || minMcap !== null || maxMcap !== null ||
+    minChg !== null || maxChg !== null || minTurn !== null || maxTurn !== null ||
+    minInflowWan !== null || kwList.length > 0;
 
   const isBkBoard = Boolean(boardCode && /^BK\d+$/i.test(boardCode));
   const isSinaBoard = Boolean(boardCode && /^(new_|gn_|sw_)/i.test(boardCode));
@@ -999,8 +1022,9 @@ async function fetchScreener(stateDir, params = {}) {
   const cfg = isBkBoard
     ? { fs: `b:${boardCode}`, fid: 'f3', po: 1, market: 'CN' }
     : SCREENER_PRESETS[presetKey] || SCREENER_PRESETS.cn_inflow;
-  const pz =
-    presetKey === 'cn_value' || mcapFilter !== 'all' || peFilter !== 'all' || (!boardCode && boardName)
+  const pz = hasQuantFilters
+    ? 260
+    : presetKey === 'cn_value' || mcapFilter !== 'all' || peFilter !== 'all' || (!boardCode && boardName)
       ? 180
       : 80;
   const ckey = `scr:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${pz}`;
@@ -1133,10 +1157,42 @@ async function fetchScreener(stateDir, params = {}) {
 
     if (turnFilter === 'active' && !((r.turnover_pct || 0) >= 3.0)) return false;
     if (turnFilter === 'hot' && !((r.turnover_pct || 0) >= 8.0)) return false;
+
+    if (minPe !== null && !(r.pe_ttm !== null && r.pe_ttm >= minPe)) return false;
+    if (maxPe !== null && !(r.pe_ttm !== null && r.pe_ttm > 0 && r.pe_ttm <= maxPe)) return false;
+    if (minPb !== null && !(r.pb !== null && r.pb >= minPb)) return false;
+    if (maxPb !== null && !(r.pb !== null && r.pb > 0 && r.pb <= maxPb)) return false;
+    if (minRoe !== null && !(r.roe !== null && r.roe >= minRoe)) return false;
+    if (minMcap !== null && !((r.mcap_yi || 0) >= minMcap)) return false;
+    if (maxMcap !== null && !((r.mcap_yi || 0) > 0 && r.mcap_yi <= maxMcap)) return false;
+    if (minChg !== null && !((r.change_pct ?? 0) >= minChg)) return false;
+    if (maxChg !== null && !((r.change_pct ?? 0) <= maxChg)) return false;
+    if (minTurn !== null && !((r.turnover_pct || 0) >= minTurn)) return false;
+    if (maxTurn !== null && !((r.turnover_pct ?? 0) <= maxTurn)) return false;
+    if (minInflowWan !== null && !((r.inflow_wan ?? -Infinity) >= minInflowWan)) return false;
+    if (kwList.length > 0) {
+      const hay = `${r.name || ''} ${r.industry || ''} ${r.code || ''}`.toLowerCase();
+      if (!kwList.some((kw) => hay.includes(kw.toLowerCase()))) return false;
+    }
     return true;
   });
 
-  if (presetKey === 'cn_value' && !boardCode && !boardName) {
+  if (sortBy) {
+    const numOr = (v, fb) => (Number.isFinite(Number(v)) ? Number(v) : fb);
+    filtered = [...filtered].sort((a, b) => {
+      switch (sortBy) {
+        case 'roe': return numOr(b.roe, -999) - numOr(a.roe, -999);
+        case 'pe_asc': return numOr(a.pe_ttm > 0 ? a.pe_ttm : null, 1e9) - numOr(b.pe_ttm > 0 ? b.pe_ttm : null, 1e9);
+        case 'pb_asc': return numOr(a.pb > 0 ? a.pb : null, 1e9) - numOr(b.pb > 0 ? b.pb : null, 1e9);
+        case 'inflow': return numOr(b.inflow_wan, -1e12) - numOr(a.inflow_wan, -1e12);
+        case 'change_pct': return numOr(b.change_pct, -999) - numOr(a.change_pct, -999);
+        case 'mcap': return numOr(b.mcap_yi, 0) - numOr(a.mcap_yi, 0);
+        case 'turnover': return numOr(b.turnover_pct, 0) - numOr(a.turnover_pct, 0);
+        case 'amount': return numOr(b.amount_yi, 0) - numOr(a.amount_yi, 0);
+        default: return 0;
+      }
+    });
+  } else if (presetKey === 'cn_value' && !boardCode && !boardName) {
     filtered = [...filtered].sort((a, b) => (b.roe || 0) - (a.roe || 0));
   }
 
@@ -1145,10 +1201,11 @@ async function fetchScreener(stateDir, params = {}) {
     preset: presetKey,
     board_code: boardCode || (boardName ? boardName : null),
     board_name: boardName || sinaBoardNameByCode.get(boardCode) || null,
+    applied_tags: Array.isArray(params.summary_tags) ? params.summary_tags : null,
     total: filtered.length,
     rows,
   };
-  if (rows.length) {
+  if (rows.length && !hasQuantFilters) {
     const dsKey = `scr:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
     putCachedDataset(effStateDir, dsKey, scrOut, { scope: 'screener' });
     if (boardCode || boardName) {

@@ -22,6 +22,7 @@ function stateFiles(stateDir) {
     realHoldings: path.join(stateDir, 'real_holdings.json'),
     ledger: path.join(stateDir, 'ledger.json'),
     broker: path.join(stateDir, 'broker.json'),
+    ai: path.join(stateDir, 'ai.json'),
   };
 }
 

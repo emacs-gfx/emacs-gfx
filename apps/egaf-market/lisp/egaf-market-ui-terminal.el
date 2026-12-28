@@ -15,6 +15,7 @@
 (require 'egaf-market-api)
 (require 'egaf-market-ui-core)
 (require 'egaf-market-chart)
+(require 'egaf-market-ui-ai)
 (require 'egaf-market-ui-modals)
 
 (declare-function egaf-market-dom-format-watch "egaf-market-dom" (row idx))
@@ -394,12 +395,22 @@ native GPU and `'mock' modes) with memoization."
        :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
        :tooltip "管理实时到价突破与涨跌幅异动预警 (a)"
        :on-click (lambda (_e) (egaf-market-ui-open-alerts app)))
+      (let ((ai-on (egaf-market-ui-ai-visible-p app vw))
+            (ai-run (egaf-get app :ai-streaming nil)))
+        (egaf-market-ui--chip
+         "AI"
+         :id 'mkt-btn-ai :st st
+         :active ai-on
+         :dot ai-run :dot-color (egaf-style-get st :accent)
+         :height 26.0 :pad-x 7.5 :radius 5.0 :font-size 11.0
+         :tooltip "打开/折叠 AI 投研副驾面板 (单股诊股/多股PK/选股/复盘 · 快捷键 A)"
+         :on-click (lambda (_e) (egaf-market-ui-toggle-ai app))))
       (egaf-market-ui--chip
        "设置"
        :id 'mkt-btn-settings :st st
        :active in-settings
        :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
-       :tooltip "界面配色、字体、指数条位置、SQLite数据仓与看盘偏好 (S)"
+       :tooltip "界面配色、字体、指数条位置、AI 投研模型、SQLite数据仓与看盘偏好 (S)"
        :on-click (lambda (_e) (egaf-market-ui-toggle-settings app)))
       (when (>= vw 620.0)
         (let ((flt-on (and (egaf-get app :float-open nil)
@@ -415,10 +426,10 @@ native GPU and `'mock' modes) with memoization."
       (egaf-ui-search-bar
        :id 'mkt-btn-search :radius 5.0 :height 26.0 :keycap "/"
        :placeholder "搜全市场代码/拼音/名称"
-       :width (cond ((< vw 460.0) 102.0)
+       :width (cond ((< vw 460.0) 98.0)
                     ((< vw 1140.0) 104.0)
-                    ((< vw 1280.0) 148.0)
-                    (t 190.0))
+                    ((< vw 1360.0) 146.0)
+                    (t 186.0))
        :on-search (lambda (_ev) (egaf-market-ui-open-search app))))))))
 
 ;;;; Workspace 1 (`terminal'): Adaptive Watchlist + Multi-Period Chart + F5 Dock
@@ -569,7 +580,19 @@ into VISIBLE without ever exceeding the single-row width budget."
                  (lambda (ev)
                    (egaf-ui-popup-menu
                     app ev
-                    `((,(format "重命名分组「%s」…" lbl)
+                    `((,(format "AI 横向对比「%s」分组标的" lbl)
+                       ,(lambda (_e)
+                          (let ((gs (seq-take (plist-get grp :symbols) 4)))
+                            (if (< (length gs) 2)
+                                (egaf-ui-notify app "该分组少于 2 只标的，请先加入至少 2 只标的再做横向对比"
+                                                :variant 'info :placement 'top-center)
+                              (egaf-batch
+                                (egaf-set app :pk-symbols gs)
+                                (egaf-set app :f9-mode 'pk)
+                                (egaf-set app :tab 'f9))
+                              (egaf-market-api-load-pk app gs)
+                              (egaf-market-ui-open-ai app "pk" t t)))))
+                      (,(format "重命名分组「%s」…" lbl)
                        ,(lambda (_e)
                           (let ((nn (read-string "新分组名称: " lbl)))
                             (unless (string-empty-p (string-trim nn))
@@ -661,7 +684,11 @@ into VISIBLE without ever exceeding the single-row width budget."
            (egaf-ui-popup-menu
             app ev
             (append
-             `((,(format "▲ 置顶 %s 到自选首位" nm)
+             `((,(format "✦ AI 深度诊股 %s" nm)
+                ,(lambda (_e)
+                   (egaf-market-api-select-symbol app sym)
+                   (egaf-market-ui-open-ai app "stock" t t)))
+               (,(format "▲ 置顶 %s 到自选首位" nm)
                 ,(lambda (_e) (egaf-market-api-watchlist-pin-top app sym)))
                (,(format "查看 %s F9 深度资料" nm)
                 ,(lambda (_e)
@@ -795,14 +822,14 @@ into VISIBLE without ever exceeding the single-row width budget."
      :bg (egaf-style-get st :surface)
      :border-left (unless in-drawer (list 1.0 (egaf-style-get st :border)))
      :dom-ignore t
-     ;; Sub-Tabs: 五档 | 简况 | 资金 | 异动 (Peer-Bar Scale Parity with Left Watchlist: 30dp bar, 21dp / 10.5px tabs!)
+     ;; Sub-Tabs: 五档 | 简况 | 资金 | 异动 | AI (Peer-Bar Scale Parity with Left Watchlist: 30dp bar, 21dp / 10.5px tabs!)
      (egaf-hstack
       :id (if in-drawer 'mkt-f5-dbar 'mkt-f5-bar)
-      :width 'fill :height 30.0 :padding '(0 6) :justify 'between :align 'center
+      :width 'fill :height 30.0 :padding '(0 5) :justify 'between :align 'center
       :bg (egaf-style-get st :surface)
       :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
       (egaf-hstack :id (if in-drawer 'mkt-f5-dtabs 'mkt-f5-tabs)
-                   :gap 2.5 :align 'center
+                   :gap 2.0 :align 'center
         (mapcar
          (lambda (pair)
            (let ((k (car pair))
@@ -814,26 +841,35 @@ into VISIBLE without ever exceeding the single-row width budget."
                                   (if in-drawer "mkt-f5-dtabs" "mkt-f5-tabs")
                                   k))
               :st st :active (eq sub k)
-              :height 21.0 :pad-x 8.5 :radius 4.0 :font-size 10.5
+              :dot (and (eq k 'ai) (egaf-get app :ai-streaming nil))
+              :height 21.0 :pad-x 6.4 :radius 4.0 :font-size 10.5
               :on-click (lambda (_e)
                           (egaf-set app :f5-sub k)
+                          (when (and (eq k 'ai)
+                                     (null (egaf-untracked (egaf-get app :ai-status))))
+                            (egaf-market-api-ai-refresh-status app))
                           (when (and (eq k 'radar)
                                      (null (egaf-untracked (egaf-get app :radar-items))))
                             (egaf-market-api-load-radar app))))))
          '((orderbook "五档")
            (brief     "简况")
            (flow      "资金")
-           (radar     "异动"))))
+           (radar     "异动")
+           (ai        "AI"))))
       (unless in-drawer
         (egaf-box :id 'mkt-f5-close :width 21.0 :height 21.0 :radius 4.0
                   :align 'center :justify 'center :cursor 'hand
                   :hover (list :bg (egaf-style-get st :surface-hover))
                   :on-click (lambda (_e) (egaf-set app :f5-dock-open nil))
           (egaf-text "×" :size 12.0 :color (egaf-style-get st :text-muted)))))
-     ;; Body: `orderbook' fills 100% height with directly scrollable live ticks;
-     ;; `brief' / `flow' / `radar' use standard scroll container.
-     (if (not (memq sub '(brief flow radar)))
-         (let* ((wb (plist-get f5 :weibi))
+     ;; Body: `ai' mounts isolated streaming AI Copilot; `orderbook' fills 100% height
+     ;; with directly scrollable live ticks; `brief' / `flow' / `radar' use standard scroll.
+     (cond
+      ((eq sub 'ai)
+       (egaf-market-ai-panel :key (if in-drawer 'f5-ai-dpanel 'f5-ai-panel)
+                             :in-drawer in-drawer))
+      ((not (memq sub '(brief flow radar)))
+       (let* ((wb (plist-get f5 :weibi))
                 (wc (plist-get f5 :weicha))
                 (bid-ratio (if (numberp wb) (min 0.95 (max 0.05 (* 0.5 (+ 1.0 (/ wb 100.0))))) 0.5))
                 (f5-ticks (egaf-market-api--normalize-newest-ticks (plist-get f5 :ticks)))
@@ -1209,7 +1245,8 @@ into VISIBLE without ever exceeding the single-row width budget."
                           (push (list :rect :x (- w 3.5) :y thumb-y :w 2.5 :h thumb-h :radius 1.25
                                       :fill (egaf-color-alpha muted-col (if (> eff-off 0) 0.50 0.24)))
                                 cmds)))))
-                  (nreverse cmds))))))
+                  (nreverse cmds)))))))
+      (t
        (egaf-scroll
         :key (if in-drawer 'f5-dscroll 'f5-scroll)
         :scroll-id (if in-drawer 'mkt-f5-dscroll 'mkt-f5-scroll)
@@ -1315,7 +1352,7 @@ into VISIBLE without ever exceeding the single-row width budget."
                                    :flex-shrink 0.0 :ellipsis nil)
                         (egaf-text (or (plist-get ri :detail) "") :flex 1.0 :align 'right
                                    :size 9.5 :font nfont :color rcol :ellipsis t))))
-                  (seq-take ritems 28))))))))))))
+                  (seq-take ritems 28)))))))))))))
 
 (egaf-defcomponent egaf-market-f5-pane (&key in-drawer dock-w)
   "Isolated reactive F5 5-Level Order Book & Tick Stream component."
@@ -1558,6 +1595,14 @@ into VISIBLE without ever exceeding the single-row width budget."
           :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.5
           :tooltip "打开公司 F9 财务、主营、股东与公告 (3)"
           :on-click (lambda (_e) (egaf-market-ui-switch-tab app 'f9)))
+         (egaf-market-ui--chip
+          "AI 诊股"
+          :id 'mkt-hero-ai :st st
+          :active (and (egaf-get app :ai-streaming)
+                       (equal (egaf-get app :ai-scope) "stock"))
+          :height 21.0 :pad-x 7.0 :radius 4.0 :font-size 10.5
+          :tooltip "基于当前标的实时五档、筹码峰与 F9 估值分位执行 AI 深度诊股 (A)"
+          :on-click (lambda (_e) (egaf-market-ui-open-ai app "stock" t)))
          (when (>= cw 560.0)
            (egaf-market-ui--chip
             "档案"
@@ -1997,7 +2042,12 @@ into VISIBLE without ever exceeding the single-row width budget."
   "Render responsive `看盘' research cockpit with exact pane width budgets."
   (let* ((watch-open (egaf-get app :watch-open t))
          (f5-dock-open (and (egaf-get app :f5-dock-open t) (>= vw 1020.0)))
-         (f5-w (if (>= vw 1280.0) 272.0 252.0))
+         (ai-wide-p (and (eq (egaf-get app :f5-sub) 'ai)
+                         (egaf-get app :ai-wide nil)
+                         (>= vw 1180.0)))
+         (f5-w (cond (ai-wide-p 360.0)
+                     ((>= vw 1280.0) 272.0)
+                     (t 252.0)))
          (rem-w (- vw (if f5-dock-open f5-w 0.0)))
          (horiz-watch-p (and watch-open (>= rem-w 650.0)))
          (watch-w (if horiz-watch-p

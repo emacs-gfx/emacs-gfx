@@ -14,6 +14,7 @@
 (require 'egaf)
 (require 'egaf-market-api)
 (require 'egaf-market-ui-core)
+(require 'egaf-market-ui-ai)
 (require 'egaf-market-ui-modals)
 
 (declare-function egaf-market-dom-format-plan "egaf-market-dom" (row idx))
@@ -670,11 +671,20 @@
            (sim  "模拟"))
          :bind :paper-mode :id 'mkt-paper-mode-tabs :height 26.0
          :item-width 62.0)
-        (when (>= vw 680.0)
-          (egaf-text (if (eq pmode 'real)
-                         "仅作真实持仓市值、汇率折算与每日盈亏归因统计，绝不与模拟练手单混用"
-                       "独立 100 万初始资金模拟撮合、止损盈亏比试算与条件计划账本")
-                     :size 10.5 :color (egaf-style-get st :text-muted))))
+        (egaf-hstack :gap 8.0 :align 'center :wrap t
+          (when (>= vw 760.0)
+            (egaf-text (if (eq pmode 'real)
+                           "仅作真实持仓市值、汇率折算与每日盈亏归因统计，绝不与模拟练手单混用"
+                         "独立 100 万初始资金模拟撮合、止损盈亏比试算与条件计划账本")
+                       :size 10.5 :color (egaf-style-get st :text-muted)))
+          (egaf-market-ui--chip
+           "AI 持仓诊断"
+           :id 'mkt-paper-ai :st st
+           :active (and (egaf-get app :ai-streaming nil)
+                        (equal (egaf-get app :ai-scope) "portfolio"))
+           :height 24.0 :pad-x 9.0 :radius 4.5 :font-size 10.5
+           :tooltip "诊断当前持仓组合的行业集中度、盈亏归因与次日风控关注位"
+           :on-click (lambda (_e) (egaf-market-ui-open-ai app "portfolio" t t)))))
       (if (eq pmode 'real)
           (egaf-market-ui--render-real-holdings-body app st vw)
         (egaf-hstack :key 'paper-view :width 'fill :height 'fill :flex 1.0

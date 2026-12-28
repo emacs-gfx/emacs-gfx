@@ -109,6 +109,14 @@
 ;; Configure optional LongPort OpenAPI credentials (`0600' `broker.json').
 ;;;###autoload (autoload 'egaf-market-configure-broker "egaf-market" nil t)
 ;;
+;; Function: egaf-market-ai (&optional scope)
+;; Open or trigger the data-grounded AI Research Copilot for active view.
+;;;###autoload (autoload 'egaf-market-ai "egaf-market" nil t)
+;;
+;; Function: egaf-market-configure-ai ()
+;; Configure AI provider API Key (`0600' `ai.json') or open AI settings.
+;;;###autoload (autoload 'egaf-market-configure-ai "egaf-market" nil t)
+;;
 ;; Function: egaf-market-export-report (&optional buffer)
 ;; Project a formatted Org market & portfolio snapshot into `*Market Report*'.
 ;;;###autoload (autoload 'egaf-market-export-report "egaf-market" nil t)
@@ -332,6 +340,33 @@ runtime (`M-x egaf-nodejs-install')."
          (al-sound (egaf-market--saved-bool saved :alert_sound nil))
          (al-os (egaf-market--saved-bool saved :alert_os_notify t))
          (al-tg (egaf-market--saved-bool saved :alert_telegram nil))
+         (s-aiprov (plist-get saved :ai_provider))
+         (ai-prov (if (and (stringp s-aiprov) (assoc s-aiprov egaf-market-api-ai-providers))
+                      s-aiprov
+                    "deepseek"))
+         (ai-def-pl (cdr (assoc ai-prov egaf-market-api-ai-providers)))
+         (s-aiurl (plist-get saved :ai_base_url))
+         (ai-url (if (and (stringp s-aiurl) (not (string-empty-p (string-trim s-aiurl))))
+                     (string-trim s-aiurl)
+                   (plist-get ai-def-pl :base-url)))
+         (s-aifast (plist-get saved :ai_fast_model))
+         (ai-fast (if (and (stringp s-aifast) (not (string-empty-p (string-trim s-aifast))))
+                      (string-trim s-aifast)
+                    (plist-get ai-def-pl :fast)))
+         (s-aideep (plist-get saved :ai_deep_model))
+         (ai-deep (if (and (stringp s-aideep) (not (string-empty-p (string-trim s-aideep))))
+                      (string-trim s-aideep)
+                    (plist-get ai-def-pl :deep)))
+         (s-aistyle (plist-get saved :ai_style))
+         (ai-style (if (and (stringp s-aistyle) (assoc s-aistyle egaf-market-api-ai-styles))
+                       s-aistyle
+                     "balanced"))
+         (ai-cprompt (if (stringp (plist-get saved :ai_custom_prompt))
+                         (plist-get saved :ai_custom_prompt)
+                       ""))
+         (ai-inc-hold (egaf-market--saved-bool saved :ai_include_holdings nil))
+         (ai-inc-note (egaf-market--saved-bool saved :ai_include_notes t))
+         (ai-wide (egaf-market--saved-bool saved :ai_wide nil))
          (s-iv (plist-get saved :refresh_interval))
          (iv (if (and (numberp s-iv) (>= s-iv 2.0))
                  (float s-iv)
@@ -372,7 +407,9 @@ runtime (`M-x egaf-nodejs-install')."
                           (plist-get (plist-get (plist-get init-dash :kline) :f5) :ticks)
                         (egaf-market-api--merge-newest-ticks
                          (plist-get init-f5 :ticks)
-                         (cdr (egaf-market-api--read-local-dock-ticks init-sym))))))
+                         (cdr (egaf-market-api--read-local-dock-ticks init-sym)))))
+         (init-ai (unless mock-p
+                    (egaf-market-api--read-local-ai (format "stock:%s" init-sym)))))
     (list :client client
           :owns-client t
           :theme th
@@ -481,6 +518,42 @@ runtime (`M-x egaf-nodejs-install')."
           :scr-turn "all"
           :scr-loading nil
           :scr-data init-scr
+          :scr-ai-query ""
+          :scr-ai-tags nil
+          :scr-ai-loading nil
+          :ai-provider ai-prov
+          :ai-base-url ai-url
+          :ai-fast-model ai-fast
+          :ai-deep-model ai-deep
+          :ai-style ai-style
+          :ai-custom-prompt ai-cprompt
+          :ai-include-holdings ai-inc-hold
+          :ai-include-notes ai-inc-note
+          :ai-wide ai-wide
+          :ai-drawer-open nil
+          :ai-status nil
+          :ai-testing nil
+          :ai-test-result nil
+          :ai-req-id nil
+          :ai-streaming nil
+          :ai-followup-active nil
+          :ai-error nil
+          :ai-scope (or (plist-get init-ai :scope) "stock")
+          :ai-cache-key (or (plist-get init-ai :cache_key) (format "stock:%s" init-sym))
+          :ai-symbols-key (or (plist-get init-ai :symbols_key) init-sym)
+          :ai-title (or (plist-get init-ai :title) "")
+          :ai-summary-line (or (plist-get init-ai :context_summary) "")
+          :ai-provider-used (or (plist-get init-ai :provider) "")
+          :ai-model (or (plist-get init-ai :model) "")
+          :ai-reasoning (or (plist-get init-ai :reasoning) "")
+          :ai-reasoning-open nil
+          :ai-content (or (plist-get init-ai :content) "")
+          :ai-actions (plist-get init-ai :actions)
+          :ai-elapsed-ms (plist-get init-ai :elapsed_ms)
+          :ai-updated-at (plist-get init-ai :time_text)
+          :ai-from-cache (not (null init-ai))
+          :ai-turns nil
+          :ai-followup-input ""
           :f9-mode 'single
           :f9-loading nil
           :f9-data init-f9
@@ -546,7 +619,8 @@ runtime (`M-x egaf-nodejs-install')."
                         (or (/= boot-gen (egaf-market-client-kline-gen client))
                             (egaf-untracked (egaf-get app :live-simulating)))
                         boot-gen)
-                       (egaf-market-api-ensure-dock-ticks app))
+                       (egaf-market-api-ensure-dock-ticks app)
+                       (egaf-market-api-ai-refresh-status app))
                    (egaf-set app :loading nil)
                    (egaf-ui-notify app (format "行情初始化失败: %s" err)
                                    :variant 'danger :placement 'top-center)))))))))))
@@ -797,6 +871,27 @@ INITIAL-TAB selects `ticks' (default) or `levels'."
     (egaf-set app :tab 'terminal)
     (egaf-market-ui-submit-search app symbol nil)))
 
+(defun egaf-market-ai (&optional scope)
+  "Open or trigger the data-grounded AI Research Copilot for active view.
+Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
+  (interactive)
+  (when (egaf-market-ui-float-active-p)
+    (egaf-market-ui-close-float (egaf-app-find 'egaf-market)))
+  (unless (egaf-app-find 'egaf-market)
+    (egaf-market))
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-market-ui-open-ai app scope t)))
+
+(defun egaf-market-configure-ai ()
+  "Interactively configure AI provider API Key (`0600' `ai.json')."
+  (interactive)
+  (when (egaf-market-ui-float-active-p)
+    (egaf-market-ui-close-float (egaf-app-find 'egaf-market)))
+  (unless (egaf-app-find 'egaf-market)
+    (egaf-market))
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-market-ui-prompt-ai-key app)))
+
 (defun egaf-market-configure-broker ()
   "Interactively configure LongPort OpenAPI credentials (`0600' `broker.json')."
   (interactive)
@@ -896,6 +991,8 @@ INITIAL-TAB selects `ticks' (default) or `levels'."
               :doc "Open or close interactive Preferences & Customization page" :keys "S")
         (list :open-alerts (lambda (a) (egaf-market-ui-open-alerts a))
               :doc "Open centered GPU Real-Time Price & %Chg Alert Manager" :keys "a")
+        (list :toggle-ai #'egaf-market-ui-toggle-ai
+              :doc "Toggle context-aware AI Research Copilot panel/drawer" :keys "A")
         (list :open-ticks (lambda (a &optional tab) (egaf-market-ui-open-ticks-modal a tab))
               :doc "Open centered GPU full-day F1 Time & Sales and F2 Price-by-Volume")
         (list :import-watchlist (lambda (a &optional mode) (egaf-market-ui-open-watchlist-io a mode))
@@ -1101,6 +1198,7 @@ INITIAL-TAB selects `ticks' (default) or `levels'."
     ("<f2>" "当日分价成交分布表 (F2)"      (lambda () (interactive) (egaf-market-open-ticks 'levels)))
     ("I"   "导入/导出东财·通达信自选 (.dat/.blk)" :action :import-watchlist)
     ("M"   "开启/关闭无模态角落盯盘浮窗"  :action :toggle-float)
+    ("A"   "AI 投研副驾面板 (诊股/PK/选股/复盘)" :action :toggle-ai)
     ("a"   "实时到价突破与异动预警中心" :action :open-alerts)
     ("n"   "盘面随手记与 K 线时间轴锚点" :action :open-note)
     ("o"   "导出结构化投研档案 (Org/AI)" #'egaf-market-export-dossier)

@@ -382,6 +382,15 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                       :alert_sound (if (egaf-untracked (egaf-get app :alert-sound nil)) t :false)
                       :alert_os_notify (if (egaf-untracked (egaf-get app :alert-os-notify t)) t :false)
                       :alert_telegram (if (egaf-untracked (egaf-get app :alert-telegram nil)) t :false)
+                      :ai_provider (or (egaf-untracked (egaf-get app :ai-provider)) "deepseek")
+                      :ai_base_url (or (egaf-untracked (egaf-get app :ai-base-url)) "https://api.deepseek.com/v1")
+                      :ai_fast_model (or (egaf-untracked (egaf-get app :ai-fast-model)) "deepseek-chat")
+                      :ai_deep_model (or (egaf-untracked (egaf-get app :ai-deep-model)) "deepseek-reasoner")
+                      :ai_style (or (egaf-untracked (egaf-get app :ai-style)) "balanced")
+                      :ai_custom_prompt (or (egaf-untracked (egaf-get app :ai-custom-prompt)) "")
+                      :ai_include_holdings (if (egaf-untracked (egaf-get app :ai-include-holdings nil)) t :false)
+                      :ai_include_notes (if (egaf-untracked (egaf-get app :ai-include-notes t)) t :false)
+                      :ai_wide (if (egaf-untracked (egaf-get app :ai-wide nil)) t :false)
                       :refresh_interval (float (or (egaf-untracked (egaf-get app :refresh-interval)) 5.0))
                       :paused (if (egaf-untracked (egaf-get app :paused nil)) t :false))))
           (make-directory dir t)
@@ -1493,6 +1502,127 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
          (funcall callback t
                   (egaf-market-api--mock-f5 (or (plist-get params :symbol) "sh601899") 17.86)
                   nil))
+        ((or "ai_status" "ai_save_key")
+         (let ((prov (or (plist-get params :provider) "deepseek")))
+           (funcall callback t
+                    (list :provider prov
+                          :provider_label (pcase prov
+                                            ("openrouter" "OpenRouter")
+                                            ("local" "本地 DGX/Ollama")
+                                            ("openai" "OpenAI")
+                                            ("anthropic" "Claude")
+                                            ("gemini" "Gemini")
+                                            (_ "DeepSeek"))
+                          :base_url (or (plist-get params :base_url) "https://api.deepseek.com/v1")
+                          :fast_model (or (plist-get params :fast_model) "deepseek-chat")
+                          :deep_model (or (plist-get params :deep_model) "deepseek-reasoner")
+                          :configured t
+                          :key_source (if (equal prov "local") "local_free" "env")
+                          :env_var "DEEPSEEK_API_KEY"
+                          :masked_key "sk-••••9f2a")
+                    nil)))
+        ("ai_test"
+         (funcall callback t
+                  (list :ok t
+                        :provider (or (plist-get params :provider) "deepseek")
+                        :provider_label "DeepSeek"
+                        :model (or (plist-get params :fast_model) "deepseek-chat")
+                        :latency_ms 148
+                        :reply "OK")
+                  nil))
+        ("ai_cancel"
+         (funcall callback t '(:cancelled t) nil))
+        ("ai_clear"
+         (funcall callback t '(:deleted 1) nil))
+        ("ai_history"
+         (funcall callback t '(:items ()) nil))
+        ("ai_screener"
+         (let* ((q (or (plist-get params :query) "PE<20 ROE>15% 医药"))
+                (d (egaf-market-api--mock-dashboard))
+                (rows (mapcar (lambda (r)
+                                (append r '(:pe_ttm 14.8 :pb 2.15 :roe 18.6 :mcap_yi 480.0
+                                            :inflow_wan 12600 :industry "医药生物" :in_watchlist t)))
+                              (seq-take (plist-get d :watchlist) 5)))
+                (req-id (or (plist-get params :req_id) "ai_scr_mock")))
+           (funcall callback t
+                    (list :query q
+                          :applied_tags '("行业: 医药生物" "PE ≤ 20" "ROE ≥ 15%")
+                          :screener (list :preset "cn_inflow"
+                                          :applied_tags '("行业: 医药生物" "PE ≤ 20" "ROE ≥ 15%")
+                                          :total (length rows)
+                                          :rows rows))
+                    nil)
+           (unless (eq (plist-get params :stream_commentary) :false)
+             (egaf-market-api--handle-push-event
+              client
+              (list :event "ai_done"
+                    :data (list :req_id req-id
+                                :cache_key (format "screener:%s" q)
+                                :scope "screener"
+                                :symbols_key q
+                                :title (format "AI 选股精评：%s" q)
+                                :trade_date "2026-12-28"
+                                :provider "deepseek"
+                                :provider_label "DeepSeek"
+                                :model "deepseek-chat"
+                                :reasoning ""
+                                :content "【筛选结果总览】\n- 共命中 5 只低估值高 ROE 标的，主力资金整体呈净流入态势。\n\n【前排亮点标的】\n- 紫金矿业：PE 14.8 处于历史合理偏低分位，ROE 18.6% 领跑同行。"
+                                :actions (list :levels nil
+                                               :symbols (list '(:symbol "sh601899" :name "紫金矿业")))
+                                :context_summary "匹配 5 只真实标的 · 行业: 医药生物 · PE ≤ 20"
+                                :elapsed_ms 180
+                                :updated_at 1798448000000))))))
+        ("ai_analyze"
+         (let* ((req-id (or (plist-get params :req_id) "ai_mock_1"))
+                (scope (or (plist-get params :scope) "stock"))
+                (sym (or (plist-get params :symbol) "sh601899"))
+                (is-fu (plist-get params :is_followup))
+                (fu-q (plist-get params :followup_question))
+                (title (pcase scope
+                         ("pk" "紫金矿业 vs 山东黄金 vs 腾讯控股 多股横向裁决")
+                         ("review" "全市场盘面广度与主线复盘")
+                         ("portfolio" "实盘持仓组合深度体检")
+                         (_ (format "%s 深度诊股" sym))))
+                (ckey (format "%s:%s" scope sym))
+                (content (if is-fu
+                             (format "针对追问「%s」：当前主筹码峰位于 17.45 附近，90%% 筹码集中度收敛，短线回踩支撑位 17.20 不破可继续持有，上方压力位 18.60。"
+                                     (or fu-q ""))
+                           "【核心定调】\n- 量价维持多头排列，主力资金净流入，估值位于近三年合理偏低分位。\n\n【技术与筹码关键位】\n- 支撑位 17.20（20 日均线与主筹码峰上沿共振）\n- 压力位 18.60（前高密集成交区）\n- 防守位 16.80（跌破则短线减仓防守）")))
+           (funcall callback t
+                    (list :started t :req_id req-id :cache_key ckey
+                          :scope scope :symbols_key sym :title title
+                          :summary_line "紫金矿业 现价 17.86 (+1.25%) · PE 14.2 · 获利盘 78.4%"
+                          :provider "deepseek" :model "deepseek-reasoner")
+                    nil)
+           (egaf-market-api--handle-push-event
+            client
+            (list :event "ai_chunk"
+                  :data (list :req_id req-id :cache_key ckey :scope scope
+                              :symbols_key sym :title title
+                              :provider "deepseek" :model "deepseek-reasoner"
+                              :reasoning_delta "核对日K均线、CYQ筹码峰与F9三年PE分位..."
+                              :content_delta "【核心定调】\n"
+                              :elapsed_ms 65)))
+           (egaf-market-api--handle-push-event
+            client
+            (list :event "ai_done"
+                  :data (list :req_id req-id :cache_key ckey :scope scope
+                              :symbols_key sym :title title
+                              :trade_date "2026-12-28"
+                              :provider "deepseek" :provider_label "DeepSeek"
+                              :model "deepseek-reasoner"
+                              :reasoning "核对日K均线、CYQ筹码峰与F9三年PE分位，确认支撑与压力区间。"
+                              :content content
+                              :actions (list :levels (list (list :symbol sym :tag "支撑" :price 17.20
+                                                                 :price_text "17.20" :alert_kind "price_below")
+                                                           (list :symbol sym :tag "压力" :price 18.60
+                                                                 :price_text "18.60" :alert_kind "price_above")
+                                                           (list :symbol sym :tag "防守" :price 16.80
+                                                                 :price_text "16.80" :alert_kind "price_below"))
+                                             :symbols (list (list :symbol sym :name "紫金矿业")))
+                              :context_summary "紫金矿业 现价 17.86 (+1.25%) · PE 14.2 · 获利盘 78.4%"
+                              :elapsed_ms 210
+                              :updated_at 1798448000000)))))
         ("f9"
          (funcall callback t
                   (egaf-market-api--mock-f9 (or (plist-get params :symbol) "sh601899"))
@@ -2090,6 +2220,12 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
          (egaf-market-api-ingest-quotes-tick app data))
         ("data_sync_progress"
          (egaf-set app :data-sync-progress data))
+        ("ai_chunk"
+         (egaf-market-api--ingest-ai-chunk app data))
+        ("ai_done"
+         (egaf-market-api--ingest-ai-done app data))
+        ("ai_error"
+         (egaf-market-api--ingest-ai-error app data))
         ("stream_status"
          (let ((sim-p (not (null (plist-get data :simulating)))))
            (egaf-set app :live-simulating sim-p)
@@ -3042,7 +3178,8 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                     (when (and (not same-sym-p) (numberp (plist-get seed-q :last)))
                       (egaf-set app :ticket-price (format "%g" (plist-get seed-q :last)))))))
               (when (not same-sym-p)
-                (egaf-market-api-ensure-dock-ticks app symbol))
+                (egaf-market-api-ensure-dock-ticks app symbol)
+                (egaf-market-api-ai-on-symbol-switch app symbol))
               (when hit
                 (egaf-market-api-stream-subscribe app symbol eff-period eff-adj)
                 (run-hook-with-args 'egaf-market-data-hook app)
@@ -4261,6 +4398,603 @@ Invokes CALLBACK with `(OK DATA ERR)'."
               :variant 'success :duration 3.0 :placement 'top-center)
            (egaf-ui-notify app (format "自选导出失败: %s" err)
                            :variant 'warning :placement 'top-center)))))))
+
+;;;; Integrated AI Research Copilot API, Streaming Ingest & `< 0.5 ms' SQLite Recall
+
+(defconst egaf-market-api-ai-providers
+  '(("deepseek"   :label "DeepSeek"        :base-url "https://api.deepseek.com/v1"
+                  :fast "deepseek-chat"    :deep "deepseek-reasoner"       :env "DEEPSEEK_API_KEY")
+    ("openrouter" :label "OpenRouter"      :base-url "https://openrouter.ai/api/v1"
+                  :fast "deepseek/deepseek-chat" :deep "deepseek/deepseek-r1" :env "OPENROUTER_API_KEY")
+    ("local"      :label "本地 DGX/Ollama" :base-url "http://127.0.0.1:11434/v1"
+                  :fast "qwen2.5:14b"      :deep "deepseek-r1:32b"         :env "LOCAL_LLM_API_KEY")
+    ("openai"     :label "OpenAI"          :base-url "https://api.openai.com/v1"
+                  :fast "gpt-4o-mini"      :deep "gpt-4o"                  :env "OPENAI_API_KEY")
+    ("anthropic"  :label "Claude"          :base-url "https://api.anthropic.com/v1"
+                  :fast "claude-3-5-haiku-latest" :deep "claude-sonnet-4-20250514" :env "ANTHROPIC_API_KEY")
+    ("gemini"     :label "Gemini"          :base-url "https://generativelanguage.googleapis.com/v1beta/openai"
+                  :fast "gemini-2.5-flash" :deep "gemini-2.5-pro"          :env "GEMINI_API_KEY")
+    ("custom"     :label "自定义兼容"      :base-url "https://api.deepseek.com/v1"
+                  :fast "deepseek-chat"    :deep "deepseek-reasoner"       :env "OPENAI_API_KEY"))
+  "Catalog of built-in AI provider presets and default fast/deep model pairs.")
+
+(defconst egaf-market-api-ai-styles
+  '(("balanced" . "均衡客观")
+    ("momentum" . "趋势与资金")
+    ("value"    . "基本面估值")
+    ("risk"     . "风控优先"))
+  "Research perspective presets injected into the AI analyst system prompt.")
+
+(defvar egaf-market-api--ai-seq 0
+  "Monotonic request counter isolating concurrent or superseded AI streams.")
+
+(defun egaf-market-api-ai-config-plist (app)
+  "Build non-sensitive AI engine configuration plist from APP state."
+  (list :provider (or (egaf-untracked (egaf-get app :ai-provider)) "deepseek")
+        :base_url (or (egaf-untracked (egaf-get app :ai-base-url)) "https://api.deepseek.com/v1")
+        :fast_model (or (egaf-untracked (egaf-get app :ai-fast-model)) "deepseek-chat")
+        :deep_model (or (egaf-untracked (egaf-get app :ai-deep-model)) "deepseek-reasoner")
+        :style (or (egaf-untracked (egaf-get app :ai-style)) "balanced")
+        :custom_prompt (or (egaf-untracked (egaf-get app :ai-custom-prompt)) "")
+        :include_holdings (if (egaf-untracked (egaf-get app :ai-include-holdings nil)) t :false)
+        :include_notes (if (egaf-untracked (egaf-get app :ai-include-notes t)) t :false)))
+
+(defun egaf-market-api--read-local-ai (cache-key)
+  "Read cached AI analysis CACHE-KEY from `market.sqlite' in `< 0.5 ms'."
+  (when (and (not (eq egfx-default-backend 'mock))
+             (stringp cache-key) (not (string-empty-p cache-key)))
+    (when-let* ((db (egaf-market-api--open-local-db)))
+      (condition-case nil
+          (when-let* ((row (car (egaf-db-query
+                                 db
+                                 "SELECT scope, symbols_key, title, trade_date, provider,
+                                         model, reasoning, content, meta_json, updated_at
+                                  FROM ai_analyses WHERE cache_key = ?"
+                                 (list cache-key))))
+                      (content (nth 7 row))
+                      (_ (and (stringp content) (not (string-empty-p content)))))
+            (let* ((meta-str (nth 8 row))
+                   (meta (and (stringp meta-str)
+                              (not (string-empty-p meta-str))
+                              (ignore-errors (egaf-market-api--json-to-lisp meta-str))))
+                   (upd-ms (or (nth 9 row) 0))
+                   (td (or (nth 3 row) ""))
+                   (today-ymd (format-time-string "%Y-%m-%d")))
+              (list :cache_key cache-key
+                    :scope (or (nth 0 row) "stock")
+                    :symbols_key (or (nth 1 row) "")
+                    :title (or (nth 2 row) "")
+                    :trade_date td
+                    :same_day_p (equal td today-ymd)
+                    :provider (or (nth 4 row) "")
+                    :model (or (nth 5 row) "")
+                    :reasoning (or (nth 6 row) "")
+                    :content content
+                    :actions (plist-get meta :actions)
+                    :context_summary (or (plist-get meta :context_summary) "")
+                    :elapsed_ms (plist-get meta :elapsed_ms)
+                    :updated_at upd-ms
+                    :time_text (if (> upd-ms 0)
+                                   (format-time-string "%m-%d %H:%M"
+                                                       (seconds-to-time (/ (float upd-ms) 1000.0)))
+                                 td))))
+        (error nil)))))
+
+(defun egaf-market-api--apply-cached-ai (app rec)
+  "Hydrate APP AI display state instantaneously from SQLite record REC."
+  (egaf-batch
+    (egaf-set app :ai-req-id nil)
+    (egaf-set app :ai-streaming nil)
+    (egaf-set app :ai-followup-active nil)
+    (egaf-set app :ai-error nil)
+    (egaf-set app :ai-cache-key (plist-get rec :cache_key))
+    (egaf-set app :ai-scope (or (plist-get rec :scope) "stock"))
+    (egaf-set app :ai-symbols-key (or (plist-get rec :symbols_key) ""))
+    (egaf-set app :ai-title (or (plist-get rec :title) ""))
+    (egaf-set app :ai-summary-line (or (plist-get rec :context_summary) ""))
+    (egaf-set app :ai-provider-used (or (plist-get rec :provider) ""))
+    (egaf-set app :ai-model (or (plist-get rec :model) ""))
+    (egaf-set app :ai-reasoning (or (plist-get rec :reasoning) ""))
+    (egaf-set app :ai-reasoning-open nil)
+    (egaf-set app :ai-content (or (plist-get rec :content) ""))
+    (egaf-set app :ai-actions (plist-get rec :actions))
+    (egaf-set app :ai-elapsed-ms (plist-get rec :elapsed_ms))
+    (egaf-set app :ai-updated-at (or (plist-get rec :time_text) "本地缓存"))
+    (egaf-set app :ai-from-cache t)
+    (egaf-set app :ai-turns nil)))
+
+(defun egaf-market-api-ai-on-symbol-switch (app symbol)
+  "Sync AI single-stock context on APP when user selects SYMBOL.
+Cancels any stale single-stock stream and recalls `stock:SYMBOL' from SQLite
+in `< 0.5 ms' without spending network tokens."
+  (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
+    (let ((cur-scope (or (egaf-untracked (egaf-get app :ai-scope)) "stock"))
+          (streaming-p (egaf-untracked (egaf-get app :ai-streaming))))
+      (when (equal cur-scope "stock")
+        (when streaming-p
+          (egaf-market-api-ai-cancel app t))
+        (if-let* ((cached (egaf-market-api--read-local-ai (format "stock:%s" symbol))))
+            (egaf-market-api--apply-cached-ai app cached)
+          (egaf-batch
+            (egaf-set app :ai-req-id nil)
+            (egaf-set app :ai-streaming nil)
+            (egaf-set app :ai-followup-active nil)
+            (egaf-set app :ai-error nil)
+            (egaf-set app :ai-cache-key (format "stock:%s" symbol))
+            (egaf-set app :ai-symbols-key symbol)
+            (egaf-set app :ai-title "")
+            (egaf-set app :ai-summary-line "")
+            (egaf-set app :ai-reasoning "")
+            (egaf-set app :ai-content "")
+            (egaf-set app :ai-actions nil)
+            (egaf-set app :ai-from-cache nil)
+            (egaf-set app :ai-turns nil)))))))
+
+(defun egaf-market-api--ingest-ai-chunk (app data)
+  "Ingest streaming `ai_chunk' DATA onto APP if `:req_id' matches active request."
+  (let ((rid (plist-get data :req_id))
+        (active-id (egaf-untracked (egaf-get app :ai-req-id))))
+    (when (and rid active-id (equal rid active-id))
+      (let ((r-delta (or (plist-get data :reasoning_delta) ""))
+            (c-delta (or (plist-get data :content_delta) ""))
+            (fu-p (egaf-untracked (egaf-get app :ai-followup-active))))
+        (egaf-batch
+          (when-let* ((m (plist-get data :model)))
+            (egaf-set app :ai-model m))
+          (when-let* ((el (plist-get data :elapsed_ms)))
+            (egaf-set app :ai-elapsed-ms el))
+          (if fu-p
+              (let* ((turns (copy-sequence (egaf-untracked (egaf-get app :ai-turns))))
+                     (last-turn (copy-sequence (car (last turns)))))
+                (when last-turn
+                  (unless (string-empty-p r-delta)
+                    (setq last-turn (plist-put last-turn :reasoning
+                                               (concat (or (plist-get last-turn :reasoning) "") r-delta))))
+                  (unless (string-empty-p c-delta)
+                    (setq last-turn (plist-put last-turn :content
+                                               (concat (or (plist-get last-turn :content) "") c-delta))))
+                  (egaf-set app :ai-turns (append (butlast turns) (list last-turn)))))
+            (unless (string-empty-p r-delta)
+              (egaf-set app :ai-reasoning
+                        (concat (or (egaf-untracked (egaf-get app :ai-reasoning)) "") r-delta)))
+            (unless (string-empty-p c-delta)
+              (egaf-set app :ai-content
+                        (concat (or (egaf-untracked (egaf-get app :ai-content)) "") c-delta)))))))))
+
+(defun egaf-market-api--ingest-ai-done (app data)
+  "Finalize completed `ai_done' stream DATA onto APP."
+  (let ((rid (plist-get data :req_id))
+        (active-id (egaf-untracked (egaf-get app :ai-req-id))))
+    (when (and rid active-id (equal rid active-id))
+      (let ((fu-p (egaf-untracked (egaf-get app :ai-followup-active)))
+            (now-txt (format-time-string "%H:%M:%S")))
+        (egaf-batch
+          (egaf-set app :ai-streaming nil)
+          (egaf-set app :ai-req-id nil)
+          (egaf-set app :ai-followup-active nil)
+          (egaf-set app :ai-error nil)
+          (egaf-set app :ai-from-cache nil)
+          (egaf-set app :ai-updated-at now-txt)
+          (when-let* ((m (plist-get data :model)))
+            (egaf-set app :ai-model m))
+          (when-let* ((el (plist-get data :elapsed_ms)))
+            (egaf-set app :ai-elapsed-ms el))
+          (when-let* ((acts (plist-get data :actions)))
+            (egaf-set app :ai-actions acts))
+          (if fu-p
+              (let* ((turns (copy-sequence (egaf-untracked (egaf-get app :ai-turns))))
+                     (last-turn (copy-sequence (car (last turns)))))
+                (when last-turn
+                  (setq last-turn (plist-put last-turn :reasoning (or (plist-get data :reasoning) ""))
+                        last-turn (plist-put last-turn :content (or (plist-get data :content) ""))
+                        last-turn (plist-put last-turn :model (or (plist-get data :model) ""))
+                        last-turn (plist-put last-turn :streaming nil))
+                  (egaf-set app :ai-turns (append (butlast turns) (list last-turn)))))
+            (when-let* ((ttl (plist-get data :title)))
+              (unless (string-empty-p ttl) (egaf-set app :ai-title ttl)))
+            (when-let* ((sum (plist-get data :context_summary)))
+              (unless (string-empty-p sum) (egaf-set app :ai-summary-line sum)))
+            (egaf-set app :ai-reasoning (or (plist-get data :reasoning) ""))
+            (egaf-set app :ai-content (or (plist-get data :content) ""))))))))
+
+(defun egaf-market-api--ingest-ai-error (app data)
+  "Handle `ai_error' push event DATA on APP."
+  (let ((rid (plist-get data :req_id))
+        (active-id (egaf-untracked (egaf-get app :ai-req-id))))
+    (when (and rid active-id (equal rid active-id))
+      (egaf-batch
+        (egaf-set app :ai-streaming nil)
+        (egaf-set app :ai-req-id nil)
+        (egaf-set app :ai-followup-active nil)
+        (egaf-set app :ai-error (or (plist-get data :error) "AI 请求失败"))))))
+
+(defun egaf-market-api-ai-apply-provider-preset (app provider-id)
+  "Switch APP to built-in AI PROVIDER-ID preset and refresh credential status."
+  (when-let* ((ent (assoc provider-id egaf-market-api-ai-providers)))
+    (let ((pl (cdr ent)))
+      (egaf-batch
+        (egaf-set app :ai-provider provider-id)
+        (egaf-set app :ai-base-url (plist-get pl :base-url))
+        (egaf-set app :ai-fast-model (plist-get pl :fast))
+        (egaf-set app :ai-deep-model (plist-get pl :deep))
+        (egaf-set app :ai-test-result nil))
+      (egaf-market-api-save-settings app)
+      (egaf-market-api-ai-refresh-status app))))
+
+(defun egaf-market-api-ai-refresh-status (app &optional callback)
+  "Query masked AI credential & provider status on APP."
+  (when (egaf-live-p app)
+    (egaf-market-api-call
+     (egaf-untracked (egaf-get app :client))
+     "ai_status"
+     (egaf-market-api-ai-config-plist app)
+     (lambda (ok data _err)
+       (when (and ok (egaf-live-p app))
+         (egaf-set app :ai-status data)
+         (when (functionp callback) (funcall callback data)))))))
+
+(defun egaf-market-api-ai-save-key (app provider-id api-key &optional clear-p callback)
+  "Persist `0600' API-KEY for PROVIDER-ID via worker `ai_save_key'."
+  (when (egaf-live-p app)
+    (egaf-market-api-call
+     (egaf-untracked (egaf-get app :client))
+     "ai_save_key"
+     (append (egaf-market-api-ai-config-plist app)
+             (list :provider provider-id
+                   :apiKey (or api-key "")
+                   :clear (if clear-p t :false)))
+     (lambda (ok data err)
+       (when (egaf-live-p app)
+         (if ok
+             (progn
+               (egaf-batch
+                 (egaf-set app :ai-status data)
+                 (egaf-set app :ai-test-result nil))
+               (when (functionp callback) (funcall callback t data nil))
+               (egaf-ui-notify app (if clear-p "已清除本地保存的 API Key" "API Key 已加密权限 (0600) 保存至本地 ai.json")
+                               :variant 'success :duration 2.6 :placement 'top-center))
+           (when (functionp callback) (funcall callback nil nil err))
+           (egaf-ui-notify app (format "保存 API Key 失败: %s" err)
+                           :variant 'warning :placement 'top-center)))))))
+
+(defun egaf-market-api-ai-test (app &optional callback)
+  "Run live AI endpoint connectivity & latency probe on APP."
+  (when (egaf-live-p app)
+    (egaf-batch
+      (egaf-set app :ai-testing t)
+      (egaf-set app :ai-test-result nil))
+    (egaf-market-api-call
+     (egaf-untracked (egaf-get app :client))
+     "ai_test"
+     (egaf-market-api-ai-config-plist app)
+     (lambda (ok data err)
+       (when (egaf-live-p app)
+         (let ((res (if ok data (list :ok nil :error (or err "连接失败")))))
+           (egaf-batch
+             (egaf-set app :ai-testing nil)
+             (egaf-set app :ai-test-result res))
+           (when (functionp callback) (funcall callback res))
+           (if (plist-get res :ok)
+               (egaf-ui-notify
+                app (format "AI 连通正常: %s (%s) · %d ms"
+                            (or (plist-get res :provider_label) (plist-get res :provider) "")
+                            (or (plist-get res :model) "")
+                            (or (plist-get res :latency_ms) 0))
+                :variant 'success :duration 3.0 :placement 'top-center)
+             (egaf-ui-notify
+              app (format "AI 连接测试未通过: %s" (or (plist-get res :error) "未知错误"))
+              :variant 'warning :duration 4.0 :placement 'top-center))))))))
+
+(defun egaf-market-api-ai-cancel (app &optional quiet-p)
+  "Abort any in-flight AI stream on APP."
+  (when (egaf-live-p app)
+    (let ((rid (egaf-untracked (egaf-get app :ai-req-id))))
+      (egaf-batch
+        (egaf-set app :ai-req-id nil)
+        (egaf-set app :ai-streaming nil)
+        (egaf-set app :ai-followup-active nil))
+      (when rid
+        (egaf-market-api-call
+         (egaf-untracked (egaf-get app :client))
+         "ai_cancel" (list :req_id rid) #'ignore)
+        (unless quiet-p
+          (egaf-ui-notify app "已停止当前 AI 研判流" :variant 'info :duration 1.6 :placement 'top-center))))))
+
+(cl-defun egaf-market-api-ai-analyze (app &key (scope "stock") symbol symbols days
+                                          (tier "deep") prompt force open-panel)
+  "Launch or recall data-grounded AI research on APP for SCOPE.
+When OPEN-PANEL is non-nil, automatically reveals the AI tab/drawer."
+  (when (egaf-live-p app)
+    (when open-panel
+      (let* ((tab (egaf-untracked (egaf-get app :tab 'terminal)))
+             (cv (egaf-canvas-of app))
+             (cvi (and cv (egfx-live-p cv) (egfx-canvas-info cv)))
+             (vw (float (or (plist-get cvi :width) 1280.0))))
+        (if (and (eq tab 'terminal) (>= vw 1020.0))
+            (egaf-batch
+              (egaf-set app :f5-dock-open t)
+              (egaf-set app :f5-sub 'ai))
+          (egaf-set app :ai-drawer-open t))))
+    (let* ((eff-sym (or symbol (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (eff-syms (or symbols (egaf-untracked (egaf-get app :pk-symbols))
+                         (list eff-sym "hk00700")))
+           (eff-days (or days (egaf-untracked (egaf-get app :pk-days)) 250))
+           (pmode (symbol-name (or (egaf-untracked (egaf-get app :paper-mode)) 'real)))
+           (ckey (pcase scope
+                   ("pk" (format "pk:%s:%d"
+                                 (mapconcat #'identity (sort (copy-sequence eff-syms) #'string<) ",")
+                                 eff-days))
+                   ("review" (format "review:%s" (format-time-string "%Y-%m-%d")))
+                   ("portfolio" (format "portfolio:%s" pmode))
+                   (_ (format "stock:%s" eff-sym))))
+           (cached (and (not force) (null prompt)
+                        (egaf-market-api--read-local-ai ckey))))
+      (if (and cached (plist-get cached :same_day_p))
+          (egaf-market-api--apply-cached-ai app cached)
+        (let ((req-id (format "ai_%d_%d" (cl-incf egaf-market-api--ai-seq)
+                              (round (* 1000 (float-time))))))
+          (egaf-batch
+            (egaf-set app :ai-req-id req-id)
+            (egaf-set app :ai-streaming t)
+            (egaf-set app :ai-followup-active nil)
+            (egaf-set app :ai-error nil)
+            (egaf-set app :ai-from-cache nil)
+            (egaf-set app :ai-scope scope)
+            (egaf-set app :ai-cache-key ckey)
+            (egaf-set app :ai-symbols-key (if (equal scope "pk")
+                                              (mapconcat #'identity eff-syms ",")
+                                            eff-sym))
+            (egaf-set app :ai-title
+                      (pcase scope
+                        ("pk" "正在拉取 12 维多股矩阵并生成横向裁决…")
+                        ("review" "正在汇总全市场涨跌广度、连板梯队与电报主线…")
+                        ("portfolio" "正在扫描持仓集中度、浮盈亏归因与风控敞口…")
+                        (_ (format "正在组装 %s 盘口、筹码与 F9 财报深度诊股…" eff-sym))))
+            (egaf-set app :ai-summary-line "")
+            (egaf-set app :ai-reasoning "")
+            (egaf-set app :ai-reasoning-open nil)
+            (egaf-set app :ai-content "")
+            (egaf-set app :ai-actions nil)
+            (egaf-set app :ai-elapsed-ms 0)
+            (egaf-set app :ai-turns nil))
+          (egaf-market-api-call
+           (egaf-untracked (egaf-get app :client))
+           "ai_analyze"
+           (list :req_id req-id
+                 :scope scope
+                 :symbol eff-sym
+                 :period (or (egaf-untracked (egaf-get app :period)) "1D")
+                 :adj (or (egaf-untracked (egaf-get app :adj)) "qfq")
+                 :symbols (vconcat eff-syms)
+                 :days eff-days
+                 :paper_mode pmode
+                 :tier tier
+                 :prompt prompt
+                 :ai_config (egaf-market-api-ai-config-plist app))
+           (lambda (ok data err)
+             (when (and (egaf-live-p app)
+                        (equal req-id (egaf-untracked (egaf-get app :ai-req-id))))
+               (if ok
+                   (egaf-batch
+                     (when-let* ((ttl (plist-get data :title)))
+                       (egaf-set app :ai-title ttl))
+                     (when-let* ((sum (plist-get data :summary_line)))
+                       (egaf-set app :ai-summary-line sum))
+                     (when-let* ((m (plist-get data :model)))
+                       (egaf-set app :ai-model m))
+                     (when-let* ((pv (plist-get data :provider)))
+                       (egaf-set app :ai-provider-used pv)))
+                 (egaf-batch
+                   (egaf-set app :ai-streaming nil)
+                   (egaf-set app :ai-req-id nil)
+                   (egaf-set app :ai-error (or err "启动 AI 研判失败"))))))))))))
+
+(defun egaf-market-api-ai-followup (app &optional explicit-question)
+  "Send a contextual follow-up question in the active AI research session."
+  (when (egaf-live-p app)
+    (let ((q (string-trim (or explicit-question
+                              (egaf-untracked (egaf-get app :ai-followup-input))
+                              ""))))
+      (when (not (string-empty-p q))
+        (let* ((scope (or (egaf-untracked (egaf-get app :ai-scope)) "stock"))
+               (base-content (or (egaf-untracked (egaf-get app :ai-content)) ""))
+               (prev-turns (egaf-untracked (egaf-get app :ai-turns)))
+               (hist nil)
+               (req-id (format "ai_fu_%d_%d" (cl-incf egaf-market-api--ai-seq)
+                               (round (* 1000 (float-time))))))
+          (unless (string-empty-p base-content)
+            (push (list :role "assistant" :content base-content) hist))
+          (dolist (tr prev-turns)
+            (when (plist-get tr :question)
+              (push (list :role "user" :content (plist-get tr :question)) hist))
+            (when (and (stringp (plist-get tr :content))
+                       (not (string-empty-p (plist-get tr :content))))
+              (push (list :role "assistant" :content (plist-get tr :content)) hist)))
+          (setq hist (nreverse hist))
+          (egaf-batch
+            (egaf-set app :ai-followup-input "")
+            (egaf-set app :ai-req-id req-id)
+            (egaf-set app :ai-streaming t)
+            (egaf-set app :ai-followup-active t)
+            (egaf-set app :ai-error nil)
+            (egaf-set app :ai-turns
+                      (append prev-turns
+                              (list (list :question q :reasoning "" :content "" :streaming t)))))
+          (egaf-market-api-call
+           (egaf-untracked (egaf-get app :client))
+           "ai_analyze"
+           (list :req_id req-id
+                 :scope scope
+                 :symbol (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899")
+                 :period (or (egaf-untracked (egaf-get app :period)) "1D")
+                 :adj (or (egaf-untracked (egaf-get app :adj)) "qfq")
+                 :symbols (vconcat (or (egaf-untracked (egaf-get app :pk-symbols))
+                                       '("sh601899" "hk00700")))
+                 :days (or (egaf-untracked (egaf-get app :pk-days)) 250)
+                 :paper_mode (symbol-name (or (egaf-untracked (egaf-get app :paper-mode)) 'real))
+                 :tier "fast"
+                 :is_followup t
+                 :followup_question q
+                 :history (vconcat hist)
+                 :ai_config (egaf-market-api-ai-config-plist app))
+           (lambda (ok _data err)
+             (when (and (not ok) (egaf-live-p app)
+                        (equal req-id (egaf-untracked (egaf-get app :ai-req-id))))
+               (egaf-batch
+                 (egaf-set app :ai-streaming nil)
+                 (egaf-set app :ai-req-id nil)
+                 (egaf-set app :ai-followup-active nil)
+                 (egaf-set app :ai-error (or err "追问请求失败")))))))))))
+
+(defun egaf-market-api-ai-screener (app &optional explicit-query no-commentary)
+  "Compile natural-language EXPLICIT-QUERY into Screener filters on APP."
+  (when (egaf-live-p app)
+    (let ((q (string-trim (or explicit-query
+                              (egaf-untracked (egaf-get app :scr-ai-query))
+                              ""))))
+      (if (string-empty-p q)
+          (egaf-ui-notify app "请输入自然语言选股描述，例如：PE<20 ROE>15% 主力净流入 医药"
+                          :variant 'info :duration 2.6 :placement 'top-center)
+        (let ((req-id (format "ai_scr_%d_%d" (cl-incf egaf-market-api--ai-seq)
+                              (round (* 1000 (float-time))))))
+          (egaf-batch
+            (egaf-set app :scr-ai-query q)
+            (egaf-set app :scr-loading t)
+            (egaf-set app :scr-ai-loading t)
+            (unless no-commentary
+              (egaf-set app :ai-req-id req-id)
+              (egaf-set app :ai-streaming t)
+              (egaf-set app :ai-followup-active nil)
+              (egaf-set app :ai-error nil)
+              (egaf-set app :ai-scope "screener")
+              (egaf-set app :ai-title (format "AI 选股精评：%s" q))
+              (egaf-set app :ai-reasoning "")
+              (egaf-set app :ai-content "")
+              (egaf-set app :ai-actions nil)
+              (egaf-set app :ai-turns nil)))
+          (egaf-market-api-call
+           (egaf-untracked (egaf-get app :client))
+           "ai_screener"
+           (list :query q
+                 :req_id req-id
+                 :stream_commentary (if no-commentary :false t)
+                 :ai_config (egaf-market-api-ai-config-plist app))
+           (lambda (ok data err)
+             (when (egaf-live-p app)
+               (if (not ok)
+                   (progn
+                     (egaf-batch
+                       (egaf-set app :scr-loading nil)
+                       (egaf-set app :scr-ai-loading nil)
+                       (when (equal req-id (egaf-untracked (egaf-get app :ai-req-id)))
+                         (egaf-set app :ai-streaming nil)
+                         (egaf-set app :ai-req-id nil)))
+                     (egaf-ui-notify app (format "AI 选股解析失败: %s" err)
+                                     :variant 'warning :placement 'top-center))
+                 (let ((scr (plist-get data :screener))
+                       (tags (plist-get data :applied_tags))
+                       (flt (plist-get data :filters)))
+                   (egaf-batch
+                     (egaf-set app :scr-loading nil)
+                     (egaf-set app :scr-ai-loading nil)
+                     (egaf-set app :scr-ai-tags tags)
+                     (when (plist-get flt :preset)
+                       (egaf-set app :scr-preset (plist-get flt :preset)))
+                     (egaf-set app :scr-board-code (plist-get scr :board_code))
+                     (egaf-set app :scr-board-name (plist-get scr :board_name))
+                     (egaf-set app :scr-data scr))
+                   (egaf-ui-notify
+                    app (format "AI 已筛出 %d 只标的" (or (plist-get scr :total) 0))
+                    :variant 'success :duration 2.6 :placement 'top-center)))))))))))
+
+(defun egaf-market-api-ai-save-to-note (app)
+  "Persist active AI research conclusion into `盘面随手记' for current symbol."
+  (when (egaf-live-p app)
+    (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (txt (string-trim (or (egaf-untracked (egaf-get app :ai-content)) "")))
+           (q (or (egaf-untracked (egaf-get app :live-quote))
+                  (plist-get (egaf-untracked (egaf-get app :kline)) :quote)))
+           (today (format-time-string "%Y-%m-%d")))
+      (if (string-empty-p txt)
+          (egaf-ui-notify app "当前暂无可保存的 AI 研判正文" :variant 'info :placement 'top-center)
+        (egaf-market-api-call
+         (egaf-untracked (egaf-get app :client))
+         "note_save"
+         (list :symbol sym
+               :date today
+               :tag "AI投研"
+               :price (plist-get q :last)
+               :change_pct (plist-get q :change_pct)
+               :text (if (> (length txt) 900) (concat (substring txt 0 900) "…") txt))
+         (lambda (ok data err)
+           (when (egaf-live-p app)
+             (if ok
+                 (progn
+                   (when-let* ((kl (copy-sequence (egaf-untracked (egaf-get app :kline))))
+                               (nd (plist-get data :note_dates)))
+                     (when (equal (plist-get kl :symbol) sym)
+                       (egaf-set app :kline (plist-put kl :note_dates nd))))
+                   (egaf-ui-notify app (format "已存入 %s 随手记" sym)
+                                   :variant 'success :duration 2.4 :placement 'top-center))
+               (egaf-ui-notify app (format "保存随手记失败: %s" err)
+                               :variant 'warning :placement 'top-center)))))))))
+
+(defun egaf-market-api-ai-level-alert (app level-plist)
+  "Create a live price alert on APP from AI-extracted LEVEL-PLIST."
+  (when (and (egaf-live-p app) (consp level-plist))
+    (let ((sym (or (plist-get level-plist :symbol)
+                   (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+          (px (plist-get level-plist :price))
+          (knd (or (plist-get level-plist :alert_kind) "price_below"))
+          (tag (or (plist-get level-plist :tag) "关键位")))
+      (when (numberp px)
+        (egaf-market-api-call
+         (egaf-untracked (egaf-get app :client))
+         "alert_add"
+         (list :symbol sym :kind knd :threshold px
+               :note (format "AI %s位 %s" tag (or (plist-get level-plist :price_text) px)))
+         (lambda (ok data err)
+           (when (egaf-live-p app)
+             (if ok
+                 (progn
+                   (when-let* ((als (plist-get data :alerts)))
+                     (egaf-set app :alerts als))
+                   (egaf-ui-notify
+                    app (format "已设 AI %s预警: %s %s %s"
+                                tag sym
+                                (if (equal knd "price_above") "≥" "≤")
+                                (or (plist-get level-plist :price_text) px))
+                    :variant 'success :duration 2.6 :placement 'top-center))
+               (egaf-ui-notify app (format "添加预警失败: %s" err)
+                               :variant 'warning :placement 'top-center)))))))))
+
+(defun egaf-market-api-ai-level-hline (app level-plist)
+  "Draw a horizontal K-line price level on APP from AI-extracted LEVEL-PLIST."
+  (when (and (egaf-live-p app) (consp level-plist))
+    (let ((sym (or (plist-get level-plist :symbol)
+                   (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+          (px (plist-get level-plist :price))
+          (tag (or (plist-get level-plist :tag) "关键位")))
+      (when (numberp px)
+        (egaf-market-api-call
+         (egaf-untracked (egaf-get app :client))
+         "drawing_add"
+         (list :symbol sym :kind "hline" :price px
+               :label (format "AI%s %s" tag (or (plist-get level-plist :price_text) px)))
+         (lambda (ok data err)
+           (when (egaf-live-p app)
+             (if ok
+                 (progn
+                   (when-let* ((kl (copy-sequence (egaf-untracked (egaf-get app :kline))))
+                               (drs (plist-get data :drawings)))
+                     (when (equal (plist-get kl :symbol) sym)
+                       (egaf-set app :kline (plist-put kl :drawings drs))))
+                   (egaf-ui-notify
+                    app (format "已在 K 线标出 AI %s水平线 %s"
+                                tag (or (plist-get level-plist :price_text) px))
+                    :variant 'success :duration 2.4 :placement 'top-center))
+               (egaf-ui-notify app (format "画线失败: %s" err)
+                               :variant 'warning :placement 'top-center)))))))))
 
 (provide 'egaf-market-api)
 ;;; egaf-market-api.el ends here

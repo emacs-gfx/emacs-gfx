@@ -14,6 +14,7 @@
 (require 'egaf)
 (require 'egaf-market-api)
 (require 'egaf-market-ui-core)
+(require 'egaf-market-ui-ai)
 
 (declare-function egaf-market-configure-broker "egaf-market" ())
 (declare-function egaf-market-ui-switch-tab "egaf-market-ui" (app tab))
@@ -1366,6 +1367,15 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
       (egaf-set app :alert-sound nil)
       (egaf-set app :alert-os-notify t)
       (egaf-set app :alert-telegram nil)
+      (egaf-set app :ai-provider "deepseek")
+      (egaf-set app :ai-base-url "https://api.deepseek.com/v1")
+      (egaf-set app :ai-fast-model "deepseek-chat")
+      (egaf-set app :ai-deep-model "deepseek-reasoner")
+      (egaf-set app :ai-style "balanced")
+      (egaf-set app :ai-custom-prompt "")
+      (egaf-set app :ai-include-holdings nil)
+      (egaf-set app :ai-include-notes t)
+      (egaf-set app :ai-wide nil)
       (egaf-set app :refresh-interval 5.0)
       (egaf-set app :paused nil))
     (egaf-market-ui-set-theme app 'emacs)
@@ -1863,7 +1873,7 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                       "egaf-db WAL")
              :description
              (if (plist-get dbs :available)
-                 (format "行级永久 K 线 %d 根 (%d 只标的%s) · %s · 逐笔 %d 日 · F9 %d 只 · 公告/复盘/期权数据集 %d 份"
+                 (format "行级永久 K 线 %d 根 (%d 只标的%s) · %s · 逐笔 %d 日 · F9 %d 只 · AI 研判 %d 篇 · 数据集 %d 份"
                          (or (plist-get dbs :ohlcv_rows) (plist-get dbs :daily_bars_total) 0)
                          (or (plist-get dbs :cached_symbols) 0)
                          (if (and (not (string-empty-p cov-from)) (not (string-empty-p cov-to)))
@@ -1874,6 +1884,7 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                                (t "已对齐最新交易日 (历史零网络直读)"))
                          (or (plist-get dbs :ticks_entries) 0)
                          (or (plist-get dbs :f9_entries) 0)
+                         (or (plist-get dbs :ai_entries) 0)
                          (or (plist-get dbs :dataset_entries) 0))
                "基于 egaf-db (SQLite WAL WITHOUT ROWID) 永久存储已收盘历史 K 线、公告、财务与复盘数据集，后续查看 0 网络毫秒直读")
              :style st))
@@ -1900,7 +1911,10 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                           (t "需 Node 18+"))
              :description (format "存储目录: %s (settings / watchlist / real_holdings / snapshot.json)"
                                   (abbreviate-file-name (egaf-market-api--state-dir)))
-             :style st))))))))
+             :style st)))
+
+         ;; Section 5: Integrated AI Research Engine & Model Configuration
+         (egaf-market-ui-render-ai-settings-section app st vw))))))
 
 
 ;;;; Interactive Market Breadth & 11-Bucket Distribution Popover

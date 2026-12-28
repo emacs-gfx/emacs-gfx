@@ -14,6 +14,7 @@
 (require 'egaf)
 (require 'egaf-market-api)
 (require 'egaf-market-ui-core)
+(require 'egaf-market-ui-ai)
 (require 'egaf-market-ui-modals)
 
 ;;;; Component 2: F9 GPU Financial Growth Bar+Line Chart & 15-Day Capital Flow Chart
@@ -492,7 +493,7 @@ unreadable skinny slivers."
 
 ;;;; Workspace 2 (`screener'): Eastmoney Market Browser & Multi-Factor Screener
 
-(defun egaf-market-ui--render-screener-tab (app st _vw)
+(defun egaf-market-ui--render-screener-tab (app st vw)
   "Render Eastmoney-style market browser and multi-factor stock screener."
   (let* ((data (egaf-get app :scr-data))
          (rows (plist-get data :rows))
@@ -520,6 +521,8 @@ unreadable skinny slivers."
              :on-click on-click))))
     (egaf-vstack :key 'scr-view :width 'fill :height 'fill :flex 1.0
                  :bg (egaf-style-get st :bg)
+      ;; Row 0: Two-Stage Deterministic AI Natural Language Screener Bar
+      (egaf-market-ui-render-ai-screener-bar app st vw)
       ;; Row 1: Market Universe & Hot Ranking Presets (wraps cleanly at all widths)
       (egaf-hstack :key 'scr-presets-bar :id 'mkt-scr-presets
                    :width 'fill :min-height 33.0 :padding '(4 10)
@@ -622,7 +625,11 @@ unreadable skinny slivers."
                (nm (or (plist-get row :name) "")))
            (egaf-ui-popup-menu
             app ev
-            `((,(format "查看 %s 实时 K 线与 F5 盘口" nm)
+            `((,(format "✦ AI 深度诊股 %s" nm)
+               ,(lambda (_e)
+                  (egaf-market-api-select-symbol app sym)
+                  (egaf-market-ui-open-ai app "stock" t t)))
+              (,(format "查看 %s 实时 K 线与 F5 盘口" nm)
                ,(lambda (_e)
                   (egaf-set app :tab 'terminal)
                   (egaf-market-api-select-symbol app sym))
@@ -1135,6 +1142,18 @@ unreadable skinny slivers."
                      :color (egaf-style-get st :text-muted) :ellipsis t))
         (egaf-spacer)
         (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
+          (egaf-market-ui--chip
+           (if (eq f9-mode 'pk) "AI 横向裁决" "AI 财报诊股")
+           :id 'mkt-f9-ai :st st
+           :active (egaf-get app :ai-streaming nil)
+           :dot (egaf-get app :ai-streaming nil)
+           :height 25.0 :pad-x 9.0 :radius 4.5 :font-size 10.5
+           :tooltip (if (eq f9-mode 'pk)
+                        "基于当前 12 维真实对比矩阵生成多股风格定位与横向胜出裁决"
+                      "结合 F9 财务增速、历史三年估值分位与实时盘口筹码生成深度诊股")
+           :on-click (lambda (_e)
+                       (egaf-market-ui-open-ai
+                        app (if (eq f9-mode 'pk) "pk" "stock") t t)))
           (egaf-market-ui--chip
            "投研档案"
            :id 'mkt-f9-dossier :st st
@@ -1854,6 +1873,14 @@ unreadable skinny slivers."
                      (not (string-empty-p (plist-get data :date))))
             (egaf-market-ui--meta-label (format "交易日 %s" (plist-get data :date))
                                         :variant 'muted :size 10.5 :font nfont :style st))
+          (egaf-market-ui--chip
+           "AI 主线复盘"
+           :id 'mkt-rev-ai :st st
+           :active (and (egaf-get app :ai-streaming nil)
+                        (equal (egaf-get app :ai-scope) "review"))
+           :height 24.0 :pad-x 8.5 :radius 4.5 :font-size 10.5
+           :tooltip "汇总当日两市 11 档涨跌广度、连板梯队与 7x24 电报生成 AI 主线复盘"
+           :on-click (lambda (_e) (egaf-market-ui-open-ai app "review" t t)))
           (egaf-market-ui--chip
            "盘后日报"
            :id 'mkt-rev-daily-org :st st

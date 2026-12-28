@@ -427,6 +427,28 @@ const MARKET_MIGRATIONS = [
       }
     },
   },
+  {
+    version: 6,
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS ai_analyses (
+          cache_key TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          symbols_key TEXT NOT NULL,
+          title TEXT DEFAULT '',
+          trade_date TEXT NOT NULL,
+          provider TEXT DEFAULT '',
+          model TEXT DEFAULT '',
+          reasoning TEXT DEFAULT '',
+          content TEXT NOT NULL,
+          meta_json TEXT DEFAULT '{}',
+          updated_at INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_ai_analyses_updated ON ai_analyses(updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_ai_analyses_sym ON ai_analyses(symbols_key, updated_at DESC);
+      `);
+    },
+  },
 ];
 
 export function cnSessionInfo(nowMs = Date.now()) {
@@ -1236,9 +1258,99 @@ export function getDbStats(stateDir) {
     real_txns: db.prepare('SELECT COUNT(*) AS c FROM real_txns').get()?.c ?? 0,
     nav_days: db.prepare('SELECT COUNT(*) AS c FROM real_nav_daily').get()?.c ?? 0,
     alert_history: db.prepare('SELECT COUNT(*) AS c FROM alert_history').get()?.c ?? 0,
+    ai_entries: db.prepare('SELECT COUNT(*) AS c FROM ai_analyses').get()?.c ?? 0,
     last_sync_date: getMeta(stateDir, 'last_sync_trade_date') || '',
     last_sync_at: getMeta(stateDir, 'last_sync_at') || '',
   };
+}
+
+// ------------------------------------------------------------------ AI Research Cache (`ai_analyses`)
+
+export function putAiAnalysis(stateDir, rec = {}) {
+  const db = openMarketDb(stateDir);
+  if (!db || !rec?.cache_key || !rec?.content) return null;
+  const now = Number(rec.updated_at) || Date.now();
+  const td = String(rec.trade_date || cnSessionInfo(now).ymd).slice(0, 10);
+  const metaStr =
+    typeof rec.meta_json === 'string' ? rec.meta_json : JSON.stringify(rec.meta || {});
+  db.prepare(`
+    INSERT OR REPLACE INTO ai_analyses
+      (cache_key, scope, symbols_key, title, trade_date, provider, model, reasoning, content, meta_json, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    String(rec.cache_key),
+    String(rec.scope || 'stock'),
+    String(rec.symbols_key || ''),
+    String(rec.title || ''),
+    td,
+    String(rec.provider || ''),
+    String(rec.model || ''),
+    String(rec.reasoning || ''),
+    String(rec.content || ''),
+    metaStr,
+    now
+  );
+  return getAiAnalysis(stateDir, rec.cache_key);
+}
+
+export function getAiAnalysis(stateDir, cacheKey) {
+  const db = openMarketDb(stateDir);
+  if (!db || !cacheKey) return null;
+  const row = db
+    .prepare(
+      `SELECT cache_key, scope, symbols_key, title, trade_date, provider, model, reasoning, content, meta_json, updated_at
+       FROM ai_analyses WHERE cache_key = ?`
+    )
+    .get(String(cacheKey));
+  if (!row) return null;
+  let meta = {};
+  try { meta = JSON.parse(row.meta_json || '{}') || {}; } catch { meta = {}; }
+  return {
+    cache_key: row.cache_key,
+    scope: row.scope,
+    symbols_key: row.symbols_key,
+    title: row.title,
+    trade_date: row.trade_date,
+    provider: row.provider,
+    model: row.model,
+    reasoning: row.reasoning || '',
+    content: row.content || '',
+    meta,
+    updated_at: Number(row.updated_at) || 0,
+  };
+}
+
+export function listAiAnalyses(stateDir, limit = 20) {
+  const db = openMarketDb(stateDir);
+  if (!db) return [];
+  const lim = Math.max(1, Math.min(100, Number(limit) || 20));
+  const rows = db
+    .prepare(
+      `SELECT cache_key, scope, symbols_key, title, trade_date, provider, model, updated_at
+       FROM ai_analyses ORDER BY updated_at DESC LIMIT ?`
+    )
+    .all(lim);
+  return rows.map((r) => ({
+    cache_key: r.cache_key,
+    scope: r.scope,
+    symbols_key: r.symbols_key,
+    title: r.title,
+    trade_date: r.trade_date,
+    provider: r.provider,
+    model: r.model,
+    updated_at: Number(r.updated_at) || 0,
+  }));
+}
+
+export function clearAiAnalyses(stateDir, cacheKey = null) {
+  const db = openMarketDb(stateDir);
+  if (!db) return { deleted: 0 };
+  if (cacheKey) {
+    const r = db.prepare('DELETE FROM ai_analyses WHERE cache_key = ?').run(String(cacheKey));
+    return { deleted: r?.changes ?? 0 };
+  }
+  const r = db.prepare('DELETE FROM ai_analyses').run();
+  return { deleted: r?.changes ?? 0 };
 }
 
 export function listSymbolDailyWatermarks(stateDir, symbols) {

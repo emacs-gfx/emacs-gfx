@@ -569,7 +569,8 @@ Reserves boxes and borders strictly for interactive controls."
        app (or (egaf-untracked (egaf-get app :prev-tab)) 'terminal))
     (egaf-market-ui-switch-tab app 'settings)
     (egaf-market-api-db-stats app)
-    (egaf-market-api-data-sync-status app)))
+    (egaf-market-api-data-sync-status app)
+    (egaf-market-api-ai-refresh-status app)))
 
 (cl-defun egaf-market-ui-open-ticket (app &key symbol side price order-kind)
   "Switch to isolated `模拟盘' tab and populate order ticket on APP."

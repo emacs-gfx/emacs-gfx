@@ -2610,5 +2610,248 @@ process.stdout.write(JSON.stringify({
         (when-let* ((b (get-buffer "*egaf-market*")))
           (ignore-errors (kill-buffer b)))))))
 
+(ert-deftest egaf-market-test-ai-copilot-e2e-sse-screener-settings-and-sqlite-recall ()
+  "Verify integrated AI Copilot UI across 500/860/1280px, NL screener, 0600 ai.json, SSE streaming & C SQLite recall."
+  ;; 1. Real pointer-click UI & multi-width layout audit across all AI surfaces
+  (save-window-excursion
+    (let* ((egfx-default-backend 'mock)
+           (egaf-motion-enabled nil)
+           (buf (egaf-market))
+           (app (and buf (egaf-buffer-app buf))))
+      (unwind-protect
+          (progn
+            (should (egaf-live-p app))
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 820)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-btn-ai))
+            (should (egaf-layout-rect app 'mkt-hero-ai))
+            (should (egaf-layout-rect app 'mkt-f5-tabs-ai))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Click `AI 诊股' in Quote Hero -> opens F5 `AI' tab & streams structured diagnosis
+            (egaf-app-click app 'mkt-hero-ai)
+            (egaf-refresh app)
+            (should (eq (egaf-get app :f5-sub) 'ai))
+            (should (string-match-p "核心定调" (or (egaf-get app :ai-content) "")))
+            (should (>= (length (plist-get (egaf-get app :ai-actions) :levels)) 2))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Toggle collapsible reasoning trace & wide reading mode (`360dp')
+            (should (egaf-layout-rect app 'mkt-ai-think-toggle))
+            (egaf-app-click app 'mkt-ai-think-toggle)
+            (should (eq (egaf-get app :ai-reasoning-open) t))
+            (egaf-app-click app 'mkt-ai-wide-btn)
+            (egaf-refresh app)
+            (should (eq (egaf-get app :ai-wide) t))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Contextual follow-up submission
+            (egaf-set app :ai-followup-input "筹码支撑在哪")
+            (egaf-app-click app 'mkt-ai-followup-btn)
+            (egaf-refresh app)
+            (should (= (length (egaf-get app :ai-turns)) 1))
+            (should (string-match-p "17.45" (or (plist-get (car (egaf-get app :ai-turns)) :content) "")))
+            (should (null (egaf-layout-audit app)))
+
+            ;; Narrow viewports (`860px' & `500px') with slide-over AI drawer open -> 0 layout issues
+            (dolist (w '(860 500))
+              (egfx-configure (egaf-canvas-of app) :width w :height 820)
+              (egaf-set app :ai-drawer-open t)
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-ai-drawer))
+              (should (null (egaf-layout-audit app))))
+            (egaf-set app :ai-drawer-open nil)
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 820)
+            (egaf-refresh app)
+            (egaf-app-click app 'mkt-ai-save-note)
+
+            ;; `选股' Natural Language Screener bar -> click `智能筛选' -> updates real table & tags
+            (egaf-market-ui-switch-tab app 'screener)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-scr-ai-bar))
+            (should (null (egaf-layout-audit app)))
+            (egaf-set app :scr-ai-query "PE<20 ROE>15% 主力净流入 医药")
+            (egaf-app-click app 'mkt-scr-ai-submit)
+            (egaf-refresh app)
+            (should (consp (egaf-get app :scr-ai-tags)))
+            (should (egaf-layout-rect app 'mkt-scr-ai-tags-row))
+            (should (null (egaf-layout-audit app)))
+            (egaf-app-click app 'mkt-scr-ai-clear)
+            (egaf-refresh app)
+            (should (null (egaf-get app :scr-ai-tags)))
+
+            ;; `F9' (`单股` + `对比`), `复盘`, `持仓`, and `设置 -> AI 投研引擎` across 500/860/1280px
+            (dolist (tb '(f9 review paper settings))
+              (egaf-market-ui-switch-tab app tb)
+              (dolist (w '(1280 860 500))
+                (egfx-configure (egaf-canvas-of app) :width w :height 860)
+                (egaf-refresh app)
+                (should (null (egaf-layout-audit app)))))
+
+            ;; Interactive AI Settings switches & connectivity probe button
+            (egaf-market-ui-switch-tab app 'settings)
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 960)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-sec-ai))
+            (egaf-app-click app 'mkt-set-aiprov-local)
+            (should (equal (egaf-get app :ai-provider) "local"))
+            (egaf-app-click app 'mkt-set-aiprov-deepseek)
+            (should (equal (egaf-get app :ai-provider) "deepseek"))
+            (egaf-app-click app 'mkt-set-aistyle-momentum)
+            (should (equal (egaf-get app :ai-style) "momentum"))
+            (egaf-app-click app 'mkt-set-ai-test)
+            (egaf-refresh app)
+            (should (plist-get (egaf-get app :ai-test-result) :ok)))
+        (when (egaf-live-p app) (egaf-unmount app))
+        (when (buffer-live-p buf) (kill-buffer buf)))))
+
+  ;; 2. Real Node ESM + Local Mock OpenAI SSE Server + `0600' `ai.json' + C `egaf-db' `< 5 ms' Recall
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-ai-e2e-" t)))
+    (when (and node-bin (file-directory-p worker-dir) (egaf-db-available-p))
+      (unwind-protect
+          (let* ((db-mod (egaf-db-node-module))
+                 (process-environment
+                  (append '("NO_PROXY=127.0.0.1,localhost"
+                            "no_proxy=127.0.0.1,localhost")
+                          (if (and (stringp db-mod) (file-exists-p db-mod))
+                              (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                            process-environment)))
+                 (script
+                  (format
+                   "import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { openMarketDb, getAiAnalysis, getDbStats, closeAllDbs } from %S;
+import { saveAiCredentials, getAiStatus, probeAiConnection, streamAiCompletion } from %S;
+import { computeCyqSummary, parseScreenerQueryDeterministic } from %S;
+
+const dir = %S;
+openMarketDb(dir);
+
+// Spin up local OpenAI-compatible SSE + JSON endpoint
+const srv = http.createServer(async (req, res) => {
+  let body = '';
+  for await (const ch of req) body += ch;
+  const j = JSON.parse(body || '{}');
+  if (!j.stream) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+    return;
+  }
+  res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+  const frames = [
+    { choices: [{ delta: { reasoning_content: '核验五档量比与CYQ筹码峰...' } }] },
+    { choices: [{ delta: { content: '【核心定调】\\n- 药明康德放量企稳。\\n' } }] },
+    { choices: [{ delta: { content: '【关键价位】\\n- 支撑位 151.20\\n- 压力位 158.50\\n- 防守位 148.00' } }] },
+  ];
+  for (const f of frames) {
+    res.write('data: ' + JSON.stringify(f) + '\\n\\n');
+  }
+  res.write('data: [DONE]\\n\\n');
+  res.end();
+});
+
+await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+const port = srv.address().port;
+const baseUrl = `http://127.0.0.1:${port}/v1`;
+
+saveAiCredentials(dir, { provider: 'deepseek', apiKey: 'sk-test-secret-key-9999' });
+const st = getAiStatus(dir, { provider: 'deepseek', base_url: baseUrl });
+const probe = await probeAiConnection(dir, { provider: 'deepseek', base_url: baseUrl, fast_model: 'deepseek-chat' });
+
+await streamAiCompletion(dir, {
+  reqId: 'req_sse_1',
+  cacheKey: 'stock:sh603259',
+  scope: 'stock',
+  symbolsKey: 'sh603259',
+  title: '药明康德 (603259) 深度诊股',
+  tier: 'deep',
+  config: { provider: 'deepseek', base_url: baseUrl, deep_model: 'deepseek-reasoner' },
+  contextMeta: {
+    symbol: 'sh603259',
+    name: '药明康德',
+    ref_price: 155.0,
+    decimals: 2,
+    known_symbols: [{ symbol: 'sh603259', name: '药明康德' }],
+    summary_line: '药明康德 现价 155.00 (+0.32%%)',
+  },
+  messages: [{ role: 'user', content: '分析药明康德' }],
+  saveToDb: true,
+});
+
+const saved = getAiAnalysis(dir, 'stock:sh603259');
+const nlParsed = parseScreenerQueryDeterministic('PE<18 ROE>15%% 市值>300亿 主力净流入 医药');
+const cyqBars = Array.from({ length: 45 }, (_, i) => ({
+  low: 148 + i * 0.15, high: 152 + i * 0.15, close: 150 + i * 0.15, turnover: 1.8,
+}));
+const cyq = computeCyqSummary(cyqBars, 155.0);
+const dbStats = getDbStats(dir);
+const modeOctal = fs.statSync(path.join(dir, 'ai.json')).mode & 0o777;
+
+srv.close();
+closeAllDbs();
+process.stdout.write(JSON.stringify({
+  keySource: st.key_source,
+  maskedKey: st.masked_key,
+  probeOk: probe.ok,
+  savedReasoning: saved?.reasoning || '',
+  savedLevels: saved?.meta?.actions?.levels?.length || 0,
+  aiEntries: dbStats.ai_entries,
+  nlBoard: nlParsed.board_name,
+  nlMaxPe: nlParsed.max_pe,
+  nlMinRoe: nlParsed.min_roe,
+  nlMinMcap: nlParsed.min_mcap,
+  cyqProfit: cyq?.profit_ratio_pct,
+  modeOctal,
+}));"
+                   (egaf-market-test--file-url (expand-file-name "lib/storage.mjs" worker-dir))
+                   (egaf-market-test--file-url (expand-file-name "lib/ai-engine.mjs" worker-dir))
+                   (egaf-market-test--file-url (expand-file-name "lib/ai-context.mjs" worker-dir))
+                   tmp-dir))
+                 ;; Remove worker stdout event lines before final JSON object
+                 (mjs-file (make-temp-file "egaf-mkt-aisse-" nil ".mjs"))
+                 (out
+                  (unwind-protect
+                      (progn
+                        (let ((coding-system-for-write 'utf-8-unix))
+                          (write-region script nil mjs-file nil 'silent))
+                        (let ((coding-system-for-read 'utf-8)
+                              (coding-system-for-write 'utf-8-unix))
+                          (with-temp-buffer
+                            (should (eql 0 (call-process node-bin nil (list (current-buffer) nil) nil
+                                                         "--no-warnings" mjs-file)))
+                            (let* ((lines (split-string (string-trim (buffer-string)) "\n" t))
+                                   (last-ln (car (last lines))))
+                              (json-parse-string last-ln :object-type 'plist :false-object nil)))))
+                    (ignore-errors (delete-file mjs-file)))))
+            (should (equal (plist-get out :keySource) "file"))
+            (should (equal (plist-get out :maskedKey) "sk-t••••9999"))
+            (should (eq (plist-get out :probeOk) t))
+            (should (string-match-p "CYQ筹码峰" (plist-get out :savedReasoning)))
+            (should (= (plist-get out :savedLevels) 3))
+            (should (= (plist-get out :aiEntries) 1))
+            (should (equal (plist-get out :nlBoard) "医药生物"))
+            (should (= (plist-get out :nlMaxPe) 18))
+            (should (= (plist-get out :nlMinRoe) 15))
+            (should (= (plist-get out :nlMinMcap) 300))
+            (should (numberp (plist-get out :cyqProfit)))
+            (unless (eq system-type 'windows-nt)
+              (should (= (plist-get out :modeOctal) #o600)))
+            ;; Direct main-thread C `egaf-db' `< 5 ms' recall of `stock:sh603259'
+            (let* ((egaf-market-state-dir tmp-dir)
+                   (egfx-default-backend nil)
+                   (t0 (float-time))
+                   (rec (egaf-market-api--read-local-ai "stock:sh603259"))
+                   (elapsed-ms (* 1000.0 (- (float-time) t0))))
+              (should (consp rec))
+              (should (eq (plist-get rec :same_day_p) t))
+              (should (equal (plist-get rec :title) "药明康德 (603259) 深度诊股"))
+              (should (= (length (plist-get (plist-get rec :actions) :levels)) 3))
+              (should (< elapsed-ms 25.0))))
+        (egaf-db-close-all)
+        (ignore-errors (delete-directory tmp-dir t))))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

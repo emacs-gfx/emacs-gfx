@@ -13,12 +13,12 @@
 1. **Multi-Market F5 Charting Terminal (`1` / `<f5>` Intraday ↔ Daily Toggle)**:
    - Real-time quotes and live exchange session badges across CN A-shares, Hong Kong equities, US equities, ETFs, and global benchmarks, backed by **`egaf-db` dual-runtime (`sqlite-*` C + `node:sqlite`) SQLite WAL row-level `ohlcv_bars`** (`WITHOUT ROWID` + `_egaf_watermarks` delta cursors: immutable settled history is fetched once, read directly in `< 1 ms` with zero network calls, delta-synced across missing trading days, and written live as bars settle);
    - 10 periods (`分时`, `5日`, `5m`, `15m`, `30m`, `60m`, `日K`, `周K`, `月K`, `季K`), `前复权` / `不复权` / `后复权`, `MA` / `BOLL` / `EMA` / `VWAP` + `VOL` / `MACD` / `KDJ` / `RSI`, right-side **CYQ Chip Distribution Profile** (`y`), relative `%` overlay comparison, multi-chart grids (`1x1`, `1x2`, `2x2`, `3-timeframe`), smooth trackpad zoom & horizontal pan;
-   - Full-day virtualized **`F1` Time & Sales (`<f1>`) & `F2` Price-by-Volume (`<f2>`)** GPU modal, **zero-login Eastmoney `.dat/.ebk` & Tongdaxin `.blk/.sel` watchlist import/export** (`I`), configurable **Top / Bottom / Hidden** global pulse bar, **K-Line Drawing Toolbox** (`d`), 2-bar range ruler (`r`), centered GPU **Research Memo Modal** (`n`), and right `F5` dock.
-2. **Multi-Factor & Convertible-Bond Screener (`2`)**:
-   - 10 presets covering main-force net inflow, top gainers, high turnover, low-PE/high-ROE value, STAR Market, ChiNext, **Convertible-Bond Double-Low** (`双低 / 溢价率 / 到期税前收益`), HK core, US/ADR leaders, and core ETFs, plus multi-dimensional market-cap, PE, `%Chg`, and turnover filters.
+   - Full-day virtualized **`F1` Time & Sales (`<f1>`) & `F2` Price-by-Volume (`<f2>`)** GPU modal, **zero-login Eastmoney `.dat/.ebk` & Tongdaxin `.blk/.sel` watchlist import/export** (`I`), configurable **Top / Bottom / Hidden** global pulse bar, **K-Line Drawing Toolbox** (`d`), 2-bar range ruler (`r`), centered GPU **Research Memo Modal** (`n`), and right `F5` five-tab dock (`五档` / `简况` / `资金` / `异动` / **`AI` Research Copilot** with 1-click `360 dp` wide mode, price-level alert/hline anchors, and `< 1 ms` SQLite `ai_analyses` recall).
+2. **Multi-Factor, Natural-Language AI & Convertible-Bond Screener (`2`)**:
+   - **Two-Stage Natural-Language AI Screener** (`Text-to-Filter` + live Eastmoney quantitative filter compilation & streaming top-picks commentary), 10 presets covering main-force net inflow, top gainers, high turnover, low-PE/high-ROE value, STAR Market, ChiNext, **Convertible-Bond Double-Low** (`双低 / 溢价率 / 到期税前收益`), HK core, US/ADR leaders, and core ETFs, plus multi-dimensional market-cap, PE, PB, ROE, `%Chg`, and turnover filters.
 3. **F9 Deep Fundamentals & Multi-Stock Side-by-Side PK (`3` / `<f9>`)**:
-   - Single-stock F9 profile (8 KPI cards, revenue/profit growth charts, 3-year PE/PB valuation percentile bands, peer valuation table, 8-quarter financial matrix, main business breakdown, top-10 shareholders, research report ratings, and centered GPU announcement reader);
-   - **Multi-Stock PK** (`多股同屏 PK`): Compare 2 to 4 equities over `3M / 6M / 1Y / 2Y` with a normalized `%` cumulative return GPU chart and a 13-row valuation, profitability, and max-drawdown comparison matrix.
+   - Single-stock F9 profile (8 KPI cards, revenue/profit growth charts, 3-year PE/PB valuation percentile bands, peer valuation table, 8-quarter financial matrix, main business breakdown, top-10 shareholders, research report ratings, centered GPU announcement reader, and 1-click **AI Financial Diagnosis**);
+   - **Multi-Stock PK** (`多股同屏 PK`): Compare 2 to 4 equities over `3M / 6M / 1Y / 2Y` with a normalized `%` cumulative return GPU chart, a 13-row valuation, profitability, and max-drawdown comparison matrix, and 1-click **AI Side-by-Side Verdict**.
 4. **Industry & Concept Sector Treemap (`4`)**:
    - Squarified GPU sector heatmap for Eastmoney industry and concept boards with main-force net inflow rankings; clicking any sector tile drills straight into its constituent equities inside the Screener.
 5. **Full Multi-Market Options & Derivatives Desk (`5` / `O`)**:
@@ -73,6 +73,8 @@ make autoloads
 ;; M-x egaf-market-dispatch         ;; Open centered EGAF GPU command & shortcut panel
 ;; M-x egaf-market-open-alerts      ;; Open centered GPU Real-Time Price/%Chg Alert Manager
 ;; M-x egaf-market-open-note        ;; Open centered GPU Research Memo & K-line anchor modal
+;; M-x egaf-market-ai               ;; Open/run data-grounded AI Research Copilot (stock/PK/screener/review/portfolio)
+;; M-x egaf-market-configure-ai     ;; Configure AI provider API Key (0600 ai.json) or open AI engine settings
 ;; M-x egaf-market-check-env        ;; Open centered GPU runtime & source latency diagnostics
 ;; M-x egaf-market-mode-line-mode   ;; Display live active quote & PnL in global-mode-string
 ```
@@ -81,7 +83,7 @@ make autoloads
 | --- | --- |
 | `1`–`7` / `<f9>` / `<f10>` / `O` / `S` | Switch across the 7 workspaces, F9 fundamentals, Options desk (`O`), or Settings (`S`) |
 | `<f1>` / `<f2>` / `<f3>` / `<f4>` / `<f5>` | Full-day `F1` ticks, `F2` price-volume, SSE Composite, SZSE Component, `分时 ↔ 日K` toggle |
-| `M` / `I` | Toggle modeless corner companion float / Open `.dat/.blk/.csv` Watchlist Import & Export |
+| `M` / `I` / `A` | Toggle corner companion float / `.dat/.blk/.csv` Watchlist Import & Export / AI Research Copilot (`DeepSeek`, `OpenRouter`, local `DGX/Ollama/vLLM`, `OpenAI`, `Claude`, `Gemini`) |
 | `?` / `/` | Centered EGAF GPU Command Panel / Centered All-Market Symbol & Pinyin Search Omnibox |
 | `[` / `]` / `m` / `i` / `y` | Cycle timeframe (`分时..季K`), main overlay (`MA/BOLL/EMA`), sub-indicator, CYQ chip profile |
 | `,` / `.` / `-` / `=` / `0` | Pan K-line history left/right, zoom out/in (or smooth trackpad scroll), reset to latest |

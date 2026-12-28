@@ -8,7 +8,7 @@ import {
 } from './lib/http.mjs';
 import {
   getDbStats, pruneBarsCache, listAlertHistory, clearAlertHistory,
-  listRealTxns, listDailyNav, closeAllDbs,
+  listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, clearAiAnalyses, closeAllDbs,
 } from './lib/storage.mjs';
 import { runBacktestOnBars } from './lib/indicators.mjs';
 import { liveStream, emitEvent, registerBreadthFetcher } from './lib/live-state.mjs';
@@ -46,6 +46,12 @@ import {
 import {
   stopLiveStream, subscribeLiveStream, startMarketSimulation, updateQuotesPulseTargets,
 } from './lib/stream.mjs';
+import {
+  getAiStatus, saveAiCredentials, probeAiConnection, cancelActiveAiStream,
+} from './lib/ai-engine.mjs';
+import {
+  dispatchAiAnalyze, runAiNaturalScreener,
+} from './lib/ai-context.mjs';
 
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === '--state-dir' && process.argv[i + 1]) {
@@ -553,6 +559,24 @@ async function dispatchRpc(msg) {
       importPiMarketSeedIfNeeded(stateDir);
       return await fetchDashboard(stateDir, p);
     }
+    case 'ai_status':
+      return getAiStatus(stateDir, p);
+    case 'ai_save_key':
+      return saveAiCredentials(stateDir, p);
+    case 'ai_test':
+      return await probeAiConnection(stateDir, p);
+    case 'ai_analyze':
+      return await dispatchAiAnalyze(stateDir, p);
+    case 'ai_screener':
+      return await runAiNaturalScreener(stateDir, p);
+    case 'ai_cancel':
+      return cancelActiveAiStream(p.req_id || null);
+    case 'ai_get_cached':
+      return { record: getAiAnalysis(stateDir, p.cache_key) };
+    case 'ai_history':
+      return { items: listAiAnalyses(stateDir, p.limit || 20) };
+    case 'ai_clear':
+      return clearAiAnalyses(stateDir, p.cache_key || null);
     default:
       throw new Error(`Unknown op: ${msg.op}`);
   }

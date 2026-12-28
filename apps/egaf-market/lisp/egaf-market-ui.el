@@ -13,6 +13,7 @@
 (require 'egaf-market-api)
 (require 'egaf-market-ui-core)
 (require 'egaf-market-chart)
+(require 'egaf-market-ui-ai)
 (require 'egaf-market-ui-modals)
 (require 'egaf-market-ui-terminal)
 (require 'egaf-market-ui-research)
@@ -41,6 +42,8 @@
          (pulse-pos (egaf-get app :pulse-position 'top))
          (f5-drawer (and (eq tab 'terminal) (< vw 1020.0)
                          (egaf-get app :f5-drawer-open nil)))
+         (ai-drawer-allowed (or (not (eq tab 'terminal)) (< vw 1020.0)))
+         (ai-drawer (and ai-drawer-allowed (egaf-get app :ai-drawer-open nil)))
          (ticket-drawer (and (eq tab 'paper)
                              (eq (egaf-get app :paper-mode 'real) 'sim)
                              (< vw 920.0)
@@ -71,9 +74,19 @@
         (egaf-market-pulse-tape :key 'pulse-tape-bot :vw vw :at-bottom t))
       (egaf-ui-statusbar
        :id 'mkt-statusbar
-       :left (egaf-text "1看盘 · 2选股 · 3F9 · 4板块 · 5期权 · 6复盘 · 7持仓 · F1明细 · F2分价 · d画线 · ?面板"
+       :left (egaf-text "1看盘 · 2选股 · 3F9 · 4板块 · 5期权 · 6复盘 · 7持仓 · A投研AI · F1明细 · F2分价 · d画线 · ?面板"
                         :size 10.5 :color (egaf-style-get st :text-muted) :ellipsis t)
        :right (egaf-market-statusbar-right :key 'sb-live-right :vw vw))
+      ;; Context-aware right AI Copilot drawer across non-terminal tabs & narrow viewports
+      (when ai-drawer-allowed
+        (egaf-ui-drawer
+         ai-drawer
+         :key 'mkt-ai-drawer :id 'mkt-ai-drawer
+         :side 'right :width (min 372.0 (max 266.0 (- vw 36.0)))
+         :title "AI 投研副驾 · 实时数据驱动"
+         :on-close (lambda () (egaf-set app :ai-drawer-open nil))
+         :body (when ai-drawer
+                 (egaf-market-ai-panel :key 'ai-drawer-comp :in-drawer t))))
       ;; Only mount slide-over drawers on narrow viewports where they can open!
       (when (and (eq tab 'terminal) (< vw 1020.0))
         (egaf-ui-drawer
