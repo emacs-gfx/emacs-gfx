@@ -7,7 +7,7 @@ description: Overview of the Emacs GFX ecosystem, egfx package archive, prebuilt
 
 1. **Native Hardware Microkernel (`egfx`, `egfx-audio`, `egfx-wgpu`)**: Drives modern OS-native GPU composition, zero-copy child-view containers, and low-latency audio with 0% idle CPU and on-demand 60/120 FPS pacing.
 2. **Core Runtime Frameworks (`egaf`, `egfx-mesh`)**: Provides **EGAF**, a pure-Elisp declarative desktop GUI framework that inherits Emacs's text and Elisp ecosystems via Spatial Text-Canvas Isomorphism and headless programmability, alongside **`egfx-mesh`**, a persistent multi-host session kernel unifying local and remote terminals, filesystems, and network services.
-3. **Native Applications & Game Suite (`apps/*`, `games/*`)**: Delivers daily-driver tools and 60 FPS experiences on one shared foundation, including `egaf-mesh`, `egaf-monitor`, `egaf-market`, `egfx-browser`, `egaf-ncm`, `egaf-xyz`, and `egfx-arcade`.
+3. **Native Applications & Game Suite (`apps/*`, `games/*`)**: Delivers daily-driver tools and 60 FPS experiences on one shared foundation, including `egaf-mesh`, `egaf-monitor`, `egaf-market`, `egfx-browser`, `egaf-ncm`, and `egfx-arcade`.
 
 Native platform backends across operating systems:
 
@@ -19,7 +19,7 @@ Native platform backends across operating systems:
 
 ## Packages & Projected Repositories
 
-Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) monorepo and projects automatically to eleven read-only standalone repositories:
+Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) monorepo and projects automatically to ten read-only standalone repositories:
 
 ### Core Infrastructure (`packages/`)
 
@@ -35,7 +35,6 @@ Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-
 - **[`egaf-monitor`](https://github.com/emacs-gfx/egaf-monitor)**: Cross-host adaptive Activity Monitor (`M-x egaf-monitor` & `M-x egaf-monitor-sidebar`) for local and remote OS processes, memory, disks, network, and Emacs internals.
 - **[`egaf-market`](https://github.com/emacs-gfx/egaf-market)**: Multi-market CN/HK/US & Options F5/F9 research, charting, screening, macro rates, and real-holdings workstation (`M-x egaf-market` & `M-x egaf-market-sidebar`).
 - **[`egaf-ncm`](https://github.com/emacs-gfx/egaf-ncm)**: NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), mini-player sidebar, headless Elisp API, `transient` panel, `mode-line` synced lyrics, and lossless `mpv` playback.
-- **[`egaf-xyz`](https://github.com/emacs-gfx/egaf-xyz)**: Xiaoyuzhou FM (`小宇宙`) native GPU desktop podcast client (`M-x egaf-xyz`), mini-player sidebar (`M-x egaf-xyz-sidebar`), QR login, subscription inbox, 52px clap waveform, Shownotes & Whisper transcripts, Org timestamp links, and variable-speed `mpv` playback.
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**: Cross-platform native GUI web browser mounted inside Emacs windows via `egfx`'s GPU-less native container host.
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
@@ -74,7 +73,6 @@ M-x package-install RET egaf-mesh RET      ;; multi-host workspace (+ egfx, egaf
 M-x package-install RET egaf-monitor RET   ;; cross-host Activity Monitor
 M-x package-install RET egaf-market RET    ;; multi-market CN/HK/US & Options workstation
 M-x package-install RET egaf-ncm RET       ;; NetEase Cloud Music GPU client
-M-x package-install RET egaf-xyz RET       ;; Xiaoyuzhou FM podcast GPU client
 M-x package-install RET egfx-browser RET   ;; native OS WebView browser
 M-x package-install RET egfx-arcade RET    ;; full 60 FPS game suite
 M-x egfx-install-all-native                ;; download all prebuilt native modules & egfx-meshd
@@ -127,7 +125,6 @@ Launch core apps right away:
 - `M-x egaf-monitor` — open the cross-host GPU Activity Monitor
 - `M-x egaf-market` — open the multi-market CN/HK/US & Options research workstation
 - `M-x egaf-ncm` — open the NetEase Cloud Music 3.x GPU desktop client
-- `M-x egaf-xyz` — open the Xiaoyuzhou FM GPU podcast client
 - `M-x egfx-browser-open` — open any URL inside a native OS WebView buffer
 - `M-x egfx-arcade` — open the **EGFX ARCADE** cover-wall launcher
 

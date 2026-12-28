@@ -52,7 +52,7 @@ In EGAF, a GPU window is an optional view projection over a reactive state machi
 
 ## 4. Production Application Matrix
 
-Six production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, distributed workspaces, desktop music & podcast media, and high-concurrency visual catalogs:
+Five production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, distributed workspaces, desktop music media, and high-concurrency visual catalogs:
 
 ### 1. `egaf-monitor` — Cross-Host Native GPU Activity Monitor
 Provides both a full desktop monitor (`M-x egaf-monitor`) and a compact docked strip (`M-x egaf-monitor-sidebar`) unifying telemetry across your local workstation and connected [`egfx-mesh`](/egfx-mesh/) remote Linux hosts:
@@ -68,17 +68,12 @@ Delivers a full desktop client (`M-x egaf-ncm`), mini-player sidebar (`M-x egaf-
 - **Desktop Media Chrome & Lossless Audio**: Collapsible navigation rail, autocomplete search, recommendations, playlists, charts, artist pages, podcasts, personal FM, lossless FLAC downloads, and 60 FPS vinyl playback with word-timed YRC/LRC lyrics over non-blocking `mpv.sock` IPC.
 - **Emacs Workflow Synergy**: Headless background playback, batch queue editing via `C-x C-q` or `egaf-dom-apply-edit`, interactive `*NetEase Lyrics*` buffer (`L`, where `RET` seeks to any line), and `[[netease:song:<id>@<sec>]]` Org timestamp links (`egaf-ncm-org-insert-link`).
 
-### 3. `egaf-xyz` — Xiaoyuzhou FM (`小宇宙`) Native GPU Podcast Client
-Delivers a three-tab desktop podcast client (`M-x egaf-xyz`), docked mini-player sidebar (`M-x egaf-xyz-sidebar`), GPU command overlay (`M-x egaf-xyz-dispatch`), and live `mode-line` progress indicator (`M-x egaf-xyz-mode-line-mode`):
-- **Authentic Xiaoyuzhou Experience & 52px Clap Waveform**: 19-category Discover feeds, official subscription sorting (`最近更新` / `订阅时间` / `星标置顶`), cosmic listening mileage card & sticker wall, dynamic cover-tinted Episode Player with 52px high-energy clap histogram waveform, variable-speed `mpv` playback, and six cross-platform CJK × Latin font presets.
-- **Zero-CAPTCHA Auth & Emacs Note Synergy**: Official Web QR login, bi-directional cloud queue & second-level progress sync, interactive `*Xiaoyuzhou Shownotes*` (`N`) and `*Xiaoyuzhou Transcript*` (`L`) buffers (`RET` seeks), `[[xyz:episode:<eid>@<sec>]]` Org links (`egaf-xyz-org-insert-link`), and `C-x C-q` live Text-DOM queue editing.
-
-### 4. `egaf-market` — Multi-Market Research, Options & Charting Workstation
+### 3. `egaf-market` — Multi-Market Research, Options & Charting Workstation
 Delivers a 7-workspace CN/HK/US & Options research terminal (`M-x egaf-market`), compact watchlist sidebar (`M-x egaf-market-sidebar`), and headless programmable market engine:
 - **Charting, Screening, F9 PK & Full Options Desk**: 10-timeframe candlestick & intraday charts with CYQ chip distribution profiles, trendline/Fibonacci drawing tools, centered GPU research memos, multi-factor & convertible-bond double-low screener, 2–4 stock side-by-side F9 PK, 24+ underlying CN/US Options T-Matrix (Greeks, IV Smile, OI Wall & Max Pain, 8-preset multi-leg Payoff), and CN/US Treasury yield & global FX macro review.
 - **Isolated Real Holdings & Emacs Synergy**: Separate `real_holdings.json` multi-currency CNY valuation ledger alongside an isolated `1,000,000` paper/plan desk, `C-x C-q` live portfolio & watchlist buffer editing, `0 ms` `snapshot.json` cold boot, and centered GPU environment latency diagnostics (`M-x egaf-market-check-env`).
 
-### 5. `egaf-mesh` & `egfx-arcade`
+### 4. `egaf-mesh` & `egfx-arcade`
 - **[`egaf-mesh`](/egfx-mesh/)**: Dockable multi-host persistent workspace sidebar and workbench orchestrating 120 FPS persistent GPU terminals, `/mesh:` native `Dired`, and remote Web services.
 - **[`EGFX ARCADE`](/game-ecosystem/)**: 26-title bilingual GPU cover-wall game launcher.
 
@@ -91,7 +86,6 @@ Install directly from the [`egfx` package archive](/introduction/#option-1-egfx-
 M-x package-install RET egaf-monitor RET   ;; installs egfx + egaf + egaf-monitor
 M-x package-install RET egaf-market RET    ;; installs egfx + egaf + egaf-market
 M-x package-install RET egaf-ncm RET       ;; installs egfx + egaf + egaf-ncm
-M-x package-install RET egaf-xyz RET       ;; installs egfx + egaf + egaf-xyz
 M-x egfx-install-all-native RET            ;; downloads prebuilt egfx GPU engine
 ```
 

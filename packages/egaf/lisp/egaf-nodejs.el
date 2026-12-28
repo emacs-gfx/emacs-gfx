@@ -5,7 +5,7 @@
 
 ;;; Commentary:
 ;; Shared zero-config Node.js 18+ runtime layer for EGAF applications
-;; (`egaf-market', `egaf-ncm', `egaf-xyz', and third-party EGAF apps).
+;; (`egaf-market', `egaf-ncm', and third-party EGAF apps).
 ;;
 ;; Capabilities:
 ;; - Exhaustive, platform-correct discovery across Windows (`%USERPROFILE%',

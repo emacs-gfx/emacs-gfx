@@ -6,7 +6,7 @@ Examples:
   python3 scripts/bench-egaf.py --server egaf-perf
 
   # Benchmark specific apps and save Markdown + JSON report:
-  python3 scripts/bench-egaf.py --server egaf-perf --apps egaf-monitor egaf-ncm egaf-xyz egaf-market --out /tmp/bench.md
+  python3 scripts/bench-egaf.py --server egaf-perf --apps egaf-monitor egaf-ncm egaf-market --out /tmp/bench.md
 
   # Quick headless batch regression check (mock backend, zero GUI):
   python3 scripts/bench-egaf.py --headless
@@ -87,7 +87,6 @@ def build_elisp_driver(
         else "nil"
     )
     ncm_sock = (tmp_dir / "ncm-bench-mpv.sock").as_posix()
-    xyz_sock = (tmp_dir / "xyz-bench-mpv.sock").as_posix()
     return f""";;; -*- lexical-binding: t; -*-
 (require 'cl-lib)
 (require 'json)
@@ -111,9 +110,7 @@ def build_elisp_driver(
       (set-frame-size (selected-frame) 1280 820 t)
       (redisplay t)))
   (cl-letf (((symbol-function 'egaf-ncm-api--mpv-sock-path)
-             (lambda () "{ncm_sock}"))
-            ((symbol-function 'egaf-xyz-api--mpv-sock-path)
-             (lambda () "{xyz_sock}")))
+             (lambda () "{ncm_sock}")))
     (let* ((targets {targets_expr})
          (reports (egaf-bench-all :apps targets))
          (md (egaf-bench-format-report reports))

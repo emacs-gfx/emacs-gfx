@@ -7,7 +7,7 @@ description: Emacs GFX 生态概览、egfx 归档源一键安装、5 平台预�
 
 1. **原生硬件微内核层（`egfx`、`egfx-audio`、`egfx-wgpu`）**：直接调度三端现代原生 GPU 管线、系统子视图容器与低延迟音频输出，提供静息 0% CPU、交互按需 60/120 FPS 的硬件合成底座。
 2. **核心运行时框架层（`egaf`、`egfx-mesh`）**：向上提供纯 Elisp 声明式桌面 GUI 框架 **EGAF**（通过空间文本画布同构与无头可编程总线无缝继承 Emacs 生态）与跨主机持久会话内核 **`egfx-mesh`**（统一管理本机与远端主机的持久终端、文件系统与网络服务）。
-3. **原生应用与游戏生态层（`apps/*`、`games/*`）**：在同一套底座上交付多机工作台（`egaf-mesh`）、跨主机活动监视器（`egaf-monitor`）、全市场行情与期权投研台（`egaf-market`）、原生 WebView 浏览器（`egfx-browser`）、桌面音乐客户端（`egaf-ncm`）、小宇宙播客客户端（`egaf-xyz`）与 60 FPS 游戏套件（`egfx-arcade` 等）。
+3. **原生应用与游戏生态层（`apps/*`、`games/*`）**：在同一套底座上交付多机工作台（`egaf-mesh`）、跨主机活动监视器（`egaf-monitor`）、全市场行情与期权投研台（`egaf-market`）、原生 WebView 浏览器（`egfx-browser`）、桌面音乐客户端（`egaf-ncm`）与 60 FPS 游戏套件（`egfx-arcade` 等）。
 
 三端底层图形与音频栈如下：
 
@@ -19,7 +19,7 @@ description: Emacs GFX 生态概览、egfx 归档源一键安装、5 平台预�
 
 ## 仓库包清单与独立投影仓
 
-开发在 [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) 主仓统一维护，按安装边界自动投影到 11 个只读独立仓库：
+开发在 [`emacs-gfx/emacs-gfx`](https://github.com/emacs-gfx/emacs-gfx) 主仓统一维护，按安装边界自动投影到 10 个只读独立仓库：
 
 ### 通用基础设施层（`packages/`）
 
@@ -35,7 +35,6 @@ description: Emacs GFX 生态概览、egfx 归档源一键安装、5 平台预�
 - **[`egaf-monitor`](https://github.com/emacs-gfx/egaf-monitor)**：跨主机自适应桌面活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），覆盖本机与远端进程、内存、磁盘、网络与 Emacs 内部状态。
 - **[`egaf-market`](https://github.com/emacs-gfx/egaf-market)**：全市场行情与期权投研台（`M-x egaf-market` 与侧栏 `M-x egaf-market-sidebar`），覆盖沪深港美 F5 看盘画线、多因子与可转债选股、F9 深度资料与多股 PK、全市场期权 T 链、宏观国债利差与独立实盘持仓记账。
 - **[`egaf-ncm`](https://github.com/emacs-gfx/egaf-ncm)**：网易云音乐 3.x 原生 GPU 桌面客户端（`M-x egaf-ncm`）、迷你侧边栏、无头 Elisp API、`transient` 面板、`mode-line` 实时歌词与无损 `mpv` 播放。
-- **[`egaf-xyz`](https://github.com/emacs-gfx/egaf-xyz)**：小宇宙 FM 原生 GPU 桌面播客客户端（`M-x egaf-xyz`）、迷你侧边栏（`M-x egaf-xyz-sidebar`）、网页扫码登录、订阅时间流、52px 高能鼓掌波形条、Shownotes 章节跳秒、逐字稿与 Org 时间戳笔记链接。
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**：基于 `egfx` 纯原生子视图容器的跨平台原生 GUI 浏览器。
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
@@ -74,7 +73,6 @@ M-x package-install RET egaf-mesh RET      ;; 多机持久工作区（自动安�
 M-x package-install RET egaf-monitor RET   ;; 跨主机 GPU 活动监视器
 M-x package-install RET egaf-market RET    ;; 全市场行情与期权投研台
 M-x package-install RET egaf-ncm RET       ;; 网易云音乐 GPU 客户端
-M-x package-install RET egaf-xyz RET       ;; 小宇宙 FM 播客 GPU 客户端
 M-x package-install RET egfx-browser RET   ;; 原生浏览器
 M-x package-install RET egfx-arcade RET    ;; 完整 60 FPS 游戏套件
 M-x egfx-install-all-native                ;; 一键下载全部预编译动态模块与 egfx-meshd
@@ -127,7 +125,6 @@ M-x egfx-doom-doctor
 - `M-x egaf-monitor`：打开跨主机 GPU 活动监视器
 - `M-x egaf-market`：打开全市场行情与期权投研台
 - `M-x egaf-ncm`：打开网易云音乐 3.x GPU 桌面客户端
-- `M-x egaf-xyz`：打开小宇宙 FM 播客 GPU 桌面客户端
 - `M-x egfx-browser-open`：在 Emacs 窗口内用系统原生 WebView 打开任意网页
 - `M-x egfx-arcade`：启动 **EGFX ARCADE** 封面墙游戏库
 
