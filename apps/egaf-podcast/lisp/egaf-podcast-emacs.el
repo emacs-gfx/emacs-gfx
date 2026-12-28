@@ -1246,7 +1246,7 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
     ("u" "待播列表抽屉"          :action :toggle-queue)
     ("1" "发现 · 精选/榜单/分类" :action :goto :args (discover))
     ("2" "订阅 · RSS 更新收件箱" :action :goto :args (subscriptions))
-    ("3" "我的 · 账本/书签/离线" :action :goto :args (profile))
+    ("3" "我的 · 统计/书签/离线" :action :goto :args (profile))
     ("Q" "退出客户端 (停 mpv)"   #'egaf-podcast-quit))
    ("Emacs 知识联动"
     ("C" "一键摘录片段到 Org"        #'egaf-podcast-capture-clip)

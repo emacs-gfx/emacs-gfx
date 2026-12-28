@@ -1,7 +1,7 @@
 EGFX_DIR ?= $(firstword $(wildcard ../../packages/egfx ../egfx ../../egfx))
 EGAF_DIR ?= $(firstword $(wildcard ../../packages/egaf ../egaf ../../egaf))
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGAF_DIR)
-SOURCES = lisp/egaf-podcast-api.el lisp/egaf-podcast-dom.el lisp/egaf-podcast-ui.el lisp/egaf-podcast-emacs.el egaf-podcast.el
+SOURCES = lisp/egaf-podcast-db.el lisp/egaf-podcast-api.el lisp/egaf-podcast-dom.el lisp/egaf-podcast-ui.el lisp/egaf-podcast-emacs.el egaf-podcast.el
 
 -include ../../mk/package.mk
 

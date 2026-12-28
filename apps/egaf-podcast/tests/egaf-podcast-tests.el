@@ -247,15 +247,15 @@
                                      :test #'equal))
                 (should (egaf-dismiss-or-escape app))
 
-                ;; 7. Episode Player: 52px Waveform, 0.0px Chapter/Transcript Anti-Reflow
-                ;;    & Searchable Auto-Follow Transcript Toolbar.
+                ;; 7. Episode Player: 38px Frameless Soundwave, 0.0px Chapter/Transcript
+                ;;    Anti-Reflow & Searchable Auto-Follow Transcript Toolbar.
                 (click-id 'pod-open-player-btn)
                 (should (egaf-get app :player-open))
                 (let ((wfr (egaf-layout-rect app 'pod-waveform-box)))
                   (should wfr)
-                  (should (= (nth 3 wfr) 52.0))
+                  (should (= (nth 3 wfr) 38.0))
                   (click-xy (+ (nth 0 wfr) (* 0.5 (nth 2 wfr)))
-                            (+ (nth 1 wfr) 26.0))
+                            (+ (nth 1 wfr) 19.0))
                   (should (<= (abs (- (egaf-get app :pos-sec) 1710.0)) 5.0)))
                 ;; Zero-jitter chapter selection
                 (let ((ch0 (egaf-layout-rect app 'pod-chapter-0))
@@ -283,12 +283,18 @@
                 (should-not (egaf-layout-rect app 'pod-tx-seg-0))
                 (egaf-app-set-input app 'pod-tx-search-input "" nil)
 
-                ;; Responsive Player at 860px & ESC collapse.
-                (egfx-configure (egaf-canvas-of app) :width 860 :height 780)
+                ;; Responsive Player across Wide (860px) & Compact Split (580px / 500px / 380px).
+                (dolist (dims '((860 . 780) (580 . 920) (500 . 760) (380 . 760)))
+                  (egfx-configure (egaf-canvas-of app) :width (car dims) :height (cdr dims))
+                  (when (functionp cap-resize)
+                    (funcall cap-resize (egaf-canvas-of app) (car dims) (cdr dims)))
+                  (should (egaf-layout-rect app 'pod-waveform-box))
+                  (should (egaf-layout-rect app 'pod-player-play-btn))
+                  (should (egaf-layout-rect app 'pod-player-tabs))
+                  (should (null (egaf-layout-audit app))))
+                (egfx-configure (egaf-canvas-of app) :width 1240 :height 820)
                 (when (functionp cap-resize)
-                  (funcall cap-resize (egaf-canvas-of app) 860 780))
-                (should (egaf-layout-rect app 'pod-waveform-box))
-                (should (null (egaf-layout-audit app)))
+                  (funcall cap-resize (egaf-canvas-of app) 1240 820))
                 (should (egaf-dismiss-or-escape app))
                 (should-not (egaf-get app :player-open))
 
@@ -428,6 +434,114 @@
       (ignore-errors (delete-file tmp-export))
       (ignore-errors (delete-file tmp-opml))
       (egaf-podcast-quit))))
+
+(ert-deftest egaf-podcast-test-sqlite-wal-zero-thrash-and-optimistic-subscribe ()
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (tmp-dir (make-temp-file "egaf-podcast-sqlite-" t))
+         (egaf-podcast-state-dir tmp-dir))
+    (unwind-protect
+        (progn
+          ;; 1. Legacy JSON -> SQLite WAL migration & millisecond read verification.
+          (when (egaf-db-available-p)
+            (make-directory (expand-file-name "feeds" tmp-dir) t)
+            (with-temp-file (expand-file-name "library.json" tmp-dir)
+              (insert "{\"subscriptions\":[{\"pid\":\"rss:test1\",\"feedUrl\":\"https://example.com/feed.xml\",\"title\":\"测试播客\",\"author\":\"主播\",\"episodeCount\":2,\"starred\":true,\"subscribedAt\":1700000000000}],\"progress\":{\"ep:t1\":{\"pos\":128,\"dur\":1800,\"finished\":false,\"updatedAt\":1700000005000}},\"favorites\":[],\"bookmarks\":{\"ep:t1\":[{\"sec\":90,\"label\":\"重点段落\",\"createdAt\":1700000006000}]},\"listeningLog\":{\"2026-12-28\":{\"rss:test1\":600}}}"))
+            (with-temp-file (expand-file-name "feeds/rss_test1.json" tmp-dir)
+              (insert "{\"podcast\":{\"pid\":\"rss:test1\",\"feedUrl\":\"https://example.com/feed.xml\",\"title\":\"测试播客\",\"episodeCount\":2},\"episodes\":[{\"eid\":\"ep:t1\",\"pid\":\"rss:test1\",\"title\":\"第一集\",\"podcastTitle\":\"测试播客\",\"duration\":1800,\"pubDate\":\"2026-12-20\",\"audioUrl\":\"https://example.com/1.mp3\",\"shownotes\":\"<p>01:30 开场</p>\"},{\"eid\":\"ep:t2\",\"pid\":\"rss:test1\",\"title\":\"第二集\",\"podcastTitle\":\"测试播客\",\"duration\":2100,\"pubDate\":\"2026-12-25\",\"audioUrl\":\"https://example.com/2.mp3\",\"shownotes\":\"<p>正文</p>\"}],\"fetchedAt\":1700000009000}"))
+            (let ((db (egaf-podcast-db-open tmp-dir)))
+              (should db)
+              (should (file-exists-p (expand-file-name "podcast.sqlite" tmp-dir)))
+              (let* ((t0 (float-time))
+                     (subs (egaf-podcast-db-subscriptions 'updated tmp-dir))
+                     (det (egaf-podcast-db-podcast-detail "rss:test1" "desc" tmp-dir))
+                     (full (egaf-podcast-db-episode-full "ep:t1" tmp-dir))
+                     (elapsed-ms (* 1000.0 (- (float-time) t0))))
+                (should (= (length subs) 1))
+                (should (plist-get (car subs) :subscribed))
+                (should (plist-get (car subs) :starred))
+                (should (= (length (plist-get det :episodes)) 2))
+                (should (= (plist-get (cadr (plist-get det :episodes)) :progress-sec) 128))
+                (should (string-search "01:30" (or (plist-get full :shownotes) "")))
+                (should (< elapsed-ms 25.0)))))
+
+          ;; 2. Zero page-body / overlay rebuilds during 0.5s playback clock ticks,
+          ;;    0ms cross-view `+ 订阅' sync, and 180-episode progressive windowing.
+          (save-window-excursion
+            (let* ((buf (egaf-podcast))
+                   (app (egaf-buffer-app buf))
+                   (cl (egaf-untracked (egaf-get app :client))))
+              (egaf-podcast-ui--select-nav app 'subscriptions)
+              (egaf-refresh app)
+              (let ((sub-renders 0)
+                    (q-renders 0)
+                    (orig-sub (symbol-function 'egaf-podcast-ui--render-subscriptions))
+                    (orig-q (symbol-function 'egaf-podcast-ui--queue-drawer)))
+                (cl-letf (((symbol-function 'egaf-podcast-ui--render-subscriptions)
+                           (lambda (&rest args)
+                             (cl-incf sub-renders)
+                             (apply orig-sub args)))
+                          ((symbol-function 'egaf-podcast-ui--queue-drawer)
+                           (lambda (&rest args)
+                             (cl-incf q-renders)
+                             (apply orig-q args))))
+                  (dotimes (step 10)
+                    (egaf-set app :pos-sec (+ 760.0 (* 0.5 (1+ step))))
+                    (egaf-podcast-api--record-progress cl app nil)
+                    (egaf-refresh app))
+                  ;; Page body (64-300 rows) and closed overlays MUST render 0 times!
+                  (should (= sub-renders 0))
+                  (should (= q-renders 0))))
+
+              ;; Cross-view 0ms optimistic `+ 订阅' patching
+              (let ((target-pod (list :pid "rss:cross99"
+                                      :feed-url "https://example.com/cross99.xml"
+                                      :title "跨视图秒级订阅测试"
+                                      :subscribed nil)))
+                (egaf-batch
+                  (egaf-set app :discover-podcasts (list target-pod))
+                  (egaf-set app :category-podcasts (list target-pod))
+                  (egaf-set app :search-podcasts (list target-pod))
+                  (egaf-set app :search-suggest-podcasts (list target-pod)))
+                (egaf-podcast-api-toggle-subscribe cl app target-pod)
+                (dolist (slot '(:subscriptions :discover-podcasts :category-podcasts
+                                :search-podcasts :search-suggest-podcasts))
+                  (let ((hit (cl-find "rss:cross99" (egaf-get app slot)
+                                      :key (lambda (p) (plist-get p :pid))
+                                      :test #'equal)))
+                    (should hit)
+                    (should (plist-get hit :subscribed)))))
+
+              ;; 180-episode feed progressive windowing (`16' initial -> `40' on show-more)
+              (let ((big-eps
+                     (cl-loop for i from 1 to 180
+                              collect (list :eid (format "ep:big-%03d" i)
+                                            :pid "rss:big"
+                                            :title (format "长列表性能测试第 %d 集" i)
+                                            :podcast-title "长列表播客"
+                                            :duration 1800
+                                            :pub-date "2026-12-28"
+                                            :audio-url "https://example.com/a.mp3"))))
+                (egaf-batch
+                  (egaf-set app :nav 'podcast-detail)
+                  (egaf-set app :detail-limit 16)
+                  (egaf-set app :podcast-detail
+                            (list :podcast (list :pid "rss:big"
+                                                 :title "长列表播客"
+                                                 :episode-count 180)
+                                  :episodes big-eps
+                                  :order "desc")))
+                (egaf-refresh app)
+                (should (egaf-layout-rect app 'pod-ep-row-podep-15))
+                (should-not (egaf-layout-rect app 'pod-ep-row-podep-16))
+                (should (egaf-layout-rect app 'pod-more-podep-btn))
+                (egaf-podcast-ui--bump-limit app :detail-limit 180)
+                (egaf-refresh app)
+                (should (egaf-layout-rect app 'pod-ep-row-podep-39))
+                (should-not (egaf-layout-rect app 'pod-ep-row-podep-40))))))
+      (egaf-podcast-quit)
+      (egaf-db-close (expand-file-name "podcast.sqlite" tmp-dir))
+      (ignore-errors (delete-directory tmp-dir t)))))
 
 (provide 'egaf-podcast-tests)
 ;;; egaf-podcast-tests.el ends here

@@ -21,7 +21,7 @@
 ;; account login, zero device token spoofing, and zero account-ban risk.
 ;;
 ;; Includes local RSS subscription inbox, per-podcast speed & intro/outro skip
-;; preferences, local per-podcast listening ledger (`累计' / `近 30 天' / `近 7 天'),
+;; preferences, local per-podcast listening statistics (`累计' / `近 30 天' / `近 7 天'),
 ;; variable-speed `mpv' background playback with Trim Silence and Voice Boost
 ;; DSP filters, 52px hover-preview waveform scrubber, cross-episode timestamp
 ;; bookmarks hub, clickable `[MM:SS]' & URL Shownotes, searchable auto-follow
@@ -50,7 +50,7 @@
 ;; Polling interval in seconds for synchronizing live `mpv' playback state.
 ;;
 ;; Variable: egaf-podcast-state-dir
-;; Local directory storing open-RSS subscriptions, listening ledger, queue, and cache.
+;; Local directory storing SQLite WAL podcast store, subscriptions, stats, queue, and cache.
 ;;
 ;; Variable: egaf-podcast-download-dir
 ;; Default directory for local offline podcast episode downloads.
@@ -299,6 +299,7 @@
       (add-to-list 'load-path lisp-dir))))
 
 (require 'egaf)
+(require 'egaf-podcast-db)
 (require 'egaf-podcast-api)
 (require 'egaf-podcast-dom)
 (require 'egaf-podcast-ui)
@@ -390,7 +391,7 @@ Defaults to `emacs' (OKLCH single-hue host theme); also supports
   :group 'egaf-podcast)
 
 (defcustom egaf-podcast-state-dir (locate-user-emacs-file "egaf-podcast")
-  "Local directory storing open-RSS subscriptions, ledger, queue, and cache."
+  "Local directory storing SQLite WAL podcast database, queue, and cache."
   :type 'directory
   :group 'egaf-podcast)
 
@@ -488,6 +489,7 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
         :search-history nil
         :search-loading nil
         :inbox nil
+        :inbox-limit 16
         :discover-episodes nil
         :discover-podcasts nil
         :discover-tech-podcasts nil
@@ -497,11 +499,13 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
         :chart-new-star nil
         :subscriptions nil
         :favorites nil
+        :history-limit 16
         :all-bookmarks nil
         :downloads nil
         :downloading-eid nil
         :download-progress nil
         :podcast-detail nil
+        :detail-limit 16
         :detail-loading nil
         :detail-query ""
         :detail-only-unplayed nil
@@ -509,6 +513,7 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
         :detail-search-loading nil
         :queue nil
         :current-episode nil
+        :current-eid nil
         :selected-eid nil
         :play-state 'idle
         :pos-sec 0.0

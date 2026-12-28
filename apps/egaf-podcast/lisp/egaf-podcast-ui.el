@@ -15,12 +15,14 @@
 ;;   hot topic presets, search history, and direct RSS / Apple Podcasts /
 ;;   Xiaoyuzhou public share URL resolution, plus `+ 订阅源' OPML 2.0 modal.
 ;; - `订阅' cover shelf with inline search filter, responsive sort controls,
-;;   `全部已听' inbox triage, and `我的' 4-tab library (`收听历史' · `我的收藏' ·
-;;   `书签笔记' · `离线下载') with full download progress/cancel/delete manager.
+;;   `全部已听' inbox triage, progressive feed windowing (`24' initial rows +
+;;   O(1) `:on-reach-end'), and `我的' 4-tab library (`收听历史' · `我的收藏' ·
+;;   `书签笔记' · `离线下载') with `收听统计' and download manager.
 ;; - Floating mini-player capsule (`egaf-ui-progress-ring'), Audio & Podcast
-;;   DSP modal (`A'), and cover-atmosphere Episode Player with 52px hover-
-;;   preview waveform, per-podcast speed/skip-intro/skip-outro preferences,
-;;   clickable `[MM:SS]' & URL Shownotes, and searchable auto-follow transcript.
+;;   DSP modal (`A'), and calm host-theme Episode Player studio (responsive
+;;   2-column desktop split & compact full-bleed split-pane studio) with a
+;;   frameless symmetric `egaf-vector' soundwave scrubber, clickable `[MM:SS]'
+;;   & URL Shownotes, and searchable auto-follow transcript (`逐字稿').
 
 ;;; Code:
 
@@ -117,11 +119,11 @@
                               (egaf-podcast-ui-font-overrides eff-font)))))
     (egaf-batch
       (egaf-set app :theme eff-theme)
-      (egaf-set app :font-preset eff-font)
-      (egaf-set-style app
-                      :palette (egaf-podcast-ui-palette eff-theme)
-                      :typography typo-spec
-                      :overrides nil))))
+      (egaf-set app :font-preset eff-font))
+    (egaf-set-style app
+                    :palette (egaf-podcast-ui-palette eff-theme)
+                    :typography typo-spec
+                    :overrides nil)))
 
 (defun egaf-podcast-ui--num-font (st)
   "Return tabular/numeric font stack from ST matching active font preset."
@@ -152,20 +154,6 @@
   "Return non-nil when S is a `#RRGGBB' hex color string."
   (and (stringp s)
        (string-match-p "\\`#[0-9a-fA-F]\\{6\\}\\'" s)))
-
-(defun egaf-podcast-ui--player-atmosphere (st hex-color)
-  "Derive deep Episode Player cosmos background from podcast HEX-COLOR."
-  (let ((seed (if (egaf-podcast-ui--hex-color-p hex-color)
-                  hex-color
-                (egaf-podcast-ui--accent st))))
-    (egaf-color-mix "#13141A" seed 0.34)))
-
-(defun egaf-podcast-ui--player-accent (st hex-color)
-  "Derive bright legible waveform & podcast link accent over dark atmosphere."
-  (let ((seed (if (egaf-podcast-ui--hex-color-p hex-color)
-                  hex-color
-                (egaf-podcast-ui--accent st))))
-    (egaf-color-legible (egaf-color-mix seed "#FFFFFF" 0.24) "#1A1B22" 4.6)))
 
 (defun egaf-podcast-ui--cols-for (cw &optional max-cols min-card-w)
   "Compute responsive grid column tracks for content width CW."
@@ -202,10 +190,26 @@
         (funcall 'egfx-browser-open url)
       (browse-url url))))
 
+(defun egaf-podcast-ui--clamp-str (str max-chars)
+  "Clamp single/2-line preview STR to MAX-CHARS before CoreText layout."
+  (let ((s (if (and (stringp str) (string-search "\n" str))
+               (replace-regexp-in-string "[ \t\r\n]+" " " (string-trim str))
+             (string-trim (or str "")))))
+    (if (> (length s) max-chars)
+        (concat (substring s 0 max-chars) "…")
+      s)))
+
+(defun egaf-podcast-ui--bump-limit (app slot total &optional step)
+  "Increase progressive row window SLOT on APP by STEP (default 24) up to TOTAL."
+  (let* ((cur (or (egaf-untracked (egaf-get app slot)) 16))
+         (inc (or step 24)))
+    (when (< cur total)
+      (egaf-set app slot (min total (+ cur inc))))))
+
 ;;;; Rich Prose (`[MM:SS]' & `https://' Clickable Spans)
 
 (cl-defun egaf-podcast-ui--rich-prose (app st text &key (size 13.5)
-                                           (line-height 1.62) color key max-dur)
+                                           (line-height 1.66) color key max-dur)
   "Render TEXT with clickable `[MM:SS]' seek timestamps and `https://' URLs."
   (let* ((cl (egaf-podcast-ui--client app))
          (str (or text ""))
@@ -401,7 +405,8 @@
       (when dsub
         (egaf-set app :discover-sub dsub))
       (when ptab
-        (egaf-set app :profile-tab ptab)))
+        (egaf-set app :profile-tab ptab)
+        (egaf-set app :history-limit 16)))
     (when (and (eq dsub 'categories)
                (null (egaf-untracked (egaf-get app :discover-cat-id))))
       (when-let* ((first-cat (car (egaf-untracked (egaf-get app :categories)))))
@@ -426,7 +431,7 @@
     (egaf-podcast-api-open-podcast (egaf-podcast-ui--client app) app podcast)))
 
 (defun egaf-podcast-ui--open-episode-player (app ep &optional source-list tab auto-play)
-  "Open immersive Episode Player for EP (optionally AUTO-PLAY)."
+  "Open Episode Player studio for EP (optionally AUTO-PLAY)."
   (let* ((cl (egaf-podcast-ui--client app))
          (cur (egaf-untracked (egaf-get app :current-episode)))
          (same-p (and cur ep (equal (plist-get cur :eid) (plist-get ep :eid))))
@@ -518,7 +523,7 @@
             (list "立即播放"
                   (lambda () (egaf-podcast-api-play-episode cl app ep source-list))
                   :icon 'play :shortcut "RET")
-            (list "展开单集播放页（波形 / 章节 / 文稿）"
+            (list "展开单集播放页（简介 / 章节 / 逐字稿）"
                   (lambda ()
                     (egaf-podcast-ui--open-episode-player
                      app ep source-list 'shownotes))
@@ -580,7 +585,6 @@
      :padding (if compact-p '(8 14 4 14) '(10 24 4 24))
      :gap (if compact-p 8.0 12.0) :align 'center :justify 'between
      :bg (egaf-style-get st :bg)
-     ;; Left: Back button on sub-pages, or Podcast Radio emblem + wordmark
      (if subpage-p
          (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
            (egaf-ui-button "返回"
@@ -596,7 +600,6 @@
            (egaf-text "播客" :size 16.0 :weight 'bold
                       :color (egaf-style-get st :text) :ellipsis nil))))
 
-     ;; Center: Rounded Search Bar (directory search + live suggest + RSS/URL resolve)
      (egaf-ui-search-bar
       :id 'pod-search-bar :input-id 'pod-search-input
       :bind :search-draft
@@ -611,12 +614,11 @@
       :on-submit (lambda (val)
                    (egaf-podcast-api-search cl app val)))
 
-     ;; Right: Add RSS / OPML, Refresh, Typography Switcher, Theme Switch
      (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
        (egaf-ui-button (if compact-p "" "订阅源")
                        :id 'pod-add-feed-btn :variant 'secondary :size 'xs
                        :icon 'plus :radius 10.0
-                       :tooltip "管理 RSS 订阅源 / 粘贴公开链接 / 导入导出 OPML (a)"
+                       :tooltip "添加 RSS 订阅源 / 粘贴公开链接 / 导入导出 OPML (a)"
                        :on-click (lambda (_e) (egaf-podcast-ui--open-add-feed app)))
        (unless compact-p
          (egaf-ui-icon-button 'refresh :id 'pod-refresh-btn :size 28.0
@@ -631,7 +633,6 @@
         :tooltip "切换中英文字体组合 (F)"
         :on-select (lambda (pid lbl)
                      (egaf-podcast-ui-apply-style app nil pid)
-                     (egaf-podcast-api-save-local-queue-async app)
                      (egaf-podcast-api-notify
                       app (format "已切换字体：%s" lbl) 'info 1.8)))
        (egaf-ui-button (if compact-p "" theme-lbl)
@@ -644,10 +645,9 @@
                                                 ('emacs    'daylight)
                                                 ('daylight 'cosmos)
                                                 (_         'emacs))))
-                                     (egaf-podcast-ui-apply-style app nxt nil)
-                                     (egaf-podcast-api-save-local-queue-async app))))))))
+                                     (egaf-podcast-ui-apply-style app nxt nil))))))))
 
-;;;; Episode Rows & Editorial Feed Sheet
+;;;; Memoized Episode Rows & Windowed Editorial Feed Sheet
 
 (defun egaf-podcast-ui--section-title (st title &optional right-node)
   "Render clean bold section heading TITLE with optional RIGHT-NODE."
@@ -656,36 +656,55 @@
                :color (egaf-style-get st :text) :ellipsis t)
     right-node))
 
-(cl-defun egaf-podcast-ui--episode-row (app st ep idx &key prefix source-list ranked
-                                            hide-podcast cw dom-collection
-                                            tag-text allow-delete-dl)
-  "Render one `EpisodeRow': rounded-square cover, prose, quick `+` & `▶'."
-  (let* ((cl (egaf-podcast-ui--client app))
+(egaf-defcomponent egaf-podcast-ui--episode-row-item
+    (&key ep idx prefix source-list ranked hide-podcast cw dom-collection
+          tag-text allow-delete-dl is-cur playing-p dl-percent)
+  "Memoized `EpisodeRow' isolated from playback clock ticks via explicit `:deps'."
+  :deps (list ep idx is-cur playing-p dl-percent cw ranked hide-podcast
+              allow-delete-dl tag-text)
+  (let* ((app (egaf-use-app))
+         (st (egaf-use-style))
+         (cl (egaf-podcast-ui--client app))
          (eid (plist-get ep :eid))
          (pid (plist-get ep :pid))
          (pfx (or prefix "feed"))
-         (cur-ep (egaf-get app :current-episode))
-         (is-cur (and cur-ep (equal eid (plist-get cur-ep :eid))))
-         (playing-p (and is-cur (eq (egaf-get app :play-state) 'playing)))
          (prog (or (plist-get ep :progress-sec) 0))
          (dur (max 1 (or (plist-get ep :duration) 1)))
          (pct (min 100 (round (* 100.0 (/ (float prog) (float dur))))))
          (done-p (or (plist-get ep :is-finished) (>= pct 96)))
          (resumable-p (and (> prog 10) (not done-p)))
-         (summary (or (plist-get ep :summary) ""))
+         (summary (egaf-podcast-ui--clamp-str (plist-get ep :summary) 92))
          (pod-title (or (plist-get ep :podcast-title) ""))
          (pod-color (or (plist-get ep :podcast-color) ""))
          (local-p (not (string-empty-p (or (plist-get ep :local-file) ""))))
          (bytes (or (plist-get ep :bytes) 0))
          (tx-p (plist-get ep :has-transcript))
-         (dl-eid (egaf-get app :downloading-eid))
-         (dl-prog (and dl-eid (equal dl-eid eid) (egaf-get app :download-progress)))
          (compact-p (and cw (< cw 480.0)))
-         (show-quick-add (and cw (>= cw 560.0) (not allow-delete-dl))))
+         (show-quick-add (and cw (>= cw 560.0) (not allow-delete-dl)))
+         (base-meta (string-join
+                     (delq nil
+                           (list tag-text
+                                 (egaf-podcast-ui--short-minutes dur)
+                                 (and tx-p "逐字稿")
+                                 (and done-p "已听完")))
+                     " · "))
+         (accent-meta
+          (string-join
+           (delq nil
+                 (list (when (numberp dl-percent)
+                         (format "缓存中 %d%%" dl-percent))
+                       (when (and local-p (not (numberp dl-percent)))
+                         (if (> bytes 0)
+                             (format "已离线 (%s)"
+                                     (egaf-podcast-api-format-bytes bytes))
+                           "已离线"))
+                       (when resumable-p
+                         (format "已听 %s"
+                                 (egaf-podcast-api-format-sec prog)))))
+           " · ")))
     (egaf-hstack
-     :key (format "%s-ep-%s" pfx eid)
      :id (intern (format "pod-ep-row-%s-%d" pfx idx))
-     :width 'fill :padding (if compact-p '(11 6) '(14 10))
+     :width 'fill :padding (if compact-p '(11 6) '(13 10))
      :gap (if compact-p 11.0 14.0) :align 'center :radius 12.0 :cursor 'hand
      :bg (when is-cur (egaf-podcast-ui--accent-wash st 0.08))
      :hover-style (unless is-cur
@@ -744,7 +763,8 @@
                                       (plist-get ep :pub-date)))
                         :size 11.5 :color (egaf-style-get st :text-subtle)
                         :flex-shrink 0.0 :ellipsis nil))))
-       (egaf-text (or (plist-get ep :title) "未命名单集")
+       (egaf-text (egaf-podcast-ui--clamp-str
+                   (or (plist-get ep :title) "未命名单集") 88)
                   :width 'fill :size (if compact-p 14.0 15.5) :weight 'bold
                   :line-height 1.34
                   :color (if is-cur
@@ -752,44 +772,18 @@
                            (egaf-style-get st :text))
                   :wrap t :max-lines 2)
        (when (and (not compact-p) (not (string-empty-p summary)))
-         (egaf-box :width 'fill :max-width 820.0 :padding '(0 44 0 0)
-           (egaf-text summary
-                      :width 'fill :size 12.5 :line-height 1.4
-                      :color (egaf-style-get st :text-secondary)
-                      :ellipsis t)))
-       ;; Read-only metadata uses pure semantic text colors & spacing (no borders/dots)
-       (egaf-hstack :gap 8.0 :align 'center :wrap t :overflow 'hidden
-         (when tag-text
-           (egaf-text tag-text :size 12.0 :weight 'medium
-                      :color (egaf-style-get st :text-muted) :ellipsis nil))
-         (egaf-text (egaf-podcast-ui--short-minutes dur)
-                    :size 12.0 :color (egaf-style-get st :text-muted)
-                    :ellipsis nil)
-         (when tx-p
-           (egaf-text "· 时间轴文稿" :size 11.5
-                      :color (egaf-style-get st :text-muted) :ellipsis nil))
-         (when dl-prog
-           (egaf-text (format "· 缓存中 %d%%"
-                              (or (plist-get dl-prog :percent) 0))
-                      :size 11.5 :font (egaf-podcast-ui--num-font st)
-                      :color (egaf-podcast-ui--accent st) :ellipsis nil))
-         (when (and local-p (not dl-prog))
-           (egaf-text (if (> bytes 0)
-                          (format "· 已离线 (%s)"
-                                  (egaf-podcast-api-format-bytes bytes))
-                        "· 已离线")
-                      :size 11.5 :font (egaf-podcast-ui--num-font st)
-                      :color (egaf-podcast-ui--accent st) :ellipsis nil))
-         (cond
-          (done-p
-           (egaf-text "· 已听完" :size 11.5
-                      :color (egaf-style-get st :text-subtle) :ellipsis nil))
-          (resumable-p
-           (egaf-text (format "· 已听 %s" (egaf-podcast-api-format-sec prog))
+         (egaf-text summary
+                    :width 'fill :size 12.5 :line-height 1.4
+                    :color (egaf-style-get st :text-secondary)
+                    :ellipsis t))
+       (egaf-hstack :gap 6.0 :align 'center :overflow 'hidden
+         (egaf-text base-meta :size 11.5
+                    :color (egaf-style-get st :text-muted) :ellipsis nil)
+         (unless (string-empty-p accent-meta)
+           (egaf-text (concat "· " accent-meta)
                       :size 11.5 :font (egaf-podcast-ui--num-font st)
                       :weight 'medium
-                      :color (egaf-podcast-ui--accent st) :ellipsis nil)))))
-     ;; Right Action Group: Delete Download / Quick Add to Queue + Play
+                      :color (egaf-podcast-ui--accent st) :ellipsis t))))
      (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
        (when allow-delete-dl
          (egaf-ui-icon-button
@@ -820,14 +814,24 @@
 (cl-defun egaf-podcast-ui--episode-sheet (app st episodes &key id prefix ranked
                                               hide-podcast cw empty-title empty-sub
                                               dom-collection dom-editable
-                                              on-dom-commit allow-delete-dl)
-  "Render clean episode list with subtle inset hairline dividers."
+                                              on-dom-commit allow-delete-dl
+                                              max-items on-show-more)
+  "Render progressive episode list subscribing only to primitive `:current-eid'."
   (let* ((cl (egaf-podcast-ui--client app))
-         (cur-ep (egaf-get app :current-episode))
-         (cur-eid (and cur-ep (plist-get cur-ep :eid)))
-         (vis-eps (if (and dom-collection (fboundp 'egaf-dom-draft-items))
+         (cur-eid (egaf-get app :current-eid))
+         (play-st (egaf-get app :play-state))
+         (dl-eid (egaf-get app :downloading-eid))
+         (dl-pct (when dl-eid
+                   (plist-get (egaf-get app :download-progress) :percent)))
+         (all-eps (if (and dom-collection (fboundp 'egaf-dom-draft-items))
                       (egaf-dom-draft-items app dom-collection episodes)
                     episodes))
+         (total (length all-eps))
+         (truncated-p (and (integerp max-items) (> max-items 0) (> total max-items)))
+         (vis-eps (if truncated-p
+                      (cl-subseq all-eps 0 max-items)
+                    all-eps))
+         (pfx (or prefix "sheet"))
          (dom-desc
           (when dom-collection
             (list :role 'collection
@@ -851,24 +855,43 @@
       (egaf-vstack
        :id id :width 'fill
        :dom dom-desc
-       (cl-loop for ep in vis-eps
-                for idx from 0
-                append
-                (delq nil
-                      (list
-                       (when (> idx 0)
-                         (egaf-box :width 'fill :padding '(0 10 0 84)
-                           (egaf-divider
-                            :color (egaf-style-get st :border-subtle))))
-                       (egaf-podcast-ui--episode-row
-                        app st ep idx
-                        :prefix (or prefix "sheet")
-                        :source-list vis-eps
-                        :ranked ranked
-                        :hide-podcast hide-podcast
-                        :cw cw
-                        :allow-delete-dl allow-delete-dl
-                        :dom-collection dom-collection))))))))
+       (append
+        (cl-loop for ep in vis-eps
+                 for idx from 0
+                 for eid = (plist-get ep :eid)
+                 for is-cur = (and cur-eid eid (equal eid cur-eid))
+                 for row-playing = (and is-cur (eq play-st 'playing))
+                 for row-dl = (and dl-eid eid (equal eid dl-eid) (or dl-pct 0))
+                 append
+                 (delq nil
+                       (list
+                        (when (> idx 0)
+                          (egaf-box :key (format "%s-div-%d" pfx idx)
+                                    :width 'fill :padding '(0 10 0 84)
+                            (egaf-divider
+                             :color (egaf-style-get st :border-subtle))))
+                        (egaf-podcast-ui--episode-row-item
+                         :key (format "%s-ep-%s" pfx (or eid idx))
+                         :ep ep :idx idx
+                         :prefix pfx
+                         :source-list all-eps
+                         :ranked ranked
+                         :hide-podcast hide-podcast
+                         :cw cw
+                         :allow-delete-dl allow-delete-dl
+                         :dom-collection dom-collection
+                         :is-cur is-cur
+                         :playing-p row-playing
+                         :dl-percent row-dl))))
+        (when (and truncated-p (functionp on-show-more))
+          (list
+           (egaf-hstack :key (format "%s-more" pfx)
+                        :width 'fill :justify 'center :padding '(12 0 4 0)
+             (egaf-ui-button
+              (format "加载更多单集（余 %d 集）" (- total (length vis-eps)))
+              :id (intern (format "pod-more-%s-btn" pfx))
+              :variant 'secondary :size 'xs :radius 999.0
+              :on-click (lambda (_e) (funcall on-show-more)))))))))))
 
 ;;;; Tab 1: `发现` (Sticky Zero-Jitter 4-Channel Peer Bar: `精选 · 榜单 · 分类 · 播客库`)
 
@@ -907,11 +930,10 @@
          (prog (max 0 (or (plist-get ep :progress-sec) 0)))
          (dur (max 1 (or (plist-get ep :duration) 1)))
          (frac (min 1.0 (max 0.02 (/ (float prog) (float dur)))))
-         (cur-ep (egaf-get app :current-episode))
-         (is-cur (and cur-ep (equal (plist-get ep :eid)
-                                    (plist-get cur-ep :eid))))
+         (cur-eid (egaf-get app :current-eid))
+         (is-cur (and cur-eid (equal (plist-get ep :eid) cur-eid)))
          (playing-p (and is-cur (eq (egaf-get app :play-state) 'playing)))
-         (pod-title (or (plist-get ep :podcast-title) "开放播客"))
+         (pod-title (or (plist-get ep :podcast-title) "播客"))
          (pod-color (or (plist-get ep :podcast-color) "")))
     (egaf-vstack
      :key (format "cont-%s" (plist-get ep :eid))
@@ -953,14 +975,15 @@
          (pid (plist-get ep :pid))
          (pod-title (or (plist-get ep :podcast-title) "精选单集"))
          (pod-color (or (plist-get ep :podcast-color) ""))
-         (quote-txt (let ((q (string-trim (or (plist-get ep :pick-comment) ""))))
-                      (if (not (string-empty-p q))
-                          q
-                        (or (plist-get ep :summary)
-                            "来自开放 RSS 订阅与热门目录的精选单集"))))
-         (cur-ep (egaf-get app :current-episode))
-         (is-cur (and cur-ep (equal (plist-get ep :eid)
-                                    (plist-get cur-ep :eid))))
+         (quote-txt (egaf-podcast-ui--clamp-str
+                     (let ((q (string-trim (or (plist-get ep :pick-comment) ""))))
+                       (if (not (string-empty-p q))
+                           q
+                         (or (plist-get ep :summary)
+                             "近期值得收听的热门播客单集")))
+                     96))
+         (cur-eid (egaf-get app :current-eid))
+         (is-cur (and cur-eid (equal (plist-get ep :eid) cur-eid)))
          (playing-p (and is-cur (eq (egaf-get app :play-state) 'playing))))
     (egaf-vstack
      :key (format "pick-%s" (plist-get ep :eid))
@@ -1018,16 +1041,18 @@
                                          (plist-get ep :pub-date)))))
                 :size 11.5 :color (egaf-style-get st :text-muted) :ellipsis t))))
 
-(defun egaf-podcast-ui--podcast-card (app st pod idx)
-  "Render podcast directory card with real cover & local RSS subscribe pill."
-  (let* ((cl (egaf-podcast-ui--client app))
+(egaf-defcomponent egaf-podcast-ui--podcast-card-item (&key pod idx)
+  "Memoized podcast directory card for `< 1 ms' optimistic `+ 订阅' updates."
+  :deps (list pod idx)
+  (let* ((app (egaf-use-app))
+         (st (egaf-use-style))
+         (cl (egaf-podcast-ui--client app))
          (sub-p (plist-get pod :subscribed))
          (title (or (plist-get pod :title) "未命名播客"))
          (cat (or (plist-get pod :category) ""))
          (ep-cnt (or (plist-get pod :episode-count) 0))
          (color (or (plist-get pod :color) "")))
     (egaf-vstack
-     :key (format "pod-%s" (plist-get pod :pid))
      :id (intern (format "pod-card-%d" idx))
      :width 'fill :padding '(14 15) :gap 10.0 :radius 14.0 :cursor 'hand
      :bg (egaf-style-get st :bg-subtle)
@@ -1041,7 +1066,7 @@
          (egaf-text title :size 14.5 :weight 'bold
                     :color (egaf-style-get st :text) :ellipsis t)
          (egaf-text (if (string-empty-p (or (plist-get pod :author) ""))
-                        "开放 RSS 播客"
+                        "播客节目"
                       (plist-get pod :author))
                     :size 12.0 :color (egaf-style-get st :text-muted) :ellipsis t)
          (egaf-text (cond
@@ -1051,7 +1076,7 @@
                       (format "%d 集" ep-cnt))
                      ((not (string-empty-p cat))
                       cat)
-                     (t "开放 RSS"))
+                     (t "RSS 订阅"))
                     :size 11.0 :color (egaf-style-get st :text-subtle)
                     :ellipsis t))
        (egaf-ui-button (if sub-p "已订阅" "+ 订阅")
@@ -1063,10 +1088,16 @@
                                    (egaf-podcast-api-toggle-subscribe
                                     cl app pod))))
      (unless (string-empty-p (or (plist-get pod :brief) ""))
-       (egaf-text (plist-get pod :brief)
+       (egaf-text (egaf-podcast-ui--clamp-str (plist-get pod :brief) 96)
                   :width 'fill :size 12.0 :line-height 1.42
                   :color (egaf-style-get st :text-secondary)
                   :wrap t :max-lines 2)))))
+
+(defun egaf-podcast-ui--podcast-card (_app _st pod idx)
+  "Instantiate memoized `egaf-podcast-ui--podcast-card-item' for POD at IDX."
+  (egaf-podcast-ui--podcast-card-item
+   :key (format "pod-%s-%d" (or (plist-get pod :pid) idx) idx)
+   :pod pod :idx idx))
 
 (defun egaf-podcast-ui--render-category-channel (app st cw)
   "Render dedicated `分类' peer view (`近期热门' · `为你推荐' · `全部节目')."
@@ -1086,7 +1117,6 @@
          (eps (egaf-get app :category-episodes))
          (loading (egaf-get app :category-loading)))
     (egaf-vstack :id 'pod-category-channel :width 'fill :gap 16.0
-      ;; Calm Neutral Genre Chips (`secondary' / `ghost', zero `:accent-soft')
       (egaf-hstack :id 'pod-cat-strip :width 'fill :gap 6.0 :align 'center :wrap t
         (append
          (cl-loop for c in vis-cats
@@ -1146,7 +1176,7 @@
                st (format "%s · 推荐单集 (%d)" cat-name (length eps)))
               (egaf-podcast-ui--episode-sheet
                app st eps
-               :id 'pod-cat-eps-sheet :prefix "catep" :cw cw)))
+               :id 'pod-cat-eps-sheet :prefix "catep" :cw cw :max-items 24)))
           (when (and (null pods) (null eps))
             (egaf-ui-empty-state "该分类下暂无节目"
                                  :subtitle "切换「全部节目」或选择其他分类看看"
@@ -1169,26 +1199,26 @@
          (tech-pods (egaf-get app :discover-tech-podcasts))
          (disc-eps (or (egaf-get app :discover-episodes) chart-eps))
          (in-progress
-          (let ((seen (make-hash-table :test #'equal))
-                (out nil))
-            (dolist (e (append (egaf-get app :history)
-                               (egaf-get app :queue)
-                               (egaf-get app :inbox)))
-              (let ((eid (plist-get e :eid))
-                    (prog (or (plist-get e :progress-sec) 0))
-                    (dur (max 1 (or (plist-get e :duration) 1))))
-                (when (and eid (not (gethash eid seen))
-                           (> prog 15)
-                           (not (plist-get e :is-finished))
-                           (< (/ (float prog) (float dur)) 0.96))
-                  (puthash eid t seen)
-                  (push e out))))
-            (nreverse out)))
+          (when (eq dsub 'picks)
+            (let ((seen (make-hash-table :test #'equal))
+                  (out nil))
+              (dolist (e (append (egaf-get app :history)
+                                 (egaf-get app :queue)
+                                 (egaf-get app :inbox)))
+                (let ((eid (plist-get e :eid))
+                      (prog (or (plist-get e :progress-sec) 0))
+                      (dur (max 1 (or (plist-get e :duration) 1))))
+                  (when (and eid (not (gethash eid seen))
+                             (> prog 15)
+                             (not (plist-get e :is-finished))
+                             (< (/ (float prog) (float dur)) 0.96))
+                    (puthash eid t seen)
+                    (push e out))))
+              (nreverse out))))
          (home-err (egaf-get app :home-error))
          (pad-x (if (< cw 600.0) 14.0 26.0))
          (tab-gap (if (< cw 460.0) 4.0 12.0)))
     (egaf-vstack :width 'fill :flex 1.0 :overflow 'hidden
-      ;; Sticky Zero-Jitter 4-Channel Peer Tabbar + Region Switcher + Refresh
       (egaf-hstack
        :id 'pod-discover-tabbar :width 'fill :height 40.0 :flex-shrink 0.0
        :padding (list 2 pad-x 0 pad-x) :justify 'between :align 'center
@@ -1205,7 +1235,7 @@
                    :bg (egaf-style-get st :surface-2)
                    :border (egaf-style-get st :border-subtle) :border-width 1.0
                    :hover-style (list :bg (egaf-style-get st :surface-hover))
-                   :tooltip "切换中文 / 全球 (Global) 开放播客目录"
+                   :tooltip "切换中文 / 全球 (Global) 播客目录"
                    :on-click (lambda (_e)
                                (egaf-podcast-api-switch-country cl app))
            (egaf-text (if (equal country "US") "Global" "中文")
@@ -1251,14 +1281,14 @@
             ('podcasts
              (egaf-vstack :width 'fill :gap 12.0
                (egaf-podcast-ui--section-title
-                st (format "开放播客库 (%d)" (length pods))
+                st (format "热门播客 (%d)" (length pods))
                 (egaf-ui-button "+ 添加自定义 RSS"
                                 :variant 'ghost :size 'xs :radius 999.0
                                 :on-click (lambda (_e)
                                             (egaf-podcast-ui--open-add-feed app))))
                (if (null pods)
                    (egaf-ui-empty-state
-                    "正在同步开放播客目录…"
+                    "正在同步播客目录…"
                     :subtitle "也可点击右上角「订阅源」直接粘贴任意 RSS 或 OPML"
                     :icon 'radio)
                  (egaf-grid :id 'pod-pods-grid :width 'fill
@@ -1268,7 +1298,6 @@
                             collect (egaf-podcast-ui--podcast-card app st p idx))))))
             (_
              (egaf-vstack :width 'fill :gap 22.0
-               ;; 0. 继续收听 (Continue Listening)
                (when in-progress
                  (egaf-vstack :width 'fill :gap 10.0
                    (egaf-podcast-ui--section-title
@@ -1287,7 +1316,6 @@
                               for idx from 0
                               collect (egaf-podcast-ui--continue-card
                                        app st ep idx in-progress)))))
-               ;; 1. 今日精选单集
                (when picks
                  (egaf-vstack :width 'fill :gap 12.0
                    (egaf-podcast-ui--section-title st "今日精选单集")
@@ -1298,7 +1326,6 @@
                               for idx from 0
                               collect (egaf-podcast-ui--editorial-pick-card
                                        app st ep idx picks)))))
-               ;; 2. 为你推荐 · 近期更新
                (when disc-eps
                  (egaf-vstack :width 'fill :gap 8.0
                    (egaf-podcast-ui--section-title
@@ -1311,9 +1338,8 @@
                                                 (egaf-podcast-api-refresh-discover
                                                  cl app))))
                    (egaf-podcast-ui--episode-sheet
-                    app st (cl-subseq disc-eps 0 (min 4 (length disc-eps)))
+                    app st (cl-subseq disc-eps 0 (min 3 (length disc-eps)))
                     :id 'pod-discover-sheet :prefix "disc" :cw cw)))
-               ;; 3. 科技前沿专题播客
                (when tech-pods
                  (egaf-vstack :width 'fill :gap 12.0
                    (egaf-podcast-ui--section-title
@@ -1332,7 +1358,6 @@
                               for idx from 0
                               collect (egaf-podcast-ui--podcast-card
                                        app st p (+ 200 idx))))))
-               ;; 4. 热门播客榜预览
                (egaf-vstack :width 'fill :gap 10.0
                  (egaf-podcast-ui--section-title
                   st "热门播客榜"
@@ -1349,13 +1374,12 @@
                                                   (egaf-set app :discover-sub
                                                             'charts))))))
                  (egaf-podcast-ui--episode-sheet
-                  app st (cl-subseq chart-eps 0 (min 4 (length chart-eps)))
+                  app st (cl-subseq chart-eps 0 (min 3 (length chart-eps)))
                   :id 'pod-chart-sheet :prefix "chart" :ranked t :cw cw))
-               ;; 5. 开放播客目录预览
                (when pods
                  (egaf-vstack :width 'fill :gap 12.0
                    (egaf-podcast-ui--section-title
-                    st "开放播客库"
+                    st "热门播客"
                     (egaf-ui-button "全部节目"
                                     :id 'pod-goto-pods-btn
                                     :variant 'ghost :size 'xs :radius 999.0
@@ -1370,7 +1394,7 @@
                               collect (egaf-podcast-ui--podcast-card
                                        app st p idx)))))))))))))
 
-;;;; Tab 2: `订阅` (Collapsible RSS Cover Shelf + Inline Filter + Updates Feed)
+;;;; Tab 2: `订阅` (Collapsible RSS Cover Shelf + Inline Filter + Windowed Updates)
 
 (defun egaf-podcast-ui--resolve-sub-tile-dp ()
   "Resolve `egaf-podcast-subscription-icon-size' (`'auto' default) into `1x dp'."
@@ -1551,10 +1575,11 @@
                         :ellipsis t)))))))))
 
 (defun egaf-podcast-ui--render-subscriptions (app st cw)
-  "Render Tab 2 `订阅': Open-RSS Cover Strip + Chronological Updates Feed."
+  "Render Tab 2 `订阅': Cover Strip + Windowed Chronological Updates Feed."
   (let* ((cl (egaf-podcast-ui--client app))
          (subs (egaf-get app :subscriptions))
          (inbox (egaf-get app :inbox))
+         (limit (or (egaf-get app :inbox-limit) 16))
          (filter (egaf-get app :sub-filter 'all))
          (starred-pids (cl-loop for p in subs
                                 when (plist-get p :starred)
@@ -1568,12 +1593,16 @@
             ('unplayed
              (cl-remove-if (lambda (e) (plist-get e :is-finished)) inbox))
             (_ inbox)))
+         (total-filtered (length filtered))
          (unplayed-cnt (cl-count-if-not
                         (lambda (e) (plist-get e :is-finished)) filtered))
-         (pad-x (if (< cw 600.0) 14.0 26.0)))
+         (pad-x (if (< cw 600.0) 14.0 26.0))
+         (more-fn (lambda (&rest _)
+                    (egaf-podcast-ui--bump-limit app :inbox-limit total-filtered))))
     (egaf-scroll :key 'pod-sub-scroll :scroll-id 'pod-sub-scroll
                  :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
                  :show-scrollbar t
+                 :on-reach-end more-fn
       (egaf-vstack :width 'fill :padding (list 10 pad-x 22 pad-x) :gap 18.0
         (egaf-podcast-ui--subscription-shelf app st subs cw)
         (egaf-divider :color (egaf-style-get st :border-subtle))
@@ -1584,26 +1613,33 @@
                             :id 'pod-sub-filter-all :size 'xs :radius 999.0
                             :variant (if (eq filter 'all) 'secondary 'ghost)
                             :active (eq filter 'all)
-                            :on-click (lambda (_e) (egaf-set app :sub-filter 'all)))
+                            :on-click (lambda (_e)
+                                        (egaf-batch
+                                          (egaf-set app :sub-filter 'all)
+                                          (egaf-set app :inbox-limit 16))))
             (egaf-ui-button "星标常听"
                             :id 'pod-sub-filter-starred :size 'xs :radius 999.0
                             :icon 'star
                             :variant (if (eq filter 'starred) 'secondary 'ghost)
                             :active (eq filter 'starred)
                             :on-click (lambda (_e)
-                                        (egaf-set app :sub-filter 'starred)))
+                                        (egaf-batch
+                                          (egaf-set app :sub-filter 'starred)
+                                          (egaf-set app :inbox-limit 16))))
             (egaf-ui-button "未听完"
                             :id 'pod-sub-filter-unplayed :size 'xs :radius 999.0
                             :variant (if (eq filter 'unplayed) 'secondary 'ghost)
                             :active (eq filter 'unplayed)
                             :on-click (lambda (_e)
-                                        (egaf-set app :sub-filter 'unplayed))))
+                                        (egaf-batch
+                                          (egaf-set app :sub-filter 'unplayed)
+                                          (egaf-set app :inbox-limit 16)))))
           (egaf-hstack :gap 6.0 :align 'center :wrap t
             (when (> unplayed-cnt 0)
               (egaf-ui-button "全部已听"
                               :id 'pod-sub-mark-read-btn :variant 'ghost
                               :size 'xs :icon 'check :radius 999.0
-                              :tooltip "将当前收件箱列表全部标记为已听完"
+                              :tooltip "将当前更新列表全部标记为已听完"
                               :on-click (lambda (_e)
                                           (egaf-podcast-api-mark-finished
                                            cl app filtered t))))
@@ -1624,13 +1660,15 @@
          app st filtered
          :id 'pod-inbox-sheet :prefix "inbox" :cw cw
          :dom-collection 'inbox
+         :max-items limit
+         :on-show-more more-fn
          :empty-title "该筛选下暂无更新"
          :empty-sub "切换到「全部更新」或点击右上角添加更多 RSS 订阅源")))))
 
-;;;; Tab 3: `我的` (Local Ledger + `收听历史 · 我的收藏 · 书签笔记 · 离线下载`)
+;;;; Tab 3: `我的` (`收听统计` + `收听历史 · 我的收藏 · 书签笔记 · 离线下载`)
 
 (defun egaf-podcast-ui--mileage-hero-card (app st subs cw)
-  "Render local `Listening Stats' hero & per-podcast cover-tip bar chart."
+  "Render `收听统计' hero & per-podcast cover-tip bar chart."
   (let* ((stats (egaf-get app :user-stats))
          (mtab (egaf-get app :mileage-tab 'total))
          (total-sec (or (and stats (plist-get stats :total-played-seconds)) 0))
@@ -1670,18 +1708,17 @@
      :bg (egaf-style-get st :bg-subtle)
      (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
        (egaf-hstack :gap 12.0 :align 'center :overflow 'hidden
-         (egaf-box :width 44.0 :height 44.0 :radius 12.0 :flex-shrink 0.0
+         (egaf-box :width 42.0 :height 42.0 :radius 12.0 :flex-shrink 0.0
                    :align 'center :justify 'center
                    :bg (egaf-podcast-ui--sheet-bg st)
-           (egaf-podcast-ui--podcast-mark st 24.0))
+           (egaf-podcast-ui--podcast-mark st 22.0))
          (egaf-vstack :gap 2.0 :overflow 'hidden
-           (egaf-text "本地播客收听账本" :size 16.0 :weight 'bold
+           (egaf-text "收听统计" :size 16.0 :weight 'bold
                       :color (egaf-style-get st :text) :ellipsis t)
-           (egaf-text (format "开放 RSS 与 OPML · 零账号绑定 · 已订阅 %d 档播客"
-                              sub-cnt)
+           (egaf-text (format "已订阅 %d 档播客" sub-cnt)
                       :size 12.0 :color (egaf-style-get st :text-muted)
                       :ellipsis t)))
-       (egaf-ui-button "OPML 管理"
+       (egaf-ui-button "导入 / 导出"
                        :id 'pod-profile-opml-btn
                        :variant 'secondary :size 'xs :radius 999.0
                        :on-click (lambda (_e) (egaf-podcast-ui--open-add-feed app))))
@@ -1702,18 +1739,17 @@
          (egaf-text (format "近 7 天 %s   ·   近 30 天 %s"
                             (egaf-podcast-api-format-hours d7-sec)
                             (egaf-podcast-api-format-hours d30-sec))
-                    :size 12.5 :color (egaf-style-get st :text-secondary) :wrap t))
-       (egaf-podcast-ui--podcast-mark st 42.0))
+                    :size 12.5 :color (egaf-style-get st :text-secondary) :wrap t)))
 
      (egaf-vstack :width 'fill :gap 10.0 :padding '(4 0 0 0)
        (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0 :wrap t
-         (egaf-text "常听播客分布" :size 12.5 :weight 'bold
+         (egaf-text "常听播客排行" :size 12.5 :weight 'bold
                     :color (egaf-style-get st :text-muted))
          (egaf-ui-segmented
           '((total "累计") (thirty-days "近 30 天") (seven-days "近 7 天"))
           :id 'pod-mileage-tabs :bind :mileage-tab :item-width 68.0))
        (if (null shown-pods)
-           (egaf-text "开始收听任意单集后，本机收听时长会自动按播客统计在这里"
+           (egaf-text "收听任意单集后，收听时长会自动按播客统计在这里"
                       :size 12.0 :color (egaf-style-get st :text-muted))
          (egaf-vstack :width 'fill :gap 8.0
            (cl-loop for pod in shown-pods
@@ -1769,7 +1805,7 @@
                   :radius 16.0 :bg (egaf-style-get st :bg-subtle)
           (egaf-ui-empty-state
            "暂无时间点书签"
-           :subtitle "收听时按 m 键或 C 键摘录，即可在此跨单集检索与跳播所有精彩节点"
+           :subtitle "收听时按 m 键或 C 键摘录，即可在此跨单集检索与跳播精彩节点"
            :icon 'star))
       (egaf-vstack :id 'pod-bookmarks-sheet :width 'fill
         (cl-loop for bm in bookmarks
@@ -1871,12 +1907,13 @@
                                              target-sec))))))))))))))
 
 (defun egaf-podcast-ui--render-profile (app st cw)
-  "Render Tab 3 `我的': Ledger + History / Favorites / Bookmarks / Downloads."
+  "Render Tab 3 `我的': `收听统计' + History / Favorites / Bookmarks / Downloads."
   (let* ((cl (egaf-podcast-ui--client app))
          (ptab (egaf-get app :profile-tab 'history))
          (subs (egaf-get app :subscriptions))
          (dls (egaf-get app :downloads))
          (dl-prog (egaf-get app :download-progress))
+         (limit (or (egaf-get app :history-limit) 16))
          (total-bytes (cl-reduce #'+ dls
                                  :key (lambda (e) (or (plist-get e :bytes) 0))
                                  :initial-value 0))
@@ -1884,10 +1921,14 @@
          (rows (pcase ptab
                  ('favorites (egaf-get app :favorites))
                  ('downloads dls)
-                 (_          (egaf-get app :history)))))
+                 (_          (egaf-get app :history))))
+         (total-rows (length rows))
+         (more-fn (lambda (&rest _)
+                    (egaf-podcast-ui--bump-limit app :history-limit total-rows))))
     (egaf-scroll :key 'pod-profile-scroll :scroll-id 'pod-profile-scroll
                  :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
                  :show-scrollbar t
+                 :on-reach-end (when (memq ptab '(history favorites)) more-fn)
       (egaf-vstack :width 'fill :padding (list 10 pad-x 22 pad-x) :gap 20.0
         (egaf-podcast-ui--mileage-hero-card app st subs cw)
         (egaf-vstack :width 'fill :gap 12.0
@@ -1899,7 +1940,8 @@
                (bookmarks "书签笔记")
                (downloads "离线下载"))
              :id 'pod-profile-tabs :bind :profile-tab
-             :item-width (if (< cw 500.0) 68.0 84.0))
+             :item-width (if (< cw 500.0) 68.0 84.0)
+             :on-change (lambda (_nxt) (egaf-set app :history-limit 16)))
             (when (eq ptab 'downloads)
               (egaf-hstack :gap 10.0 :align 'center
                 (when (> total-bytes 0)
@@ -1951,10 +1993,11 @@
              (egaf-podcast-ui--episode-sheet
               app st rows :id 'pod-favorites-sheet :prefix "fav" :cw cw
               :dom-collection 'favorites :dom-editable t
+              :max-items limit :on-show-more more-fn
               :on-dom-commit (lambda (diff rb)
                                (egaf-podcast-dom-commit-favorites cl app diff rb))
               :empty-title "暂无收藏单集"
-              :empty-sub "在播放页点星标或按 f 即可将单集保存到本机收藏"))
+              :empty-sub "在播放页点心形图标或按 f 即可将单集加入收藏"))
             ('downloads
              (egaf-podcast-ui--episode-sheet
               app st rows :id 'pod-downloads-sheet :prefix "dl" :cw cw
@@ -1966,13 +2009,14 @@
              (egaf-podcast-ui--episode-sheet
               app st rows :id 'pod-history-sheet :prefix "hist" :cw cw
               :dom-collection 'history
+              :max-items limit :on-show-more more-fn
               :empty-title "暂无收听历史"
               :empty-sub "收听过的单集与秒级进度会自动记录在本机"))))))))
 
 ;;;; Podcast Detail Page & Search Results Page
 
 (defun egaf-podcast-ui--render-podcast-detail (app st cw)
-  "Render Podcast Detail page with in-podcast search, prefs & related shows."
+  "Render Podcast Detail page with in-podcast search, windowing, prefs & related."
   (let* ((cl (egaf-podcast-ui--client app))
          (det (egaf-get app :podcast-detail))
          (pod (plist-get det :podcast))
@@ -1980,6 +2024,7 @@
          (eps (plist-get det :episodes))
          (related (plist-get det :related))
          (order (or (plist-get det :order) "desc"))
+         (limit (or (egaf-get app :detail-limit) 16))
          (det-q (string-trim (or (egaf-get app :detail-query) "")))
          (only-unplayed (egaf-get app :detail-only-unplayed))
          (base-eps (if (not (string-empty-p det-q))
@@ -1989,14 +2034,18 @@
                       (cl-remove-if (lambda (e) (plist-get e :is-finished))
                                     base-eps)
                     base-eps))
+         (total-vis (length vis-eps))
          (ppref (and pid (egaf-podcast-api-podcast-pref app pid)))
          (sub-p (and pod (plist-get pod :subscribed)))
          (furl (or (and pod (plist-get pod :feed-url)) ""))
          (pod-color (or (and pod (plist-get pod :color)) ""))
-         (pad-x (if (< cw 600.0) 14.0 26.0)))
+         (pad-x (if (< cw 600.0) 14.0 26.0))
+         (more-fn (lambda (&rest _)
+                    (egaf-podcast-ui--bump-limit app :detail-limit total-vis))))
     (egaf-scroll :key 'pod-detail-scroll :scroll-id 'pod-detail-scroll
                  :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
                  :show-scrollbar t
+                 :on-reach-end more-fn
       (egaf-vstack :width 'fill :padding (list 10 pad-x 24 pad-x) :gap 18.0
         (if (null pod)
             (egaf-ui-skeleton :height 136.0 :lines 4 :gap 12.0 :animate t)
@@ -2025,7 +2074,7 @@
                                           (or (plist-get pod :episode-count) 0))
                                      (if (string-empty-p furl)
                                          ""
-                                       "   ·   开放 RSS"))
+                                       "   ·   RSS"))
                              :size 12.0
                              :color (egaf-style-get st :text-secondary)
                              :wrap t)
@@ -2079,7 +2128,7 @@
                     (egaf-ui-icon-button
                      'refresh :id 'pod-refresh-feed-btn
                      :size 26.0 :variant 'ghost :radius 999.0
-                     :tooltip "强制重新拉取该播客最新 RSS XML"
+                     :tooltip "强制重新拉取该播客最新 RSS"
                      :on-click (lambda (_e)
                                  (egaf-podcast-api-open-podcast
                                   cl app pod order t))))))
@@ -2089,7 +2138,6 @@
                            :color (egaf-style-get st :text-secondary)
                            :wrap t :max-lines 4)))
 
-            ;; In-Podcast Episode Search & Triage Bar
             (egaf-hstack :width 'fill :justify 'between :align 'center
                          :gap 8.0 :wrap t
               (egaf-ui-search-bar
@@ -2106,8 +2154,10 @@
                                 :variant (if only-unplayed 'secondary 'ghost)
                                 :active only-unplayed :size 'xs :radius 999.0
                                 :on-click (lambda (_e)
-                                            (egaf-update app :detail-only-unplayed
-                                                         #'not)))
+                                            (egaf-batch
+                                              (egaf-update app :detail-only-unplayed
+                                                           #'not)
+                                              (egaf-set app :detail-limit 16))))
                 (egaf-ui-button (if (equal order "asc") "最早发布 ↑" "最新发布 ↓")
                                 :id 'pod-order-btn
                                 :variant 'ghost :size 'xs :radius 999.0
@@ -2127,6 +2177,7 @@
             (egaf-podcast-ui--episode-sheet
              app st vis-eps
              :id 'pod-detail-ep-sheet :prefix "podep" :hide-podcast t :cw cw
+             :max-items limit :on-show-more more-fn
              :empty-title (cond
                            ((egaf-get app :detail-loading)
                             "正在同步 RSS 单集列表…")
@@ -2138,7 +2189,7 @@
 
             (when related
               (egaf-vstack :width 'fill :gap 12.0 :padding '(6 0 0 0)
-                (egaf-podcast-ui--section-title st "同类开放播客推荐")
+                (egaf-podcast-ui--section-title st "相关推荐")
                 (egaf-grid :id 'pod-related-grid :width 'fill
                            :cols (egaf-podcast-ui--cols-for cw 3 250.0) :gap 14.0
                   (cl-loop for p in related
@@ -2163,7 +2214,6 @@
                  :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
                  :show-scrollbar t
       (egaf-vstack :width 'fill :padding (list 10 pad-x 22 pad-x) :gap 16.0
-        ;; Presets & Search History Chips
         (when (or presets shist)
           (egaf-vstack :width 'fill :gap 10.0
             (when shist
@@ -2202,7 +2252,6 @@
                                         (egaf-podcast-api-search
                                          cl app tpr)))))))))
 
-        ;; Live Search-As-You-Type Suggestions
         (when (and suggests (not loading))
           (egaf-vstack :width 'fill :gap 8.0
             (egaf-text "即时匹配播客" :size 12.5 :weight 'bold
@@ -2243,6 +2292,7 @@
              (t
               (egaf-podcast-ui--episode-sheet
                app st eps :id 'pod-search-sheet :prefix "srch" :cw cw
+               :max-items 25
                :empty-title "未找到匹配的单集"
                :empty-sub "也可直接粘贴任意 RSS 订阅链接或公开播客单集链接")))))))))
 
@@ -2274,7 +2324,7 @@
     (egaf-text (cond
                 ((null ep)
                  (if loading
-                     "正在同步开放 RSS 订阅源…"
+                     "正在同步播客订阅源…"
                    "点击任意单集即可起播"))
                 (narrow-time
                  (format "%s/%s"
@@ -2312,7 +2362,7 @@
          (vol (float (or (egaf-get app :volume) 75.0)))
          (muted (or (egaf-get app :muted) (<= vol 0.0)))
          (dsp-on (or (egaf-get app :trim-silence) (egaf-get app :voice-boost)))
-         (pod-title (or (and ep (plist-get ep :podcast-title)) "开放播客"))
+         (pod-title (or (and ep (plist-get ep :podcast-title)) "播客"))
          (pod-color (or (and ep (plist-get ep :podcast-color)) ""))
          (narrow-p (< vw 500.0)))
     (egaf-box :width 'fill :flex-shrink 0.0
@@ -2329,7 +2379,7 @@
        (egaf-hstack
         :id 'pod-open-player-btn :flex 1.0 :gap 11.0 :align 'center
         :overflow 'hidden :cursor 'hand
-        :tooltip "点击展开单集全屏波形播放页 (e)"
+        :tooltip "点击展开单集播放页 (e)"
         :on-click (lambda (_e)
                     (egaf-podcast-ui--open-episode-player app ep nil 'shownotes))
         (egaf-podcast-ui--cover-box st (and ep (plist-get ep :cover))
@@ -2406,7 +2456,6 @@
      :width 'fill :height 52.0 :flex-shrink 0.0
      :bg (egaf-style-get st :surface-chrome)
      :border-top (list 1.0 (egaf-style-get st :border-chrome))
-     ;; Tab 1: 发现 (fixed size 11.0 & fixed weight 'medium — zero bold jitter)
      (let ((act (eq active-tab 'discover)))
        (egaf-vstack :id 'pod-tab-discover :height 52.0 :gap 2.0
                     :align 'center :justify 'center :cursor 'hand :focusable t
@@ -2415,7 +2464,6 @@
          (egaf-podcast-ui--podcast-mark st 20.0 (if act acc muted))
          (egaf-text "发现" :size 11.0 :weight 'medium
                     :color (if act acc muted) :ellipsis nil)))
-     ;; Tab 2: 订阅
      (let ((act (eq active-tab 'subscriptions)))
        (egaf-vstack :id 'pod-tab-subscriptions :height 52.0 :gap 3.0
                     :align 'center :justify 'center :cursor 'hand :focusable t
@@ -2428,7 +2476,6 @@
                        :width 6.5 :height 6.5 :radius 999.0 :bg acc)))
          (egaf-text "订阅" :size 11.0 :weight 'medium
                     :color (if act acc muted) :ellipsis nil)))
-     ;; Tab 3: 我的
      (let ((act (eq active-tab 'profile)))
        (egaf-vstack :id 'pod-tab-profile :height 52.0 :gap 3.0
                     :align 'center :justify 'center :cursor 'hand :focusable t
@@ -2438,31 +2485,28 @@
          (egaf-text "我的" :size 11.0 :weight 'medium
                     :color (if act acc muted) :ellipsis nil))))))
 
-;;;; Deep Cover-Atmosphere Full-Screen Episode Player
+;;;; Calm Host-Theme Episode Player Studio (Frameless Symmetric Soundwave)
 
 (defun egaf-podcast-ui--waveform-scrubber (app st pos dur bins bookmarks
-                                               bar-accent &optional light-surface
-                                               hov-sig)
-  "Render 40-bar 52px waveform scrubber with hover timestamp & bookmark pills."
+                                               &optional hov-sig compact)
+  "Render 1-node frameless symmetric `egaf-vector' soundwave (`38px') + times."
   (let* ((cl (egaf-podcast-ui--client app))
          (safe-dur (max 1.0 (float (or dur 1.0))))
          (frac (min 1.0 (max 0.0 (/ (float (or pos 0.0)) safe-dur))))
          (hov-frac (and hov-sig (egaf-sig-get hov-sig)))
          (eff-bins (if (and (listp bins) (>= (length bins) 8))
                        bins
-                     (make-list 40 8)))
-         (n (length eff-bins))
+                     '(8 13 10 17 22 14 19 25 16 11
+                       18 24 15 20 27 19 14 21 16 12
+                       22 28 18 15 24 20 13 19 23 17
+                       12 20 25 16 14 21 18 13 16 10)))
+         (n-bins (length eff-bins))
          (max-v (float (max 1 (apply #'max eff-bins))))
-         (sorted (sort (copy-sequence eff-bins) #'<))
-         (median (float (max 1 (nth (/ n 2) sorted))))
-         (time-col (if light-surface "#334155" "#FFFFFFEC"))
-         (rem-col (if light-surface "#64748B" "#FFFFFFA8"))
-         (box-bg (if light-surface "#0F172A0D" "#FFFFFF14"))
-         (played-fill (if light-surface
-                          (egaf-color-alpha bar-accent 0.12)
-                        "#FFFFFF12"))
-         (unplayed-col (if light-surface "#94A3B855" "#FFFFFF2E"))
-         (line-col (if light-surface bar-accent "#FFFFFFE8"))
+         (acc (egaf-podcast-ui--accent st))
+         (preview-col (egaf-color-alpha acc 0.48))
+         (track-col (or (egaf-style-get st :track)
+                        (egaf-color-alpha (egaf-style-get st :text-muted) 0.26)))
+         (wf-h (if compact 32.0 38.0))
          (seek-ev
           (lambda (ev commit-p)
             (let* ((f (max 0.0 (min 1.0
@@ -2471,27 +2515,10 @@
               (if commit-p
                   (egaf-podcast-api-seek cl app target)
                 (egaf-set app :pos-sec target))))))
-    (egaf-vstack :width 'fill :gap 7.0
-      (egaf-hstack :width 'fill :justify 'between :align 'center :dom-ignore t
-        (egaf-hstack :gap 8.0 :align 'center
-          (egaf-text (egaf-podcast-api-format-sec pos)
-                     :size 14.0 :weight 'bold
-                     :font (egaf-podcast-ui--num-font st)
-                     :color time-col :ellipsis nil)
-          (when (numberp hov-frac)
-            (egaf-text (format "→ %s"
-                               (egaf-podcast-api-format-sec
-                                (* hov-frac safe-dur)))
-                       :size 12.0 :font (egaf-podcast-ui--num-font st)
-                       :color bar-accent :ellipsis nil)))
-        (egaf-text (egaf-podcast-api-format-remaining pos safe-dur)
-                   :size 14.0 :weight 'bold :font (egaf-podcast-ui--num-font st)
-                   :color rem-col :ellipsis nil))
-
-      (egaf-zstack
-       :id 'pod-waveform-box :width 'fill :height 52.0 :radius 10.0 :clip t
-       :cursor 'hand :focusable t
-       :bg box-bg
+    (egaf-vstack :width 'fill :gap 4.0
+      (egaf-vector
+       :id 'pod-waveform-box
+       :width 'fill :height wf-h :cursor 'hand :focusable t
        :on-pointer-move
        (when hov-sig
          (lambda (ev)
@@ -2503,48 +2530,66 @@
        :on-click (lambda (ev) (funcall seek-ev ev t))
        :on-drag (lambda (ev)
                   (funcall seek-ev ev (eq (plist-get ev :phase) 'end)))
-       (when (> frac 0.004)
-         (egaf-box :width (list :ratio frac) :height 52.0
-                   :bg played-fill :pointer-events 'none))
-       (egaf-hstack :width 'fill :height 52.0 :padding '(8 10 6 10) :gap 2.5
-                    :align 'end :justify 'between :pointer-events 'none
-         (cl-loop for v in eff-bins
-                  for i from 0
-                  for bar-f = (/ (+ (float i) 0.5) (float n))
-                  for norm = (sqrt (/ (float (max 0 v)) max-v))
-                  for bh = (+ 7.0 (* 30.0 norm))
-                  for played-p = (<= bar-f frac)
-                  for peak-p = (and (> max-v 2.0)
-                                    (>= (float v) (max 3.0 (* 1.65 median))))
-                  collect
-                  (egaf-zstack :key (format "wfb-%d" i)
-                               :flex 1.0 :max-width 5.2 :height bh
-                               :align 'center :justify 'end
-                    (egaf-box :width 'fill :height bh :radius 99.0
-                              :bg (if played-p bar-accent unplayed-col))
-                    (when peak-p
-                      (egaf-box :width 4.5 :height 4.5 :radius 999.0
-                                :bg (if played-p "#FFFFFF" bar-accent))))))
-       (when (numberp hov-frac)
-         (egaf-box :position 'absolute
-                   :left (list :calc '- (list :ratio hov-frac) 0.5)
-                   :top 0.0 :width 1.2 :height 52.0
-                   :bg (egaf-color-alpha bar-accent 0.65)
-                   :pointer-events 'none))
-       (egaf-box :position 'absolute
-                 :left (list :calc '- (list :ratio frac) 1.0)
-                 :top 0.0 :width 2.0 :height 52.0
-                 :bg line-col :pointer-events 'none)
-       (egaf-box :position 'absolute
-                 :left (list :calc '- (list :ratio frac) 3.2)
-                 :top 41.0 :width 6.4 :height 6.4 :radius 999.0
-                 :bg "#FFFFFF"
-                 :border bar-accent :border-width 1.8
-                 :pointer-events 'none))
+       :render
+       (lambda (w h)
+         (let* ((vw (max 80.0 (float w)))
+                (vh (max 24.0 (float h)))
+                (cy (* 0.5 vh))
+                (bar-count (max 28 (min 64 (round (/ vw 6.4)))))
+                (step (/ vw (float bar-count)))
+                (bar-w (max 2.0 (min 3.2 (* 0.46 step))))
+                (max-bh (- vh 6.0))
+                (lo-f (if (numberp hov-frac) (min frac hov-frac) frac))
+                (hi-f (if (numberp hov-frac) (max frac hov-frac) frac))
+                (cmds nil))
+           (dotimes (i bar-count)
+             (let* ((bf (/ (+ (float i) 0.5) (float bar-count)))
+                    (src-idx (min (1- n-bins)
+                                  (floor (* bf (float n-bins)))))
+                    (v (float (max 0 (or (nth src-idx eff-bins) 8))))
+                    (norm (sqrt (/ v max-v)))
+                    (bh (max 5.0 (+ 4.0 (* (- max-bh 4.0) norm))))
+                    (bx (+ (* (float i) step) (* 0.5 (- step bar-w))))
+                    (by (- cy (* 0.5 bh)))
+                    (col (cond
+                          ((<= bf frac) acc)
+                          ((and (numberp hov-frac) (>= bf lo-f) (<= bf hi-f))
+                           preview-col)
+                          (t track-col))))
+               (push (list :rect :x bx :y by :w bar-w :h bh
+                           :radius 99.0 :fill col)
+                     cmds)))
+           (when (numberp hov-frac)
+             (let ((hx (max 1.0 (min (- vw 1.0) (* hov-frac vw)))))
+               (push (list :rect :x (- hx 0.6) :y 2.0 :w 1.2 :h (- vh 4.0)
+                           :radius 99.0 :fill preview-col)
+                     cmds)))
+           (let ((px (max 1.0 (min (- vw 2.0) (* frac vw)))))
+             (push (list :rect :x (- px 1.0) :y 1.0 :w 2.0 :h (- vh 2.0)
+                         :radius 99.0 :fill acc)
+                   cmds))
+           (nreverse cmds))))
 
-      (when bookmarks
+      (egaf-hstack :width 'fill :justify 'between :align 'center :dom-ignore t
+        (egaf-hstack :gap 8.0 :align 'center
+          (egaf-text (egaf-podcast-api-format-sec pos)
+                     :size 12.0 :weight 'medium
+                     :font (egaf-podcast-ui--num-font st)
+                     :color (egaf-style-get st :text-secondary) :ellipsis nil)
+          (when (numberp hov-frac)
+            (egaf-text (format "→ %s"
+                               (egaf-podcast-api-format-sec
+                                (* hov-frac safe-dur)))
+                       :size 11.5 :font (egaf-podcast-ui--num-font st)
+                       :color acc :ellipsis nil)))
+        (egaf-text (egaf-podcast-api-format-remaining pos safe-dur)
+                   :size 12.0 :font (egaf-podcast-ui--num-font st)
+                   :color (egaf-style-get st :text-muted) :ellipsis nil))
+
+      (when (and bookmarks (not compact))
         (egaf-hstack :width 'fill :gap 6.0 :wrap t :align 'center
-          (cl-loop for bm in (cl-subseq bookmarks 0 (min 5 (length bookmarks)))
+                     :padding '(2 0 0 0)
+          (cl-loop for bm in (cl-subseq bookmarks 0 (min 4 (length bookmarks)))
                    for idx from 0
                    for sec = (plist-get bm :sec)
                    collect
@@ -2552,21 +2597,19 @@
                      (egaf-box
                       :key (format "bmdot-%d" idx)
                       :id (intern (format "pod-bookmark-dot-%d" idx))
-                      :padding '(3 9) :radius 999.0 :cursor 'hand
-                      :bg (if light-surface
-                              (egaf-color-alpha bar-accent 0.14)
-                            "#FFFFFF18")
+                      :padding '(2 8) :radius 999.0 :cursor 'hand
+                      :bg (egaf-podcast-ui--accent-wash st 0.12)
+                      :hover-style (list :bg (egaf-podcast-ui--accent-wash
+                                              st 0.20))
                       :on-click (lambda (_e)
                                   (egaf-podcast-api-seek cl app target-sec))
                       (egaf-text (concat "★ " (egaf-podcast-api-format-sec sec))
-                                 :size 11.0 :weight 'bold
+                                 :size 11.0 :weight 'medium
                                  :font (egaf-podcast-ui--num-font st)
-                                 :color (if light-surface bar-accent "#FFFFFFD8")
-                                 :ellipsis nil)))))))))
+                                 :color acc :ellipsis nil)))))))))
 
-(egaf-defcomponent egaf-podcast-ui--live-waveform (&key ep bins bookmarks
-                                                        bar-accent light-surface)
-  "Component-isolated 52px waveform with local hover signal `:wf-hov'."
+(egaf-defcomponent egaf-podcast-ui--live-waveform (&key ep bins bookmarks compact)
+  "Component-isolated frameless soundwave with local hover signal `:wf-hov'."
   (let* ((app (egaf-use-app))
          (st (egaf-use-style))
          (hov-sig (egaf-use-signal :wf-hov nil))
@@ -2574,10 +2617,79 @@
          (dur (float (max 1.0 (or (egaf-get app :dur-sec)
                                   (and ep (plist-get ep :duration)) 1.0)))))
     (egaf-podcast-ui--waveform-scrubber
-     app st pos dur bins bookmarks bar-accent light-surface hov-sig)))
+     app st pos dur bins bookmarks hov-sig compact)))
 
-(defun egaf-podcast-ui--player-console-pane (app st ep &optional full-height)
-  "Render deep cover-atmosphere Episode Player console pane."
+(defun egaf-podcast-ui--player-sleep-menu (app cl ev)
+  "Open sleep timer popup menu on Episode Player."
+  (egaf-ui-popup-menu
+   app ev
+   (list
+    (list "本集播完自动暂停"
+          (lambda () (egaf-podcast-api-set-sleep cl app 'after-episode))
+          :icon 'clock)
+    (list "15 分钟后暂停"
+          (lambda () (egaf-podcast-api-set-sleep cl app 15)))
+    (list "30 分钟后暂停"
+          (lambda () (egaf-podcast-api-set-sleep cl app 30)))
+    (list "60 分钟后暂停"
+          (lambda () (egaf-podcast-api-set-sleep cl app 60)))
+    'separator
+    (list "关闭睡眠定时"
+          (lambda () (egaf-podcast-api-set-sleep cl app nil))
+          :icon 'close))))
+
+(defun egaf-podcast-ui--player-top-actions (app st cl ep muted dsp-on fav-p sleep
+                                                status-txt)
+  "Render calm top utility bar inside Episode Player studio console."
+  (let ((acc (egaf-podcast-ui--accent st)))
+    (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0
+      (egaf-hstack :gap 8.0 :align 'center :overflow 'hidden
+        (egaf-ui-button "收起"
+                        :id 'pod-player-close-btn
+                        :variant 'ghost :size 'xs
+                        :icon 'chevron-down :radius 10.0
+                        :tooltip "收起单集播放页 (ESC / e)"
+                        :on-click (lambda (_e) (egaf-set app :player-open nil)))
+        (when (and status-txt (not (string-empty-p status-txt)))
+          (egaf-text status-txt :size 11.5
+                     :color (if muted
+                                (egaf-podcast-ui--danger st)
+                              (egaf-style-get st :text-muted))
+                     :ellipsis t)))
+      (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+        (egaf-ui-icon-button
+         (if muted 'volume-mute 'volume)
+         :id 'pod-player-audio-btn :size 30.0 :variant 'ghost :radius 999.0
+         :color (cond (muted (egaf-podcast-ui--danger st))
+                      (dsp-on acc)
+                      (t (egaf-style-get st :text-secondary)))
+         :tooltip "音量、倍速与音频增强面板 (A)"
+         :on-click (lambda (_e)
+                     (egaf-update app :audio-popover-open #'not)))
+        (egaf-ui-icon-button
+         (if fav-p 'heart-filled 'heart)
+         :id 'pod-fav-btn :size 30.0 :variant 'ghost :radius 999.0
+         :color (if fav-p acc (egaf-style-get st :text-secondary))
+         :tooltip "收藏单集 (f)"
+         :on-click (lambda (_e)
+                     (when ep
+                       (egaf-podcast-api-toggle-favorite cl app ep))))
+        (egaf-ui-icon-button
+         'download :id 'pod-dl-btn :size 30.0 :variant 'ghost :radius 999.0
+         :color (egaf-style-get st :text-secondary)
+         :tooltip "离线缓存到本地"
+         :on-click (lambda (_e)
+                     (when ep
+                       (egaf-podcast-api-download-episode cl app ep))))
+        (egaf-ui-icon-button
+         'clock :id 'pod-sleep-btn :size 30.0 :variant 'ghost :radius 999.0
+         :color (if sleep acc (egaf-style-get st :text-secondary))
+         :tooltip "睡眠定时关闭"
+         :on-click (lambda (ev)
+                     (egaf-podcast-ui--player-sleep-menu app cl ev)))))))
+
+(defun egaf-podcast-ui--player-console-pane (app st ep vw wide-split-p)
+  "Render calm host-theme Episode Player studio console (wide column or header)."
   (let* ((cl (egaf-podcast-ui--client app))
          (playing (eq (egaf-get app :play-state) 'playing))
          (spd (float (or (egaf-get app :playback-speed) 1.0)))
@@ -2592,197 +2704,206 @@
          (q-len (length (egaf-get app :queue)))
          (fav-p (and ep (plist-get ep :favorited)))
          (pid (and ep (plist-get ep :pid)))
-         (pod-title (or (and ep (plist-get ep :podcast-title)) "开放播客"))
+         (pod-title (or (and ep (plist-get ep :podcast-title)) "播客"))
          (pod-color (or (and ep (plist-get ep :podcast-color)) ""))
-         (atmo-bg (egaf-podcast-ui--player-atmosphere st pod-color))
-         (acc-col (egaf-podcast-ui--player-accent st pod-color))
-         (status-txt (cond
-                      (muted "已静音")
-                      (sleep (format "定时关闭 · %s"
-                                     (if (eq sleep 'after-episode)
-                                         "本集播完"
-                                       (format "%dm" sleep))))
-                      (dsp-on (string-join
-                               (delq nil (list (and trim-s "静音跳过")
-                                               (and vboost "人声增强")))
-                               " + "))
-                      (playing "正在播放")
-                      (t "已暂停"))))
-    (egaf-vstack
-     :id 'pod-player-console
-     :width (if full-height 432.0 'fill)
-     :height (when full-height 'fill)
-     :flex-shrink (when full-height 0.0)
-     :padding (if full-height '(20 26 24 26) '(16 24 20 24))
-     :gap 16.0 :justify 'between
-     :radius (if full-height 0.0 20.0)
-     :bg atmo-bg
-     ;; 1. Top Bar: Collapse + Plain Read-Only Status Text + Audio/Fav/DL/Sleep
-     (egaf-hstack :width 'fill :justify 'between :align 'center
-       (egaf-hstack :gap 10.0 :align 'center
-         (egaf-box :id 'pod-player-close-btn :width 32.0 :height 32.0
-                   :radius 999.0 :align 'center :justify 'center
-                   :cursor 'hand :focusable t :bg "#FFFFFF14"
-                   :tooltip "收起单集播放页 (ESC / e)"
-                   :on-click (lambda (_e) (egaf-set app :player-open nil))
-           (egaf-icon 'chevron-down :size 16.0 :color "#FFFFFF"))
-         (egaf-text status-txt :size 12.0 :color "#FFFFFFB8" :ellipsis nil))
-       (egaf-hstack :gap 8.0 :align 'center
-         (egaf-box :id 'pod-player-audio-btn :width 32.0 :height 32.0
-                   :radius 999.0 :align 'center :justify 'center
-                   :cursor 'hand :bg "#FFFFFF14"
-                   :tooltip "音量、倍速与播客音频增强面板 (A)"
-                   :on-click (lambda (_e)
-                               (egaf-update app :audio-popover-open #'not))
-           (egaf-icon (if muted 'volume-mute 'volume)
-                      :size 14.5
-                      :color (cond (muted "#FCA5A5")
-                                   (dsp-on acc-col)
-                                   (t "#FFFFFF"))))
-         (egaf-box :id 'pod-fav-btn :width 32.0 :height 32.0 :radius 999.0
-                   :align 'center :justify 'center :cursor 'hand :bg "#FFFFFF14"
-                   :tooltip "收藏单集到本机 (f)"
-                   :on-click (lambda (_e)
-                               (when ep
-                                 (egaf-podcast-api-toggle-favorite cl app ep)))
-           (egaf-icon (if fav-p 'star-filled 'star)
-                      :size 15.0 :color (if fav-p acc-col "#FFFFFF")))
-         (egaf-box :id 'pod-dl-btn :width 32.0 :height 32.0 :radius 999.0
-                   :align 'center :justify 'center :cursor 'hand :bg "#FFFFFF14"
-                   :tooltip "离线缓存到本地"
-                   :on-click (lambda (_e)
-                               (when ep
-                                 (egaf-podcast-api-download-episode cl app ep)))
-           (egaf-icon 'download :size 14.5 :color "#FFFFFF"))
-         (egaf-box :id 'pod-sleep-btn :width 32.0 :height 32.0 :radius 999.0
-                   :align 'center :justify 'center :cursor 'hand :bg "#FFFFFF14"
-                   :tooltip "睡眠定时关闭"
-                   :on-click (lambda (ev)
-                               (egaf-ui-popup-menu
-                                app ev
-                                (list
-                                 (list "本集播完自动暂停"
-                                       (lambda ()
-                                         (egaf-podcast-api-set-sleep
-                                          cl app 'after-episode))
-                                       :icon 'clock)
-                                 (list "15 分钟后暂停"
-                                       (lambda ()
-                                         (egaf-podcast-api-set-sleep cl app 15)))
-                                 (list "30 分钟后暂停"
-                                       (lambda ()
-                                         (egaf-podcast-api-set-sleep cl app 30)))
-                                 (list "60 分钟后暂停"
-                                       (lambda ()
-                                         (egaf-podcast-api-set-sleep cl app 60)))
-                                 'separator
-                                 (list "关闭睡眠定时"
-                                       (lambda ()
-                                         (egaf-podcast-api-set-sleep cl app nil))
-                                       :icon 'close))))
-           (egaf-icon 'clock :size 14.5 :color (if sleep acc-col "#FFFFFF")))))
+         (pub-date (egaf-podcast-ui--short-date (and ep (plist-get ep :pub-date))))
+         (acc (egaf-podcast-ui--accent st))
+         (status-txt
+          (string-join
+           (delq nil
+                 (list (and muted "已静音")
+                       (when sleep
+                         (if (eq sleep 'after-episode)
+                             "本集播完暂停"
+                           (format "%d 分钟后暂停" sleep)))
+                       (and trim-s "静音跳过")
+                       (and vboost "人声增强")))
+           " · "))
+         (open-pod-fn
+          (lambda (_e)
+            (when (and (stringp pid) (not (string-empty-p pid)))
+              (egaf-podcast-ui--open-podcast
+               app (list :pid pid
+                         :feed-url (plist-get ep :feed-url)
+                         :title pod-title
+                         :cover (plist-get ep :cover)
+                         :color pod-color)))))
+         (col-w (if (>= vw 1080.0) 384.0 348.0)))
+    (if wide-split-p
+        ;; Wide Desktop Studio Left Column (`vw >= 840.0')
+        (egaf-vstack
+         :id 'pod-player-console
+         :width col-w :height 'fill :flex-shrink 0.0
+         :padding '(16 24 20 24) :gap 16.0 :justify 'between
+         :bg (egaf-style-get st :bg-subtle)
+         :border-right (list 1.0 (egaf-style-get st :border-subtle))
+         (egaf-podcast-ui--player-top-actions
+          app st cl ep muted dsp-on fav-p sleep status-txt)
 
-     ;; 2. Centered Cover Artwork + Title + Podcast Link
-     (egaf-vstack :width 'fill :gap 12.0 :align 'center
-       (egaf-podcast-ui--cover-box
-        st (and ep (plist-get ep :cover))
-        :size 164.0 :radius 14.0
-        :title pod-title :color pod-color
-        :shadow '(:blur 28.0 :dy 10.0 :color "#00000055"))
-       (egaf-text (or (and ep (plist-get ep :title)) "未选择单集")
-                  :width 'fill :size 16.5 :weight 'bold :line-height 1.36
-                  :align 'center :color "#FFFFFF" :wrap t :max-lines 2)
-       (egaf-box :id 'pod-player-pod-btn :cursor 'hand
-                 :on-click (lambda (_e)
-                             (when (and (stringp pid) (not (string-empty-p pid)))
-                               (egaf-podcast-ui--open-podcast
-                                app (list :pid pid
-                                          :feed-url (plist-get ep :feed-url)
-                                          :title pod-title
-                                          :cover (plist-get ep :cover)
-                                          :color pod-color))))
-         (egaf-text pod-title :size 13.5 :weight 'medium
-                    :align 'center :color acc-col :ellipsis t)))
+         (egaf-vstack :width 'fill :gap 12.0 :align 'center
+           (egaf-podcast-ui--cover-box
+            st (and ep (plist-get ep :cover))
+            :size (if (>= vw 1080.0) 156.0 140.0) :radius 14.0
+            :title pod-title :color pod-color
+            :shadow '(:blur 22.0 :dy 6.0 :color "#0F172A1E"))
+           (egaf-vstack :width 'fill :gap 5.0 :align 'center
+             (egaf-text (or (and ep (plist-get ep :title)) "未选择单集")
+                        :width 'fill :size 16.0 :weight 'bold :line-height 1.38
+                        :align 'center :color (egaf-style-get st :text)
+                        :wrap t :max-lines 2)
+             (egaf-hstack :gap 6.0 :align 'center :justify 'center
+               (egaf-box :id 'pod-player-pod-btn :cursor 'hand
+                         :on-click open-pod-fn
+                 (egaf-text pod-title :size 13.0 :weight 'medium
+                            :color acc :ellipsis t))
+               (unless (string-empty-p pub-date)
+                 (egaf-text (concat "· " pub-date) :size 12.0
+                            :color (egaf-style-get st :text-muted)
+                            :ellipsis nil)))))
 
-     ;; 3. 52px Wide Hover-Preview Waveform Scrubber + Local Timestamp Bookmarks
-     (egaf-podcast-ui--live-waveform
-      :key 'pod-live-waveform
-      :ep ep :bins bins :bookmarks bookmarks
-      :bar-accent acc-col :light-surface nil)
+         (egaf-podcast-ui--live-waveform
+          :key 'pod-live-waveform
+          :ep ep :bins bins :bookmarks bookmarks)
 
-     ;; 4. Complete Transport (`倍速 · ⏮ · -15 · ▶/⏸ · +30 · ⏭ · 书签 m')
-     (egaf-hstack :width 'fill :justify 'between :align 'center :padding '(0 2)
-       (egaf-box :id 'pod-player-speed-btn :padding '(6 10) :radius 999.0
-                 :cursor 'hand :focusable t :bg "#FFFFFF16"
-                 :tooltip "循环切换倍速 (v)"
-                 :on-click (lambda (_e) (egaf-podcast-api-cycle-speed cl app))
-         (egaf-text (egaf-podcast-api-format-speed spd) :size 12.0 :weight 'bold
-                    :font (egaf-podcast-ui--num-font st)
-                    :color "#FFFFFFE0" :ellipsis nil))
-       (egaf-box :id 'pod-player-prev-ep-btn :padding '(6 8) :radius 999.0
-                 :cursor 'hand :focusable t
-                 :tooltip "上一集 (p)"
-                 :on-click (lambda (_e) (egaf-podcast-api-step cl app -1))
-         (egaf-icon 'skip-prev :size 16.0 :color "#FFFFFFD0"))
-       (egaf-box :id 'pod-player-back-btn :padding '(6 8) :radius 999.0
-                 :cursor 'hand :focusable t
-                 :on-click (lambda (_e)
-                             (egaf-podcast-api-seek-relative cl app -15.0))
-         (egaf-text "-15" :size 14.5 :weight 'bold
-                    :font (egaf-podcast-ui--num-font st)
-                    :color "#FFFFFFE6" :ellipsis nil))
-       (egaf-box :id 'pod-player-play-btn :width 56.0 :height 56.0 :radius 999.0
-                 :align 'center :justify 'center :cursor 'hand :focusable t
-                 :bg "#FFFFFF"
-                 :shadow '(:blur 16.0 :dy 4.0 :color "#00000044")
-                 :on-click (lambda (_e) (egaf-podcast-api-toggle-play cl app))
-         (egaf-icon (if playing 'pause 'play) :size 22.0 :color "#13141A"))
-       (egaf-box :id 'pod-player-fwd-btn :padding '(6 8) :radius 999.0
-                 :cursor 'hand :focusable t
-                 :on-click (lambda (_e)
-                             (egaf-podcast-api-seek-relative cl app 30.0))
-         (egaf-text "+30" :size 14.5 :weight 'bold
-                    :font (egaf-podcast-ui--num-font st)
-                    :color "#FFFFFFE6" :ellipsis nil))
-       (egaf-box :id 'pod-player-next-ep-btn :padding '(6 8) :radius 999.0
-                 :cursor 'hand :focusable t
-                 :tooltip "下一集 (n)"
-                 :on-click (lambda (_e) (egaf-podcast-api-step cl app 1))
-         (egaf-icon 'skip-next :size 16.0 :color "#FFFFFFD0"))
-       (egaf-box :id 'pod-bookmark-btn :width 36.0 :height 36.0 :radius 999.0
-                 :align 'center :justify 'center :cursor 'hand :focusable t
-                 :bg "#FFFFFF18"
-                 :tooltip "将当前秒添加为本地时间点书签 (m)"
-                 :on-click (lambda (_e) (egaf-podcast-api-add-bookmark cl app))
-         (egaf-icon 'star-filled :size 14.5 :color acc-col)))
+         (egaf-vstack :width 'fill :gap 14.0
+           (egaf-hstack :width 'fill :justify 'center :align 'center :gap 14.0
+             (egaf-ui-icon-button
+              'skip-prev :id 'pod-player-prev-ep-btn
+              :size 34.0 :variant 'ghost :radius 999.0
+              :tooltip "上一集 (p)"
+              :on-click (lambda (_e) (egaf-podcast-api-step cl app -1)))
+             (egaf-ui-button "-15s" :id 'pod-player-back-btn
+                             :variant 'ghost :size 'sm :radius 999.0
+                             :on-click (lambda (_e)
+                                         (egaf-podcast-api-seek-relative
+                                          cl app -15.0)))
+             (egaf-podcast-ui--circle-play-btn
+              st playing
+              :id 'pod-player-play-btn :size 50.0 :solid t
+              :on-click (lambda (_e) (egaf-podcast-api-toggle-play cl app)))
+             (egaf-ui-button "+30s" :id 'pod-player-fwd-btn
+                             :variant 'ghost :size 'sm :radius 999.0
+                             :on-click (lambda (_e)
+                                         (egaf-podcast-api-seek-relative
+                                          cl app 30.0)))
+             (egaf-ui-icon-button
+              'skip-next :id 'pod-player-next-ep-btn
+              :size 34.0 :variant 'ghost :radius 999.0
+              :tooltip "下一集 (n)"
+              :on-click (lambda (_e) (egaf-podcast-api-step cl app 1))))
 
-     ;; 5. Bottom Footer (`上一章 / 下一章' · `待播列表' · `摘录')
-     (egaf-hstack :width 'fill :justify 'between :align 'center
-       (egaf-hstack :gap 4.0 :align 'center
-         (egaf-box :id 'pod-prev-ch-btn :padding '(6 8) :radius 999.0
-                   :cursor 'hand
-                   :tooltip "上一章节 ({ / <)"
-                   :on-click (lambda (_e)
-                               (egaf-podcast-api-step-chapter cl app -1))
-           (egaf-icon 'chevron-left :size 15.0 :color "#FFFFFFB8"))
-         (egaf-box :id 'pod-next-ch-btn :padding '(6 8) :radius 999.0
-                   :cursor 'hand
-                   :tooltip "下一章节 (} / >)"
-                   :on-click (lambda (_e)
-                               (egaf-podcast-api-step-chapter cl app 1))
-           (egaf-icon 'chevron-right :size 15.0 :color "#FFFFFFB8")))
-       (egaf-hstack :id 'pod-player-queue-btn :padding '(6 16) :gap 6.0
-                    :radius 999.0 :align 'center :cursor 'hand :bg "#FFFFFF16"
-                    :on-click (lambda (_e) (egaf-update app :queue-open #'not))
-         (egaf-icon 'list :size 13.5 :color "#FFFFFFCC")
-         (egaf-text (format "待播列表 (%d)" q-len)
-                    :size 12.0 :weight 'medium :color "#FFFFFFCC" :ellipsis nil))
-       (egaf-hstack :id 'pod-capture-btn :padding '(6 10) :gap 5.0
-                    :radius 999.0 :align 'center :cursor 'hand
-                    :tooltip "一键摘录当前时间点与文稿到 Org 笔记 (C)"
-                    :on-click (lambda (_e) (egaf-podcast-capture-clip))
-         (egaf-icon 'plus :size 13.5 :color "#FFFFFFB8")
-         (egaf-text "摘录" :size 11.5 :color "#FFFFFFB8" :ellipsis nil))))))
+           (egaf-hstack :width 'fill :justify 'between :align 'center
+             (egaf-ui-button (egaf-podcast-api-format-speed spd)
+                             :id 'pod-player-speed-btn
+                             :variant 'secondary :size 'xs :radius 999.0
+                             :tooltip "循环切换倍速 (v)"
+                             :on-click (lambda (_e)
+                                         (egaf-podcast-api-cycle-speed cl app)))
+             (egaf-ui-button "书签"
+                             :id 'pod-bookmark-btn
+                             :variant 'ghost :size 'xs :icon 'star :radius 999.0
+                             :tooltip "将当前秒记为时间点书签 (m)"
+                             :on-click (lambda (_e)
+                                         (egaf-podcast-api-add-bookmark cl app)))
+             (egaf-ui-button (format "待播 (%d)" q-len)
+                             :id 'pod-player-queue-btn
+                             :variant 'ghost :size 'xs :icon 'list :radius 999.0
+                             :on-click (lambda (_e)
+                                         (egaf-update app :queue-open #'not))))))
+
+      ;; Split-Pane Compact Full-Bleed Studio Header (`vw < 840.0')
+      (let ((very-narrow (< vw 470.0))
+            (pad-x (if (< vw 480.0) 14.0 20.0)))
+        (egaf-vstack
+         :id 'pod-player-console
+         :width 'fill :flex-shrink 0.0
+         :padding (list 10 pad-x 12 pad-x) :gap 10.0
+         :bg (egaf-style-get st :bg-subtle)
+         :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+         (egaf-podcast-ui--player-top-actions
+          app st cl ep muted dsp-on fav-p sleep status-txt)
+
+         ;; Horizontal Left-Aligned Media Identity Row (compact & balanced)
+         (egaf-hstack :width 'fill :gap 14.0 :align 'center
+           (egaf-podcast-ui--cover-box
+            st (and ep (plist-get ep :cover))
+            :size (if very-narrow 54.0 66.0) :radius 11.0
+            :title pod-title :color pod-color
+            :shadow '(:blur 14.0 :dy 3.0 :color "#0F172A18"))
+           (egaf-vstack :flex 1.0 :gap 4.0 :overflow 'hidden
+             (egaf-hstack :gap 6.0 :align 'center :overflow 'hidden
+               (egaf-box :id 'pod-player-pod-btn :cursor 'hand
+                         :on-click open-pod-fn
+                 (egaf-text pod-title :size 12.5 :weight 'medium
+                            :color acc :ellipsis t))
+               (unless (string-empty-p pub-date)
+                 (egaf-text (concat "· " pub-date) :size 11.5
+                            :color (egaf-style-get st :text-muted)
+                            :flex-shrink 0.0 :ellipsis nil)))
+             (egaf-text (or (and ep (plist-get ep :title)) "未选择单集")
+                        :width 'fill :size (if very-narrow 14.5 16.0)
+                        :weight 'bold :line-height 1.34
+                        :color (egaf-style-get st :text)
+                        :wrap t :max-lines 2)))
+
+         (egaf-podcast-ui--live-waveform
+          :key 'pod-live-waveform
+          :ep ep :bins bins :bookmarks bookmarks)
+
+         ;; Single-Row Balanced Transport + Speed / Bookmark / Queue
+         (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0
+           (egaf-ui-button (egaf-podcast-api-format-speed spd)
+                           :id 'pod-player-speed-btn
+                           :variant 'secondary :size 'xs :radius 999.0
+                           :tooltip "循环切换倍速 (v)"
+                           :on-click (lambda (_e)
+                                       (egaf-podcast-api-cycle-speed cl app)))
+
+           (egaf-hstack :gap (if very-narrow 4.0 10.0) :align 'center
+             (egaf-ui-icon-button
+              'skip-prev :id 'pod-player-prev-ep-btn
+              :size 30.0 :variant 'ghost :radius 999.0
+              :tooltip "上一集 (p)"
+              :on-click (lambda (_e) (egaf-podcast-api-step cl app -1)))
+             (egaf-ui-button "-15" :id 'pod-player-back-btn
+                             :variant 'ghost :size 'xs :radius 999.0
+                             :on-click (lambda (_e)
+                                         (egaf-podcast-api-seek-relative
+                                          cl app -15.0)))
+             (egaf-podcast-ui--circle-play-btn
+              st playing
+              :id 'pod-player-play-btn :size 42.0 :solid t
+              :on-click (lambda (_e) (egaf-podcast-api-toggle-play cl app)))
+             (egaf-ui-button "+30" :id 'pod-player-fwd-btn
+                             :variant 'ghost :size 'xs :radius 999.0
+                             :on-click (lambda (_e)
+                                         (egaf-podcast-api-seek-relative
+                                          cl app 30.0)))
+             (egaf-ui-icon-button
+              'skip-next :id 'pod-player-next-ep-btn
+              :size 30.0 :variant 'ghost :radius 999.0
+              :tooltip "下一集 (n)"
+              :on-click (lambda (_e) (egaf-podcast-api-step cl app 1))))
+
+           (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+             (egaf-ui-icon-button
+              'star :id 'pod-bookmark-btn
+              :size 30.0 :variant 'ghost :radius 999.0
+              :tooltip "将当前秒记为时间点书签 (m)"
+              :on-click (lambda (_e) (egaf-podcast-api-add-bookmark cl app)))
+             (if very-narrow
+                 (egaf-ui-icon-button
+                  'list :id 'pod-player-queue-btn
+                  :size 30.0 :variant 'ghost :radius 999.0
+                  :tooltip (format "待播列表 (%d)" q-len)
+                  :on-click (lambda (_e) (egaf-update app :queue-open #'not)))
+               (egaf-ui-button (format "待播 (%d)" q-len)
+                               :id 'pod-player-queue-btn
+                               :variant 'ghost :size 'xs :icon 'list
+                               :radius 999.0
+                               :on-click (lambda (_e)
+                                           (egaf-update app :queue-open
+                                                        #'not)))))))))))
 
 (defun egaf-podcast-ui--player-shownotes-body (app st ep active-ch)
   "Render Shownotes with clickable `[MM:SS]' & URLs and zero-jitter chapters."
@@ -2792,12 +2913,12 @@
                  (and ep (plist-get ep :shownotes))))
          (chapters (or (egaf-get app :current-chapters)
                        (egaf-podcast-api-extract-timestamps clean dur))))
-    (egaf-vstack :width 'fill :gap 16.0
+    (egaf-vstack :width 'fill :max-width 780.0 :gap 16.0
       (when chapters
         (egaf-vstack :width 'fill :padding '(12 14) :gap 6.0 :radius 14.0
                      :bg (egaf-style-get st :bg-subtle)
           (egaf-hstack :width 'fill :justify 'between :align 'center
-            (egaf-text (format "内容索引 (%d) · 点击时间点直达" (length chapters))
+            (egaf-text (format "章节导览 (%d)" (length chapters))
                        :size 12.0 :weight 'bold
                        :color (egaf-style-get st :text-muted))
             (egaf-hstack :gap 4.0 :align 'center
@@ -2821,7 +2942,7 @@
                       :id (intern (format "pod-chapter-%d" idx))
                       :width 'fill :padding '(6 8) :gap 10.0 :radius 8.0
                       :align 'center :cursor 'hand
-                      :bg (when is-act (egaf-podcast-ui--accent-wash st 0.16))
+                      :bg (when is-act (egaf-podcast-ui--accent-wash st 0.14))
                       :hover-style (unless is-act
                                      (list :bg (egaf-style-get
                                                 st :surface-hover)))
@@ -2830,10 +2951,8 @@
                       (egaf-text (plist-get ch :time)
                                  :size 12.5 :weight 'bold
                                  :font (egaf-podcast-ui--num-font st)
-                                 :underline t
                                  :color (egaf-podcast-ui--accent st)
                                  :ellipsis nil)
-                      ;; Fixed weight 'normal prevents proportional bold reflow
                       (egaf-text (plist-get ch :label)
                                  :flex 1.0 :size 13.0 :weight 'normal
                                  :color (if is-act
@@ -2841,11 +2960,11 @@
                                           (egaf-style-get st :text))
                                  :ellipsis t))))))
       (egaf-podcast-ui--rich-prose
-       app st (if (string-empty-p clean) "本集暂无文字 Shownotes。" clean)
-       :key 'pod-sn-prose :size 13.5 :line-height 1.65 :max-dur dur))))
+       app st (if (string-empty-p clean) "本集暂无节目简介。" clean)
+       :key 'pod-sn-prose :size 14.0 :line-height 1.72 :max-dur dur))))
 
 (defun egaf-podcast-ui--player-transcript-body (app st ep active-idx)
-  "Render windowed, zero-reflow searchable transcript with auto-follow."
+  "Render windowed, zero-reflow searchable transcript (`逐字稿') with auto-follow."
   (let* ((cl (egaf-podcast-ui--client app))
          (tlines (egaf-get app :transcript-lines))
          (tstatus (egaf-get app :transcript-status))
@@ -2890,11 +3009,11 @@
       (egaf-ui-skeleton :height 42.0 :lines 5 :gap 10.0 :animate t))
      ((eq tstatus 'transcribing)
       (egaf-ui-empty-state "正在后台语音转写…"
-                           :subtitle "完成后自动缓存并加载可点击时间轴逐字稿"
+                           :subtitle "完成后自动缓存并加载可点击逐字稿"
                            :icon 'sparkles))
      ((null tlines)
       (egaf-ui-empty-state
-       "该单集暂无时间轴文稿"
+       "该单集暂无逐字稿"
        :subtitle "支持自动读取 Podcasting 2.0 原生字幕，或接入 Whisper 生成逐字稿"
        :icon 'captions
        :action (egaf-ui-button "启动语音转写"
@@ -2904,17 +3023,17 @@
                                            (egaf-podcast-api-transcribe-episode
                                             cl app ep)))))
      (t
-      (egaf-vstack :width 'fill :gap 10.0
+      (egaf-vstack :width 'fill :max-width 780.0 :gap 10.0
         (egaf-hstack :id 'pod-tx-toolbar :width 'fill :gap 8.0
                      :align 'center :wrap t
           (egaf-ui-search-bar
            :id 'pod-tx-search-bar :input-id 'pod-tx-search-input
            :bind :tx-query :flex 1.0 :height 28.0 :radius 8.0
-           :placeholder (format "在 %d 段文稿中检索关键词…" (length tlines)))
+           :placeholder (format "在 %d 段逐字稿中检索关键词…" (length tlines)))
           (egaf-ui-button "跟随" :id 'pod-tx-follow-btn
                           :variant (if auto-follow 'secondary 'ghost)
                           :active auto-follow :size 'xs :radius 999.0
-                          :tooltip "随播放进度自动定位当前文稿段"
+                          :tooltip "随播放进度自动定位当前段落"
                           :on-click
                           (lambda (_e)
                             (let ((next (not (egaf-untracked
@@ -2938,7 +3057,7 @@
 
         (when (and (string-empty-p tx-q) (> eff-start 0))
           (egaf-hstack :width 'fill :justify 'center :gap 8.0
-            (egaf-ui-button (format "↑ 查看更早文稿（前 %d 段）"
+            (egaf-ui-button (format "↑ 查看更早段落（前 %d 段）"
                                     (min win-size eff-start))
                             :id 'pod-tx-prev-win-btn :variant 'secondary
                             :size 'xs :radius 999.0
@@ -2958,7 +3077,7 @@
                                   (egaf-set app :tx-window-start nil)))))))
 
         (if (null slice)
-            (egaf-ui-empty-state (format "文稿中未找到「%s」" tx-q) :icon 'search)
+            (egaf-ui-empty-state (format "逐字稿中未找到「%s」" tx-q) :icon 'search)
           (egaf-vstack :width 'fill :gap 8.0
             (cl-loop for row in slice
                      for idx = (nth 0 row)
@@ -2974,7 +3093,7 @@
                         :width 'fill :padding '(10 12) :gap 4.0 :radius 12.0
                         :cursor 'hand
                         :bg (if is-act
-                                (egaf-podcast-ui--accent-wash st 0.16)
+                                (egaf-podcast-ui--accent-wash st 0.14)
                               (egaf-style-get st :bg-subtle))
                         :on-click (lambda (_e)
                                     (egaf-podcast-api-seek cl app target-sec))
@@ -2988,20 +3107,19 @@
                           (egaf-ui-button
                            "摘录" :id (intern (format "pod-tx-clip-%d" idx))
                            :variant 'ghost :size 'xs :radius 999.0
-                           :tooltip "将本段文稿与 Org 时间戳链接复制到剪贴板"
+                           :tooltip "将本段文字与 Org 时间戳链接复制到剪贴板"
                            :on-click (lambda (ev)
                                        (egaf-stop-propagation ev)
                                        (egaf-podcast-copy-org-link
                                         target-sec target-txt))))
-                        ;; Fixed weight 'normal prevents active-line reflow!
-                        (egaf-text txt :width 'fill :size 13.5 :line-height 1.55
+                        (egaf-text txt :width 'fill :size 13.5 :line-height 1.58
                                    :weight 'normal
                                    :color (egaf-style-get st :text)
                                    :wrap t))))))
 
         (when (and (string-empty-p tx-q) (< eff-end total))
           (egaf-hstack :width 'fill :justify 'center
-            (egaf-ui-button (format "↓ 查看后续文稿（余 %d 段）"
+            (egaf-ui-button (format "↓ 查看后续段落（余 %d 段）"
                                     (- total eff-end))
                             :id 'pod-tx-next-win-btn :variant 'secondary
                             :size 'xs :radius 999.0
@@ -3038,38 +3156,65 @@
     (egaf-podcast-ui--player-transcript-body app st ep active-tx)))
 
 (defun egaf-podcast-ui--render-episode-player (app st vw)
-  "Render full-screen / 2-column split Episode Player view."
-  (let* ((ep (egaf-get app :current-episode))
+  "Render calm host-theme Episode Player (2-col desktop or full-bleed split)."
+  (let* ((cl (egaf-podcast-ui--client app))
+         (ep (egaf-get app :current-episode))
          (ptab (if (eq (egaf-get app :player-tab) 'transcript)
                    'transcript
                  'shownotes))
-         (wide-split-p (>= vw 940.0))
-         (compact-p (< vw 640.0))
+         (wide-split-p (>= vw 840.0))
+         (right-w (if wide-split-p
+                      (- vw (if (>= vw 1080.0) 384.0 348.0))
+                    vw))
+         (show-extra-tools (>= right-w 580.0))
          (scroll-sym (if wide-split-p 'pod-pl-right-scroll 'pod-pl-stack-scroll))
-         (tab-header
-          (egaf-hstack :width 'fill :justify 'between :align 'center
-                       :gap 8.0 :wrap t
+         (pad-x (cond (wide-split-p 26.0)
+                      ((< vw 480.0) 14.0)
+                      (t 20.0)))
+         (reading-toolbar
+          (egaf-hstack :width 'fill :height 44.0 :flex-shrink 0.0
+                       :padding (list 0 pad-x 0 pad-x)
+                       :justify 'between :align 'center :gap 8.0
+                       :bg (egaf-style-get st :bg)
+                       :border-bottom (list 1.0 (egaf-style-get
+                                                 st :border-subtle))
             (egaf-ui-segmented
-             '((shownotes "节目简介") (transcript "时间轴文稿"))
+             '((shownotes "节目简介") (transcript "逐字稿"))
              :id 'pod-player-tabs :bind :player-tab
-             :item-width (if compact-p 92.0 108.0))
-            (unless compact-p
-              (egaf-hstack :gap 6.0 :align 'center
+             :item-width (if (< right-w 440.0) 76.0 88.0))
+            (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+              (egaf-ui-icon-button
+               'chevron-left :id 'pod-prev-ch-btn
+               :size 26.0 :variant 'ghost :radius 999.0
+               :tooltip "上一章节 ({)"
+               :on-click (lambda (_e)
+                           (egaf-podcast-api-step-chapter cl app -1)))
+              (egaf-ui-icon-button
+               'chevron-right :id 'pod-next-ch-btn
+               :size 26.0 :variant 'ghost :radius 999.0
+               :tooltip "下一章节 (})"
+               :on-click (lambda (_e)
+                           (egaf-podcast-api-step-chapter cl app 1)))
+              (egaf-ui-button "摘录" :id 'pod-capture-btn
+                              :variant 'ghost :size 'xs :icon 'plus :radius 999.0
+                              :tooltip "摘录当前时间点与片段到 Org 笔记 (C)"
+                              :on-click (lambda (_e)
+                                          (egaf-podcast-capture-clip)))
+              (when show-extra-tools
+                (egaf-ui-button "导出" :id 'pod-export-notes-btn
+                                :variant 'ghost :size 'xs :radius 999.0
+                                :tooltip "导出整集 Org 笔记 (X)"
+                                :on-click (lambda (_e)
+                                            (egaf-podcast-export-notes))))
+              (when show-extra-tools
                 (egaf-ui-button "Buffer" :id 'pod-emacs-notes-btn
                                 :variant 'ghost :size 'xs :radius 999.0
+                                :tooltip "在 Emacs 原生 Buffer 中打开 (N / L)"
                                 :on-click
                                 (lambda (_e)
                                   (if (eq ptab 'transcript)
                                       (egaf-podcast-transcript-buffer)
-                                    (egaf-podcast-shownotes-buffer))))
-                (egaf-ui-button "导出笔记" :id 'pod-export-notes-btn
-                                :variant 'ghost :size 'xs :radius 999.0
-                                :on-click (lambda (_e)
-                                            (egaf-podcast-export-notes)))
-                (egaf-ui-button "摘录到 Org" :id 'pod-emacs-org-btn
-                                :variant 'ghost :size 'xs :radius 999.0
-                                :on-click (lambda (_e)
-                                            (egaf-podcast-capture-clip)))))))
+                                    (egaf-podcast-shownotes-buffer))))))))
          (tab-body
           (if (eq ptab 'transcript)
               (egaf-podcast-ui--transcript-pane
@@ -3078,47 +3223,31 @@
     (if wide-split-p
         (egaf-hstack :id 'pod-player-screen :width 'fill :flex 1.0
                      :overflow 'hidden :bg (egaf-style-get st :bg)
-          (egaf-podcast-ui--player-console-pane app st ep t)
+          (egaf-podcast-ui--player-console-pane app st ep vw t)
           (egaf-vstack :flex 1.0 :height 'fill :overflow 'hidden
                        :bg (egaf-style-get st :bg)
-            (egaf-hstack :width 'fill :padding '(14 24 10 24)
-                         :flex-shrink 0.0
-                         :justify 'between :align 'center
-                         :border-bottom (list 1.0 (egaf-style-get
-                                                   st :border-subtle))
-              tab-header)
+            reading-toolbar
             (egaf-scroll :key 'pod-pl-right-scroll
                          :scroll-id 'pod-pl-right-scroll
                          :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
                          :show-scrollbar t
-              (egaf-vstack :width 'fill :padding '(18 26 26 26)
+              (egaf-vstack :width 'fill :padding (list 18 pad-x 28 pad-x)
                 tab-body))))
-      (egaf-scroll :id 'pod-player-screen
-                   :key 'pod-pl-stack-scroll :scroll-id 'pod-pl-stack-scroll
-                   :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
-                   :bg (egaf-style-get st :bg) :show-scrollbar t
-        (egaf-vstack :width 'fill
-                     :padding (if compact-p '(10 12 20 12) '(14 20 24 20))
-                     :gap 16.0
-          (egaf-podcast-ui--player-console-pane app st ep nil)
-          (egaf-vstack :width 'fill :padding '(14 16) :gap 14.0 :radius 18.0
-                       :bg (egaf-podcast-ui--sheet-bg st)
-                       :border (egaf-style-get st :border) :border-width 1.0
-            tab-header
-            (egaf-divider :color (egaf-style-get st :border-subtle))
+      (egaf-vstack :id 'pod-player-screen :width 'fill :flex 1.0
+                   :overflow 'hidden :bg (egaf-style-get st :bg)
+        (egaf-podcast-ui--player-console-pane app st ep vw nil)
+        reading-toolbar
+        (egaf-scroll :key 'pod-pl-stack-scroll :scroll-id 'pod-pl-stack-scroll
+                     :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
+                     :bg (egaf-style-get st :bg) :show-scrollbar t
+          (egaf-vstack :width 'fill :padding (list 16 pad-x 26 pad-x)
             tab-body))))))
 
 ;;;; Audio & Podcast DSP Modal, Play Queue Drawer & Open RSS / OPML Modal
 
 (defun egaf-podcast-ui--audio-modal (app st)
-  "Render Audio & Podcast DSP settings modal when `:audio-popover-open'."
-  (let* ((open (egaf-get app :audio-popover-open))
-         (cl (egaf-podcast-ui--client app))
-         (vol (float (or (egaf-get app :volume) 75.0)))
-         (muted (or (egaf-get app :muted) (<= vol 0.0)))
-         (spd (float (or (egaf-get app :playback-speed) 1.0)))
-         (trim-s (not (null (egaf-get app :trim-silence))))
-         (vboost (not (null (egaf-get app :voice-boost)))))
+  "Render Audio & Podcast DSP settings modal (0 subscriptions when closed)."
+  (let ((open (egaf-get app :audio-popover-open)))
     (egaf-ui-modal
      open
      :key 'pod-audio-modal
@@ -3126,86 +3255,99 @@
      :width 396.0
      :on-close (lambda () (egaf-set app :audio-popover-open nil))
      :footer
-     (egaf-hstack :width 'fill :justify 'between :align 'center
-       (egaf-ui-button (if muted "取消静音" "一键静音")
-                       :id 'pod-audio-mute-btn
-                       :variant (if muted 'cta 'secondary)
-                       :size 'xs :icon (if muted 'volume 'volume-mute)
-                       :radius 999.0
-                       :on-click (lambda (_e)
-                                   (egaf-podcast-api-toggle-mute cl app)))
-       (egaf-ui-button "完成" :id 'pod-audio-done-btn
-                       :variant 'secondary :size 'xs :radius 999.0
-                       :on-click (lambda (_e)
-                                   (egaf-set app :audio-popover-open nil))))
+     (when open
+       (let* ((cl (egaf-podcast-ui--client app))
+              (vol (float (or (egaf-get app :volume) 75.0)))
+              (muted (or (egaf-get app :muted) (<= vol 0.0))))
+         (egaf-hstack :width 'fill :justify 'between :align 'center
+           (egaf-ui-button (if muted "取消静音" "一键静音")
+                           :id 'pod-audio-mute-btn
+                           :variant (if muted 'cta 'secondary)
+                           :size 'xs :icon (if muted 'volume 'volume-mute)
+                           :radius 999.0
+                           :on-click (lambda (_e)
+                                       (egaf-podcast-api-toggle-mute cl app)))
+           (egaf-ui-button "完成" :id 'pod-audio-done-btn
+                           :variant 'secondary :size 'xs :radius 999.0
+                           :on-click (lambda (_e)
+                                       (egaf-set app :audio-popover-open nil))))))
      :body
-     (egaf-vstack :id 'pod-audio-panel :width 'fill :gap 16.0
-       (egaf-ui-slider
-        vol :id 'pod-vol-slider :min 0.0 :max 100.0 :step 1
-        :label (if muted "音量（当前已静音）" "输出音量")
-        :format-fn (lambda (v) (format "%.0f%%" v))
-        :on-change (lambda (v) (egaf-podcast-api-set-volume cl app v t))
-        :on-commit (lambda (v) (egaf-podcast-api-set-volume cl app v t))
-        :style st)
-       (egaf-divider :color (egaf-style-get st :border-subtle))
-       (egaf-vstack :width 'fill :gap 8.0
-         (egaf-text (format "播放倍速（当前 %s）"
-                            (egaf-podcast-api-format-speed spd))
-                    :size 12.0 :weight 'medium
-                    :color (egaf-style-get st :text-secondary))
-         (egaf-hstack :width 'fill :gap 6.0 :wrap t
-           (cl-loop for s in '(0.8 1.0 1.25 1.5 1.75 2.0 2.5)
-                    for act = (< (abs (- s spd)) 0.04)
-                    collect
-                    (let ((target-s s))
-                      (egaf-ui-button
-                       (egaf-podcast-api-format-speed s)
-                       :key (format "spd-opt-%s" s)
-                       :id (intern (format "pod-spd-opt-%d" (round (* s 100))))
-                       :variant (if act 'secondary 'ghost)
-                       :active act :size 'xs :radius 999.0
-                       :on-click (lambda (_e)
-                                   (egaf-podcast-api-set-speed
-                                    cl app target-s)))))))
-       (egaf-divider :color (egaf-style-get st :border-subtle))
-       (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
-         (egaf-vstack :flex 1.0 :gap 2.0
-           (egaf-text "静音跳过 (Trim Silence)" :size 13.0 :weight 'medium
-                      :color (egaf-style-get st :text))
-           (egaf-text "自动压缩停顿冷场，提升对谈信息密度" :size 11.5
-                      :color (egaf-style-get st :text-muted)))
-         (egaf-ui-toggle
-          trim-s :id 'pod-trim-silence-toggle
-          :on-change (lambda (v)
-                       (egaf-podcast-api-set-audio-filters cl app v vboost))))
-       (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
-         (egaf-vstack :flex 1.0 :gap 2.0
-           (egaf-text "人声增强 (Voice Boost)" :size 13.0 :weight 'medium
-                      :color (egaf-style-get st :text))
-           (egaf-text "动态响度均衡与低频滤噪，多人对谈音量更平稳" :size 11.5
-                      :color (egaf-style-get st :text-muted)))
-         (egaf-ui-toggle
-          vboost :id 'pod-voice-boost-toggle
-          :on-change (lambda (v)
-                       (egaf-podcast-api-set-audio-filters cl app trim-s v))))))))
+     (when open
+       (let* ((cl (egaf-podcast-ui--client app))
+              (vol (float (or (egaf-get app :volume) 75.0)))
+              (muted (or (egaf-get app :muted) (<= vol 0.0)))
+              (spd (float (or (egaf-get app :playback-speed) 1.0)))
+              (trim-s (not (null (egaf-get app :trim-silence))))
+              (vboost (not (null (egaf-get app :voice-boost)))))
+         (egaf-vstack :id 'pod-audio-panel :width 'fill :gap 16.0
+           (egaf-ui-slider
+            vol :id 'pod-vol-slider :min 0.0 :max 100.0 :step 1
+            :label (if muted "音量（当前已静音）" "输出音量")
+            :format-fn (lambda (v) (format "%.0f%%" v))
+            :on-change (lambda (v) (egaf-podcast-api-set-volume cl app v t))
+            :on-commit (lambda (v) (egaf-podcast-api-set-volume cl app v t))
+            :style st)
+           (egaf-divider :color (egaf-style-get st :border-subtle))
+           (egaf-vstack :width 'fill :gap 8.0
+             (egaf-text (format "播放倍速（当前 %s）"
+                                (egaf-podcast-api-format-speed spd))
+                        :size 12.0 :weight 'medium
+                        :color (egaf-style-get st :text-secondary))
+             (egaf-hstack :width 'fill :gap 6.0 :wrap t
+               (cl-loop for s in '(0.8 1.0 1.25 1.5 1.75 2.0 2.5)
+                        for act = (< (abs (- s spd)) 0.04)
+                        collect
+                        (let ((target-s s))
+                          (egaf-ui-button
+                           (egaf-podcast-api-format-speed s)
+                           :key (format "spd-opt-%s" s)
+                           :id (intern (format "pod-spd-opt-%d"
+                                               (round (* s 100))))
+                           :variant (if act 'secondary 'ghost)
+                           :active act :size 'xs :radius 999.0
+                           :on-click (lambda (_e)
+                                       (egaf-podcast-api-set-speed
+                                        cl app target-s)))))))
+           (egaf-divider :color (egaf-style-get st :border-subtle))
+           (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
+             (egaf-vstack :flex 1.0 :gap 2.0
+               (egaf-text "静音跳过 (Trim Silence)" :size 13.0 :weight 'medium
+                          :color (egaf-style-get st :text))
+               (egaf-text "自动压缩停顿冷场，提升对谈信息密度" :size 11.5
+                          :color (egaf-style-get st :text-muted)))
+             (egaf-ui-toggle
+              trim-s :id 'pod-trim-silence-toggle
+              :on-change (lambda (v)
+                           (egaf-podcast-api-set-audio-filters
+                            cl app v vboost))))
+           (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
+             (egaf-vstack :flex 1.0 :gap 2.0
+               (egaf-text "人声增强 (Voice Boost)" :size 13.0 :weight 'medium
+                          :color (egaf-style-get st :text))
+               (egaf-text "动态响度均衡与低频滤噪，多人对谈音量更平稳" :size 11.5
+                          :color (egaf-style-get st :text-muted)))
+             (egaf-ui-toggle
+              vboost :id 'pod-voice-boost-toggle
+              :on-change (lambda (v)
+                           (egaf-podcast-api-set-audio-filters
+                            cl app trim-s v))))))))))
 
 (defun egaf-podcast-ui--queue-drawer (app st vw)
-  "Render local `待播列表' slide-over drawer (`C-x C-q' live editable)."
+  "Render local `待播列表' slide-over drawer (0 subscriptions when closed)."
   (let* ((open (egaf-get app :queue-open))
          (cl (egaf-podcast-ui--client app))
-         (queue (egaf-get app :queue))
-         (cur-ep (egaf-get app :current-episode))
-         (cur-eid (and cur-ep (plist-get cur-ep :eid)))
+         (queue (when open (egaf-get app :queue)))
+         (cur-eid (when open (egaf-get app :current-eid)))
          (dw (min 392.0 (max 288.0 (* 0.42 vw)))))
     (egaf-ui-drawer
      open
      :key 'pod-queue-drawer :id 'pod-queue-drawer-panel
      :side 'right :width dw
-     :title (format "待播列表 (%d)" (length queue))
+     :title (if open (format "待播列表 (%d)" (length queue)) "待播列表")
      :subtitle "C-x C-q 原位重排"
      :on-close (lambda () (egaf-set app :queue-open nil))
      :header-right
-     (when queue
+     (when (and open queue)
        (egaf-hstack :gap 4.0 :align 'center
          (egaf-ui-button "清已播" :id 'pod-queue-clear-done-btn
                          :variant 'ghost :size 'xs
@@ -3219,148 +3361,154 @@
                                      (egaf-podcast-api-save-local-queue-async
                                       app)))))
      :body
-     (if (null queue)
-         (egaf-ui-empty-state "待播列表为空" :subtitle "点单集右侧 + 或右键可加入队列"
-                              :icon 'list)
-       (egaf-ui-virtual-list
-        app queue
-        :key 'pod-queue-vlist :id 'pod-queue-vlist :scroll-id 'pod-queue-scroll
-        :flex 1.0 :item-height 58.0
-        :dom-collection 'queue
-        :dom-editable t
-        :dom-format-item (lambda (ep idx)
-                           (egaf-podcast-dom-format-episode ep idx cur-eid))
-        :on-dom-commit (lambda (diff rb)
-                         (egaf-podcast-dom-commit-queue cl app diff rb))
-        :on-activate (lambda (ep _idx)
-                       (egaf-podcast-api-play-episode cl app ep))
-        :render-item
-        (lambda (ep idx)
-          (let* ((eid (plist-get ep :eid))
-                 (is-cur (and cur-eid (equal eid cur-eid))))
-            (egaf-hstack
-             :key (format "qrow-%s" eid)
-             :id (intern (format "pod-qrow-%d" idx))
-             :width 'fill :height 56.0 :padding '(6 12) :gap 10.0 :align 'center
-             :bg (when is-cur (egaf-podcast-ui--accent-wash st 0.14))
-             :cursor 'hand
-             :hover-style (unless is-cur
-                            (list :bg (egaf-style-get st :surface-hover)))
-             :on-click (lambda (_e) (egaf-podcast-api-play-episode cl app ep))
-             (egaf-podcast-ui--cover-box st (plist-get ep :cover)
-                                         :size 38.0 :radius 7.0
-                                         :title (plist-get ep :podcast-title)
-                                         :color (plist-get ep :podcast-color))
-             (egaf-vstack :flex 1.0 :gap 2.0 :overflow 'hidden
-               (egaf-text (plist-get ep :title) :size 12.5 :weight 'medium
-                          :color (if is-cur
-                                     (egaf-podcast-ui--accent st)
-                                   (egaf-style-get st :text))
-                          :ellipsis t)
-               (egaf-text (format "%s · %s"
-                                  (plist-get ep :podcast-title)
-                                  (egaf-podcast-ui--short-minutes
-                                   (plist-get ep :duration)))
-                          :size 11.0 :color (egaf-style-get st :text-muted)
-                          :ellipsis t))
-             (egaf-ui-icon-button
-              'close :size 24.0 :variant 'ghost
-              :tooltip "移出待播列表"
-              :on-click (lambda (ev)
-                          (egaf-stop-propagation ev)
-                          (egaf-podcast-api-queue-remove cl app eid)))))))))))
+     (when open
+       (if (null queue)
+           (egaf-ui-empty-state "待播列表为空"
+                                :subtitle "点单集右侧 + 或右键可加入队列"
+                                :icon 'list)
+         (egaf-ui-virtual-list
+          app queue
+          :key 'pod-queue-vlist :id 'pod-queue-vlist :scroll-id 'pod-queue-scroll
+          :flex 1.0 :item-height 58.0
+          :dom-collection 'queue
+          :dom-editable t
+          :dom-format-item (lambda (ep idx)
+                             (egaf-podcast-dom-format-episode ep idx cur-eid))
+          :on-dom-commit (lambda (diff rb)
+                           (egaf-podcast-dom-commit-queue cl app diff rb))
+          :on-activate (lambda (ep _idx)
+                         (egaf-podcast-api-play-episode cl app ep))
+          :render-item
+          (lambda (ep idx)
+            (let* ((eid (plist-get ep :eid))
+                   (is-cur (and cur-eid (equal eid cur-eid))))
+              (egaf-hstack
+               :key (format "qrow-%s" eid)
+               :id (intern (format "pod-qrow-%d" idx))
+               :width 'fill :height 56.0 :padding '(6 12) :gap 10.0 :align 'center
+               :bg (when is-cur (egaf-podcast-ui--accent-wash st 0.14))
+               :cursor 'hand
+               :hover-style (unless is-cur
+                              (list :bg (egaf-style-get st :surface-hover)))
+               :on-click (lambda (_e) (egaf-podcast-api-play-episode cl app ep))
+               (egaf-podcast-ui--cover-box st (plist-get ep :cover)
+                                           :size 38.0 :radius 7.0
+                                           :title (plist-get ep :podcast-title)
+                                           :color (plist-get ep :podcast-color))
+               (egaf-vstack :flex 1.0 :gap 2.0 :overflow 'hidden
+                 (egaf-text (plist-get ep :title) :size 12.5 :weight 'medium
+                            :color (if is-cur
+                                       (egaf-podcast-ui--accent st)
+                                     (egaf-style-get st :text))
+                            :ellipsis t)
+                 (egaf-text (format "%s · %s"
+                                    (plist-get ep :podcast-title)
+                                    (egaf-podcast-ui--short-minutes
+                                     (plist-get ep :duration)))
+                            :size 11.0 :color (egaf-style-get st :text-muted)
+                            :ellipsis t))
+               (egaf-ui-icon-button
+                'close :size 24.0 :variant 'ghost
+                :tooltip "移出待播列表"
+                :on-click (lambda (ev)
+                            (egaf-stop-propagation ev)
+                            (egaf-podcast-api-queue-remove cl app eid))))))))))))
 
 (defun egaf-podcast-ui--add-feed-modal (app st)
-  "Render Open RSS / Public Share URL / OPML 2.0 & active feeds dialog."
+  "Render RSS / Public Share URL / OPML 2.0 modal (0 subscriptions when closed)."
   (let ((open (egaf-get app :add-feed-open))
-        (subs (egaf-get app :subscriptions))
         (cl (egaf-podcast-ui--client app)))
     (egaf-ui-modal
      open
      :key 'pod-add-feed-modal
-     :title "开放播客源与 OPML 管理"
+     :title "添加订阅与 OPML"
      :subtitle "免登录支持标准 RSS / Atom、Apple Podcasts 与小宇宙公开链接"
      :width 476.0
      :on-close (lambda () (egaf-set app :add-feed-open nil))
      :footer
-     (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0
-       (egaf-hstack :gap 6.0 :align 'center
-         (egaf-ui-button "导入 OPML" :id 'pod-opml-import-btn
-                         :variant 'secondary :size 'sm :radius 10.0
-                         :on-click (lambda (_e) (egaf-podcast-import-opml)))
-         (egaf-ui-button "导出 OPML" :id 'pod-opml-export-btn
-                         :variant 'ghost :size 'sm :radius 10.0
-                         :on-click (lambda (_e) (egaf-podcast-export-opml))))
-       (egaf-hstack :gap 8.0 :align 'center
-         (egaf-ui-button "关闭" :id 'pod-feed-cancel-btn
-                         :variant 'ghost :size 'sm :radius 10.0
-                         :on-click (lambda (_e)
-                                     (egaf-set app :add-feed-open nil)))
-         (egaf-ui-button "解析并添加" :id 'pod-feed-submit-btn
-                         :variant 'cta :size 'sm :radius 10.0
-                         :on-click
-                         (lambda (_e)
-                           (egaf-podcast-api-add-feed
-                            cl app
-                            (egaf-untracked (egaf-get app :add-feed-draft)))))))
+     (when open
+       (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0
+         (egaf-hstack :gap 6.0 :align 'center
+           (egaf-ui-button "导入 OPML" :id 'pod-opml-import-btn
+                           :variant 'secondary :size 'sm :radius 10.0
+                           :on-click (lambda (_e) (egaf-podcast-import-opml)))
+           (egaf-ui-button "导出 OPML" :id 'pod-opml-export-btn
+                           :variant 'ghost :size 'sm :radius 10.0
+                           :on-click (lambda (_e) (egaf-podcast-export-opml))))
+         (egaf-hstack :gap 8.0 :align 'center
+           (egaf-ui-button "关闭" :id 'pod-feed-cancel-btn
+                           :variant 'ghost :size 'sm :radius 10.0
+                           :on-click (lambda (_e)
+                                       (egaf-set app :add-feed-open nil)))
+           (egaf-ui-button "解析并添加" :id 'pod-feed-submit-btn
+                           :variant 'cta :size 'sm :radius 10.0
+                           :on-click
+                           (lambda (_e)
+                             (egaf-podcast-api-add-feed
+                              cl app
+                              (egaf-untracked
+                               (egaf-get app :add-feed-draft))))))))
      :body
-     (egaf-vstack :width 'fill :gap 12.0
-       (egaf-text "粘贴播客 RSS 订阅链接、Apple Podcasts 节目链接或小宇宙公开节目/单集链接："
-                  :width 'fill :size 12.5 :line-height 1.45 :wrap t
-                  :color (egaf-style-get st :text-secondary))
-       (egaf-ui-input
-        :id 'pod-feed-input
-        :bind :add-feed-draft :width 'fill
-        :placeholder "https://pan.icu/feed 或 https://www.xiaoyuzhoufm.com/episode/..."
-        :on-submit (lambda (v) (egaf-podcast-api-add-feed cl app v)))
-       (when subs
-         (egaf-vstack :width 'fill :gap 6.0 :padding '(4 0 0 0)
-           (egaf-text (format "当前本机已订阅源 (%d)" (length subs))
-                      :size 11.5 :weight 'bold
-                      :color (egaf-style-get st :text-muted))
-           (egaf-scroll :key 'pod-feed-list-scroll
-                        :scroll-id 'pod-feed-list-scroll
-                        :width 'fill :height (min 156.0 (* 38.0 (length subs)))
-                        :padding 0 :overflow-x 'hidden :show-scrollbar t
-             (egaf-vstack :width 'fill :gap 4.0
-               (cl-loop for pod in subs
-                        for idx from 0
-                        for furl = (or (plist-get pod :feed-url) "")
-                        collect
-                        (let ((target-pod pod)
-                              (target-url furl))
-                          (egaf-hstack :key (format "mfeed-%s"
-                                                    (plist-get pod :pid))
-                                       :width 'fill :padding '(6 8) :gap 8.0
-                                       :align 'center :radius 8.0
-                                       :bg (egaf-style-get st :bg-subtle)
-                            (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
-                              (egaf-text (or (plist-get pod :title) "")
-                                         :size 12.0 :weight 'medium
-                                         :color (egaf-style-get st :text)
-                                         :ellipsis t)
-                              (unless (string-empty-p furl)
-                                (egaf-text furl :size 10.5
-                                           :color (egaf-style-get st :text-muted)
-                                           :ellipsis t)))
-                            (unless (string-empty-p furl)
-                              (egaf-ui-icon-button
-                               'copy :size 24.0 :variant 'ghost :radius 999.0
-                               :tooltip "复制 RSS 地址"
-                               :on-click (lambda (_e)
-                                           (kill-new target-url)
-                                           (egaf-podcast-api-notify
-                                            app "已复制 RSS 地址" 'info 1.5))))
-                            (egaf-ui-icon-button
-                             'trash :size 24.0 :variant 'ghost :radius 999.0
-                             :tooltip "取消订阅"
-                             :on-click
-                             (lambda (_e)
-                               (egaf-podcast-api-toggle-subscribe
-                                cl app target-pod))))))))))
-       (egaf-text "提示：从 Apple Podcasts、Overcast、Pocket Casts、AntennaPod 导出的 .opml 文件可一键批量迁移。"
-                  :width 'fill :size 11.5 :line-height 1.45 :wrap t
-                  :color (egaf-style-get st :text-muted))))))
+     (when open
+       (let ((subs (egaf-get app :subscriptions)))
+         (egaf-vstack :width 'fill :gap 12.0
+           (egaf-text "粘贴播客 RSS 订阅链接、Apple Podcasts 节目链接或小宇宙公开节目/单集链接："
+                      :width 'fill :size 12.5 :line-height 1.45 :wrap t
+                      :color (egaf-style-get st :text-secondary))
+           (egaf-ui-input
+            :id 'pod-feed-input
+            :bind :add-feed-draft :width 'fill
+            :placeholder "https://pan.icu/feed 或 https://www.xiaoyuzhoufm.com/episode/..."
+            :on-submit (lambda (v) (egaf-podcast-api-add-feed cl app v)))
+           (when subs
+             (egaf-vstack :width 'fill :gap 6.0 :padding '(4 0 0 0)
+               (egaf-text (format "当前本机已订阅源 (%d)" (length subs))
+                          :size 11.5 :weight 'bold
+                          :color (egaf-style-get st :text-muted))
+               (egaf-scroll :key 'pod-feed-list-scroll
+                            :scroll-id 'pod-feed-list-scroll
+                            :width 'fill :height (min 156.0 (* 38.0 (length subs)))
+                            :padding 0 :overflow-x 'hidden :show-scrollbar t
+                 (egaf-vstack :width 'fill :gap 4.0
+                   (cl-loop for pod in subs
+                            for idx from 0
+                            for furl = (or (plist-get pod :feed-url) "")
+                            collect
+                            (let ((target-pod pod)
+                                  (target-url furl))
+                              (egaf-hstack :key (format "mfeed-%s"
+                                                        (plist-get pod :pid))
+                                           :width 'fill :padding '(6 8) :gap 8.0
+                                           :align 'center :radius 8.0
+                                           :bg (egaf-style-get st :bg-subtle)
+                                (egaf-vstack :flex 1.0 :gap 1.0 :overflow 'hidden
+                                  (egaf-text (or (plist-get pod :title) "")
+                                             :size 12.0 :weight 'medium
+                                             :color (egaf-style-get st :text)
+                                             :ellipsis t)
+                                  (unless (string-empty-p furl)
+                                    (egaf-text furl :size 10.5
+                                               :color (egaf-style-get
+                                                       st :text-muted)
+                                               :ellipsis t)))
+                                (unless (string-empty-p furl)
+                                  (egaf-ui-icon-button
+                                   'copy :size 24.0 :variant 'ghost :radius 999.0
+                                   :tooltip "复制 RSS 地址"
+                                   :on-click (lambda (_e)
+                                               (kill-new target-url)
+                                               (egaf-podcast-api-notify
+                                                app "已复制 RSS 地址" 'info 1.5))))
+                                (egaf-ui-icon-button
+                                 'trash :size 24.0 :variant 'ghost :radius 999.0
+                                 :tooltip "取消订阅"
+                                 :on-click
+                                 (lambda (_e)
+                                   (egaf-podcast-api-toggle-subscribe
+                                    cl app target-pod))))))))))
+           (egaf-text "提示：从 Apple Podcasts、Overcast、Pocket Casts、AntennaPod 导出的 .opml 文件可一键批量迁移。"
+                      :width 'fill :size 11.5 :line-height 1.45 :wrap t
+                      :color (egaf-style-get st :text-muted))))))))
 
 ;;;; Root Renderer & Docked Mini-Player Sidebar
 
@@ -3403,6 +3551,12 @@
       (egaf-podcast-ui--audio-modal app st)
       (egaf-podcast-ui--add-feed-modal app st))))
 
+(defun egaf-podcast-ui--on-node-ready (_info)
+  "Reload `egaf-podcast' home feed once managed Node.js runtime finishes setup."
+  (when-let* ((app (egaf-app-find 'egaf-podcast)))
+    (when (egaf-live-p app)
+      (egaf-podcast-api-load-home (egaf-podcast-ui--client app) app))))
+
 (defun egaf-podcast-ui-render (app st vw _vh)
   "Render `egaf-podcast' (`发现' · `订阅' · `我的' + Capsule + Player)."
   (let ((player-open (egaf-get app :player-open)))
@@ -3411,13 +3565,12 @@
           (egaf-podcast-ui--render-episode-player app st vw)
         (egaf-vstack :width 'fill :flex 1.0 :overflow 'hidden
           (egaf-podcast-ui--top-bar-pane :key 'pod-top-pane :vw vw)
-          (egaf-ui-nodejs-banner
-           :key 'pod-node-banner :id 'pod-node-missing-banner
-           :program-var 'egaf-podcast-node-program
-           :on-ready (lambda (_info)
-                       (when (egaf-live-p app)
-                         (egaf-podcast-api-load-home
-                          (egaf-podcast-ui--client app) app))))
+          (unless (or (egaf-podcast-api--mock-p)
+                      (egaf-podcast-api-node-ready-p))
+            (egaf-ui-nodejs-banner
+             :key 'pod-node-banner :id 'pod-node-missing-banner
+             :program-var 'egaf-podcast-node-program
+             :on-ready #'egaf-podcast-ui--on-node-ready))
           (egaf-podcast-ui--page-body-pane :key 'pod-body-pane :vw vw)
           (egaf-podcast-ui--mini-player-pane :key 'pod-mini-pane :vw vw)
           (egaf-podcast-ui--bottom-nav-pane :key 'pod-bnav-pane)))
@@ -3434,55 +3587,57 @@
          (bins (egaf-get app :waveform-bins))
          (bookmarks (egaf-get app :bookmarks))
          (queue (egaf-get app :queue))
-         (cur-eid (and ep (plist-get ep :eid)))
-         (pod-title (or (and ep (plist-get ep :podcast-title)) "开放播客"))
+         (cur-eid (egaf-get app :current-eid))
+         (pod-title (or (and ep (plist-get ep :podcast-title)) "播客"))
          (pod-color (or (and ep (plist-get ep :podcast-color)) ""))
-         (atmo-bg (egaf-podcast-ui--player-atmosphere st pod-color))
-         (acc-col (egaf-podcast-ui--player-accent st pod-color)))
+         (acc (egaf-podcast-ui--accent st)))
     (egaf-vstack :width 'fill :height 'fill :padding '(12 12) :gap 12.0
                  :bg (egaf-style-get st :bg)
       (egaf-vstack :width 'fill :padding '(14 14) :gap 10.0 :radius 16.0
-                   :bg atmo-bg
+                   :bg (egaf-style-get st :bg-subtle)
+                   :border (egaf-style-get st :border-subtle) :border-width 1.0
         (egaf-hstack :width 'fill :gap 10.0 :align 'center
           (egaf-podcast-ui--cover-box st (and ep (plist-get ep :cover))
-                                      :size 48.0 :radius 9.0
+                                      :size 46.0 :radius 9.0
                                       :title pod-title :color pod-color)
           (egaf-vstack :flex 1.0 :gap 2.0 :overflow 'hidden
-            (egaf-text pod-title :size 11.0 :weight 'bold
-                       :color acc-col :ellipsis t)
-            (egaf-text (or (and ep (plist-get ep :title)) "开放播客")
-                       :size 12.5 :weight 'bold :color "#FFFFFF"
+            (egaf-text pod-title :size 11.0 :weight 'medium
+                       :color acc :ellipsis t)
+            (egaf-text (or (and ep (plist-get ep :title)) "未选择单集")
+                       :size 12.5 :weight 'bold
+                       :color (egaf-style-get st :text)
                        :wrap t :max-lines 2)))
         (egaf-podcast-ui--live-waveform
          :key 'pod-sb-waveform
-         :ep ep :bins bins :bookmarks bookmarks
-         :bar-accent acc-col :light-surface nil)
+         :ep ep :bins bins :bookmarks bookmarks :compact t)
         (egaf-hstack :width 'fill :justify 'between :align 'center
-          (egaf-box :id 'pod-sb-vol :padding '(4 6) :radius 999.0 :cursor 'hand
-                    :tooltip "音量与音频增强 (A)"
-                    :on-click (lambda (_e)
-                                (egaf-update app :audio-popover-open #'not))
-            (egaf-icon (if muted 'volume-mute 'volume)
-                       :size 14.0 :color (if muted "#FCA5A5" "#FFFFFFD8")))
-          (egaf-box :id 'pod-sb-back :padding '(4 8) :radius 999.0 :cursor 'hand
-                    :on-click (lambda (_e)
-                                (egaf-podcast-api-seek-relative cl app -15.0))
-            (egaf-text "-15s" :size 11.5 :weight 'bold :color "#FFFFFFD8"))
-          (egaf-box
-           :id 'pod-sb-play :width 38.0 :height 38.0 :radius 999.0
-           :align 'center :justify 'center :cursor 'hand :focusable t
-           :bg "#FFFFFF"
-           :on-click (lambda (_e) (egaf-podcast-api-toggle-play cl app))
-           (egaf-icon (if playing 'pause 'play) :size 15.0 :color "#13141A"))
-          (egaf-box :id 'pod-sb-fwd :padding '(4 8) :radius 999.0 :cursor 'hand
-                    :on-click (lambda (_e)
-                                (egaf-podcast-api-seek-relative cl app 30.0))
-            (egaf-text "+30s" :size 11.5 :weight 'bold :color "#FFFFFFD8"))
-          (egaf-box :id 'pod-sb-speed :padding '(4 9) :radius 999.0
-                    :cursor 'hand :bg "#FFFFFF18"
-                    :on-click (lambda (_e) (egaf-podcast-api-cycle-speed cl app))
-            (egaf-text (egaf-podcast-api-format-speed spd) :size 11.0
-                       :weight 'bold :color "#FFFFFFE0"))))
+          (egaf-ui-icon-button
+           (if muted 'volume-mute 'volume)
+           :id 'pod-sb-vol :size 28.0 :variant 'ghost :radius 999.0
+           :color (if muted
+                      (egaf-podcast-ui--danger st)
+                    (egaf-style-get st :text-secondary))
+           :tooltip "音量与音频增强 (A)"
+           :on-click (lambda (_e)
+                       (egaf-update app :audio-popover-open #'not)))
+          (egaf-ui-button "-15s" :id 'pod-sb-back
+                          :variant 'ghost :size 'xs :radius 999.0
+                          :on-click (lambda (_e)
+                                      (egaf-podcast-api-seek-relative
+                                       cl app -15.0)))
+          (egaf-podcast-ui--circle-play-btn
+           st playing :id 'pod-sb-play :size 36.0 :solid t
+           :on-click (lambda (_e) (egaf-podcast-api-toggle-play cl app)))
+          (egaf-ui-button "+30s" :id 'pod-sb-fwd
+                          :variant 'ghost :size 'xs :radius 999.0
+                          :on-click (lambda (_e)
+                                      (egaf-podcast-api-seek-relative
+                                       cl app 30.0)))
+          (egaf-ui-button (egaf-podcast-api-format-speed spd)
+                          :id 'pod-sb-speed
+                          :variant 'secondary :size 'xs :radius 999.0
+                          :on-click (lambda (_e)
+                                      (egaf-podcast-api-cycle-speed cl app)))))
       (egaf-hstack :width 'fill :justify 'between :align 'center
         (egaf-hstack :gap 6.0 :align 'center
           (egaf-podcast-ui--podcast-mark st 18.0)
@@ -3519,7 +3674,7 @@
                         (egaf-text (or (plist-get item :title) "")
                                    :size 12.0 :weight 'medium
                                    :color (if is-cur
-                                              (egaf-podcast-ui--accent st)
+                                              acc
                                             (egaf-style-get st :text))
                                    :ellipsis t)
                         (egaf-text (or (plist-get item :podcast-title) "")

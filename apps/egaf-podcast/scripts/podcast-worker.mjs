@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 // Self-contained Keep-Alive NDJSON worker for `egaf-podcast' (zero npm dependencies).
-// 100% account-free, zero-ban-risk open podcast engine powered by:
-//   1. Standard Podcast RSS 2.0 / Atom / iTunes / Podcasting 2.0 XML feeds
-//      (ETag/Last-Modified cache, Podlove `<psc:chapters>`, `<podcast:chapters>`,
-//       and native `<podcast:transcript>` SRT / WebVTT / JSON auto-resolution)
-//   2. Apple Podcasts / iTunes public directory Search, Suggest, Lookup & Genre
-//      Top Charts across both `CN' (中文播客) and `US' (Global English) regions
-//   3. Public web episode/podcast URL direct resolver (including public xiaoyuzhoufm.com share links)
-//   4. Local JSON library ledger (subscriptions, OPML 2.0 import/export, inbox triage,
-//      continue-listening, second-level resume progress, cross-episode timestamp
-//      bookmarks, favorites, history & per-podcast listening stats)
+// Dual-runtime SQLite WAL (`node:sqlite` + Emacs C `sqlite-*` via `egaf-db`) + Open RSS:
+//   1. Shared `<stateDir>/podcast.sqlite` WAL database (`podcasts`, `episodes`,
+//      `transcripts`, `bookmarks`, `listening_daily`, `directory_cache`) with
+//      automatic zero-loss migration from legacy JSON files.
+//   2. Standard Podcast RSS 2.0 / Atom / iTunes / Podcasting 2.0 XML feeds
+//      (ETag/Last-Modified delta sync, Podlove `<psc:chapters>`, `<podcast:chapters>`,
+//       and native `<podcast:transcript>` SRT / WebVTT / JSON auto-resolution).
+//   3. Apple Podcasts / iTunes public directory Search, Suggest, Lookup & Genre
+//      Top Charts across `CN' and `US' regions, cached in `directory_cache`.
+//   4. Public web episode/podcast URL direct resolver (including public xiaoyuzhoufm.com links).
 //   5. Background `mpv' IPC audio engine (speed, mute, Trim Silence, Voice Boost) & resumable downloads.
 
 import crypto from 'node:crypto';
@@ -20,12 +20,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const ITUNES_BASE = process.env.PODCAST_ITUNES_BASE_URL || 'https://itunes.apple.com';
 const XYZ_WEB_BASE = process.env.PODCAST_XYZ_WEB_BASE_URL || 'https://www.xiaoyuzhoufm.com';
 const FEED_UA =
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) egaf-podcast/0.2 Safari/537.36';
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) egaf-podcast/0.3 Safari/537.36';
 const CN_OFFSET_MS = 8 * 3600 * 1000;
+const FEED_TTL_MS = 15 * 60 * 1000;
+const DIR_TTL_MS = 2 * 60 * 60 * 1000;
 
 // CLI args: node podcast-worker.mjs [--quit-mpv] [--state-dir DIR] [--mpv-sock PATH] [--mpv-bin BIN]
 let defaultStateDir = path.join(os.homedir(), '.emacs.d', 'egaf-podcast');
@@ -39,6 +45,116 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a === '--mpv-sock' && process.argv[i + 1]) defaultMpvSock = process.argv[++i];
   else if (a === '--mpv-bin' && process.argv[i + 1]) mpvBinary = process.argv[++i];
 }
+
+// ---------------------------------------------------------------------------
+// Load Shared EGAF Dual-Runtime SQLite WAL Engine (`egaf-db.mjs` / `node:sqlite`)
+// ---------------------------------------------------------------------------
+
+async function loadEgafDbEngine() {
+  const candidates = [];
+  if (process.env.EGAF_DB_MODULE) candidates.push(process.env.EGAF_DB_MODULE);
+  candidates.push(path.resolve(__dirname, '../../../packages/egaf/scripts/egaf-db.mjs'));
+  try {
+    const parentElpa = path.resolve(__dirname, '../..');
+    for (const ent of fs.readdirSync(parentElpa)) {
+      if (ent === 'egaf' || ent.startsWith('egaf-')) {
+        candidates.push(path.join(parentElpa, ent, 'scripts', 'egaf-db.mjs'));
+      }
+    }
+  } catch { /* optional */ }
+
+  for (const cand of candidates) {
+    try {
+      if (cand && fs.existsSync(cand)) {
+        return await import(pathToFileURL(path.resolve(cand)).href);
+      }
+    } catch { /* try next */ }
+  }
+
+  // Self-contained fallback directly on `node:sqlite` if `egaf-db.mjs` is not adjacent
+  try {
+    const { DatabaseSync } = await import('node:sqlite');
+    const pool = new Map();
+    const withTransaction = (db, fn) => {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const r = fn(db);
+        db.exec('COMMIT');
+        return r;
+      } catch (e) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw e;
+      }
+    };
+    const getMeta = (db, key, fallback = null) => {
+      const row = db.prepare('SELECT value FROM _egaf_meta WHERE key = ?').get(String(key));
+      if (!row) return fallback;
+      try { return JSON.parse(row.value); } catch { return row.value; }
+    };
+    const putMeta = (db, key, val) => {
+      const s = typeof val === 'string' ? val : JSON.stringify(val);
+      db.prepare('INSERT OR REPLACE INTO _egaf_meta (key, value, updated_at) VALUES (?, ?, ?)').run(
+        String(key), s, Date.now()
+      );
+    };
+    const openEgafDb = (dbPath, { migrations = [], busyTimeout = 3000 } = {}) => {
+      const resolved = path.resolve(dbPath);
+      if (pool.has(resolved)) return pool.get(resolved);
+      fs.mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
+      const db = new DatabaseSync(resolved, { open: true });
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = ${busyTimeout};
+        CREATE TABLE IF NOT EXISTS _egaf_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS _egaf_watermarks (
+          scope TEXT NOT NULL, series_key TEXT NOT NULL, min_cursor TEXT DEFAULT '', max_cursor TEXT DEFAULT '',
+          item_count INTEGER DEFAULT 0, exhausted_head INTEGER DEFAULT 0, meta_json TEXT DEFAULT '{}',
+          updated_at INTEGER NOT NULL, PRIMARY KEY (scope, series_key)
+        ) WITHOUT ROWID;
+      `);
+      let curVer = Number(getMeta(db, 'schema_version', 0)) || 0;
+      for (const m of migrations) {
+        const ver = Number(Array.isArray(m) ? m[0] : m.version);
+        const up = Array.isArray(m) ? m[1] : m.up;
+        if (ver > curVer) {
+          withTransaction(db, () => {
+            if (Array.isArray(up)) { for (const sql of up) db.exec(sql); }
+            else if (typeof up === 'string') db.exec(up);
+            putMeta(db, 'schema_version', String(ver));
+          });
+          curVer = ver;
+        }
+      }
+      pool.set(resolved, db);
+      return db;
+    };
+    return {
+      isSqliteAvailable: () => true,
+      openEgafDb,
+      closeAllEgafDbs: () => { for (const d of pool.values()) { try { d.close(); } catch {} } pool.clear(); },
+      withTransaction,
+      getMeta,
+      putMeta,
+    };
+  } catch {
+    return {
+      isSqliteAvailable: () => false,
+      openEgafDb: () => null,
+      closeAllEgafDbs: () => {},
+      withTransaction: (_db, fn) => fn(null),
+      getMeta: (_db, _k, fb) => fb,
+      putMeta: () => {},
+    };
+  }
+}
+
+const egafDb = await loadEgafDbEngine();
+process.on('exit', () => {
+  try { egafDb.closeAllEgafDbs?.(); } catch { /* ignore */ }
+});
 
 const CATEGORIES_CN = [
   { id: '1318', name: '科技' },
@@ -88,7 +204,6 @@ const SEARCH_PRESETS_US = [
   { text: 'Huberman Lab', keyword: 'Huberman Lab' },
 ];
 
-// Curated open-RSS seed podcasts (100% standard public RSS feeds + iTunes IDs)
 const SEED_PODCASTS = [
   {
     pid: 'itunes:928916244',
@@ -201,22 +316,6 @@ function readJsonSafe(file, fallback = null) {
   }
 }
 
-function writeJsonAtomic(file, obj, mode = 0o600) {
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode });
-    if (process.platform !== 'win32') {
-      try { fs.chmodSync(tmp, mode); } catch { /* ignore */ }
-    }
-    fs.renameSync(tmp, file);
-  } catch (err) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* ignore */ }
-    throw err;
-  }
-}
-
 function ensureHttps(url) {
   if (!url || typeof url !== 'string') return '';
   const u = url.trim();
@@ -234,6 +333,12 @@ function toCnDate(rawStr) {
 
 function todayCnDate() {
   return toCnDate(new Date().toISOString());
+}
+
+function dateOffsetCn(daysBack) {
+  const cn = new Date(Date.now() + CN_OFFSET_MS - daysBack * 86400 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${cn.getUTCFullYear()}-${pad(cn.getUTCMonth() + 1)}-${pad(cn.getUTCDate())}`;
 }
 
 function decodeXmlEntities(str) {
@@ -273,7 +378,6 @@ function parseDurationSec(raw) {
   const s = String(raw || '').trim();
   if (!s) return 0;
   if (/^\d+(\.\d+)?$/.test(s)) return Math.max(0, Math.round(Number(s)));
-  // Support `HH:MM:SS.mmm` and `MM:SS.mmm` (Podlove & WebVTT timestamps)
   const clean = s.replace(/,\d+$/, '').replace(/\.\d+$/, '');
   const parts = clean.split(':').map((x) => Number(x.trim()));
   if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
@@ -292,113 +396,667 @@ function formatClockSec(sec) {
 }
 
 // ---------------------------------------------------------------------------
-// Local Autonomous Library Ledger (`library.json`, `downloads.json`, `transcripts/`)
+// SQLite WAL Schema v1 (`podcast.sqlite`, shared 1:1 with `egaf-podcast-db.el`)
 // ---------------------------------------------------------------------------
 
-function libraryPath(stateDir) {
-  return path.join(stateDir, 'library.json');
-}
+const PODCAST_SCHEMA_V1 = [
+  `CREATE TABLE IF NOT EXISTS podcasts (
+     pid TEXT PRIMARY KEY,
+     itunes_id TEXT NOT NULL DEFAULT '',
+     feed_url TEXT NOT NULL DEFAULT '',
+     title TEXT NOT NULL DEFAULT '',
+     author TEXT NOT NULL DEFAULT '',
+     brief TEXT NOT NULL DEFAULT '',
+     description TEXT NOT NULL DEFAULT '',
+     cover TEXT NOT NULL DEFAULT '',
+     category TEXT NOT NULL DEFAULT '',
+     color TEXT NOT NULL DEFAULT '',
+     episode_count INTEGER NOT NULL DEFAULT 0,
+     latest_pub_date TEXT NOT NULL DEFAULT '',
+     subscribed INTEGER NOT NULL DEFAULT 0,
+     starred INTEGER NOT NULL DEFAULT 0,
+     subscribed_at INTEGER NOT NULL DEFAULT 0,
+     seen_pub_date TEXT NOT NULL DEFAULT '',
+     pref_speed REAL NOT NULL DEFAULT 0,
+     pref_skip_intro INTEGER NOT NULL DEFAULT 0,
+     pref_skip_outro INTEGER NOT NULL DEFAULT 0,
+     etag TEXT NOT NULL DEFAULT '',
+     last_modified TEXT NOT NULL DEFAULT '',
+     fetched_at INTEGER NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_podcasts_sub
+     ON podcasts (subscribed, starred DESC, latest_pub_date DESC, subscribed_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_podcasts_feed
+     ON podcasts (feed_url)`,
+  `CREATE TABLE IF NOT EXISTS episodes (
+     eid TEXT PRIMARY KEY,
+     pid TEXT NOT NULL DEFAULT '',
+     feed_url TEXT NOT NULL DEFAULT '',
+     title TEXT NOT NULL DEFAULT '',
+     podcast_title TEXT NOT NULL DEFAULT '',
+     podcast_color TEXT NOT NULL DEFAULT '',
+     category TEXT NOT NULL DEFAULT '',
+     author TEXT NOT NULL DEFAULT '',
+     duration INTEGER NOT NULL DEFAULT 0,
+     pub_date TEXT NOT NULL DEFAULT '',
+     pub_ms INTEGER NOT NULL DEFAULT 0,
+     cover TEXT NOT NULL DEFAULT '',
+     audio_url TEXT NOT NULL DEFAULT '',
+     share_url TEXT NOT NULL DEFAULT '',
+     summary TEXT NOT NULL DEFAULT '',
+     shownotes TEXT NOT NULL DEFAULT '',
+     chapters_json TEXT NOT NULL DEFAULT '[]',
+     transcript_url TEXT NOT NULL DEFAULT '',
+     transcript_type TEXT NOT NULL DEFAULT '',
+     has_transcript INTEGER NOT NULL DEFAULT 0,
+     local_file TEXT NOT NULL DEFAULT '',
+     bytes INTEGER NOT NULL DEFAULT 0,
+     downloaded_at INTEGER NOT NULL DEFAULT 0,
+     favorited INTEGER NOT NULL DEFAULT 0,
+     favorited_at INTEGER NOT NULL DEFAULT 0,
+     progress_sec INTEGER NOT NULL DEFAULT 0,
+     is_finished INTEGER NOT NULL DEFAULT 0,
+     is_played INTEGER NOT NULL DEFAULT 0,
+     last_played_at INTEGER NOT NULL DEFAULT 0,
+     pick_comment TEXT NOT NULL DEFAULT '',
+     updated_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_episodes_pid_pub
+     ON episodes (pid, pub_ms DESC, pub_date DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_episodes_pub
+     ON episodes (pub_ms DESC, pub_date DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_episodes_fav
+     ON episodes (favorited, favorited_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_episodes_hist
+     ON episodes (last_played_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_episodes_dl
+     ON episodes (downloaded_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS transcripts (
+     eid TEXT PRIMARY KEY,
+     source TEXT NOT NULL DEFAULT '',
+     segments_json TEXT NOT NULL DEFAULT '[]',
+     updated_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE TABLE IF NOT EXISTS bookmarks (
+     id TEXT PRIMARY KEY,
+     eid TEXT NOT NULL,
+     pid TEXT NOT NULL DEFAULT '',
+     sec INTEGER NOT NULL DEFAULT 0,
+     label TEXT NOT NULL DEFAULT '',
+     score INTEGER NOT NULL DEFAULT 25,
+     created_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_bookmarks_eid
+     ON bookmarks (eid, sec ASC)`,
+  `CREATE INDEX IF NOT EXISTS idx_bookmarks_created
+     ON bookmarks (created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS listening_daily (
+     day TEXT NOT NULL,
+     pid TEXT NOT NULL,
+     seconds INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (day, pid)
+   ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS directory_cache (
+     cache_key TEXT PRIMARY KEY,
+     payload_json TEXT NOT NULL,
+     updated_at INTEGER NOT NULL DEFAULT 0
+   )`,
+];
 
-function readLibrary(stateDir) {
-  const file = libraryPath(stateDir);
-  const raw = readJsonSafe(file, null);
-  if (raw && typeof raw === 'object' && Array.isArray(raw.subscriptions)) {
-    raw.favorites = Array.isArray(raw.favorites) ? raw.favorites : [];
-    raw.history = Array.isArray(raw.history) ? raw.history : [];
-    raw.progress = raw.progress && typeof raw.progress === 'object' ? raw.progress : {};
-    raw.bookmarks = raw.bookmarks && typeof raw.bookmarks === 'object' ? raw.bookmarks : {};
-    raw.episodesMeta =
-      raw.episodesMeta && typeof raw.episodesMeta === 'object' ? raw.episodesMeta : {};
-    raw.listeningLog =
-      raw.listeningLog && typeof raw.listeningLog === 'object' ? raw.listeningLog : {};
-    raw.podcastsMeta =
-      raw.podcastsMeta && typeof raw.podcastsMeta === 'object' ? raw.podcastsMeta : {};
-    return raw;
-  }
+const UPSERT_PODCAST_META_SQL = `
+  INSERT INTO podcasts (
+    pid, itunes_id, feed_url, title, author, brief, description, cover, category, color,
+    episode_count, latest_pub_date, subscribed, starred, subscribed_at,
+    etag, last_modified, fetched_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(pid) DO UPDATE SET
+    itunes_id = CASE WHEN excluded.itunes_id != '' THEN excluded.itunes_id ELSE podcasts.itunes_id END,
+    feed_url = CASE WHEN excluded.feed_url != '' THEN excluded.feed_url ELSE podcasts.feed_url END,
+    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE podcasts.title END,
+    author = CASE WHEN excluded.author != '' THEN excluded.author ELSE podcasts.author END,
+    brief = CASE WHEN excluded.brief != '' THEN excluded.brief ELSE podcasts.brief END,
+    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE podcasts.description END,
+    cover = CASE WHEN excluded.cover != '' THEN excluded.cover ELSE podcasts.cover END,
+    category = CASE WHEN excluded.category != '' THEN excluded.category ELSE podcasts.category END,
+    color = CASE WHEN excluded.color != '' THEN excluded.color ELSE podcasts.color END,
+    episode_count = MAX(podcasts.episode_count, excluded.episode_count),
+    latest_pub_date = CASE WHEN excluded.latest_pub_date > podcasts.latest_pub_date THEN excluded.latest_pub_date ELSE podcasts.latest_pub_date END,
+    etag = CASE WHEN excluded.etag != '' THEN excluded.etag ELSE podcasts.etag END,
+    last_modified = CASE WHEN excluded.last_modified != '' THEN excluded.last_modified ELSE podcasts.last_modified END,
+    fetched_at = MAX(podcasts.fetched_at, excluded.fetched_at),
+    updated_at = excluded.updated_at
+`;
+
+const UPSERT_PODCAST_SUB_SQL = `
+  INSERT INTO podcasts (
+    pid, itunes_id, feed_url, title, author, brief, description, cover, category, color,
+    episode_count, latest_pub_date, subscribed, starred, subscribed_at,
+    etag, last_modified, fetched_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(pid) DO UPDATE SET
+    itunes_id = CASE WHEN excluded.itunes_id != '' THEN excluded.itunes_id ELSE podcasts.itunes_id END,
+    feed_url = CASE WHEN excluded.feed_url != '' THEN excluded.feed_url ELSE podcasts.feed_url END,
+    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE podcasts.title END,
+    author = CASE WHEN excluded.author != '' THEN excluded.author ELSE podcasts.author END,
+    brief = CASE WHEN excluded.brief != '' THEN excluded.brief ELSE podcasts.brief END,
+    description = CASE WHEN excluded.description != '' THEN excluded.description ELSE podcasts.description END,
+    cover = CASE WHEN excluded.cover != '' THEN excluded.cover ELSE podcasts.cover END,
+    category = CASE WHEN excluded.category != '' THEN excluded.category ELSE podcasts.category END,
+    color = CASE WHEN excluded.color != '' THEN excluded.color ELSE podcasts.color END,
+    episode_count = MAX(podcasts.episode_count, excluded.episode_count),
+    latest_pub_date = CASE WHEN excluded.latest_pub_date > podcasts.latest_pub_date THEN excluded.latest_pub_date ELSE podcasts.latest_pub_date END,
+    subscribed = excluded.subscribed,
+    starred = excluded.starred,
+    subscribed_at = CASE WHEN excluded.subscribed = 1 AND podcasts.subscribed_at = 0 THEN excluded.subscribed_at WHEN excluded.subscribed = 0 THEN 0 ELSE podcasts.subscribed_at END,
+    etag = CASE WHEN excluded.etag != '' THEN excluded.etag ELSE podcasts.etag END,
+    last_modified = CASE WHEN excluded.last_modified != '' THEN excluded.last_modified ELSE podcasts.last_modified END,
+    fetched_at = MAX(podcasts.fetched_at, excluded.fetched_at),
+    updated_at = excluded.updated_at
+`;
+
+const UPSERT_EPISODE_SQL = `
+  INSERT INTO episodes (
+    eid, pid, feed_url, title, podcast_title, podcast_color, category, author,
+    duration, pub_date, pub_ms, cover, audio_url, share_url, summary, shownotes,
+    chapters_json, transcript_url, transcript_type, has_transcript,
+    local_file, bytes, downloaded_at, favorited, favorited_at,
+    progress_sec, is_finished, is_played, last_played_at, pick_comment, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(eid) DO UPDATE SET
+    pid = CASE WHEN excluded.pid != '' THEN excluded.pid ELSE episodes.pid END,
+    feed_url = CASE WHEN excluded.feed_url != '' THEN excluded.feed_url ELSE episodes.feed_url END,
+    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE episodes.title END,
+    podcast_title = CASE WHEN excluded.podcast_title != '' THEN excluded.podcast_title ELSE episodes.podcast_title END,
+    podcast_color = CASE WHEN excluded.podcast_color != '' THEN excluded.podcast_color ELSE episodes.podcast_color END,
+    category = CASE WHEN excluded.category != '' THEN excluded.category ELSE episodes.category END,
+    author = CASE WHEN excluded.author != '' THEN excluded.author ELSE episodes.author END,
+    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE episodes.duration END,
+    pub_date = CASE WHEN excluded.pub_date != '' THEN excluded.pub_date ELSE episodes.pub_date END,
+    pub_ms = CASE WHEN excluded.pub_ms > 0 THEN excluded.pub_ms ELSE episodes.pub_ms END,
+    cover = CASE WHEN excluded.cover != '' THEN excluded.cover ELSE episodes.cover END,
+    audio_url = CASE WHEN excluded.audio_url != '' THEN excluded.audio_url ELSE episodes.audio_url END,
+    share_url = CASE WHEN excluded.share_url != '' THEN excluded.share_url ELSE episodes.share_url END,
+    summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE episodes.summary END,
+    shownotes = CASE WHEN length(excluded.shownotes) >= length(episodes.shownotes) AND excluded.shownotes != '' THEN excluded.shownotes ELSE episodes.shownotes END,
+    chapters_json = CASE WHEN excluded.chapters_json != '[]' AND excluded.chapters_json != '' THEN excluded.chapters_json ELSE episodes.chapters_json END,
+    transcript_url = CASE WHEN excluded.transcript_url != '' THEN excluded.transcript_url ELSE episodes.transcript_url END,
+    transcript_type = CASE WHEN excluded.transcript_type != '' THEN excluded.transcript_type ELSE episodes.transcript_type END,
+    has_transcript = MAX(episodes.has_transcript, excluded.has_transcript),
+    local_file = CASE WHEN excluded.local_file != '' THEN excluded.local_file ELSE episodes.local_file END,
+    bytes = CASE WHEN episodes.local_file != '' AND episodes.bytes > 0 THEN episodes.bytes WHEN excluded.bytes > 0 THEN excluded.bytes ELSE episodes.bytes END,
+    downloaded_at = MAX(episodes.downloaded_at, excluded.downloaded_at),
+    favorited = MAX(episodes.favorited, excluded.favorited),
+    favorited_at = MAX(episodes.favorited_at, excluded.favorited_at),
+    progress_sec = MAX(episodes.progress_sec, excluded.progress_sec),
+    is_finished = MAX(episodes.is_finished, excluded.is_finished),
+    is_played = MAX(episodes.is_played, excluded.is_played),
+    last_played_at = MAX(episodes.last_played_at, excluded.last_played_at),
+    pick_comment = CASE WHEN excluded.pick_comment != '' THEN excluded.pick_comment ELSE episodes.pick_comment END,
+    updated_at = excluded.updated_at
+`;
+
+function dbUpsertPodcast(db, pod, touchSub = false) {
+  if (!db || !pod || !pod.pid) return;
+  const pid = String(pod.pid);
   const now = Date.now();
-  const seeded = {
-    version: 2,
-    subscriptions: SEED_PODCASTS.slice(0, 4).map((p, idx) => ({
-      ...p,
-      subscribed: true,
-      starred: idx < 2,
-      subscribedAt: now - idx * 60000,
-      latestPubDate: '',
-    })),
-    favorites: [],
-    history: [],
-    progress: {},
-    bookmarks: {},
-    episodesMeta: {},
-    listeningLog: {},
-    podcastsMeta: {},
+  const stmt = db.prepare(touchSub ? UPSERT_PODCAST_SUB_SQL : UPSERT_PODCAST_META_SQL);
+  stmt.run(
+    pid,
+    String(pod.itunesId || pod.itunes_id || ''),
+    String(pod.feedUrl || pod.feed_url || ''),
+    String(pod.title || ''),
+    String(pod.author || ''),
+    String(pod.brief || ''),
+    String(pod.description || ''),
+    ensureHttps(pod.cover || ''),
+    String(pod.category || ''),
+    String(pod.color || colorForString(pod.title || pid)),
+    Math.max(0, Number(pod.episodeCount ?? pod.episode_count ?? 0) || 0),
+    String(pod.latestPubDate || pod.latest_pub_date || ''),
+    pod.subscribed ? 1 : 0,
+    pod.starred ? 1 : 0,
+    Math.max(0, Number(pod.subscribedAt ?? pod.subscribed_at ?? (pod.subscribed ? now : 0)) || 0),
+    String(pod.etag || ''),
+    String(pod.lastModified || pod.last_modified || ''),
+    Math.max(0, Number(pod.fetchedAt ?? pod.fetched_at ?? 0) || 0),
+    now
+  );
+}
+
+function dbUpsertEpisode(db, ep, stmtOverride = null) {
+  if (!db || !ep || !ep.eid) return;
+  const eid = String(ep.eid);
+  const now = Date.now();
+  const pubDate = String(ep.pubDate || ep.pub_date || '');
+  const pubMs =
+    Number(ep.pubMs ?? ep.pub_ms ?? 0) ||
+    (pubDate && Number.isFinite(Date.parse(`${pubDate}T00:00:00Z`))
+      ? Date.parse(`${pubDate}T00:00:00Z`)
+      : 0);
+  const txUrl = ensureHttps(ep.transcriptUrl || ep.transcript_url || '');
+  const prog = Math.max(0, Math.round(Number(ep.progressSec ?? ep.progress_sec ?? 0) || 0));
+  const fin = Boolean(ep.isFinished ?? ep.is_finished) ? 1 : 0;
+  const played = fin || prog > 5 || Boolean(ep.isPlayed ?? ep.is_played) ? 1 : 0;
+  const chs = Array.isArray(ep.chapters) && ep.chapters.length ? JSON.stringify(ep.chapters) : '[]';
+  const stmt = stmtOverride || db.prepare(UPSERT_EPISODE_SQL);
+  stmt.run(
+    eid,
+    String(ep.pid || ''),
+    String(ep.feedUrl || ep.feed_url || ''),
+    String(ep.title || ''),
+    String(ep.podcastTitle || ep.podcast_title || ''),
+    String(ep.podcastColor || ep.podcast_color || ''),
+    String(ep.category || ''),
+    String(ep.author || ''),
+    Math.max(0, Math.round(Number(ep.duration || 0) || 0)),
+    pubDate,
+    pubMs,
+    ensureHttps(ep.cover || ''),
+    ensureHttps(ep.audioUrl || ep.audio_url || ''),
+    String(ep.shareUrl || ep.share_url || ''),
+    String(ep.summary || ''),
+    String(ep.shownotes || ''),
+    chs,
+    txUrl,
+    String(ep.transcriptType || ep.transcript_type || ''),
+    Boolean(ep.hasTranscript ?? ep.has_transcript ?? txUrl) ? 1 : 0,
+    String(ep.localFile || ep.local_file || ''),
+    Math.max(0, Math.round(Number(ep.bytes || 0) || 0)),
+    Math.max(0, Number(ep.downloadedAt ?? ep.downloaded_at ?? 0) || 0),
+    ep.favorited ? 1 : 0,
+    Math.max(0, Number(ep.favoritedAt ?? ep.favorited_at ?? (ep.favorited ? now : 0)) || 0),
+    prog,
+    fin,
+    played,
+    Math.max(0, Number(ep.lastPlayedAt ?? ep.last_played_at ?? 0) || 0),
+    String(ep.pickComment || ep.pick_comment || ''),
+    now
+  );
+}
+
+function migrateLegacyFilesToSqlite(db, stateDir) {
+  if (!db || egafDb.getMeta(db, 'legacy_migrated_v2', false)) return;
+  const libFile = path.join(stateDir, 'library.json');
+  const lib = readJsonSafe(libFile, null);
+  const qData = readJsonSafe(path.join(stateDir, 'queue.json'), null);
+  const dlData = readJsonSafe(path.join(stateDir, 'downloads.json'), null);
+  const feedsDir = path.join(stateDir, 'feeds');
+  const txDir = path.join(stateDir, 'transcripts');
+  const now = Date.now();
+
+  egafDb.withTransaction(db, () => {
+    const epStmt = db.prepare(UPSERT_EPISODE_SQL);
+
+    // 1. Migrate cached RSS feeds (`feeds/*.json`)
+    if (fs.existsSync(feedsDir)) {
+      for (const fname of fs.readdirSync(feedsDir)) {
+        if (!fname.endsWith('.json')) continue;
+        const fc = readJsonSafe(path.join(feedsDir, fname), null);
+        if (!fc || !fc.podcast) continue;
+        dbUpsertPodcast(
+          db,
+          {
+            ...fc.podcast,
+            fetchedAt: Number(fc.fetchedAt || 0),
+            etag: fc.etag || '',
+            lastModified: fc.lastModified || '',
+          },
+          false
+        );
+        for (const ep of Array.isArray(fc.episodes) ? fc.episodes : []) {
+          dbUpsertEpisode(db, { ...ep, pid: ep.pid || fc.podcast.pid || '' }, epStmt);
+        }
+      }
+    }
+
+    // 2. Migrate `library.json` (or seed initial 4 open-RSS podcasts on brand-new install)
+    if (lib && typeof lib === 'object') {
+      for (const [pid, pm] of Object.entries(lib.podcastsMeta || {})) {
+        if (pm && typeof pm === 'object') dbUpsertPodcast(db, { ...pm, pid }, false);
+      }
+      for (const [eid, em] of Object.entries(lib.episodesMeta || {})) {
+        if (em && typeof em === 'object') dbUpsertEpisode(db, { ...em, eid }, epStmt);
+      }
+      (Array.isArray(lib.subscriptions) ? lib.subscriptions : []).forEach((sub, idx) => {
+        dbUpsertPodcast(
+          db,
+          {
+            ...sub,
+            subscribed: true,
+            starred: Boolean(sub.starred),
+            subscribedAt: Number(sub.subscribedAt || now - idx * 1000),
+          },
+          true
+        );
+      });
+      (Array.isArray(lib.favorites) ? lib.favorites : []).forEach((fav, idx) => {
+        dbUpsertEpisode(db, { ...fav, favorited: true, favoritedAt: now - idx * 1000 }, epStmt);
+      });
+      (Array.isArray(lib.history) ? lib.history : []).forEach((hep, idx) => {
+        dbUpsertEpisode(db, { ...hep, isPlayed: true, lastPlayedAt: now - idx * 1000 }, epStmt);
+      });
+      const progStmt = db.prepare(
+        `UPDATE episodes SET
+           progress_sec = MAX(progress_sec, ?),
+           is_finished = MAX(is_finished, ?),
+           is_played = 1,
+           last_played_at = MAX(last_played_at, ?)
+         WHERE eid = ?`
+      );
+      for (const [eid, pr] of Object.entries(lib.progress || {})) {
+        if (pr && typeof pr === 'object') {
+          progStmt.run(
+            Math.max(0, Math.round(Number(pr.pos || 0))),
+            pr.finished ? 1 : 0,
+            Number(pr.updatedAt || now),
+            eid
+          );
+        }
+      }
+      const bmStmt = db.prepare(
+        `INSERT OR REPLACE INTO bookmarks (id, eid, pid, sec, label, score, created_at)
+         VALUES (?, ?, COALESCE((SELECT pid FROM episodes WHERE eid = ?), ''), ?, ?, ?, ?)`
+      );
+      for (const [eid, arr] of Object.entries(lib.bookmarks || {})) {
+        if (!Array.isArray(arr)) continue;
+        for (const bm of arr) {
+          const sec = Math.max(0, Math.round(Number(bm?.sec || 0)));
+          bmStmt.run(
+            `${eid}@${sec}`,
+            eid,
+            eid,
+            sec,
+            String(bm?.label || '').trim(),
+            Number(bm?.score || 25),
+            Number(bm?.createdAt || now)
+          );
+        }
+      }
+      const logStmt = db.prepare(
+        `INSERT INTO listening_daily (day, pid, seconds) VALUES (?, ?, ?)
+         ON CONFLICT(day, pid) DO UPDATE SET seconds = MAX(listening_daily.seconds, excluded.seconds)`
+      );
+      for (const [day, perPod] of Object.entries(lib.listeningLog || {})) {
+        if (!perPod || typeof perPod !== 'object') continue;
+        for (const [pid, sec] of Object.entries(perPod)) {
+          const s = Math.max(0, Math.round(Number(sec || 0)));
+          if (s > 0) logStmt.run(day, pid, s);
+        }
+      }
+    }
+
+    // 3. Migrate `downloads.json`
+    const dlItems = dlData?.items && typeof dlData.items === 'object' ? dlData.items : {};
+    for (const [eid, rec] of Object.entries(dlItems)) {
+      if (!rec?.file) continue;
+      try {
+        const st = fs.statSync(rec.file);
+        if (st.size > 0) {
+          dbUpsertEpisode(
+            db,
+            {
+              ...rec,
+              eid,
+              localFile: rec.file,
+              bytes: st.size,
+              downloadedAt: Number(rec.downloadedAt || now),
+            },
+            epStmt
+          );
+        }
+      } catch { /* missing file */ }
+    }
+
+    // 4. Migrate `transcripts/*.json`
+    if (fs.existsSync(txDir)) {
+      const txStmt = db.prepare(
+        'INSERT OR REPLACE INTO transcripts (eid, source, segments_json, updated_at) VALUES (?, ?, ?, ?)'
+      );
+      const flagStmt = db.prepare('UPDATE episodes SET has_transcript = 1 WHERE eid = ?');
+      for (const fname of fs.readdirSync(txDir)) {
+        if (!fname.endsWith('.json')) continue;
+        const td = readJsonSafe(path.join(txDir, fname), null);
+        if (td?.eid && Array.isArray(td.segments) && td.segments.length) {
+          txStmt.run(
+            String(td.eid),
+            String(td.source || 'cache'),
+            JSON.stringify(td.segments),
+            Number(td.updatedAt || now)
+          );
+          flagStmt.run(String(td.eid));
+        }
+      }
+    }
+
+    // 5. Migrate `queue.json`
+    if (qData && typeof qData === 'object') {
+      const qEids = [];
+      for (const qep of Array.isArray(qData.episodes) ? qData.episodes : []) {
+        if (qep?.eid) {
+          dbUpsertEpisode(db, qep, epStmt);
+          qEids.push(String(qep.eid));
+        }
+      }
+      egafDb.putMeta(db, 'queue_state', {
+        currentEid: String(qData.currentEid || ''),
+        directoryCountry: String(qData.directoryCountry || 'CN'),
+        searchHistory: Array.isArray(qData.searchHistory) ? qData.searchHistory : [],
+        eids: qEids,
+      });
+      if (qData.seenPodcasts && typeof qData.seenPodcasts === 'object') {
+        const seenStmt = db.prepare('UPDATE podcasts SET seen_pub_date = ? WHERE pid = ?');
+        for (const [pid, stamp] of Object.entries(qData.seenPodcasts)) {
+          if (typeof stamp === 'string') seenStmt.run(stamp, pid);
+        }
+      }
+      if (qData.podcastPrefs && typeof qData.podcastPrefs === 'object') {
+        const prefStmt = db.prepare(
+          'UPDATE podcasts SET pref_speed = ?, pref_skip_intro = ?, pref_skip_outro = ? WHERE pid = ?'
+        );
+        for (const [pid, pr] of Object.entries(qData.podcastPrefs)) {
+          if (pr && typeof pr === 'object') {
+            prefStmt.run(
+              Number(pr.speed || pr[':speed'] || 0),
+              Number(pr['skip-intro'] || pr.skipIntro || 0),
+              Number(pr['skip-outro'] || pr.skipOutro || 0),
+              pid
+            );
+          }
+        }
+      }
+    }
+
+    // 6. Migrate `discovery-cache-*.json`
+    for (const cc of ['cn', 'us']) {
+      const df = path.join(stateDir, `discovery-cache-${cc}.json`);
+      const parsed = readJsonSafe(df, null);
+      if (parsed && typeof parsed === 'object') {
+        db.prepare(
+          'INSERT OR REPLACE INTO directory_cache (cache_key, payload_json, updated_at) VALUES (?, ?, ?)'
+        ).run(`discover:${cc.toUpperCase()}`, JSON.stringify(parsed), Number(parsed.fetchedAt || now));
+      }
+    }
+
+    // Seed default subscriptions only on a completely empty install (no subscriptions & no legacy file)
+    const subCnt = db.prepare('SELECT COUNT(*) AS c FROM podcasts WHERE subscribed = 1').get()?.c ?? 0;
+    if (subCnt === 0 && !lib) {
+      SEED_PODCASTS.slice(0, 4).forEach((p, idx) => {
+        dbUpsertPodcast(
+          db,
+          { ...p, subscribed: true, starred: idx < 2, subscribedAt: now - idx * 60000 },
+          true
+        );
+      });
+    }
+
+    egafDb.putMeta(db, 'legacy_migrated_v2', true);
+  });
+}
+
+function getDb(stateDir) {
+  ensureStateDir(stateDir);
+  const dbPath = path.join(stateDir, 'podcast.sqlite');
+  const db = egafDb.openEgafDb(dbPath, {
+    migrations: [[1, PODCAST_SCHEMA_V1]],
+    busyTimeout: 3000,
+  });
+  if (db) migrateLegacyFilesToSqlite(db, stateDir);
+  return db;
+}
+
+const EPISODE_LIST_COLS_SQL = `
+  e.eid, e.pid, e.feed_url, e.title, e.podcast_title, e.podcast_color, e.category, e.author,
+  e.duration, e.pub_date, e.pub_ms, e.cover, e.audio_url, e.share_url, e.summary,
+  e.transcript_url, e.transcript_type, e.has_transcript, e.local_file, e.bytes,
+  e.favorited, e.progress_sec, e.is_finished, e.is_played, e.pick_comment
+`;
+
+function rowToEpisode(row, includeShownotes = false) {
+  if (!row || !row.eid) return null;
+  const dur = Math.max(0, Math.round(Number(row.duration || 0)));
+  const prog = Math.max(0, Math.round(Number(row.progress_sec || 0)));
+  const fin = Boolean(row.is_finished || (dur > 30 && prog >= dur - 15));
+  const out = {
+    eid: row.eid,
+    pid: row.pid || '',
+    feedUrl: row.feed_url || '',
+    title: row.title || '未命名单集',
+    podcastTitle: row.podcast_title || '',
+    podcastColor: row.podcast_color || '',
+    category: row.category || '',
+    author: row.author || '',
+    duration: dur,
+    pubDate: row.pub_date || '',
+    pubMs: Number(row.pub_ms || 0),
+    cover: row.cover || '',
+    audioUrl: row.audio_url || '',
+    shareUrl: row.share_url || '',
+    summary: row.summary || '',
+    shownotes: includeShownotes ? row.shownotes || '' : '',
+    transcriptUrl: row.transcript_url || '',
+    transcriptType: row.transcript_type || '',
+    hasTranscript: Boolean(row.has_transcript || row.transcript_url),
+    localFile: row.local_file || '',
+    bytes: Number(row.bytes || 0),
+    favorited: Boolean(row.favorited),
+    progressSec: prog,
+    isFinished: fin,
+    isPlayed: Boolean(fin || prog > 5 || row.is_played),
+    pickComment: row.pick_comment || '',
   };
-  try { writeJsonAtomic(file, seeded, 0o600); } catch { /* ignore */ }
-  return seeded;
-}
-
-function writeLibrary(stateDir, lib) {
-  writeJsonAtomic(libraryPath(stateDir), lib, 0o600);
-}
-
-function resolveDownloadDir(_stateDir, explicitDir) {
-  const expandHome = (raw) => {
-    const d = String(raw).trim();
-    return d.startsWith('~/') || d.startsWith('~\\')
-      ? path.join(os.homedir(), d.slice(2))
-      : path.resolve(d);
-  };
-  if (explicitDir && String(explicitDir).trim()) return expandHome(explicitDir);
-  return path.join(os.homedir(), 'Music', 'Podcasts');
-}
-
-function downloadsIndexPath(stateDir) {
-  return path.join(stateDir, 'downloads.json');
-}
-
-function readDownloadsMap(stateDir) {
-  const raw = readJsonSafe(downloadsIndexPath(stateDir), { items: {} });
-  return raw && typeof raw.items === 'object' && raw.items ? raw.items : {};
-}
-
-function writeDownloadsMap(stateDir, items) {
-  writeJsonAtomic(downloadsIndexPath(stateDir), { items }, 0o600);
-}
-
-function downloadRecordForEid(stateDir, eid) {
-  if (!eid) return null;
-  const items = readDownloadsMap(stateDir);
-  const rec = items[eid];
-  if (rec && rec.file) {
+  if (includeShownotes && row.chapters_json) {
     try {
-      const sz = fs.statSync(rec.file).size;
-      if (sz > 0) return { file: rec.file, bytes: sz };
-    } catch { /* missing */ }
+      const chs = JSON.parse(row.chapters_json);
+      if (Array.isArray(chs) && chs.length) out.chapters = chs;
+    } catch { /* ignore */ }
   }
-  return null;
+  return out;
 }
 
-function localFileForEid(stateDir, eid) {
-  return downloadRecordForEid(stateDir, eid)?.file || '';
+function rowToPodcast(row, extra = {}) {
+  if (!row || !row.pid) return null;
+  const latest = row.latest_pub_date || '';
+  const seen = row.seen_pub_date || '';
+  const sub = Boolean(row.subscribed);
+  return {
+    pid: row.pid,
+    itunesId: row.itunes_id || '',
+    feedUrl: row.feed_url || '',
+    title: row.title || '未命名播客',
+    author: row.author || '',
+    brief: row.brief || '',
+    description: row.description || row.brief || '',
+    cover: row.cover || '',
+    category: row.category || '',
+    color: row.color || colorForString(row.title || row.pid),
+    episodeCount: Number(row.episode_count || 0),
+    latestPubDate: latest,
+    subscribed: sub,
+    starred: Boolean(row.starred),
+    hasUnread: Boolean(sub && latest && (!seen || latest > seen)),
+    fetchedAt: Number(row.fetched_at || 0),
+    ...extra,
+  };
 }
 
-function transcriptCachePath(stateDir, eid) {
-  return path.join(stateDir, 'transcripts', `${sha1Short(eid)}.json`);
+function decoratePodcastDb(db, pod) {
+  if (!pod || !pod.pid) return null;
+  if (!db) return { ...pod, subscribed: Boolean(pod.subscribed), starred: Boolean(pod.starred) };
+  const row =
+    db.prepare('SELECT pid, feed_url, itunes_id, color, subscribed, starred FROM podcasts WHERE pid = ?').get(String(pod.pid)) ||
+    (pod.feedUrl
+      ? db.prepare('SELECT pid, feed_url, itunes_id, color, subscribed, starred FROM podcasts WHERE feed_url = ?').get(String(pod.feedUrl))
+      : null);
+  return {
+    ...pod,
+    pid: row?.pid || pod.pid,
+    feedUrl: pod.feedUrl || row?.feed_url || '',
+    itunesId: pod.itunesId || row?.itunes_id || '',
+    color: pod.color || row?.color || colorForString(pod.title || pod.pid),
+    subscribed: Boolean(row?.subscribed),
+    starred: Boolean(row?.starred),
+  };
 }
 
-function hasCachedTranscript(stateDir, eid) {
+function decorateEpisodeDb(db, ep, stripShownotes = true) {
+  if (!ep || !ep.eid) return null;
+  const row = db
+    ? db
+        .prepare(
+          `SELECT duration, progress_sec, is_finished, is_played, favorited,
+                  has_transcript, transcript_url, local_file, bytes
+           FROM episodes WHERE eid = ?`
+        )
+        .get(String(ep.eid))
+    : null;
+  const dur = Math.max(0, Math.round(Number(ep.duration || row?.duration || 0)));
+  const prog = row ? Math.max(0, Math.round(Number(row.progress_sec || 0))) : Number(ep.progressSec || 0);
+  const fin = Boolean(row?.is_finished || ep.isFinished || (dur > 30 && prog >= dur - 15));
+  const localFile = row?.local_file && fs.existsSync(row.local_file) ? row.local_file : '';
+  return {
+    ...ep,
+    shownotes: stripShownotes ? '' : ep.shownotes || '',
+    duration: dur,
+    progressSec: prog,
+    isFinished: fin,
+    isPlayed: Boolean(fin || prog > 5 || row?.is_played || ep.isPlayed),
+    favorited: Boolean(row?.favorited ?? ep.favorited),
+    hasTranscript: Boolean(ep.hasTranscript || ep.transcriptUrl || row?.has_transcript || row?.transcript_url),
+    localFile,
+    bytes: localFile ? Number(row?.bytes || ep.bytes || 0) : Number(ep.bytes || 0),
+  };
+}
+
+function readDirectoryCache(db, key, maxAgeMs = DIR_TTL_MS) {
+  if (!db) return null;
+  const row = db
+    .prepare('SELECT payload_json, updated_at FROM directory_cache WHERE cache_key = ?')
+    .get(String(key));
+  if (!row) return null;
+  if (maxAgeMs > 0 && Date.now() - Number(row.updated_at || 0) > maxAgeMs) return null;
   try {
-    return fs.existsSync(transcriptCachePath(stateDir, eid));
+    return JSON.parse(row.payload_json);
   } catch {
-    return false;
+    return null;
   }
 }
+
+function writeDirectoryCache(db, key, payload) {
+  if (!db) return;
+  db.prepare(
+    'INSERT OR REPLACE INTO directory_cache (cache_key, payload_json, updated_at) VALUES (?, ?, ?)'
+  ).run(String(key), JSON.stringify(payload), Date.now());
+}
+
+// ---------------------------------------------------------------------------
+// Transcripts (Podcasting 2.0 + Whisper Cached in `transcripts` Table)
+// ---------------------------------------------------------------------------
 
 function parseTranscriptBody(rawText, mimeType = '') {
   const body = String(rawText || '').trim();
   if (!body) return [];
 
-  // 1. Podcasting 2.0 JSON transcript (`{ segments: [{ startTime, body }] }` or array)
   if (mimeType.includes('json') || body.startsWith('{') || body.startsWith('[')) {
     try {
       const parsed = JSON.parse(body);
@@ -416,47 +1074,71 @@ function parseTranscriptBody(rawText, mimeType = '') {
         }))
         .filter((s) => Number.isFinite(s.sec) && s.text.length > 0);
       if (segs.length) return segs;
-    } catch { /* fall through to text parsers */ }
+    } catch { /* fall through */ }
   }
 
-  // 2. WebVTT / SRT cue blocks (`00:01:23.450 --> 00:01:28.000` or `01:23,450 --> ...`)
   const vttBlocks = body.replace(/\r\n?/g, '\n').split(/\n{2,}/);
   const cueSegs = [];
   for (const blk of vttBlocks) {
-    const lines = blk
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
+    const lines = blk.split('\n').map((l) => l.trim()).filter(Boolean);
     if (!lines.length || /^WEBVTT\b/i.test(lines[0]) || /^NOTE\b/i.test(lines[0])) continue;
     const arrowIdx = lines.findIndex((l) => l.includes('-->'));
     if (arrowIdx < 0) continue;
-    const startRaw = lines[arrowIdx].split('-->')[0].trim();
-    const sec = parseDurationSec(startRaw);
+    const sec = parseDurationSec(lines[arrowIdx].split('-->')[0].trim());
     const txt = stripHtmlPreview(lines.slice(arrowIdx + 1).join(' '), 600);
     if (txt) cueSegs.push({ sec, text: txt });
   }
   if (cueSegs.length) return cueSegs;
 
-  // 3. Timestamped Markdown lines (`[04:15] text`)
   const mdSegs = [];
   for (const ln of body.split(/\r?\n/)) {
     const m = ln.trim().match(/^(?:\*\*)?\[(\d{1,2}:[0-5]\d(?::[0-5]\d)?)\](?:\*\*)?\s*(.+)$/);
-    if (m) {
-      mdSegs.push({ sec: parseDurationSec(m[1]), text: m[2].trim() });
-    }
+    if (m) mdSegs.push({ sec: parseDurationSec(m[1]), text: m[2].trim() });
   }
   return mdSegs;
 }
 
-async function readOrFetchTranscript(stateDir, eid, transcriptUrl = '', transcriptType = '') {
-  const data = readJsonSafe(transcriptCachePath(stateDir, eid), null);
-  if (data && Array.isArray(data.segments) && data.segments.length > 0) {
-    return { status: 'available', segments: data.segments, source: data.source || 'cache' };
+function saveCachedTranscript(stateDir, eid, segments, source = 'whisper') {
+  if (!eid || !Array.isArray(segments)) return { ok: false };
+  const clean = segments
+    .map((s) => ({
+      sec: Math.max(0, Math.round(Number(s?.sec ?? (Array.isArray(s) ? s[0] : 0)) * 10) / 10),
+      text: String(s?.text ?? (Array.isArray(s) ? s[1] : '') ?? '').trim(),
+    }))
+    .filter((s) => s.text.length > 0);
+  if (!clean.length) return { ok: false };
+  const db = getDb(stateDir);
+  if (db) {
+    egafDb.withTransaction(db, () => {
+      db.prepare(
+        'INSERT OR REPLACE INTO transcripts (eid, source, segments_json, updated_at) VALUES (?, ?, ?, ?)'
+      ).run(String(eid), String(source), JSON.stringify(clean), Date.now());
+      db.prepare('UPDATE episodes SET has_transcript = 1 WHERE eid = ?').run(String(eid));
+    });
   }
-  const lib = readLibrary(stateDir);
-  const meta = lib.episodesMeta?.[eid] || {};
-  const url = ensureHttps(transcriptUrl || meta.transcriptUrl || '');
-  const mime = String(transcriptType || meta.transcriptType || '');
+  return { ok: true, count: clean.length };
+}
+
+async function readOrFetchTranscript(stateDir, eid, transcriptUrl = '', transcriptType = '') {
+  const db = getDb(stateDir);
+  if (db) {
+    const cached = db
+      .prepare('SELECT source, segments_json FROM transcripts WHERE eid = ?')
+      .get(String(eid));
+    if (cached?.segments_json) {
+      try {
+        const segs = JSON.parse(cached.segments_json);
+        if (Array.isArray(segs) && segs.length > 0) {
+          return { status: 'available', segments: segs, source: cached.source || 'cache' };
+        }
+      } catch { /* ignore */ }
+    }
+  }
+  const epRow = db
+    ? db.prepare('SELECT transcript_url, transcript_type FROM episodes WHERE eid = ?').get(String(eid))
+    : null;
+  const url = ensureHttps(transcriptUrl || epRow?.transcript_url || '');
+  const mime = String(transcriptType || epRow?.transcript_type || '');
   if (url) {
     try {
       const res = await fetch(url, {
@@ -472,67 +1154,9 @@ async function readOrFetchTranscript(stateDir, eid, transcriptUrl = '', transcri
           return { status: 'available', segments: segs, source: 'podcasting2.0' };
         }
       }
-    } catch { /* fall back to unavailable */ }
+    } catch { /* fall back */ }
   }
   return { status: 'unavailable', segments: [] };
-}
-
-function saveCachedTranscript(stateDir, eid, segments, source = 'whisper') {
-  if (!eid || !Array.isArray(segments)) return { ok: false };
-  const clean = segments
-    .map((s) => ({
-      sec: Math.max(0, Math.round(Number(s?.sec ?? (Array.isArray(s) ? s[0] : 0)) * 10) / 10),
-      text: String(s?.text ?? (Array.isArray(s) ? s[1] : '') ?? '').trim(),
-    }))
-    .filter((s) => s.text.length > 0);
-  if (!clean.length) return { ok: false };
-  writeJsonAtomic(
-    transcriptCachePath(stateDir, eid),
-    { eid, source, updatedAt: Date.now(), segments: clean },
-    0o600
-  );
-  return { ok: true, count: clean.length };
-}
-
-function decorateEpisode(ep, stateDir, lib) {
-  if (!ep || !ep.eid) return null;
-  const prog = lib.progress[ep.eid];
-  const favSet = new Set((lib.favorites || []).map((f) => f.eid));
-  const dlRec = downloadRecordForEid(stateDir, ep.eid);
-  const hasTx =
-    Boolean(ep.hasTranscript) ||
-    Boolean(ep.transcriptUrl) ||
-    hasCachedTranscript(stateDir, ep.eid);
-  const progressSec = prog ? Math.max(0, Math.round(Number(prog.pos || 0))) : Number(ep.progressSec || 0);
-  const dur = Math.max(0, Math.round(Number(ep.duration || prog?.duration || 0)));
-  const isFinished = Boolean(prog?.finished || ep.isFinished || (dur > 30 && progressSec >= dur - 15));
-  return {
-    ...ep,
-    duration: dur,
-    progressSec,
-    isFinished,
-    isPlayed: Boolean(prog || ep.isPlayed || progressSec > 5),
-    favorited: favSet.has(ep.eid),
-    hasTranscript: hasTx,
-    localFile: dlRec ? dlRec.file : '',
-    bytes: dlRec ? dlRec.bytes : Number(ep.bytes || 0),
-  };
-}
-
-function decoratePodcast(pod, lib) {
-  if (!pod || !pod.pid) return null;
-  const sub = (lib.subscriptions || []).find(
-    (s) => s.pid === pod.pid || (pod.feedUrl && s.feedUrl && s.feedUrl === pod.feedUrl)
-  );
-  return {
-    ...pod,
-    pid: sub ? sub.pid : pod.pid,
-    feedUrl: pod.feedUrl || sub?.feedUrl || '',
-    itunesId: pod.itunesId || sub?.itunesId || '',
-    color: pod.color || sub?.color || colorForString(pod.title || pod.pid),
-    subscribed: Boolean(sub),
-    starred: Boolean(sub?.starred),
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -573,9 +1197,7 @@ function extractPodloveChapters(itemBlock) {
     if (startM && titleM) {
       const sec = parseDurationSec(startM[1]);
       const label = decodeXmlEntities(titleM[1]).trim();
-      if (label) {
-        out.push({ sec, time: formatClockSec(sec), label });
-      }
+      if (label) out.push({ sec, time: formatClockSec(sec), label });
     }
   }
   return out;
@@ -592,9 +1214,7 @@ function extractPodcast20Transcript(itemBlock) {
     const typeM = /\btype\s*=\s*["']([^"']+)["']/i.exec(attrs);
     const t = typeM ? typeM[1].toLowerCase() : '';
     const cand = { url: ensureHttps(decodeXmlEntities(urlM[1]).trim()), type: t };
-    if (t.includes('srt') || t.includes('vtt') || t.includes('json')) {
-      return cand;
-    }
+    if (t.includes('srt') || t.includes('vtt') || t.includes('json')) return cand;
     if (!best) best = cand;
   }
   return best;
@@ -707,8 +1327,6 @@ function parseRssXml(xmlText, feedUrl, fallbackPod = {}) {
       chapters: pscChapters,
       hasTranscript: Boolean(p20Tx),
       bytes: Number.isFinite(bytes) ? bytes : 0,
-      isPrivate: false,
-      payType: 'FREE',
       summary: stripHtmlPreview(shownotes, 140),
       shownotes,
     });
@@ -732,10 +1350,6 @@ function parseRssXml(xmlText, feedUrl, fallbackPod = {}) {
     latestPubDate,
   };
   return { podcast, episodes };
-}
-
-function feedCachePath(stateDir, key) {
-  return path.join(stateDir, 'feeds', `${sha1Short(key)}.json`);
 }
 
 async function fetchItunesEpisodesFallback(itunesId, fallbackPod = {}, country = 'CN') {
@@ -778,8 +1392,6 @@ async function fetchItunesEpisodesFallback(itunesId, fallbackPod = {}, country =
         cover: ensureHttps(r.artworkUrl600 || r.artworkUrl160 || cover),
         audioUrl: ensureHttps(r.episodeUrl),
         shareUrl: String(r.trackViewUrl || ''),
-        isPrivate: false,
-        payType: 'FREE',
         summary: stripHtmlPreview(shownotes, 140),
         shownotes,
       };
@@ -802,34 +1414,84 @@ async function fetchItunesEpisodesFallback(itunesId, fallbackPod = {}, country =
   return { podcast, episodes };
 }
 
+function persistFeedToSqlite(db, podcast, episodes, etag = '', lastModified = '') {
+  if (!db || !podcast?.pid) return;
+  const now = Date.now();
+  egafDb.withTransaction(db, () => {
+    dbUpsertPodcast(
+      db,
+      {
+        ...podcast,
+        etag,
+        lastModified,
+        fetchedAt: now,
+      },
+      false
+    );
+    const epStmt = db.prepare(UPSERT_EPISODE_SQL);
+    for (const ep of episodes) {
+      dbUpsertEpisode(db, { ...ep, pid: podcast.pid }, epStmt);
+    }
+  });
+}
+
 async function loadPodcastFeed(stateDir, podMeta, forceRefresh = false, country = 'CN') {
-  const feedUrl = String(podMeta?.feedUrl || '').trim();
+  const db = getDb(stateDir);
+  const pidHint = String(podMeta?.pid || '').trim();
+  const dbPodRow =
+    db && pidHint
+      ? db.prepare('SELECT * FROM podcasts WHERE pid = ?').get(pidHint)
+      : db && podMeta?.feedUrl
+        ? db.prepare('SELECT * FROM podcasts WHERE feed_url = ?').get(String(podMeta.feedUrl).trim())
+        : null;
+
+  const effPid = pidHint || dbPodRow?.pid || (podMeta?.feedUrl ? `rss:${sha1Short(podMeta.feedUrl)}` : '');
+  const feedUrl = String(podMeta?.feedUrl || dbPodRow?.feed_url || '').trim();
   const itunesId =
-    String(podMeta?.itunesId || '').trim() ||
-    (String(podMeta?.pid || '').startsWith('itunes:') ? String(podMeta.pid).slice(7) : '');
-  const xyzMatch = String(podMeta?.pid || '').match(/^xyz:([0-9a-f]{24})$/i);
+    String(podMeta?.itunesId || dbPodRow?.itunes_id || '').trim() ||
+    (effPid.startsWith('itunes:') ? effPid.slice(7) : '');
+  const xyzMatch = effPid.match(/^xyz:([0-9a-f]{24})$/i);
+
+  // Fast SQLite WAL hit when TTL is fresh
+  const cachedEps =
+    db && effPid
+      ? db
+          .prepare(`SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e WHERE e.pid = ? ORDER BY e.pub_ms DESC, e.pub_date DESC`)
+          .all(effPid)
+          .map((r) => rowToEpisode(r, false))
+          .filter(Boolean)
+      : [];
+
+  if (
+    !forceRefresh &&
+    dbPodRow &&
+    cachedEps.length > 0 &&
+    Date.now() - Number(dbPodRow.fetched_at || 0) < FEED_TTL_MS
+  ) {
+    return { podcast: rowToPodcast(dbPodRow), episodes: cachedEps };
+  }
 
   if (xyzMatch && !feedUrl) {
-    return fetchPublicXyzPodcast(xyzMatch[1]);
+    const xyzRes = await fetchPublicXyzPodcast(xyzMatch[1]);
+    if (db) persistFeedToSqlite(db, xyzRes.podcast, xyzRes.episodes);
+    return xyzRes;
   }
 
-  const cacheKey = feedUrl || `itunes:${itunesId}`;
-  const cfile = feedCachePath(stateDir, cacheKey);
-  const cached = readJsonSafe(cfile, null);
-  const ttlMs = 15 * 60 * 1000;
-  if (!forceRefresh && cached && cached.podcast && Array.isArray(cached.episodes)) {
-    if (Date.now() - Number(cached.fetchedAt || 0) < ttlMs) {
-      return { podcast: { ...podMeta, ...cached.podcast }, episodes: cached.episodes };
-    }
-  }
+  const mergedMeta = {
+    ...(dbPodRow ? rowToPodcast(dbPodRow) : {}),
+    ...podMeta,
+    pid: effPid || podMeta?.pid,
+    feedUrl,
+    itunesId,
+  };
 
   if (feedUrl) {
     const reqHeaders = {
       'User-Agent': FEED_UA,
       Accept: 'application/rss+xml, application/xml, text/xml, */*',
     };
-    if (!forceRefresh && cached?.etag) reqHeaders['If-None-Match'] = cached.etag;
-    if (!forceRefresh && cached?.lastModified) reqHeaders['If-Modified-Since'] = cached.lastModified;
+    if (!forceRefresh && dbPodRow?.etag) reqHeaders['If-None-Match'] = dbPodRow.etag;
+    if (!forceRefresh && dbPodRow?.last_modified) reqHeaders['If-Modified-Since'] = dbPodRow.last_modified;
 
     try {
       const res = await fetch(feedUrl, {
@@ -837,47 +1499,67 @@ async function loadPodcastFeed(stateDir, podMeta, forceRefresh = false, country 
         redirect: 'follow',
         signal: AbortSignal.timeout(itunesId ? 5500 : 12000),
       });
-      if (res.status === 304 && cached?.podcast) {
-        cached.fetchedAt = Date.now();
-        try { writeJsonAtomic(cfile, cached, 0o600); } catch { /* ignore */ }
-        return { podcast: { ...podMeta, ...cached.podcast }, episodes: cached.episodes };
+      if (res.status === 304 && dbPodRow && cachedEps.length > 0) {
+        if (db) {
+          db.prepare('UPDATE podcasts SET fetched_at = ?, updated_at = ? WHERE pid = ?').run(
+            Date.now(),
+            Date.now(),
+            dbPodRow.pid
+          );
+        }
+        return { podcast: rowToPodcast(dbPodRow), episodes: cachedEps };
       }
       if (res.ok) {
         const xml = await res.text();
-        const parsed = parseRssXml(xml, feedUrl, podMeta);
-        const rec = {
-          fetchedAt: Date.now(),
-          etag: res.headers.get('etag') || '',
-          lastModified: res.headers.get('last-modified') || '',
-          podcast: parsed.podcast,
-          episodes: parsed.episodes,
-        };
-        try { writeJsonAtomic(cfile, rec, 0o600); } catch { /* ignore */ }
+        const parsed = parseRssXml(xml, feedUrl, mergedMeta);
+        if (db) {
+          persistFeedToSqlite(
+            db,
+            parsed.podcast,
+            parsed.episodes,
+            res.headers.get('etag') || '',
+            res.headers.get('last-modified') || ''
+          );
+          const freshPod = db.prepare('SELECT * FROM podcasts WHERE pid = ?').get(parsed.podcast.pid);
+          const freshEps = db
+            .prepare(`SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e WHERE e.pid = ? ORDER BY e.pub_ms DESC, e.pub_date DESC`)
+            .all(parsed.podcast.pid)
+            .map((r) => rowToEpisode(r, false));
+          return {
+            podcast: freshPod ? rowToPodcast(freshPod) : parsed.podcast,
+            episodes: freshEps,
+          };
+        }
         return parsed;
       }
     } catch (err) {
-      if (!itunesId && !cached?.podcast) throw err;
+      if (!itunesId && !cachedEps.length) throw err;
     }
   }
 
   if (itunesId) {
     try {
-      const fb = await fetchItunesEpisodesFallback(itunesId, podMeta, country);
-      try {
-        writeJsonAtomic(
-          cfile,
-          { fetchedAt: Date.now(), podcast: fb.podcast, episodes: fb.episodes },
-          0o600
-        );
-      } catch { /* ignore */ }
+      const fb = await fetchItunesEpisodesFallback(itunesId, mergedMeta, country);
+      if (db) {
+        persistFeedToSqlite(db, fb.podcast, fb.episodes);
+        const freshPod = db.prepare('SELECT * FROM podcasts WHERE pid = ?').get(fb.podcast.pid);
+        const freshEps = db
+          .prepare(`SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e WHERE e.pid = ? ORDER BY e.pub_ms DESC, e.pub_date DESC`)
+          .all(fb.podcast.pid)
+          .map((r) => rowToEpisode(r, false));
+        return {
+          podcast: freshPod ? rowToPodcast(freshPod) : fb.podcast,
+          episodes: freshEps,
+        };
+      }
       return fb;
     } catch (err) {
-      if (!cached?.podcast) throw err;
+      if (!cachedEps.length) throw err;
     }
   }
 
-  if (cached?.podcast) {
-    return { podcast: { ...podMeta, ...cached.podcast }, episodes: cached.episodes || [] };
+  if (dbPodRow && cachedEps.length > 0) {
+    return { podcast: rowToPodcast(dbPodRow), episodes: cachedEps };
   }
   throw new Error('无法拉取该播客的公开 RSS 源');
 }
@@ -907,7 +1589,7 @@ function normalizeXyzPublicEpisode(rawEp, fallbackPod = {}) {
   if (!rawEid) return null;
   const pod = rawEp.podcast || fallbackPod || {};
   const rawPid = String(rawEp.pid || pod.pid || '').trim();
-  const pid = rawPid ? `xyz:${rawPid}` : fallbackPod.pid || '';
+  const pid = rawPid ? (rawPid.startsWith('xyz:') || rawPid.startsWith('itunes:') ? rawPid : `xyz:${rawPid}`) : fallbackPod.pid || '';
   const podTitle = String(pod.title || fallbackPod.title || '');
   const color = String(pod.color?.original || pod.color?.dark || fallbackPod.color || colorForString(podTitle));
   const cover = ensureHttps(
@@ -920,8 +1602,6 @@ function normalizeXyzPublicEpisode(rawEp, fallbackPod = {}) {
       ''
   );
   const audioUrl = ensureHttps(rawEp.enclosure?.url || rawEp.media?.source?.url || '');
-  const payType = String(rawEp.payType || 'FREE');
-  const isPrivate = Boolean(rawEp.isPrivateMedia) || !audioUrl;
   const shownotes = String(rawEp.shownotes || rawEp.description || '');
   const pubRaw = String(rawEp.pubDate || '');
   return {
@@ -937,8 +1617,6 @@ function normalizeXyzPublicEpisode(rawEp, fallbackPod = {}) {
     cover,
     audioUrl,
     shareUrl: `${XYZ_WEB_BASE}/episode/${rawEid}`,
-    isPrivate,
-    payType,
     summary: stripHtmlPreview(shownotes, 140),
     shownotes,
   };
@@ -955,9 +1633,7 @@ async function fetchPublicXyzEpisode(hexId) {
   const rawEp = nd?.props?.pageProps?.episode;
   if (rawEp) {
     const ep = normalizeXyzPublicEpisode(rawEp);
-    if (!ep?.audioUrl) {
-      throw new Error('该单集为付费或私密节目，公开页面未提供音频直链');
-    }
+    if (!ep?.audioUrl) throw new Error('该单集为付费或私密节目，公开页面未提供音频直链');
     return { episode: ep };
   }
   const ogAudio = ensureHttps(extractMetaContent(html, 'og:audio'));
@@ -978,8 +1654,6 @@ async function fetchPublicXyzEpisode(hexId) {
         cover: ogImage,
         audioUrl: ogAudio,
         shareUrl: `${XYZ_WEB_BASE}/episode/${hexId}`,
-        isPrivate: false,
-        payType: 'FREE',
         summary: stripHtmlPreview(ogDesc, 140),
         shownotes: ogDesc,
       },
@@ -1012,7 +1686,7 @@ async function fetchPublicXyzPodcast(hexId) {
       upgradedFeedUrl = exact.feedUrl;
       upgradedItunesId = exact.itunesId;
     }
-  } catch { /* optional upgrade */ }
+  } catch { /* optional */ }
 
   const podcast = {
     pid: upgradedItunesId ? `itunes:${upgradedItunesId}` : `xyz:${hexId}`,
@@ -1035,9 +1709,8 @@ async function fetchPublicXyzPodcast(hexId) {
 
   if (upgradedFeedUrl) {
     try {
-      const full = await loadPodcastFeed(defaultStateDir, podcast, false, 'CN');
-      return full;
-    } catch { /* fallback to visible 15 episodes */ }
+      return await loadPodcastFeed(defaultStateDir, podcast, false, 'CN');
+    } catch { /* fallback */ }
   }
 
   const episodes = (Array.isArray(rawPod.episodes) ? rawPod.episodes : [])
@@ -1117,8 +1790,6 @@ async function searchItunesEpisodes(keyword, limit = 20, country = 'CN') {
         cover: ensureHttps(r.artworkUrl600 || r.artworkUrl160 || ''),
         audioUrl: ensureHttps(r.episodeUrl),
         shareUrl: String(r.trackViewUrl || ''),
-        isPrivate: false,
-        payType: 'FREE',
         summary: stripHtmlPreview(shownotes, 140),
         shownotes,
       };
@@ -1137,9 +1808,7 @@ async function fetchItunesTopPodcasts(genreId = '', limit = 18, country = 'CN') 
   if (!res.ok) throw new Error(`拉取播客榜单失败 (HTTP ${res.status})`);
   const json = await res.json();
   const entries = Array.isArray(json?.feed?.entry) ? json.feed.entry : [];
-  const ids = entries
-    .map((e) => e?.id?.attributes?.['im:id'])
-    .filter(Boolean);
+  const ids = entries.map((e) => e?.id?.attributes?.['im:id']).filter(Boolean);
   const summaryById = new Map();
   for (const e of entries) {
     const id = String(e?.id?.attributes?.['im:id'] || '');
@@ -1148,13 +1817,10 @@ async function fetchItunesTopPodcasts(genreId = '', limit = 18, country = 'CN') 
   }
   if (!ids.length) return [];
 
-  const lookupRes = await fetch(
-    `${ITUNES_BASE}/lookup?id=${ids.join(',')}&country=${cc}`,
-    {
-      headers: { 'User-Agent': FEED_UA, Accept: 'application/json' },
-      signal: AbortSignal.timeout(8000),
-    }
-  );
+  const lookupRes = await fetch(`${ITUNES_BASE}/lookup?id=${ids.join(',')}&country=${cc}`, {
+    headers: { 'User-Agent': FEED_UA, Accept: 'application/json' },
+    signal: AbortSignal.timeout(8000),
+  });
   if (lookupRes.ok) {
     const ljson = await lookupRes.json();
     const byId = new Map();
@@ -1214,180 +1880,197 @@ async function mapConcurrent(items, limit, workerFn) {
 }
 
 // ---------------------------------------------------------------------------
-// High-Level Domain Operations (Home Bundle, Subscriptions, OPML, Bookmarks)
+// SQLite-Backed Domain Queries & Mutations
 // ---------------------------------------------------------------------------
 
-function computeListeningStats(lib) {
-  const log = lib.listeningLog || {};
-  const subMap = new Map();
-  for (const p of [...SEED_PODCASTS, ...Object.values(lib.podcastsMeta || {}), ...(lib.subscriptions || [])]) {
-    if (p && p.pid) subMap.set(p.pid, p);
-  }
-  const nowMs = Date.now() + CN_OFFSET_MS;
-  const dayMs = 86400 * 1000;
-  let totalSec = 0;
-  let sec30 = 0;
-  let sec7 = 0;
-  const aggTotal = new Map();
-  const agg30 = new Map();
-  const agg7 = new Map();
+function querySubscriptionsDb(db, sortBy = 'latestEpisodePubDate') {
+  if (!db) return [];
+  const orderSql =
+    sortBy === 'subscribedAt'
+      ? 'subscribed_at DESC, latest_pub_date DESC'
+      : sortBy === 'starred'
+        ? 'starred DESC, latest_pub_date DESC, subscribed_at DESC'
+        : 'latest_pub_date DESC, subscribed_at DESC';
+  return db
+    .prepare(`SELECT * FROM podcasts WHERE subscribed = 1 ORDER BY ${orderSql}`)
+    .all()
+    .map((r) => rowToPodcast(r))
+    .filter(Boolean);
+}
 
-  for (const [dateKey, perPod] of Object.entries(log)) {
-    if (!perPod || typeof perPod !== 'object') continue;
-    const dMs = Date.parse(`${dateKey}T00:00:00Z`);
-    const ageDays = Number.isFinite(dMs) ? (nowMs - dMs) / dayMs : 9999;
-    for (const [pid, rawSec] of Object.entries(perPod)) {
-      const sec = Math.max(0, Math.round(Number(rawSec || 0)));
-      if (!sec) continue;
-      totalSec += sec;
-      aggTotal.set(pid, (aggTotal.get(pid) || 0) + sec);
-      if (ageDays <= 30.5) {
-        sec30 += sec;
-        agg30.set(pid, (agg30.get(pid) || 0) + sec);
-      }
-      if (ageDays <= 7.5) {
-        sec7 += sec;
-        agg7.set(pid, (agg7.get(pid) || 0) + sec);
-      }
-    }
-  }
+function queryInboxDb(db, limit = 120) {
+  if (!db) return [];
+  return db
+    .prepare(
+      `SELECT ${EPISODE_LIST_COLS_SQL}
+       FROM episodes e
+       JOIN podcasts p ON p.pid = e.pid
+       WHERE p.subscribed = 1
+       ORDER BY e.pub_ms DESC, e.pub_date DESC
+       LIMIT ?`
+    )
+    .all(limit)
+    .map((r) => rowToEpisode(r, false))
+    .filter(Boolean);
+}
 
-  const rankFrom = (map) =>
-    [...map.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([pid, playedSeconds]) => {
-        const meta = subMap.get(pid) || { pid, title: pid, author: '', cover: '' };
-        return {
-          ...decoratePodcast(meta, lib),
-          playedSeconds,
-        };
-      });
+function computeListeningStatsDb(db) {
+  if (!db) {
+    return {
+      stats: { totalPlayedSeconds: 0, lastThirtyDaySeconds: 0, lastSevenDaySeconds: 0, subscriptionCount: 0 },
+      mileage: { total: [], thirtyDays: [], sevenDays: [] },
+    };
+  }
+  const d30 = dateOffsetCn(30);
+  const d7 = dateOffsetCn(7);
+  const subCount = db.prepare('SELECT COUNT(*) AS c FROM podcasts WHERE subscribed = 1').get()?.c ?? 0;
+  const sums =
+    db
+      .prepare(
+        `SELECT COALESCE(SUM(seconds), 0) AS tot,
+                COALESCE(SUM(CASE WHEN day >= ? THEN seconds ELSE 0 END), 0) AS s30,
+                COALESCE(SUM(CASE WHEN day >= ? THEN seconds ELSE 0 END), 0) AS s7
+         FROM listening_daily`
+      )
+      .get(d30, d7) || {};
+
+  const rankFor = (minDay = '') => {
+    const rows = minDay
+      ? db
+          .prepare(
+            `SELECT l.pid AS lpid, SUM(l.seconds) AS played, p.*
+             FROM listening_daily l
+             LEFT JOIN podcasts p ON p.pid = l.pid
+             WHERE l.day >= ?
+             GROUP BY l.pid
+             HAVING played > 0
+             ORDER BY played DESC
+             LIMIT 24`
+          )
+          .all(minDay)
+      : db
+          .prepare(
+            `SELECT l.pid AS lpid, SUM(l.seconds) AS played, p.*
+             FROM listening_daily l
+             LEFT JOIN podcasts p ON p.pid = l.pid
+             GROUP BY l.pid
+             HAVING played > 0
+             ORDER BY played DESC
+             LIMIT 24`
+          )
+          .all();
+    return rows.map((r) =>
+      r.pid
+        ? rowToPodcast(r, { playedSeconds: Number(r.played || 0) })
+        : {
+            pid: r.lpid,
+            title: r.lpid,
+            author: '',
+            cover: '',
+            color: colorForString(r.lpid),
+            subscribed: false,
+            starred: false,
+            playedSeconds: Number(r.played || 0),
+          }
+    );
+  };
 
   return {
     stats: {
-      totalPlayedSeconds: totalSec,
-      lastThirtyDaySeconds: sec30,
-      lastSevenDaySeconds: sec7,
-      subscriptionCount: (lib.subscriptions || []).length,
+      totalPlayedSeconds: Number(sums.tot || 0),
+      lastThirtyDaySeconds: Number(sums.s30 || 0),
+      lastSevenDaySeconds: Number(sums.s7 || 0),
+      subscriptionCount: Number(subCount || 0),
     },
     mileage: {
-      total: rankFrom(aggTotal),
-      thirtyDays: rankFrom(agg30),
-      sevenDays: rankFrom(agg7),
+      total: rankFor(''),
+      thirtyDays: rankFor(d30),
+      sevenDays: rankFor(d7),
     },
   };
 }
 
-function listAllBookmarks(stateDir, lib) {
+function listAllBookmarksDb(db) {
+  if (!db) return [];
+  const rows = db
+    .prepare(
+      `SELECT b.id AS bm_id, b.eid AS bm_eid, b.sec AS bm_sec, b.label AS bm_label,
+              b.created_at AS bm_created_at, ${EPISODE_LIST_COLS_SQL}
+       FROM bookmarks b
+       LEFT JOIN episodes e ON e.eid = b.eid
+       ORDER BY b.created_at DESC, b.sec ASC`
+    )
+    .all();
+  return rows.map((r) => ({
+    id: r.bm_id,
+    eid: r.bm_eid,
+    sec: Number(r.bm_sec || 0),
+    time: formatClockSec(r.bm_sec || 0),
+    label: r.bm_label || '',
+    createdAt: Number(r.bm_created_at || 0),
+    episode: r.eid
+      ? rowToEpisode(r, false)
+      : { eid: r.bm_eid, title: r.bm_eid, podcastTitle: '' },
+  }));
+}
+
+function listDownloadsDb(db) {
+  if (!db) return [];
+  const rows = db
+    .prepare(
+      `SELECT ${EPISODE_LIST_COLS_SQL}
+       FROM episodes e
+       WHERE e.local_file != ''
+       ORDER BY e.downloaded_at DESC, e.updated_at DESC`
+    )
+    .all();
   const out = [];
-  const epLookup = new Map();
-  for (const e of [...(lib.history || []), ...(lib.favorites || []), ...Object.values(lib.episodesMeta || {})]) {
-    if (e && e.eid) epLookup.set(e.eid, e);
-  }
-  for (const [eid, arr] of Object.entries(lib.bookmarks || {})) {
-    if (!Array.isArray(arr)) continue;
-    const ep = epLookup.get(eid) || {};
-    for (const bm of arr) {
-      out.push({
-        id: `${eid}@${bm.sec}`,
-        eid,
-        sec: Number(bm.sec || 0),
-        time: formatClockSec(bm.sec || 0),
-        label: String(bm.label || '').trim(),
-        createdAt: Number(bm.createdAt || 0),
-        episode: ep.eid ? decorateEpisode(ep, stateDir, lib) : { eid, title: bm.episodeTitle || eid, podcastTitle: bm.podcastTitle || '' },
-      });
+  const clearStmt = db.prepare("UPDATE episodes SET local_file = '', downloaded_at = 0 WHERE eid = ?");
+  for (const r of rows) {
+    try {
+      const st = fs.statSync(r.local_file);
+      if (st.size > 0) {
+        out.push(rowToEpisode({ ...r, bytes: st.size }, false));
+      } else {
+        clearStmt.run(r.eid);
+      }
+    } catch {
+      clearStmt.run(r.eid);
     }
   }
-  out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
   return out;
 }
 
-function sortSubscriptions(subs, sortBy = 'latestEpisodePubDate') {
-  const copy = [...subs];
-  if (sortBy === 'subscribedAt') {
-    copy.sort((a, b) => Number(b.subscribedAt || 0) - Number(a.subscribedAt || 0));
-  } else if (sortBy === 'starred') {
-    copy.sort((a, b) => {
-      if (Boolean(a.starred) !== Boolean(b.starred)) return a.starred ? -1 : 1;
-      return String(b.latestPubDate || '').localeCompare(String(a.latestPubDate || ''));
-    });
-  } else {
-    copy.sort((a, b) =>
-      String(b.latestPubDate || '').localeCompare(String(a.latestPubDate || ''))
+async function refreshSubscriptionsInbox(stateDir, force = false) {
+  const db = getDb(stateDir);
+  if (!db) return [];
+  const subs = querySubscriptionsDb(db, 'latestEpisodePubDate');
+  if (!subs.length) return [];
+  const staleSubs = force
+    ? subs
+    : subs.filter((s) => Date.now() - Number(s.fetchedAt || 0) >= FEED_TTL_MS);
+  if (staleSubs.length > 0) {
+    await mapConcurrent(staleSubs.slice(0, 30), 6, (sub) =>
+      loadPodcastFeed(stateDir, sub, force, 'CN')
     );
   }
-  return copy;
-}
-
-async function refreshSubscriptionsInbox(stateDir, lib, force = false) {
-  const subs = lib.subscriptions || [];
-  if (!subs.length) return [];
-  const settled = await mapConcurrent(subs.slice(0, 30), 6, (sub) =>
-    loadPodcastFeed(stateDir, sub, force, 'CN')
-  );
-  const inbox = [];
-  let libDirty = false;
-  for (let i = 0; i < settled.length; i++) {
-    const r = settled[i];
-    if (r.status !== 'fulfilled' || !r.value) continue;
-    const { podcast, episodes } = r.value;
-    const targetSub = subs[i];
-    if (podcast.latestPubDate && podcast.latestPubDate !== targetSub.latestPubDate) {
-      targetSub.latestPubDate = podcast.latestPubDate;
-      libDirty = true;
-    }
-    if (podcast.cover && !targetSub.cover) {
-      targetSub.cover = podcast.cover;
-      libDirty = true;
-    }
-    if (podcast.episodeCount > (targetSub.episodeCount || 0)) {
-      targetSub.episodeCount = podcast.episodeCount;
-      libDirty = true;
-    }
-    lib.podcastsMeta[targetSub.pid] = { ...targetSub, ...podcast, pid: targetSub.pid };
-    for (const ep of episodes.slice(0, 8)) {
-      if (ep.transcriptUrl) {
-        lib.episodesMeta[ep.eid] = {
-          eid: ep.eid,
-          pid: targetSub.pid,
-          title: ep.title,
-          podcastTitle: ep.podcastTitle,
-          cover: ep.cover,
-          duration: ep.duration,
-          audioUrl: ep.audioUrl,
-          transcriptUrl: ep.transcriptUrl,
-          transcriptType: ep.transcriptType,
-        };
-        libDirty = true;
-      }
-      inbox.push(decorateEpisode({ ...ep, pid: targetSub.pid }, stateDir, lib));
-    }
-  }
-  if (libDirty) {
-    try { writeLibrary(stateDir, lib); } catch { /* ignore */ }
-  }
-  inbox.sort((a, b) => (b.pubMs || 0) - (a.pubMs || 0) || String(b.pubDate).localeCompare(String(a.pubDate)));
-  return inbox.slice(0, 90);
+  return queryInboxDb(db, 120);
 }
 
 async function fetchHomeBundle(stateDir, opts = {}) {
-  ensureStateDir(stateDir);
+  const db = getDb(stateDir);
   const subSortBy = opts.subSortBy || 'latestEpisodePubDate';
   const force = Boolean(opts.force);
   const country = normalizeCountry(opts.country);
   const categories = country === 'US' ? CATEGORIES_US : CATEGORIES_CN;
   const searchPresets = country === 'US' ? SEARCH_PRESETS_US : SEARCH_PRESETS_CN;
+  const cacheKey = `discover:${country}`;
 
-  const lib = readLibrary(stateDir);
-  const discCacheFile = path.join(stateDir, `discovery-cache-${country.toLowerCase()}.json`);
-  const cachedDisc = !force ? readJsonSafe(discCacheFile, null) : null;
-  const discFresh = cachedDisc && Date.now() - Number(cachedDisc.fetchedAt || 0) < 30 * 60 * 1000;
-
-  const inboxPromise = refreshSubscriptionsInbox(stateDir, lib, force);
+  const inboxPromise = refreshSubscriptionsInbox(stateDir, force);
 
   const discoverPromise = (async () => {
-    if (discFresh && Array.isArray(cachedDisc.podcasts) && cachedDisc.podcasts.length) {
+    const cachedDisc = !force ? readDirectoryCache(db, cacheKey, DIR_TTL_MS) : null;
+    if (cachedDisc && Array.isArray(cachedDisc.podcasts) && cachedDisc.podcasts.length) {
       return cachedDisc;
     }
     let topPods = [];
@@ -1402,6 +2085,14 @@ async function fetchHomeBundle(stateDir, opts = {}) {
     if (techR.status === 'fulfilled') techPods = techR.value;
     if (cultR.status === 'fulfilled') cultPods = cultR.value;
     if (!topPods.length && country === 'CN') topPods = [...SEED_PODCASTS];
+
+    if (db) {
+      egafDb.withTransaction(db, () => {
+        for (const p of [...topPods, ...techPods, ...cultPods]) {
+          if (p?.pid) dbUpsertPodcast(db, p, false);
+        }
+      });
+    }
 
     const samplePods = [];
     const seenPid = new Set();
@@ -1424,11 +2115,9 @@ async function fetchHomeBundle(stateDir, opts = {}) {
       const r = feedSettled[i];
       if (r.status !== 'fulfilled' || !r.value?.episodes?.length) continue;
       const pod = samplePods[i];
-      const eps = r.value.episodes.slice(0, 3);
-      for (const ep of eps) {
-        if (!ep.pickComment) {
-          ep.pickComment = ep.summary || pod.brief || '';
-        }
+      for (const rawEp of r.value.episodes.slice(0, 3)) {
+        const ep = { ...rawEp, shownotes: '' };
+        if (!ep.pickComment) ep.pickComment = ep.summary || pod.brief || '';
         hotEps.push(ep);
         if (
           pod.category?.includes('科技') ||
@@ -1451,23 +2140,38 @@ async function fetchHomeBundle(stateDir, opts = {}) {
       trendingEpisodes: (techEps.length ? techEps : hotEps.slice().reverse()).slice(0, 20),
       newStarEpisodes: (cultEps.length ? cultEps : hotEps.slice(3)).slice(0, 20),
     };
-    try { writeJsonAtomic(discCacheFile, bundle, 0o600); } catch { /* ignore */ }
+    writeDirectoryCache(db, cacheKey, bundle);
     return bundle;
   })();
 
   const [inbox, disc] = await Promise.all([inboxPromise, discoverPromise]);
-  const freshLib = readLibrary(stateDir);
-  const { stats, mileage } = computeListeningStats(freshLib);
-  const sortedSubs = sortSubscriptions(
-    (freshLib.subscriptions || []).map((s) => decoratePodcast(s, freshLib)),
-    subSortBy
-  );
-  const decEps = (arr) => (arr || []).map((e) => decorateEpisode(e, stateDir, freshLib)).filter(Boolean);
+  const { stats, mileage } = computeListeningStatsDb(db);
+  const sortedSubs = querySubscriptionsDb(db, subSortBy);
+  const decEps = (arr) => (arr || []).map((e) => decorateEpisodeDb(db, e, true)).filter(Boolean);
   const hotList = decEps(disc.hotEpisodes);
   const trendList = decEps(disc.trendingEpisodes);
   const starList = decEps(disc.newStarEpisodes);
-  const discPods = (disc.podcasts || []).map((p) => decoratePodcast(p, freshLib)).filter(Boolean);
-  const techPods = (disc.techPodcasts || []).map((p) => decoratePodcast(p, freshLib)).filter(Boolean);
+  const discPods = (disc.podcasts || []).map((p) => decoratePodcastDb(db, p)).filter(Boolean);
+  const techPods = (disc.techPodcasts || []).map((p) => decoratePodcastDb(db, p)).filter(Boolean);
+  const favorites = db
+    ? db
+        .prepare(
+          `SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e
+           WHERE e.favorited = 1 ORDER BY e.favorited_at DESC, e.updated_at DESC LIMIT 200`
+        )
+        .all()
+        .map((r) => rowToEpisode(r, false))
+    : [];
+  const history = db
+    ? db
+        .prepare(
+          `SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e
+           WHERE e.is_played = 1 OR e.last_played_at > 0 OR e.progress_sec > 5
+           ORDER BY e.last_played_at DESC, e.updated_at DESC LIMIT 200`
+        )
+        .all()
+        .map((r) => rowToEpisode(r, false))
+    : [];
 
   return {
     country,
@@ -1488,160 +2192,179 @@ async function fetchHomeBundle(stateDir, opts = {}) {
       newStar: starList.length ? starList : hotList,
     },
     subscriptions: sortedSubs,
-    favorites: decEps(freshLib.favorites),
-    history: decEps(freshLib.history),
-    allBookmarks: listAllBookmarks(stateDir, freshLib),
-    downloads: listDownloads(stateDir),
+    favorites,
+    history,
+    allBookmarks: listAllBookmarksDb(db),
+    downloads: listDownloadsDb(db),
   };
 }
 
 async function fetchCategoryContent(stateDir, categoryId, tab = 'HOT', country = 'CN') {
-  const cid = String(categoryId || '').trim();
+  const db = getDb(stateDir);
+  const cid = String(categoryId || '').trim() || 'all';
   const cc = normalizeCountry(country);
-  const lib = readLibrary(stateDir);
+  const normTab = String(tab || 'HOT').toUpperCase();
+  const cacheKey = `category:${cc}:${cid}:${normTab}`;
+
+  const cached = readDirectoryCache(db, cacheKey, DIR_TTL_MS);
+  if (cached && Array.isArray(cached.podcasts) && cached.podcasts.length) {
+    return {
+      categoryId: cid,
+      tab: normTab,
+      podcasts: cached.podcasts.map((p) => decoratePodcastDb(db, p)).filter(Boolean),
+      episodes: (cached.episodes || []).map((e) => decorateEpisodeDb(db, e, true)).filter(Boolean),
+    };
+  }
+
   const pods = await fetchItunesTopPodcasts(cid === 'all' ? '' : cid, 18, cc);
-  const decPods = pods.map((p) => decoratePodcast(p, lib)).filter(Boolean);
-  const sample = decPods.slice(0, 5);
+  if (db) {
+    egafDb.withTransaction(db, () => {
+      for (const p of pods) dbUpsertPodcast(db, p, false);
+    });
+  }
+  const sample = pods.slice(0, 5);
   const settled = await mapConcurrent(sample, 5, (p) => loadPodcastFeed(stateDir, p, false, cc));
   const eps = [];
   for (const r of settled) {
     if (r.status === 'fulfilled' && r.value?.episodes) {
       for (const e of r.value.episodes.slice(0, 3)) {
-        eps.push(decorateEpisode(e, stateDir, lib));
+        eps.push({ ...e, shownotes: '' });
       }
     }
   }
   eps.sort((a, b) => (b.pubMs || 0) - (a.pubMs || 0));
-  const normTab = String(tab || 'HOT').toUpperCase();
-  return {
-    categoryId: cid || 'all',
+  const result = {
+    categoryId: cid,
     tab: normTab,
-    podcasts: normTab === 'ALL' ? decPods.slice().reverse() : decPods,
+    podcasts: normTab === 'ALL' ? pods.slice().reverse() : pods,
     episodes: normTab === 'RECOMMEND' ? eps.slice().reverse() : eps,
+  };
+  writeDirectoryCache(db, cacheKey, result);
+  return {
+    ...result,
+    podcasts: result.podcasts.map((p) => decoratePodcastDb(db, p)).filter(Boolean),
+    episodes: result.episodes.map((e) => decorateEpisodeDb(db, e, true)).filter(Boolean),
   };
 }
 
 async function toggleSubscription(stateDir, payload) {
-  const lib = readLibrary(stateDir);
+  const db = getDb(stateDir);
   const pod = payload?.podcast || payload || {};
   const pid = String(payload?.pid || pod?.pid || '').trim();
   const subscribe = Boolean(payload?.subscribe);
   if (!pid) throw new Error('缺少播客 ID');
 
-  const idx = lib.subscriptions.findIndex(
-    (s) => s.pid === pid || (pod.feedUrl && s.feedUrl && s.feedUrl === pod.feedUrl)
-  );
-  let target = idx >= 0 ? lib.subscriptions[idx] : null;
-
-  if (subscribe) {
-    let enriched = { ...lib.podcastsMeta[pid], ...pod, pid };
-    if (!enriched.feedUrl && pid.startsWith('itunes:')) {
-      try {
-        const fb = await fetchItunesEpisodesFallback(pid.slice(7), enriched);
-        enriched = { ...enriched, ...fb.podcast };
-      } catch { /* ignore */ }
+  if (!subscribe) {
+    if (db) {
+      db.prepare('UPDATE podcasts SET subscribed = 0, starred = 0, subscribed_at = 0, updated_at = ? WHERE pid = ?').run(
+        Date.now(),
+        pid
+      );
     }
-    if (idx < 0) {
-      target = {
-        pid,
-        itunesId: enriched.itunesId || (pid.startsWith('itunes:') ? pid.slice(7) : ''),
-        feedUrl: enriched.feedUrl || '',
-        title: enriched.title || '未命名播客',
-        author: enriched.author || '',
-        brief: enriched.brief || '',
-        description: enriched.description || '',
-        cover: enriched.cover || '',
-        category: enriched.category || '',
-        color: enriched.color || colorForString(enriched.title || pid),
-        episodeCount: Number(enriched.episodeCount || 0),
-        latestPubDate: enriched.latestPubDate || '',
-        subscribed: true,
-        starred: false,
-        subscribedAt: Date.now(),
-      };
-      lib.subscriptions.unshift(target);
-    } else {
-      target.subscribed = true;
-    }
-    writeLibrary(stateDir, lib);
-    return { ok: true, pid, subscribed: true, podcast: decoratePodcast(target, lib) };
+    return {
+      ok: true,
+      pid,
+      subscribed: false,
+      podcast: decoratePodcastDb(db, { ...pod, pid, subscribed: false, starred: false }),
+      episodes: [],
+    };
   }
 
-  if (idx >= 0) lib.subscriptions.splice(idx, 1);
-  writeLibrary(stateDir, lib);
+  let enriched = {
+    ...pod,
+    pid,
+    itunesId: pod.itunesId || (pid.startsWith('itunes:') ? pid.slice(7) : ''),
+    subscribed: true,
+    subscribedAt: Date.now(),
+  };
+  if (db) dbUpsertPodcast(db, enriched, true);
+
+  let warmEps = [];
+  try {
+    const loaded = await loadPodcastFeed(stateDir, enriched, false, 'CN');
+    enriched = { ...enriched, ...loaded.podcast, pid, subscribed: true };
+    if (db) dbUpsertPodcast(db, enriched, true);
+    warmEps = (loaded.episodes || []).slice(0, 12);
+  } catch { /* keep immediate local subscription even if offline */ }
+
+  const savedRow = db ? db.prepare('SELECT * FROM podcasts WHERE pid = ?').get(pid) : null;
   return {
     ok: true,
     pid,
-    subscribed: false,
-    podcast: decoratePodcast({ ...pod, pid }, lib),
+    subscribed: true,
+    podcast: savedRow ? rowToPodcast(savedRow) : enriched,
+    episodes: warmEps,
   };
 }
 
 function toggleSubscriptionStar(stateDir, pid, starred) {
-  const lib = readLibrary(stateDir);
-  const sub = lib.subscriptions.find((s) => s.pid === pid);
-  if (!sub) throw new Error('请先订阅该播客再设置星标');
-  sub.starred = Boolean(starred);
-  writeLibrary(stateDir, lib);
-  return { ok: true, pid, starred: sub.starred, podcast: decoratePodcast(sub, lib) };
+  const db = getDb(stateDir);
+  if (db) {
+    db.prepare('UPDATE podcasts SET starred = ?, updated_at = ? WHERE pid = ?').run(
+      starred ? 1 : 0,
+      Date.now(),
+      String(pid)
+    );
+  }
+  const row = db ? db.prepare('SELECT * FROM podcasts WHERE pid = ?').get(String(pid)) : null;
+  return { ok: true, pid, starred: Boolean(starred), podcast: row ? rowToPodcast(row) : null };
 }
 
 async function resolveAndAddUrl(stateDir, rawInput) {
+  const db = getDb(stateDir);
   const input = String(rawInput || '').trim();
   if (!input) throw new Error('请输入有效的 RSS 链接或公开单集链接');
 
   const xyzEp = input.match(/xiaoyuzhoufm\.com\/episode\/([0-9a-f]{24})/i);
   if (xyzEp) {
     const { episode } = await fetchPublicXyzEpisode(xyzEp[1].toLowerCase());
-    const lib = readLibrary(stateDir);
-    return { kind: 'episode', episode: decorateEpisode(episode, stateDir, lib) };
+    if (db) dbUpsertEpisode(db, episode);
+    return { kind: 'episode', episode: decorateEpisodeDb(db, episode, false) };
   }
 
   const xyzPod = input.match(/xiaoyuzhoufm\.com\/podcast\/([0-9a-f]{24})/i);
   if (xyzPod) {
     const { podcast, episodes } = await fetchPublicXyzPodcast(xyzPod[1].toLowerCase());
-    await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
-    const lib = readLibrary(stateDir);
+    if (db) persistFeedToSqlite(db, podcast, episodes);
+    const subRes = await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
     return {
       kind: 'podcast',
-      podcast: decoratePodcast(podcast, lib),
-      episodes: episodes.map((e) => decorateEpisode(e, stateDir, lib)),
+      podcast: subRes.podcast,
+      episodes: episodes.map((e) => decorateEpisodeDb(db, e, true)),
     };
   }
 
-  // Apple Podcasts share URL (`podcasts.apple.com/.../id123456789`)
   const applePod = input.match(/podcasts\.apple\.com\/[^?#]*\/id(\d{6,14})/i);
   if (applePod) {
     const itunesId = applePod[1];
     const { podcast, episodes } = await fetchItunesEpisodesFallback(itunesId, { pid: `itunes:${itunesId}` });
-    await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
-    const lib = readLibrary(stateDir);
+    if (db) persistFeedToSqlite(db, podcast, episodes);
+    const subRes = await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
     return {
       kind: 'podcast',
-      podcast: decoratePodcast(podcast, lib),
-      episodes: episodes.map((e) => decorateEpisode(e, stateDir, lib)),
+      podcast: subRes.podcast,
+      episodes: episodes.map((e) => decorateEpisodeDb(db, e, true)),
     };
   }
 
   if (/^[0-9a-f]{24}$/i.test(input)) {
     try {
       const { episode } = await fetchPublicXyzEpisode(input.toLowerCase());
-      const lib = readLibrary(stateDir);
-      return { kind: 'episode', episode: decorateEpisode(episode, stateDir, lib) };
+      if (db) dbUpsertEpisode(db, episode);
+      return { kind: 'episode', episode: decorateEpisodeDb(db, episode, false) };
     } catch {
       const { podcast, episodes } = await fetchPublicXyzPodcast(input.toLowerCase());
-      await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
-      const lib = readLibrary(stateDir);
+      if (db) persistFeedToSqlite(db, podcast, episodes);
+      const subRes = await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
       return {
         kind: 'podcast',
-        podcast: decoratePodcast(podcast, lib),
-        episodes: episodes.map((e) => decorateEpisode(e, stateDir, lib)),
+        podcast: subRes.podcast,
+        episodes: episodes.map((e) => decorateEpisodeDb(db, e, true)),
       };
     }
   }
 
   if (/\.(mp3|m4a|aac|ogg|opus|wav)(\?|$)/i.test(input) && /^https?:\/\//i.test(input)) {
-    const lib = readLibrary(stateDir);
     const title = decodeURIComponent(path.basename(new URL(input).pathname));
     const ep = {
       eid: `url:${sha1Short(input)}`,
@@ -1653,22 +2376,20 @@ async function resolveAndAddUrl(stateDir, rawInput) {
       pubDate: todayCnDate(),
       cover: '',
       audioUrl: ensureHttps(input),
-      isPrivate: false,
-      payType: 'FREE',
       summary: input,
       shownotes: input,
     };
-    return { kind: 'episode', episode: decorateEpisode(ep, stateDir, lib) };
+    if (db) dbUpsertEpisode(db, ep);
+    return { kind: 'episode', episode: decorateEpisodeDb(db, ep, false) };
   }
 
   const url = /^https?:\/\//i.test(input) ? input : `https://${input}`;
   const { podcast, episodes } = await loadPodcastFeed(stateDir, { feedUrl: url }, true);
-  await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
-  const lib = readLibrary(stateDir);
+  const subRes = await toggleSubscription(stateDir, { pid: podcast.pid, podcast, subscribe: true });
   return {
     kind: 'podcast',
-    podcast: decoratePodcast(podcast, lib),
-    episodes: episodes.map((e) => decorateEpisode(e, stateDir, lib)),
+    podcast: subRes.podcast,
+    episodes: episodes.map((e) => decorateEpisodeDb(db, e, true)),
   };
 }
 
@@ -1693,48 +2414,46 @@ async function importOpmlFile(stateDir, filePath) {
   }
   if (!feeds.length) throw new Error('该 OPML 文件中未找到包含 xmlUrl 的播客 RSS 源');
 
-  const lib = readLibrary(stateDir);
-  const existingUrls = new Set(lib.subscriptions.map((s) => s.feedUrl).filter(Boolean));
+  const db = getDb(stateDir);
   let added = 0;
-  for (const f of feeds) {
-    if (existingUrls.has(f.feedUrl)) continue;
-    existingUrls.add(f.feedUrl);
-    const pid = `rss:${sha1Short(f.feedUrl)}`;
-    lib.subscriptions.push({
-      pid,
-      itunesId: '',
-      feedUrl: f.feedUrl,
-      title: f.title,
-      author: '',
-      brief: f.feedUrl,
-      description: '',
-      cover: '',
-      category: '',
-      color: colorForString(f.title),
-      episodeCount: 0,
-      latestPubDate: '',
-      subscribed: true,
-      starred: false,
-      subscribedAt: Date.now() - added * 100,
+  if (db) {
+    const existingUrls = new Set(
+      db.prepare('SELECT feed_url FROM podcasts WHERE subscribed = 1 AND feed_url != ""').all().map((r) => r.feed_url)
+    );
+    const now = Date.now();
+    egafDb.withTransaction(db, () => {
+      for (const f of feeds) {
+        if (existingUrls.has(f.feedUrl)) continue;
+        existingUrls.add(f.feedUrl);
+        dbUpsertPodcast(
+          db,
+          {
+            pid: `rss:${sha1Short(f.feedUrl)}`,
+            feedUrl: f.feedUrl,
+            title: f.title,
+            brief: f.feedUrl,
+            color: colorForString(f.title),
+            subscribed: true,
+            starred: false,
+            subscribedAt: now - added * 100,
+          },
+          true
+        );
+        added++;
+      }
     });
-    added++;
   }
-  writeLibrary(stateDir, lib);
-  await refreshSubscriptionsInbox(stateDir, lib, false);
-  const updated = readLibrary(stateDir);
-  return {
-    ok: true,
-    added,
-    total: updated.subscriptions.length,
-    subscriptions: updated.subscriptions.map((s) => decoratePodcast(s, updated)),
-  };
+  await refreshSubscriptionsInbox(stateDir, false);
+  const subs = querySubscriptionsDb(db, 'latestEpisodePubDate');
+  return { ok: true, added, total: subs.length, subscriptions: subs };
 }
 
 function exportOpmlFile(stateDir, filePath) {
   const expanded = String(filePath || '').startsWith('~/')
     ? path.join(os.homedir(), String(filePath).slice(2))
     : path.resolve(String(filePath || ''));
-  const lib = readLibrary(stateDir);
+  const db = getDb(stateDir);
+  const subs = querySubscriptionsDb(db, 'latestEpisodePubDate');
   const esc = (s) =>
     String(s || '')
       .replace(/&/g, '&amp;')
@@ -1752,7 +2471,7 @@ function exportOpmlFile(stateDir, filePath) {
     '    <outline text="Podcasts" title="Podcasts">',
   ];
   let exported = 0;
-  for (const sub of lib.subscriptions || []) {
+  for (const sub of subs) {
     if (!sub.feedUrl) continue;
     lines.push(
       `      <outline type="rss" text="${esc(sub.title)}" title="${esc(sub.title)}" xmlUrl="${esc(sub.feedUrl)}"/>`
@@ -1766,71 +2485,63 @@ function exportOpmlFile(stateDir, filePath) {
 }
 
 async function fetchPodcastDetail(stateDir, payload) {
+  const db = getDb(stateDir);
   const pid = String(payload?.pid || '').trim();
   const order = payload?.order === 'asc' ? 'asc' : 'desc';
   const filter = String(payload?.filter || '').trim().toLowerCase();
   const force = Boolean(payload?.force);
-  const lib = readLibrary(stateDir);
-  const known =
-    lib.subscriptions.find((s) => s.pid === pid) ||
-    lib.podcastsMeta[pid] ||
-    SEED_PODCASTS.find((s) => s.pid === pid) ||
-    {};
+  const dbRow = db && pid ? db.prepare('SELECT * FROM podcasts WHERE pid = ?').get(pid) : null;
+  const seed = SEED_PODCASTS.find((s) => s.pid === pid) || {};
+
   const meta = {
-    ...known,
+    ...seed,
+    ...(dbRow ? rowToPodcast(dbRow) : {}),
     ...(payload?.podcast || {}),
-    pid: pid || known.pid || '',
-    feedUrl: payload?.feedUrl || known.feedUrl || '',
+    pid: pid || dbRow?.pid || '',
+    feedUrl: payload?.feedUrl || dbRow?.feed_url || seed.feedUrl || '',
     itunesId:
       payload?.itunesId ||
-      known.itunesId ||
+      dbRow?.itunes_id ||
+      seed.itunesId ||
       (pid.startsWith('itunes:') ? pid.slice(7) : ''),
   };
 
   const { podcast, episodes } = await loadPodcastFeed(stateDir, meta, force);
-  const mergedPod = decoratePodcast({ ...meta, ...podcast, pid: meta.pid || podcast.pid }, lib);
-  lib.podcastsMeta[mergedPod.pid] = mergedPod;
-  for (const ep of episodes) {
-    if (ep.transcriptUrl) {
-      lib.episodesMeta[ep.eid] = {
-        eid: ep.eid,
-        pid: mergedPod.pid,
-        title: ep.title,
-        podcastTitle: ep.podcastTitle,
-        cover: ep.cover,
-        duration: ep.duration,
-        audioUrl: ep.audioUrl,
-        transcriptUrl: ep.transcriptUrl,
-        transcriptType: ep.transcriptType,
-      };
+  const mergedPod = decoratePodcastDb(db, { ...meta, ...podcast, pid: meta.pid || podcast.pid });
+  let list = episodes.map((e) => decorateEpisodeDb(db, { ...e, pid: mergedPod.pid }, true)).filter(Boolean);
+  if (filter) {
+    if (db) {
+      const pat = `%${filter}%`;
+      list = db
+        .prepare(
+          `SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e
+           WHERE e.pid = ? AND (lower(e.title) LIKE ? OR lower(e.summary) LIKE ? OR lower(e.shownotes) LIKE ?)
+           ORDER BY e.pub_ms DESC, e.pub_date DESC`
+        )
+        .all(mergedPod.pid, pat, pat, pat)
+        .map((r) => rowToEpisode(r, false));
+    } else {
+      list = list.filter(
+        (e) => e.title.toLowerCase().includes(filter) || (e.summary && e.summary.toLowerCase().includes(filter))
+      );
     }
   }
-  try { writeLibrary(stateDir, lib); } catch { /* ignore */ }
+  if (order === 'asc') list = list.slice().reverse();
 
-  let list = episodes.map((e) => decorateEpisode({ ...e, pid: mergedPod.pid }, stateDir, lib)).filter(Boolean);
-  if (filter) {
-    list = list.filter(
-      (e) =>
-        e.title.toLowerCase().includes(filter) ||
-        (e.summary && e.summary.toLowerCase().includes(filter)) ||
-        (e.shownotes && e.shownotes.toLowerCase().includes(filter))
-    );
-  }
-  if (order === 'asc') list.reverse();
+  const related = db
+    ? db
+        .prepare(
+          `SELECT * FROM podcasts
+           WHERE pid != ?
+           ORDER BY (CASE WHEN ? != '' AND category = ? THEN 0 ELSE 1 END),
+                    subscribed DESC, episode_count DESC
+           LIMIT 3`
+        )
+        .all(mergedPod.pid, mergedPod.category || '', mergedPod.category || '')
+        .map((r) => rowToPodcast(r))
+    : SEED_PODCASTS.filter((p) => p.pid !== mergedPod.pid).slice(0, 3);
 
-  // Related podcasts from local meta / seeds sharing the same category
-  const related = [...Object.values(lib.podcastsMeta || {}), ...SEED_PODCASTS]
-    .filter((p) => p && p.pid && p.pid !== mergedPod.pid)
-    .filter((p) => !mergedPod.category || p.category === mergedPod.category)
-    .slice(0, 3)
-    .map((p) => decoratePodcast(p, lib));
-
-  return {
-    podcast: mergedPod,
-    episodes: list,
-    related,
-    loadMoreKey: null,
-  };
+  return { podcast: mergedPod, episodes: list, related, loadMoreKey: null };
 }
 
 function buildWaveformBins(durationSec, bookmarks = [], shownotes = '', binCount = 40) {
@@ -1842,9 +2553,10 @@ function buildWaveformBins(durationSec, bookmarks = [], shownotes = '', binCount
   const tsRe = /\b(\d{1,2}):([0-5]\d)(?::([0-5]\d))?\b/g;
   let m;
   while ((m = tsRe.exec(String(shownotes || ''))) !== null) {
-    const sec = m[3] !== undefined
-      ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
-      : Number(m[1]) * 60 + Number(m[2]);
+    const sec =
+      m[3] !== undefined
+        ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3])
+        : Number(m[1]) * 60 + Number(m[2]);
     if (sec >= 0 && sec <= dur) {
       const idx = Math.min(binCount - 1, Math.floor((sec / dur) * binCount));
       bins[idx] += 14;
@@ -1859,41 +2571,48 @@ function buildWaveformBins(durationSec, bookmarks = [], shownotes = '', binCount
 }
 
 async function fetchEpisodeDetail(stateDir, payload) {
+  const db = getDb(stateDir);
   const rawId = String(payload?.eid || payload || '').trim();
   if (!rawId) throw new Error('缺少单集标识');
-  const lib = readLibrary(stateDir);
 
   if (
     /xiaoyuzhoufm\.com\/episode\/([0-9a-f]{24})/i.test(rawId) ||
     /^xyz:([0-9a-f]{24})$/i.test(rawId) ||
     /^[0-9a-f]{24}$/i.test(rawId)
   ) {
+    const eidCand = rawId.startsWith('xyz:') ? rawId : `xyz:${(rawId.match(/([0-9a-f]{24})/i)?.[1] || '').toLowerCase()}`;
+    const cachedRow = db
+      ? db.prepare(`SELECT ${EPISODE_LIST_COLS_SQL}, e.shownotes, e.chapters_json FROM episodes e WHERE e.eid = ?`).get(eidCand)
+      : null;
+    if (cachedRow?.audio_url && cachedRow?.shownotes) {
+      const dec = rowToEpisode(cachedRow, true);
+      const bms = db.prepare('SELECT sec, score, label FROM bookmarks WHERE eid = ? ORDER BY sec ASC').all(dec.eid);
+      return { episode: dec, bookmarks: bms, waveformBins: buildWaveformBins(dec.duration, bms, dec.shownotes) };
+    }
     const hex = (rawId.match(/([0-9a-f]{24})/i)?.[1] || '').toLowerCase();
     const { episode } = await fetchPublicXyzEpisode(hex);
-    const dec = decorateEpisode(episode, stateDir, lib);
-    const bms = lib.bookmarks[dec.eid] || [];
-    return {
-      episode: dec,
-      bookmarks: bms,
-      waveformBins: buildWaveformBins(dec.duration, bms, dec.shownotes),
-    };
+    if (db) dbUpsertEpisode(db, episode);
+    const dec = decorateEpisodeDb(db, episode, false);
+    const bms = db ? db.prepare('SELECT sec, score, label FROM bookmarks WHERE eid = ? ORDER BY sec ASC').all(dec.eid) : [];
+    return { episode: dec, bookmarks: bms, waveformBins: buildWaveformBins(dec.duration, bms, dec.shownotes) };
   }
 
-  let found =
-    (payload?.episode && payload.episode.eid ? payload.episode : null) ||
-    lib.episodesMeta[rawId] ||
-    lib.history.find((e) => e.eid === rawId) ||
-    lib.favorites.find((e) => e.eid === rawId) ||
-    null;
+  let dbRow = db
+    ? db.prepare(`SELECT ${EPISODE_LIST_COLS_SQL}, e.shownotes, e.chapters_json FROM episodes e WHERE e.eid = ?`).get(rawId)
+    : null;
+  let found = dbRow ? rowToEpisode(dbRow, true) : payload?.episode?.eid ? payload.episode : null;
 
-  if ((!found || !found.shownotes) && (payload?.pid || payload?.feedUrl)) {
+  if ((!found || !found.shownotes) && (payload?.pid || payload?.feedUrl || found?.pid || found?.feedUrl)) {
     try {
-      const det = await fetchPodcastDetail(stateDir, {
-        pid: payload.pid,
-        feedUrl: payload.feedUrl,
-      });
-      const hit = det.episodes.find((e) => e.eid === rawId);
-      if (hit) found = { ...found, ...hit };
+      await loadPodcastFeed(
+        stateDir,
+        { pid: payload?.pid || found?.pid || '', feedUrl: payload?.feedUrl || found?.feedUrl || '' },
+        false
+      );
+      dbRow = db
+        ? db.prepare(`SELECT ${EPISODE_LIST_COLS_SQL}, e.shownotes, e.chapters_json FROM episodes e WHERE e.eid = ?`).get(rawId)
+        : null;
+      if (dbRow) found = rowToEpisode(dbRow, true);
     } catch { /* ignore */ }
   }
 
@@ -1903,7 +2622,6 @@ async function fetchEpisodeDetail(stateDir, payload) {
   }
   if (!found) throw new Error('未找到该单集的公开音频信息');
 
-  // Optional Podcasting 2.0 external JSON chapters
   if (found.chaptersUrl && !/\b\d{1,2}:[0-5]\d\b/.test(found.shownotes || '')) {
     try {
       const chRes = await fetch(found.chaptersUrl, {
@@ -1913,19 +2631,23 @@ async function fetchEpisodeDetail(stateDir, payload) {
       if (chRes.ok) {
         const chJson = await chRes.json();
         const chArr = Array.isArray(chJson?.chapters) ? chJson.chapters : [];
-        if (chArr.length > 0) {
-          const lines = chArr
-            .filter((c) => c && typeof c.startTime === 'number' && c.title)
-            .map((c) => `<li>[${formatClockSec(c.startTime)}] ${c.title}</li>`)
-            .join('');
-          if (lines) found.shownotes = `<ul>${lines}</ul>\n${found.shownotes || ''}`;
+        const lines = chArr
+          .filter((c) => c && typeof c.startTime === 'number' && c.title)
+          .map((c) => `<li>[${formatClockSec(c.startTime)}] ${c.title}</li>`)
+          .join('');
+        if (lines) {
+          found.shownotes = `<ul>${lines}</ul>\n${found.shownotes || ''}`;
+          if (db) dbUpsertEpisode(db, found);
         }
       }
     } catch { /* optional */ }
   }
 
-  const dec = decorateEpisode(found, stateDir, lib);
-  const bms = lib.bookmarks[dec.eid] || [];
+  if (db && payload?.episode?.eid) dbUpsertEpisode(db, { ...payload.episode, ...found });
+  const dec = decorateEpisodeDb(db, found, false);
+  const bms = db
+    ? db.prepare('SELECT sec, score, label FROM bookmarks WHERE eid = ? ORDER BY sec ASC').all(dec.eid)
+    : [];
   return {
     episode: dec,
     bookmarks: bms,
@@ -1936,161 +2658,178 @@ async function fetchEpisodeDetail(stateDir, payload) {
 function addBookmark(stateDir, payload) {
   const eid = String(payload?.eid || '').trim();
   if (!eid) throw new Error('缺少单集 ID');
-  const lib = readLibrary(stateDir);
+  const db = getDb(stateDir);
   const cleanSec = Math.max(0, Math.round(Number(payload?.sec || 0)));
-  if (payload?.episode && payload.episode.eid) {
-    lib.episodesMeta[eid] = { ...(lib.episodesMeta[eid] || {}), ...payload.episode };
-  }
-  const list = Array.isArray(lib.bookmarks[eid]) ? lib.bookmarks[eid] : [];
-  const existing = list.find((b) => Math.abs(Number(b.sec) - cleanSec) <= 2);
-  if (existing) {
-    if (payload?.label) existing.label = String(payload.label).trim();
-  } else {
-    list.push({
-      sec: cleanSec,
-      label: String(payload?.label || '').trim(),
-      episodeTitle: String(payload?.episode?.title || ''),
-      podcastTitle: String(payload?.episode?.podcastTitle || ''),
-      score: 25,
-      createdAt: Date.now(),
+  const label = String(payload?.label || '').trim();
+  if (db) {
+    egafDb.withTransaction(db, () => {
+      if (payload?.episode?.eid) dbUpsertEpisode(db, payload.episode);
+      db.prepare('DELETE FROM bookmarks WHERE eid = ? AND ABS(sec - ?) <= 2').run(eid, cleanSec);
+      db.prepare(
+        'INSERT OR REPLACE INTO bookmarks (id, eid, pid, sec, label, score, created_at) VALUES (?, ?, ?, ?, ?, 25, ?)'
+      ).run(`${eid}@${cleanSec}`, eid, String(payload?.episode?.pid || ''), cleanSec, label, Date.now());
     });
-    list.sort((a, b) => a.sec - b.sec);
   }
-  lib.bookmarks[eid] = list;
-  writeLibrary(stateDir, lib);
-  return {
-    ok: true,
-    eid,
-    bookmarks: list,
-    allBookmarks: listAllBookmarks(stateDir, lib),
-  };
+  const bms = db ? db.prepare('SELECT sec, score, label FROM bookmarks WHERE eid = ? ORDER BY sec ASC').all(eid) : [];
+  return { ok: true, eid, bookmarks: bms, allBookmarks: listAllBookmarksDb(db) };
 }
 
 function deleteBookmark(stateDir, eid, sec) {
   if (!eid) throw new Error('缺少单集 ID');
-  const lib = readLibrary(stateDir);
+  const db = getDb(stateDir);
   const cleanSec = Math.round(Number(sec || 0));
-  const list = Array.isArray(lib.bookmarks[eid]) ? lib.bookmarks[eid] : [];
-  lib.bookmarks[eid] = list.filter((b) => Math.abs(Number(b.sec) - cleanSec) > 1);
-  if (!lib.bookmarks[eid].length) delete lib.bookmarks[eid];
-  writeLibrary(stateDir, lib);
-  return {
-    ok: true,
-    eid,
-    bookmarks: lib.bookmarks[eid] || [],
-    allBookmarks: listAllBookmarks(stateDir, lib),
-  };
+  if (db) {
+    db.prepare('DELETE FROM bookmarks WHERE eid = ? AND ABS(sec - ?) <= 2').run(String(eid), cleanSec);
+  }
+  const bms = db ? db.prepare('SELECT sec, score, label FROM bookmarks WHERE eid = ? ORDER BY sec ASC').all(String(eid)) : [];
+  return { ok: true, eid, bookmarks: bms, allBookmarks: listAllBookmarksDb(db) };
 }
 
 async function searchAll(stateDir, keyword, opts = {}) {
+  const db = getDb(stateDir);
   const kw = String(keyword || '').trim();
   const limit = Number(opts?.limit || 25);
   const country = normalizeCountry(opts?.country);
   if (!kw) return { podcasts: [], episodes: [] };
 
-  const lib = readLibrary(stateDir);
+  const cacheKey = `search:${country}:${kw.toLowerCase()}:${limit}`;
+  const cached = readDirectoryCache(db, cacheKey, 30 * 60 * 1000);
+  if (cached && Array.isArray(cached.podcasts)) {
+    return {
+      podcasts: cached.podcasts.map((p) => decoratePodcastDb(db, p)).filter(Boolean),
+      episodes: (cached.episodes || []).map((e) => decorateEpisodeDb(db, e, true)).filter(Boolean),
+    };
+  }
+
   const [podR, epR] = await Promise.allSettled([
     searchItunesPodcasts(kw, limit, country),
     searchItunesEpisodes(kw, limit, country),
   ]);
-  const podcasts = (podR.status === 'fulfilled' ? podR.value : []).map((p) =>
-    decoratePodcast(p, lib)
-  );
-  const episodes = (epR.status === 'fulfilled' ? epR.value : []).map((e) =>
-    decorateEpisode(e, stateDir, lib)
-  );
-  return { podcasts, episodes };
+  const rawPods = podR.status === 'fulfilled' ? podR.value : [];
+  const rawEps = epR.status === 'fulfilled' ? epR.value : [];
+  if (db) {
+    egafDb.withTransaction(db, () => {
+      for (const p of rawPods) dbUpsertPodcast(db, p, false);
+      const epStmt = db.prepare(UPSERT_EPISODE_SQL);
+      for (const e of rawEps) dbUpsertEpisode(db, e, epStmt);
+    });
+  }
+  const strippedEps = rawEps.map((e) => ({ ...e, shownotes: '' }));
+  writeDirectoryCache(db, cacheKey, { podcasts: rawPods, episodes: strippedEps });
+  return {
+    podcasts: rawPods.map((p) => decoratePodcastDb(db, p)).filter(Boolean),
+    episodes: strippedEps.map((e) => decorateEpisodeDb(db, e, true)).filter(Boolean),
+  };
 }
 
 async function searchSuggest(stateDir, keyword, country = 'CN') {
+  const db = getDb(stateDir);
   const kw = String(keyword || '').trim();
   if (!kw) return { podcasts: [] };
-  const lib = readLibrary(stateDir);
   const pods = await searchItunesPodcasts(kw, 5, country);
-  return { podcasts: pods.map((p) => decoratePodcast(p, lib)) };
+  return { podcasts: pods.map((p) => decoratePodcastDb(db, p)).filter(Boolean) };
 }
 
 function toggleFavorite(stateDir, episode, favorited) {
   const eid = String(episode?.eid || '').trim();
   if (!eid) throw new Error('缺少单集 ID');
-  const lib = readLibrary(stateDir);
-  const idx = lib.favorites.findIndex((e) => e.eid === eid);
-  if (favorited) {
-    if (idx < 0) lib.favorites.unshift({ ...episode, favorited: true });
-  } else if (idx >= 0) {
-    lib.favorites.splice(idx, 1);
+  const db = getDb(stateDir);
+  if (db) {
+    const now = Date.now();
+    egafDb.withTransaction(db, () => {
+      if (episode?.title) dbUpsertEpisode(db, episode);
+      db.prepare('UPDATE episodes SET favorited = ?, favorited_at = ?, updated_at = ? WHERE eid = ?').run(
+        favorited ? 1 : 0,
+        favorited ? now : 0,
+        now,
+        eid
+      );
+    });
   }
-  writeLibrary(stateDir, lib);
   return { ok: true, eid, favorited: Boolean(favorited) };
 }
 
 function markEpisodesFinished(stateDir, eids, finished = true) {
-  const lib = readLibrary(stateDir);
+  const db = getDb(stateDir);
   const arr = Array.isArray(eids) ? eids : [eids];
   let count = 0;
-  for (const rawEid of arr) {
-    const eid = String(rawEid || '').trim();
-    if (!eid) continue;
-    const prev = lib.progress[eid] || { pos: 0, duration: 0 };
-    lib.progress[eid] = {
-      ...prev,
-      pos: finished ? Math.max(Number(prev.pos || 0), Number(prev.duration || 0)) : 0,
-      finished: Boolean(finished),
-      updatedAt: Date.now(),
-    };
-    count++;
+  if (db) {
+    const now = Date.now();
+    const stmtFin = db.prepare(
+      'UPDATE episodes SET is_finished = 1, is_played = 1, progress_sec = MAX(progress_sec, duration), updated_at = ? WHERE eid = ?'
+    );
+    const stmtUnfin = db.prepare(
+      'UPDATE episodes SET is_finished = 0, progress_sec = 0, updated_at = ? WHERE eid = ?'
+    );
+    egafDb.withTransaction(db, () => {
+      for (const rawEid of arr) {
+        const eid = String(rawEid || '').trim();
+        if (!eid) continue;
+        if (finished) stmtFin.run(now, eid);
+        else stmtUnfin.run(now, eid);
+        count++;
+      }
+    });
   }
-  writeLibrary(stateDir, lib);
   return { ok: true, count, finished: Boolean(finished) };
 }
 
 function updateProgress(stateDir, payload) {
   const eid = String(payload?.eid || '').trim();
   if (!eid) return { ok: false };
-  const pid = String(payload?.pid || '').trim();
+  const db = getDb(stateDir);
+  if (!db) return { ok: false };
+  const pid = String(payload?.pid || payload?.episode?.pid || '').trim();
   const pos = Math.max(0, Math.round(Number(payload?.progress || 0)));
   const dur = Math.max(0, Math.round(Number(payload?.duration || payload?.episode?.duration || 0)));
   const markPlayed = Boolean(payload?.markPlayed);
+  const now = Date.now();
 
-  const lib = readLibrary(stateDir);
-  const prev = lib.progress[eid];
-  const prevPos = prev ? Number(prev.pos || 0) : 0;
-  const delta = pos - prevPos;
-  if (pid && delta > 0 && delta <= 180) {
-    const day = todayCnDate();
-    if (!lib.listeningLog[day]) lib.listeningLog[day] = {};
-    lib.listeningLog[day][pid] = Number(lib.listeningLog[day][pid] || 0) + delta;
-  }
-
-  const finished = Boolean(
-    payload?.finished || prev?.finished || (dur > 30 && pos >= dur - 15)
-  );
-  lib.progress[eid] = {
-    pos,
-    duration: dur || prev?.duration || 0,
-    finished,
-    updatedAt: Date.now(),
-  };
-
-  if (payload?.episode) {
-    lib.episodesMeta[eid] = { ...(lib.episodesMeta[eid] || {}), ...payload.episode, eid };
-  }
-
-  if (payload?.episode && (markPlayed || pos > 5)) {
-    const epSnap = { ...payload.episode, eid, pid: pid || payload.episode.pid || '' };
-    lib.history = [
-      epSnap,
-      ...lib.history.filter((h) => h.eid !== eid),
-    ].slice(0, 300);
-  }
-
-  writeLibrary(stateDir, lib);
+  egafDb.withTransaction(db, () => {
+    const prev = db.prepare('SELECT progress_sec, duration, is_finished FROM episodes WHERE eid = ?').get(eid);
+    if (!prev && payload?.episode) {
+      dbUpsertEpisode(db, { ...payload.episode, eid, pid });
+    }
+    const prevPos = prev ? Number(prev.progress_sec || 0) : 0;
+    const delta = pos - prevPos;
+    if (pid && delta > 0 && delta <= 180) {
+      const day = todayCnDate();
+      db.prepare(
+        `INSERT INTO listening_daily (day, pid, seconds) VALUES (?, ?, ?)
+         ON CONFLICT(day, pid) DO UPDATE SET seconds = listening_daily.seconds + excluded.seconds`
+      ).run(day, pid, delta);
+    }
+    const effDur = dur || Number(prev?.duration || 0);
+    const fin = Boolean(payload?.finished || prev?.is_finished || (effDur > 30 && pos >= effDur - 15)) ? 1 : 0;
+    const played = markPlayed || pos > 5 || fin ? 1 : 0;
+    db.prepare(
+      `UPDATE episodes SET
+         progress_sec = ?,
+         duration = CASE WHEN ? > 0 THEN ? ELSE duration END,
+         is_finished = ?,
+         is_played = MAX(is_played, ?),
+         last_played_at = CASE WHEN ? = 1 THEN ? ELSE last_played_at END,
+         updated_at = ?
+       WHERE eid = ?`
+    ).run(pos, effDur, effDur, fin, played, played, now, now, eid);
+  });
   return { ok: true };
 }
 
 // ---------------------------------------------------------------------------
-// Resumable Local Episode Downloads
+// Resumable Local Episode Downloads (Persisted in `episodes` Table)
 // ---------------------------------------------------------------------------
+
+function resolveDownloadDir(_stateDir, explicitDir) {
+  const expandHome = (raw) => {
+    const d = String(raw).trim();
+    return d.startsWith('~/') || d.startsWith('~\\')
+      ? path.join(os.homedir(), d.slice(2))
+      : path.resolve(d);
+  };
+  if (explicitDir && String(explicitDir).trim()) return expandHome(explicitDir);
+  return path.join(os.homedir(), 'Music', 'Podcasts');
+}
 
 function sanitizeSegment(raw, fallback) {
   let s = String(raw || '')
@@ -2103,29 +2842,18 @@ function sanitizeSegment(raw, fallback) {
   return s || fallback;
 }
 
-function listDownloads(stateDir) {
-  const map = readDownloadsMap(stateDir);
-  const out = [];
-  let dirty = false;
-  for (const [eid, rec] of Object.entries(map)) {
+function downloadRecordForEid(stateDir, eid) {
+  if (!eid) return null;
+  const db = getDb(stateDir);
+  if (!db) return null;
+  const row = db.prepare('SELECT local_file FROM episodes WHERE eid = ?').get(String(eid));
+  if (row?.local_file) {
     try {
-      const st = fs.statSync(rec.file);
-      if (st.size > 0) {
-        out.push({ ...rec, bytes: st.size, localFile: rec.file });
-      } else {
-        delete map[eid];
-        dirty = true;
-      }
-    } catch {
-      delete map[eid];
-      dirty = true;
-    }
+      const sz = fs.statSync(row.local_file).size;
+      if (sz > 0) return { file: row.local_file, bytes: sz };
+    } catch { /* missing */ }
   }
-  if (dirty) {
-    try { writeDownloadsMap(stateDir, map); } catch { /* ignore */ }
-  }
-  out.sort((a, b) => (b.downloadedAt || 0) - (a.downloadedAt || 0));
-  return out;
+  return null;
 }
 
 const activeDownloads = new Map();
@@ -2134,9 +2862,7 @@ function getDownloadStatus() {
   const items = [];
   for (const [eid, rec] of activeDownloads.entries()) {
     const pct =
-      rec.totalBytes > 0
-        ? Math.min(100, Math.round((rec.bytes * 100) / rec.totalBytes))
-        : 0;
+      rec.totalBytes > 0 ? Math.min(100, Math.round((rec.bytes * 100) / rec.totalBytes)) : 0;
     items.push({
       eid,
       title: rec.title,
@@ -2158,7 +2884,7 @@ function cancelDownload(arg) {
 }
 
 async function resolvePlayableAudioUrl(stateDir, eid, fallbackAudioUrl = '') {
-  const local = localFileForEid(stateDir, eid);
+  const local = downloadRecordForEid(stateDir, eid)?.file || '';
   if (local) return { target: local, isLocal: true };
   if (fallbackAudioUrl && /^https?:\/\//i.test(fallbackAudioUrl)) {
     return { target: ensureHttps(fallbackAudioUrl), isLocal: false };
@@ -2203,9 +2929,7 @@ async function downloadEpisode(stateDir, downloadDir, epMeta) {
 
   try {
     const res = await fetch(audioUrl, { headers, redirect: 'follow', signal: controller.signal });
-    if (!res.ok && res.status !== 206) {
-      throw new Error(`下载音频失败 (HTTP ${res.status})`);
-    }
+    if (!res.ok && res.status !== 206) throw new Error(`下载音频失败 (HTTP ${res.status})`);
     const appendMode = res.status === 206 && offset > 0;
     const cl = Number(res.headers.get('content-length') || 0);
     tracker.totalBytes = cl > 0 ? (appendMode ? offset + cl : cl) : 0;
@@ -2229,26 +2953,20 @@ async function downloadEpisode(stateDir, downloadDir, epMeta) {
     await new Promise((resolve, reject) => ws.on('finish', resolve).on('error', reject));
     await fsp.rename(partPath, finalPath);
 
-    const map = readDownloadsMap(stateDir);
-    map[eid] = {
-      eid,
-      pid: epMeta.pid || '',
-      title: epMeta.title || '',
-      podcastTitle: epMeta.podcastTitle || '',
-      duration: Number(epMeta.duration || 0),
-      pubDate: epMeta.pubDate || '',
-      cover: epMeta.cover || '',
-      audioUrl,
-      file: finalPath,
-      bytes,
-      downloadedAt: Date.now(),
-    };
-    writeDownloadsMap(stateDir, map);
+    const db = getDb(stateDir);
+    if (db) {
+      dbUpsertEpisode(db, {
+        ...epMeta,
+        eid,
+        audioUrl,
+        localFile: finalPath,
+        bytes,
+        downloadedAt: Date.now(),
+      });
+    }
     return { ok: true, eid, file: finalPath, bytes };
   } catch (err) {
-    if (err?.name === 'AbortError') {
-      throw new Error('已取消下载（已保留断点缓存）');
-    }
+    if (err?.name === 'AbortError') throw new Error('已取消下载（已保留断点缓存）');
     throw err;
   } finally {
     clearTimeout(timeoutTimer);
@@ -2258,13 +2976,17 @@ async function downloadEpisode(stateDir, downloadDir, epMeta) {
 
 async function deleteDownloadedEpisode(stateDir, arg) {
   const eid = typeof arg === 'object' && arg ? String(arg.eid || '') : String(arg || '');
-  const map = readDownloadsMap(stateDir);
-  const rec = map[eid];
-  if (rec?.file) {
-    try { await fsp.rm(rec.file, { force: true }); } catch { /* ignore */ }
+  const db = getDb(stateDir);
+  const row = db ? db.prepare('SELECT local_file FROM episodes WHERE eid = ?').get(eid) : null;
+  if (row?.local_file) {
+    try { await fsp.rm(row.local_file, { force: true }); } catch { /* ignore */ }
   }
-  delete map[eid];
-  writeDownloadsMap(stateDir, map);
+  if (db) {
+    db.prepare("UPDATE episodes SET local_file = '', downloaded_at = 0, updated_at = ? WHERE eid = ?").run(
+      Date.now(),
+      eid
+    );
+  }
   return { ok: true, eid };
 }
 
@@ -2343,9 +3065,7 @@ function makeMpvClient(sock) {
         const resolve = pending.get(msg.request_id);
         pending.delete(msg.request_id);
         resolve(
-          msg.error === 'success' || msg.error === undefined
-            ? msg.data
-            : { __error: msg.error }
+          msg.error === 'success' || msg.error === undefined ? msg.data : { __error: msg.error }
         );
       }
     }
@@ -2530,12 +3250,8 @@ let playGeneration = 0;
 
 function buildAudioFilter(trimSilence, voiceBoost) {
   const chain = [];
-  if (voiceBoost) {
-    chain.push('highpass=f=80', 'dynaudnorm=f=150:g=15:p=0.9:m=6');
-  }
-  if (trimSilence) {
-    chain.push('silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB');
-  }
+  if (voiceBoost) chain.push('highpass=f=80', 'dynaudnorm=f=150:g=15:p=0.9:m=6');
+  if (trimSilence) chain.push('silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB');
   return chain.length ? `lavfi=[${chain.join(',')}]` : '';
 }
 
@@ -2566,9 +3282,7 @@ async function playEpisode(stateDir, sockPath, opts = {}) {
         await sleep(110);
         const dur = await mpv.send(['get_property', 'duration']);
         if (typeof dur === 'number' && dur > 0) {
-          if (startSec < dur - 5) {
-            await mpv.send(['seek', startSec, 'absolute']);
-          }
+          if (startSec < dur - 5) await mpv.send(['seek', startSec, 'absolute']);
           break;
         }
       }
@@ -2688,7 +3402,12 @@ async function dispatch(args, stateDir, downloadDir, sockPath) {
   const [cmd, ...rest] = args;
   switch (cmd) {
     case 'ping':
-      return { ok: true, engine: 'egaf-podcast-open-rss', version: 2 };
+      return {
+        ok: true,
+        engine: 'egaf-podcast-sqlite-wal',
+        sqlite: egafDb.isSqliteAvailable(),
+        version: 3,
+      };
     case 'home-bundle': {
       const p = parsePayloadArg(rest[0]);
       return fetchHomeBundle(stateDir, {
@@ -2716,11 +3435,8 @@ async function dispatch(args, stateDir, downloadDir, sockPath) {
     }
     case 'subscriptions': {
       const p = parsePayloadArg(rest[0]);
-      const lib = readLibrary(stateDir);
-      const sorted = sortSubscriptions(
-        (lib.subscriptions || []).map((s) => decoratePodcast(s, lib)),
-        p.sortBy || 'latestEpisodePubDate'
-      );
+      const db = getDb(stateDir);
+      const sorted = querySubscriptionsDb(db, p.sortBy || 'latestEpisodePubDate');
       return { podcasts: sorted, total: sorted.length, sortBy: p.sortBy };
     }
     case 'subscribe':
@@ -2752,8 +3468,8 @@ async function dispatch(args, stateDir, downloadDir, sockPath) {
       return deleteBookmark(stateDir, p.eid, p.sec);
     }
     case 'bookmarks-list': {
-      const lib = readLibrary(stateDir);
-      return { bookmarks: listAllBookmarks(stateDir, lib) };
+      const db = getDb(stateDir);
+      return { bookmarks: listAllBookmarksDb(db) };
     }
     case 'transcript-read': {
       const p = parsePayloadArg(rest[0]);
@@ -2780,8 +3496,17 @@ async function dispatch(args, stateDir, downloadDir, sockPath) {
       return searchSuggest(stateDir, p.keyword || rest[0], p.country || 'CN');
     }
     case 'favorites': {
-      const lib = readLibrary(stateDir);
-      return { episodes: (lib.favorites || []).map((e) => decorateEpisode(e, stateDir, lib)) };
+      const db = getDb(stateDir);
+      const episodes = db
+        ? db
+            .prepare(
+              `SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e
+               WHERE e.favorited = 1 ORDER BY e.favorited_at DESC, e.updated_at DESC LIMIT 200`
+            )
+            .all()
+            .map((r) => rowToEpisode(r, false))
+        : [];
+      return { episodes };
     }
     case 'favorite-toggle': {
       const p = parsePayloadArg(rest[0]);
@@ -2796,8 +3521,18 @@ async function dispatch(args, stateDir, downloadDir, sockPath) {
       );
     }
     case 'history': {
-      const lib = readLibrary(stateDir);
-      return { episodes: (lib.history || []).map((e) => decorateEpisode(e, stateDir, lib)) };
+      const db = getDb(stateDir);
+      const episodes = db
+        ? db
+            .prepare(
+              `SELECT ${EPISODE_LIST_COLS_SQL} FROM episodes e
+               WHERE e.is_played = 1 OR e.last_played_at > 0 OR e.progress_sec > 5
+               ORDER BY e.last_played_at DESC, e.updated_at DESC LIMIT 200`
+            )
+            .all()
+            .map((r) => rowToEpisode(r, false))
+        : [];
+      return { episodes };
     }
     case 'progress-update':
       return updateProgress(stateDir, parsePayloadArg(rest[0]));
@@ -2809,8 +3544,10 @@ async function dispatch(args, stateDir, downloadDir, sockPath) {
       return playerStatus(stateDir, sockPath);
     case 'quit-mpv':
       return quitMpv(stateDir, sockPath);
-    case 'downloads-list':
-      return { downloads: listDownloads(stateDir) };
+    case 'downloads-list': {
+      const db = getDb(stateDir);
+      return { downloads: listDownloadsDb(db) };
+    }
     case 'download-status':
       return getDownloadStatus();
     case 'download-cancel':
