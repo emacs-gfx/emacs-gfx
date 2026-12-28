@@ -112,6 +112,7 @@
   "Return non-nil when `egaf-*' token NAME is an app slug, ID, or file stem."
   (or (string-prefix-p "egaf-monitor" name)
       (string-prefix-p "egaf-ncm" name)
+      (string-prefix-p "egaf-podcast" name)
       (string-prefix-p "egaf-market" name)
       (string-prefix-p "egaf-telegram" name)
       (string-prefix-p "egaf-mesh" name)

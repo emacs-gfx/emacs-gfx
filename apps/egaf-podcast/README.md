@@ -1,0 +1,59 @@
+# egaf-podcast
+
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+</p>
+
+**`egaf-podcast`** is an account-free, open-protocol native GPU desktop podcast client (`M-x egaf-podcast`), docked mini-player sidebar (`M-x egaf-podcast-sidebar`), and headless Elisp podcast engine built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx) for stock **GNU Emacs 29.1+** across macOS, Linux, and Windows.
+
+## 1. Highlights
+
+1. **100% Open Protocols, Podcasting 2.0 & Zero Account-Ban Risk (`发现` · `订阅` · `我的`)**:
+   - **Bilingual Open Directory & Sticky Zero-Jitter Channels**: Sticky 4-channel Discover bar (`精选` · `榜单` · `分类` · `播客库`) with 1-click **`中文` / `Global`** public directory switching, `继续收听` (Continue Listening) resume strip, and dedicated genre explorer without any account login, private mobile API calls, or device token spoofing.
+   - **Direct Public Link Playback, Podcasting 2.0 & OPML 2.0**: Subscribes directly to standard Podcast RSS / Atom XML feeds (auto-parsing Podcasting 2.0 `<podcast:transcript>` SRT/WebVTT/JSON subtitles and Podlove `<psc:chapters>`), resolves Apple Podcasts and public `xiaoyuzhoufm.com` episode/podcast share URLs directly, and imports/exports standard `.opml` subscription backups in one click.
+   - **Subscription Triage & Per-Podcast Preferences**: Inline subscription filter, responsive sort modes, 1-click mark-all-finished triage, in-podcast episode search, `只看未听` filter, and per-podcast default speed, skip-intro, and skip-outro settings (`节目偏好`).
+   - **Local Listening Ledger, Bookmarks Hub & Download Manager**: Tracks cumulative listening hours and per-podcast distribution bars (`累计` · `近 30 天` · `近 7 天`) alongside `收听历史`, `我的收藏`, cross-episode `书签笔记` (`★ MM:SS`), and `离线下载` (live progress bar, cancel, disk usage, and file deletion).
+2. **Immersive Episode Player, 52px Hover-Preview Waveform & Native `mpv` DSP**:
+   - Floating mini-player capsule (`egaf-ui-progress-ring`) expanding into a cover-atmosphere Episode Player (`e`) with a **52px 40-bar waveform scrubber** (hover timestamp preview `→ MM:SS`, click/drag seeking, local bookmark pills `m`).
+   - Audio & Podcast DSP modal (`A`): `0..100%` volume slider, mute (`M`), `0.8x..2.5x` speed selector (`v`), and native `mpv` **Trim Silence** (`S`) & **Voice Boost** (`B`) filters.
+   - Rich Shownotes (clickable inline `[MM:SS]` timestamps & `https://` links, `{` / `}` chapter stepping) and windowed searchable auto-following transcripts (Podcasting 2.0 native or Whisper via `egaf-podcast-transcribe-command`).
+3. **Host-Adaptive Typography & Deep Emacs Integration**:
+   - Follows the `'emacs` OKLCH host theme out of the box (with `'daylight` and `'cosmos` palettes via `t`) and ships 6 curated CJK/Latin typography presets (`F`).
+   - Includes centered GPU Omnibox quick-jump (`J`), centered GPU command panel (`?` / `M-x egaf-podcast-dispatch`), `*Podcast Shownotes*` (`N`), `*Podcast Transcript*` (`L`), and `*Podcast Notes*` (`X` full Org export) buffers, `[[podcast:episode:<eid>@<sec>]]` Org links (`O`), 1-key ±20s Org clip capture (`C`), and `C-x C-q` Spatial Text-DOM editing for the queue, subscriptions, and favorites.
+
+## 2. Installation
+
+Background audio streaming and DSP filters require **`mpv`**; **Node.js 18+** is auto-detected (or installable in one click via `M-x egaf-nodejs-install`):
+- **macOS**: `brew install mpv`
+- **Linux**: `sudo apt install mpv` (or your distribution's package manager)
+- **Windows**: `winget install mpv` (or `scoop install mpv`)
+
+### From Source (Monorepo)
+
+```sh
+git clone https://github.com/emacs-gfx/emacs-gfx.git
+cd emacs-gfx
+make native
+make autoloads
+```
+
+```elisp
+(load "~/.cache/emacs-gfx/dev-autoloads.el")
+;; M-x egaf-podcast
+```
+
+## 3. Commands & Shortcuts
+
+```elisp
+;; M-x egaf-podcast                ;; Open the full GPU desktop podcast client
+;; M-x egaf-podcast-sidebar        ;; Toggle the 36-column docked mini-player sidebar
+;; M-x egaf-podcast-dispatch       ;; Open the centered GPU podcast control panel (?)
+;; M-x egaf-podcast-quick-jump     ;; Fuzzy-jump across chapters, bookmarks, queue & shows (J)
+;; M-x egaf-podcast-add-feed       ;; Manage RSS feeds, public share URLs & OPML (a)
+;; M-x egaf-podcast-import-opml    ;; Import subscriptions from an OPML 2.0 file
+;; M-x egaf-podcast-export-opml    ;; Export subscriptions to an OPML 2.0 file
+;; M-x egaf-podcast-capture-clip   ;; Capture active timestamp & ±20s quote to Org notes (C)
+;; M-x egaf-podcast-export-notes   ;; Export full episode chapters, bookmarks & transcript to Org (X)
+;; M-x egaf-podcast-mode-line-mode ;; Display live clickable progress in mode-line
+;; M-x egaf-podcast-quit           ;; Save progress, stop mpv, and close buffers (Q)
+```

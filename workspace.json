@@ -97,6 +97,14 @@
       "url": "https://github.com/emacs-gfx/egaf-market.git",
       "project": true
     },
+    "egaf-podcast": {
+      "path": "apps/egaf-podcast",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/emacs-gfx",
+      "url": "https://github.com/emacs-gfx/emacs-gfx.git",
+      "project": false
+    },
     "egaf-telegram": {
       "path": "apps/egaf-telegram",
       "role": "application",

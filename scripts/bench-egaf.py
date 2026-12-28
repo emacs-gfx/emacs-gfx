@@ -87,6 +87,7 @@ def build_elisp_driver(
         else "nil"
     )
     ncm_sock = (tmp_dir / "ncm-bench-mpv.sock").as_posix()
+    pod_sock = (tmp_dir / "podcast-bench-mpv.sock").as_posix()
     return f""";;; -*- lexical-binding: t; -*-
 (require 'cl-lib)
 (require 'json)
@@ -110,7 +111,9 @@ def build_elisp_driver(
       (set-frame-size (selected-frame) 1280 820 t)
       (redisplay t)))
   (cl-letf (((symbol-function 'egaf-ncm-api--mpv-sock-path)
-             (lambda () "{ncm_sock}")))
+             (lambda () "{ncm_sock}"))
+            ((symbol-function 'egaf-podcast-api--mpv-sock-path)
+             (lambda () "{pod_sock}")))
     (let* ((targets {targets_expr})
          (reports (egaf-bench-all :apps targets))
          (md (egaf-bench-format-report reports))

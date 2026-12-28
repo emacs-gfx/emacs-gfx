@@ -67,6 +67,9 @@ mirror whenever any candidate download URL targets `https://github.com/'."
     (egaf-ncm
      :group application :native nil :open egaf-ncm :doctor nil :deps (egfx egaf)
      :summary "Declarative GPU NetEase Cloud Music desktop player")
+    (egaf-podcast
+     :group application :native nil :open egaf-podcast :doctor nil :deps (egfx egaf)
+     :summary "Account-free open-protocol GPU podcast client")
     (egaf-market
      :group application :native nil :open egaf-market :doctor egaf-market-check-env :deps (egfx egaf)
      :summary "Multi-market CN/HK/US & Options F5/F9 research, screener & charting workstation")
