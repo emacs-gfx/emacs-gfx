@@ -551,6 +551,15 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
            :duration duration)))))
   message)
 
+(defun egaf-ui--apply-cb (fn &rest args)
+  "Invoke callback FN adaptively up to its maximum declared arity."
+  (when (functionp fn)
+    (let* ((ar (func-arity fn))
+           (max-n (cdr ar)))
+      (apply fn (if (and (integerp max-n) (< max-n (length args)))
+                    (seq-take args max-n)
+                  args)))))
+
 (cl-defun egaf-ui-confirm (app &key title subtitle
                                (confirm-label "Confirm")
                                (cancel-label "Cancel")
@@ -558,9 +567,9 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
   "Open a focus-trapped confirmation dialog on APP via `egaf-overlay-set'."
   (let ((a (or app (egaf-buffer-app))))
     (when (and a (egaf-live-p a))
-      (let ((close-cancel (lambda (&optional _ev)
+      (let ((close-cancel (lambda (&optional ev)
                             (egaf-overlay-clear a :confirm)
-                            (when (functionp on-cancel) (funcall on-cancel)))))
+                            (egaf-ui--apply-cb on-cancel ev))))
         (egaf-overlay-set
          a :confirm
          (lambda (style vw _vh)
@@ -568,7 +577,11 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                  (card-w (min 420.0 (max 240.0 (- vw 32.0)))))
              (egaf-portal
               :key "egaf-rt-confirm" :placement 'center :z 250
-              :backdrop (plist-get style :scrim)
+              :backdrop (if (and (egaf-app-p a)
+                                 (plist-member (egaf-app-style-overrides a) :scrim))
+                            (plist-get style :scrim)
+                          (egaf--resolve-scrim (plist-get style :scrim)
+                                               (plist-get style :dark)))
               :focus-trap t
               :on-dismiss close-cancel
               (egaf-vstack
@@ -597,16 +610,15 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                            elbl :key (format "rt-cfm-ex-%d" eidx)
                            :id (intern (format "egaf-confirm-extra-%d" eidx))
                            :size 'sm :style style
-                           :on-click (lambda (_ev)
+                           :on-click (lambda (ev)
                                        (egaf-overlay-clear a :confirm)
-                                       (when (functionp ecb) (funcall ecb)))))
+                                       (egaf-ui--apply-cb ecb ev))))
                  (egaf-ui-button confirm-label :key 'rt-cfm-ok :id 'egaf-confirm-ok
                                  :size 'sm :variant (if danger 'danger 'primary)
                                  :style style
-                                 :on-click (lambda (_ev)
+                                 :on-click (lambda (ev)
                                              (egaf-overlay-clear a :confirm)
-                                             (when (functionp on-confirm)
-                                               (funcall on-confirm)))))))))
+                                             (egaf-ui--apply-cb on-confirm ev))))))))
          :on-dismiss on-cancel))))
   t)
 
@@ -660,14 +672,16 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                                  (fg (if danger (plist-get style :danger)
                                        (plist-get style :text))))
                             (egaf-hstack
-                             :key (format "rt-cm-%d" idx) :width 'fill :padding '(6 10)
+                             :key (format "rt-cm-%d" idx)
+                             :id (intern (format "egaf-popup-item-%d" idx))
+                             :width 'fill :padding '(6 10)
                              :gap 8.0 :align 'center :radius (max 0.0 (- rad 2.0))
                              :cursor 'hand
                              :hover (list :bg (if danger (plist-get style :danger-soft)
                                                 (plist-get style :surface-hover)))
                              :on-click (lambda (ev)
                                          (egaf-overlay-clear a :popup)
-                                         (when (functionp cb) (funcall cb ev)))
+                                         (egaf-ui--apply-cb cb ev))
                              (when ico (egaf-icon ico :size 13.0 :color fg))
                              (egaf-text lbl :flex 1.0 :size 12.0 :color fg :ellipsis t)
                              (when sc
@@ -685,8 +699,12 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
          (target-app (or app (egaf-use-app) (egaf-buffer-app)))
          (entries (or presets egaf-typography-presets))
          (cur-id (or (egaf-ui--tok st :typography) 'system))
-         (cur-pl (egaf-typography-preset cur-id))
+         (cur-pl (or (cdr (assq cur-id entries))
+                     (egaf-typography-preset cur-id)))
          (cur-lbl (or (plist-get cur-pl :label) "字体"))
+         (cur-hint (or (plist-get cur-pl :hint)
+                       (plist-get cur-pl :desc)
+                       ""))
          (btn-lbl (if compact
                       (string-trim (or prefix "字"))
                     (concat (or prefix "") cur-lbl))))
@@ -696,8 +714,9 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
      :id (or id 'egaf-typography-btn)
      :variant variant :size size :radius radius :style st
      :tooltip (or tooltip
-                  (format "字体组合: %s (%s)"
-                          cur-lbl (or (plist-get cur-pl :hint) "")))
+                  (if (string-empty-p cur-hint)
+                      (format "字体组合: %s" cur-lbl)
+                    (format "字体组合: %s (%s)" cur-lbl cur-hint)))
      :on-click
      (lambda (ev)
        (when (and target-app (egaf-live-p target-app))
@@ -777,7 +796,12 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                (c-body (nth 6 snap)) (c-footer (nth 7 snap)))
           (egaf-portal
            :key (or key 'modal-root) :placement 'center :z 240
-           :backdrop (when open-p (egaf-ui--tok st :scrim))
+           :backdrop (when open-p
+                       (if (and (egaf-app-p app)
+                                (plist-member (egaf-app-style-overrides app) :scrim))
+                           (egaf-ui--tok st :scrim)
+                         (egaf--resolve-scrim (egaf-ui--tok st :scrim)
+                                              (egaf-ui--tok st :dark))))
            :pointer-events (unless open-p 'none)
            :focus-trap open-p
            :on-dismiss (when open-p
@@ -909,7 +933,11 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
           (egaf-portal
            :key (or key id 'egaf-drawer) :id id
            :placement c-side :z (or z 210)
-           :backdrop (when open-p (egaf-color-alpha "#000000" (* 0.22 (max 0.0 p))))
+           :backdrop (when open-p
+                       (let ((sop (max 0.0 (min 1.0 (float (if (numberp egaf-scrim-opacity)
+                                                               egaf-scrim-opacity
+                                                             0.22))))))
+                         (egaf-color-alpha "#000000" (* sop (max 0.0 p)))))
            :pointer-events (unless open-p 'none)
            :focus-trap open-p
            :on-dismiss (when open-p
@@ -1069,8 +1097,7 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                                      (nth (min (1- (length cur-items)) (max 0 idx)) cur-items)))))
                   (when (and pop (egaf-popup-live-p pop))
                     (egaf-popup-close pop))
-                  (when (functionp on-select)
-                    (funcall on-select row q mode)))))
+                  (egaf-ui--apply-cb on-select row q mode))))
         (let ((pop
                (egaf-popup-open
                 :name name
@@ -1106,23 +1133,23 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                              (when (> n 0)
                                (egaf-set papp :selected-idx
                                          (min (1- n) (max 0 (+ cur delta)))))))))
-                    (dolist (k '("<down>" "C-n"))
+                    (dolist (k '("<down>" "<kp-down>" "C-n"))
                       (define-key km (kbd k) (lambda () (interactive) (funcall step-sel 1))))
-                    (dolist (k '("<up>" "C-p"))
+                    (dolist (k '("<up>" "<kp-up>" "C-p"))
                       (define-key km (kbd k) (lambda () (interactive) (funcall step-sel -1))))
-                    (dolist (k '("<next>" "C-v"))
+                    (dolist (k '("<next>" "<kp-next>" "C-v"))
                       (define-key km (kbd k) (lambda () (interactive) (funcall step-sel 8))))
-                    (dolist (k '("<prior>" "M-v"))
+                    (dolist (k '("<prior>" "<kp-prior>" "M-v"))
                       (define-key km (kbd k) (lambda () (interactive) (funcall step-sel -8))))
-                    (dolist (k '("<home>" "M-<"))
+                    (dolist (k '("<home>" "<kp-home>" "M-<"))
                       (define-key km (kbd k) (lambda () (interactive) (egaf-set papp :selected-idx 0))))
-                    (dolist (k '("<end>" "M->"))
+                    (dolist (k '("<end>" "<kp-end>" "M->"))
                       (define-key km (kbd k)
                                   (lambda ()
                                     (interactive)
                                     (let ((n (length (egaf-untracked (egaf-get papp :items)))))
                                       (when (> n 0) (egaf-set papp :selected-idx (1- n)))))))
-                    (dolist (k '("RET" "<return>"))
+                    (dolist (k '("RET" "<return>" "<kp-enter>"))
                       (define-key km (kbd k) (lambda () (interactive) (funcall commit-pick nil))))
                     (dolist (k '("<escape>" "C-g"))
                       (define-key km (kbd k) (lambda () (interactive) (egaf-popup-close popup))))
@@ -1221,7 +1248,7 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                                         (egaf-set papp :selected-idx row-idx)
                                         (funcall commit-pick nil target-row))
                             (if (functionp render-item)
-                                (funcall render-item row ri is-sel st papp commit-pick)
+                                (egaf-ui--apply-cb render-item row ri is-sel st papp commit-pick)
                               (egaf-text (format "%s" row) :size 12.5
                                          :weight (if is-sel 'bold 'medium)
                                          :color (egaf-ui--tok st :text) :ellipsis t)))))))

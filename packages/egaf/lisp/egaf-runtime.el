@@ -1268,6 +1268,20 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
     ;; modal minor modes cannot hijack typing inside a focused `egaf-editable'.
     (cl-loop for ch from 32 to 126 do
              (define-key km (vector ch) ins-cmd))
+    ;; Bind numpad printable keys explicitly (Windows/GUI Emacs often emits
+    ;; symbol events like `kp-0' whose `characterp' is nil inside emulation maps).
+    (dolist (kp '((<kp-0> . "0") (<kp-1> . "1") (<kp-2> . "2") (<kp-3> . "3")
+                  (<kp-4> . "4") (<kp-5> . "5") (<kp-6> . "6") (<kp-7> . "7")
+                  (<kp-8> . "8") (<kp-9> . "9")
+                  (<kp-decimal> . ".") (<kp-add> . "+") (<kp-subtract> . "-")
+                  (<kp-multiply> . "*") (<kp-divide> . "/")
+                  (<kp-space> . " ") (<kp-equal> . "=")))
+      (let ((txt (cdr kp)))
+        (define-key km (kbd (symbol-name (car kp)))
+                    (lambda ()
+                      (interactive)
+                      (when egaf--buffer-app
+                        (egaf--editable-handle-action egaf--buffer-app 'insert txt))))))
     ;; Also remap `self-insert-command' for multibyte Unicode / OS IME input.
     (define-key km [remap self-insert-command] ins-cmd)
     (define-key km (kbd "TAB")
@@ -1280,18 +1294,23 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                     ("<backspace>"   backspace)
                     ("C-d"           delete-forward)
                     ("<deletechar>"  delete-forward)
+                    ("<kp-delete>"   delete-forward)
                     ("M-DEL"         backward-word-kill)
                     ("C-<backspace>" backward-word-kill)
                     ("<left>"        left)
+                    ("<kp-left>"     left)
                     ("C-b"           left)
                     ("S-<left>"      (left . t))
                     ("<right>"       right)
+                    ("<kp-right>"    right)
                     ("C-f"           right)
                     ("S-<right>"     (right . t))
                     ("<up>"          up)
+                    ("<kp-up>"       up)
                     ("C-p"           up)
                     ("S-<up>"        (up . t))
                     ("<down>"        down)
+                    ("<kp-down>"     down)
                     ("C-n"           down)
                     ("S-<down>"      (down . t))
                     ("M-b"           word-left)
@@ -1300,9 +1319,11 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                     ("M-<right>"     word-right)
                     ("C-a"           home)
                     ("<home>"        home)
+                    ("<kp-home>"     home)
                     ("S-<home>"      (home . t))
                     ("C-e"           end)
                     ("<end>"         end)
+                    ("<kp-end>"      end)
                     ("S-<end>"       (end . t))
                     ("C-x h"         select-all)
                     ("s-a"           select-all)
@@ -1321,6 +1342,7 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                     ("s-v"           yank)
                     ("RET"           newline-or-submit)
                     ("<return>"      newline-or-submit)
+                    ("<kp-enter>"    newline-or-submit)
                     ("<escape>"      blur)
                     ("C-g"           blur)))
       (let ((act (cadr pair)))
@@ -3700,21 +3722,22 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
   "C-x C-0"   #'egaf-zoom-reset)
 
 (defun egaf--sync-window-chrome (buf)
-  "Suppress fringes and scroll-bars on windows showing BUF."
+  "Suppress fringes, margins, and scroll-bars on windows showing BUF."
   (when (buffer-live-p buf)
     (dolist (w (get-buffer-window-list buf nil t))
       (when (window-live-p w)
         (set-window-fringes w 0 0)
+        (set-window-margins w nil nil)
         (when (fboundp 'set-window-scroll-bars)
           (set-window-scroll-bars w 0 nil 0 nil))))))
 
-(defun egaf--sync-current-buffer-chrome ()
-  "Sync zero-fringe chrome for current `egaf-mode' buffer."
+(defun egaf--sync-current-buffer-chrome (&optional _win)
+  "Sync zero-fringe/margin/scrollbar chrome for current `egaf-mode' buffer."
   (when (derived-mode-p 'egaf-mode)
     (egaf--sync-window-chrome (current-buffer))))
 
 (defun egaf--disable-modal ()
-  "Keep modal prose, line-wrap, and fringes off in EGAF buffers."
+  "Keep modal prose, line-wrap, fringes, and margins off in EGAF buffers."
   (when (derived-mode-p 'egaf-mode)
     (when (and (bound-and-true-p auto-modal-mode)
                (fboundp 'auto-modal-mode))
@@ -3727,10 +3750,13 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
                 word-wrap nil
                 left-fringe-width 0
                 right-fringe-width 0
+                left-margin-width 0
+                right-margin-width 0
                 fringe-indicator-alist nil
                 fringe-cursor-alist nil
                 vertical-scroll-bar nil
-                horizontal-scroll-bar nil)
+                horizontal-scroll-bar nil
+                tab-line-format nil)
     (egaf--sync-window-chrome (current-buffer))))
 
 (define-derived-mode egaf-mode special-mode "EGAF"
@@ -3743,15 +3769,19 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
               word-wrap nil
               left-fringe-width 0
               right-fringe-width 0
+              left-margin-width 0
+              right-margin-width 0
               fringe-indicator-alist nil
               fringe-cursor-alist nil
               vertical-scroll-bar nil
               horizontal-scroll-bar nil
               show-trailing-whitespace nil
               header-line-format nil
+              tab-line-format nil
               bookmark-make-record-function #'egaf--bookmark-make-record)
   (add-hook 'after-change-major-mode-hook #'egaf--disable-modal 95 t)
   (add-hook 'window-configuration-change-hook #'egaf--sync-current-buffer-chrome nil t)
+  (add-hook 'window-buffer-change-functions #'egaf--sync-current-buffer-chrome nil t)
   (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t))
 
 (defun egaf-buffer-app (&optional buffer)

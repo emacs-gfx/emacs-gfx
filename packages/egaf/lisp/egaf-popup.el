@@ -48,6 +48,7 @@
   style-overrides
   input-id
   emulation-map
+  modeless
   (close-on-outside-click t)
   on-outside-click
   scrim-app
@@ -114,8 +115,11 @@
        (egaf-live-p (egaf-popup-app popup))))
 
 (defun egaf-popup-active ()
-  "Return the topmost currently open `egaf-popup', or nil."
-  (cl-find-if #'egaf-popup-live-p egaf--popup-stack))
+  "Return the topmost open modal `egaf-popup', or nil."
+  (cl-find-if (lambda (p)
+                (and (egaf-popup-live-p p)
+                     (not (egaf-popup-modeless p))))
+              egaf--popup-stack))
 
 (defun egaf-popup-dismiss-outside (&optional target-app event)
   "Dismiss active `egaf-popup' when a pointer press lands on TARGET-APP.
@@ -166,8 +170,12 @@ queued `HELP_EVENT' left in `kbd_buffer' right before hiding a child frame."
 (defun egaf--popup-sync-emulation ()
   "Install or remove top-priority emulation keymap for `egaf--popup-stack'."
   (setq egaf--popup-stack (cl-remove-if-not #'egaf-popup-live-p egaf--popup-stack))
-  (let ((top (car egaf--popup-stack)))
-    (if (and top (keymapp (egaf-popup-emulation-map top)))
+  (let ((top (cl-find-if (lambda (p)
+                           (and (egaf-popup-live-p p)
+                                (not (egaf-popup-modeless p))
+                                (keymapp (egaf-popup-emulation-map p))))
+                         egaf--popup-stack)))
+    (if top
         (progn
           (setq egaf--popup-active-p t
                 egaf--popup-emulation-alist
@@ -230,6 +238,7 @@ Emacs on Windows (`w32') cannot parse 8-digit `#RRGGBBAA' colors and logs
          (ofg (egaf--popup-opaque-color fg obg))
          (params
           `((parent-frame . ,parent)
+            (frame-resize-pixelwise . t)
             (undecorated . t)
             (fullscreen . nil)
             (no-accept-focus . t)
@@ -297,6 +306,9 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
          (raw-x 0)
          (raw-y 0))
     (pcase placement
+      (`(,(and (pred numberp) cx) . ,(and (pred numberp) cy))
+       (setq raw-x cx
+             raw-y cy))
       ('top-center
        (setq raw-x (+ wl (/ (- (- wr wl) w) 2))
              raw-y (+ wt (round (* (float (- wb wt)) (or top-ratio 0.16))))))
@@ -306,6 +318,20 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                      0)))
          (setq raw-x (- wr w pad)
                raw-y (+ wt hl-h pad))))
+      ('top-left
+       (let ((hl-h (if (and anchored (fboundp 'window-header-line-height))
+                       (or (window-header-line-height anchor-window) 0)
+                     0)))
+         (setq raw-x (+ wl pad)
+               raw-y (+ wt hl-h pad))))
+      ('bottom-right
+       (let ((mb-reserve (if anchored 0 (max 22 (+ (or (frame-char-height parent) 18) 6)))))
+         (setq raw-x (- wr w pad)
+               raw-y (- wb h pad mb-reserve))))
+      ('bottom-left
+       (let ((mb-reserve (if anchored 0 (max 22 (+ (or (frame-char-height parent) 18) 6)))))
+         (setq raw-x (+ wl pad)
+               raw-y (- wb h pad mb-reserve))))
       ('at-point
        (let* ((win (if anchored anchor-window (frame-selected-window parent)))
               (pos (and (window-live-p win)
@@ -322,8 +348,11 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
       (_ ;; `center'
        (setq raw-x (+ wl (/ (- (- wr wl) w) 2))
              raw-y (+ wt (/ (- (- wb wt) h) 2)))))
-    (let ((x (max pad (min (max pad (- pw w pad)) (round raw-x))))
-          (y (max pad (min (max pad (- ph h pad)) (round raw-y)))))
+    (let* ((clamp-pad (if (consp placement)
+                          (max 2 (round (* 4.0 sc)))
+                        pad))
+           (x (max clamp-pad (min (max clamp-pad (- pw w clamp-pad)) (round raw-x))))
+           (y (max clamp-pad (min (max clamp-pad (- ph h clamp-pad)) (round raw-y)))))
       (list x y w h))))
 
 (defun egaf--popup-position-frame (popup &optional anchor-window)
@@ -353,15 +382,20 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
         (when (egaf-live-p (egaf-popup-app popup))
           (let* ((app (egaf-popup-app popup))
                  (cv (egaf-canvas-of app))
-                 (ie (ignore-errors (frame-edges frame 'inner-edges)))
-                 (cw (if (and ie (> (- (nth 2 ie) (nth 0 ie)) 0))
-                         (- (nth 2 ie) (nth 0 ie))
-                       (round w)))
-                 (ch (if (and ie (> (- (nth 3 ie) (nth 1 ie)) 0))
-                         (- (nth 3 ie) (nth 1 ie))
-                       (round h))))
-            (setf (egaf-app-width app) (float cw)
-                  (egaf-app-height app) (float ch))
+                 (sc (max 0.25 (float (or (egaf-app-effective-scale app)
+                                          (egaf-scale parent)
+                                          1.0))))
+                 ;; Always use exact target pixel dimensions `(w, h)' rather than
+                 ;; querying `(frame-edges frame 'inner-edges)' right after
+                 ;; `set-frame-size': on macOS AppKit (`ns') without synchronous
+                 ;; `redisplay', `inner-edges' still reports the pre-resize pooled
+                 ;; frame dimensions (e.g. `637x480'), leaving a stale right/bottom
+                 ;; framebuffer strip on wider popups.
+                 (cw (max 1 (round w)))
+                 (ch (max 1 (round h))))
+            (setf (egaf-app-cached-scale app) sc
+                  (egaf-app-width app) (/ (float cw) sc)
+                  (egaf-app-height app) (/ (float ch) sc))
             (when (and cv (fboundp 'egfx-configure))
               (ignore-errors (egfx-configure cv :width cw :height ch)))))
         (let ((cur (frame-position frame)))
@@ -401,11 +435,25 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                          (characterp last-command-event)
                          (>= last-command-event 32))
                 (funcall self-fn last-command-event))))))
-    ;; Route printable ASCII when not explicitly claimed by BASE-KEYMAP.
+    ;; Route printable ASCII & numpad keys when not explicitly claimed by BASE-KEYMAP.
     (when self-cmd
       (cl-loop for ch from 32 to 126
                unless (lookup-key km (vector ch))
                do (define-key km (vector ch) self-cmd))
+      (dolist (kp '(("<kp-0>" . ?0) ("<kp-1>" . ?1) ("<kp-2>" . ?2) ("<kp-3>" . ?3)
+                    ("<kp-4>" . ?4) ("<kp-5>" . ?5) ("<kp-6>" . ?6) ("<kp-7>" . ?7)
+                    ("<kp-8>" . ?8) ("<kp-9>" . ?9)
+                    ("<kp-decimal>" . ?.) ("<kp-add>" . ?+) ("<kp-subtract>" . ?-)
+                    ("<kp-multiply>" . ?*) ("<kp-divide>" . ?/)
+                    ("<kp-space>" . ?\s) ("<kp-equal>" . ?=)))
+        (let ((kvec (kbd (car kp)))
+              (ch (cdr kp)))
+          (unless (lookup-key km kvec)
+            (define-key km kvec
+                        (lambda ()
+                          (interactive)
+                          (when (egaf-popup-live-p popup)
+                            (funcall self-fn ch)))))))
       (unless (lookup-key km [remap self-insert-command])
         (define-key km [remap self-insert-command] self-cmd)))
     ;; Route standard Emacs editing keys when not explicitly claimed.
@@ -488,6 +536,17 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                               :height (round (* (float (egaf-popup-height pop)) sc)))))
           (egaf-refresh app))))))
 
+(defun egaf--popup-on-frame-size-change (frame)
+  "Keep corner-anchored modeless `egaf-popup' frames aligned when FRAME resizes."
+  (dolist (pop egaf--popup-stack)
+    (when (and (egaf-popup-live-p pop)
+               (egaf-popup-modeless pop)
+               (eq (egaf-popup-parent-frame pop) frame)
+               (egaf-popup-frame pop)
+               (frame-live-p (egaf-popup-frame pop)))
+      (egaf--popup-position-frame pop (egaf-popup-source-window pop)))))
+
+(add-hook 'window-size-change-functions #'egaf--popup-on-frame-size-change)
 (add-hook 'egaf-scale-change-hook #'egaf--popup-on-scale-change)
 
 (defun egaf--popup-on-theme-change (&rest _args)
@@ -619,37 +678,73 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
 ;;;; Public Lifecycle API
 
 (cl-defun egaf-popup-open (&key (name 'egaf-popup) render state store styles
-                                (palette 'emacs) aesthetic typography style-overrides
+                                palette aesthetic typography style-overrides
                                 (width 780) (height 496)
                                 (placement 'center) anchor-window
                                 (margin 12) (top-ratio 0.16)
                                 input-id keymap on-self-insert on-edit-key
                                 on-outside-click on-close
                                 (close-on-outside-click t)
+                                modeless
                                 scrim-app backend headless parent-frame)
   "Open or reuse a floating `child-frame' EGAF popup named NAME.
 RENDER is `(lambda (app style width height) -> egaf-node)'.
-When SCRIM-APP is a live non-headless `egaf-app', automatically mounts a
-backdrop scrim on SCRIM-APP and clears it when POPUP closes.
+When MODELESS is non-nil, mounts a non-modal floating companion window that
+never installs global emulation keymaps or closes on outside clicks.
+When SCRIM-APP is a live non-headless `egaf-app' (and MODELESS is nil),
+automatically mounts a backdrop scrim on SCRIM-APP and clears it on close.
 When BACKEND is `mock', HEADLESS is non-nil, or PARENT-FRAME is non-graphic,
 mounts a detached mock/headless `egaf-app' so tests and TTY sessions run
 without creating OS child frames.  Returns the `egaf-popup' handle."
   (unless (functionp render)
     (user-error "egaf-popup-open requires a :render function"))
   (let* ((parent (or parent-frame
-                     (and (window-live-p anchor-window) (window-frame anchor-window))
+                     (and (windowp anchor-window) (window-live-p anchor-window)
+                          (window-frame anchor-window))
                      (selected-frame)))
-         (win (or anchor-window (selected-window)))
+         (win (cond ((eq anchor-window 'frame) nil)
+                    ((and (windowp anchor-window) (window-live-p anchor-window))
+                     anchor-window)
+                    (modeless nil)
+                    (t (selected-window))))
+         (eff-close-outside (and (not modeless) close-on-outside-click))
          (mock-p (or headless
                      (eq backend 'mock)
                      noninteractive
                      (not (display-graphic-p parent))))
          (pool-key (cons (if mock-p 'mock parent) name))
          (popup (gethash pool-key egaf--popup-pool))
+         (host-app (cond ((egaf-live-p scrim-app) scrim-app)
+                         ((and (windowp win) (window-live-p win))
+                          (let ((ba (buffer-local-value 'egaf--buffer-app
+                                                        (window-buffer win))))
+                            (and (egaf-live-p ba) ba)))
+                         (t nil)))
+         (eff-pal (or palette
+                      (and host-app
+                           (or (egaf-app-palette-spec host-app)
+                               (egaf-style-get (egaf-style host-app) :palette)))
+                      egaf-default-palette
+                      'emacs))
+         (eff-aes (or aesthetic
+                      (and host-app
+                           (or (egaf-app-aesthetic-spec host-app)
+                               (egaf-style-get (egaf-style host-app) :aesthetic)))))
          (eff-typo (or typography
-                       (and (egaf-live-p scrim-app)
-                            (egaf-style-get (egaf-style scrim-app) :typography))))
-         (resolved-style (egaf-style-resolve palette aesthetic style-overrides eff-typo))
+                       (and host-app
+                            (or (egaf-app-typography-spec host-app)
+                                (egaf-style-get (egaf-style host-app) :typography)))))
+         (eff-ovr (let ((base (and host-app
+                                   (copy-sequence (egaf-app-style-overrides host-app)))))
+                    (if (and base style-overrides)
+                        (let ((merged base)
+                              (cur style-overrides))
+                          (while cur
+                            (setq merged (plist-put merged (car cur) (cadr cur))
+                                  cur (cddr cur)))
+                          merged)
+                      (or style-overrides base))))
+         (resolved-style (egaf-style-resolve eff-pal eff-aes eff-ovr eff-typo))
          (bg (or (plist-get resolved-style :surface-chrome)
                  (plist-get resolved-style :bg)))
          (fg (plist-get resolved-style :text))
@@ -705,10 +800,10 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                     :in (if mock-p 'detached cframe)
                     :backend (if mock-p 'mock backend)
                     :headless headless
-                    :palette palette
-                    :aesthetic aesthetic
+                    :palette eff-pal
+                    :aesthetic eff-aes
                     :typography eff-typo
-                    :style-overrides style-overrides
+                    :style-overrides eff-ovr
                     :styles styles
                     :store store
                     :state state
@@ -731,7 +826,8 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
           (puthash pool-key popup egaf--popup-pool))))
     ;; Refresh runtime state, theme, geometry, scrim, and input proxy on every open.
     (let* ((app (egaf-popup-app popup))
-           (eff-scrim (and (egaf-live-p scrim-app)
+           (eff-scrim (and (not modeless)
+                           (egaf-live-p scrim-app)
                            (not (egaf-headless-p scrim-app))
                            scrim-app))
            (prev-scrim (egaf-popup-scrim-app popup)))
@@ -744,12 +840,13 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
             (egaf-popup-placement popup) placement
             (egaf-popup-margin popup) margin
             (egaf-popup-top-ratio popup) top-ratio
-            (egaf-popup-palette popup) palette
-            (egaf-popup-aesthetic popup) aesthetic
+            (egaf-popup-palette popup) eff-pal
+            (egaf-popup-aesthetic popup) eff-aes
             (egaf-popup-typography popup) eff-typo
-            (egaf-popup-style-overrides popup) style-overrides
-            (egaf-popup-input-id popup) input-id
-            (egaf-popup-close-on-outside-click popup) close-on-outside-click
+            (egaf-popup-style-overrides popup) eff-ovr
+            (egaf-popup-input-id popup) (unless modeless input-id)
+            (egaf-popup-modeless popup) (not (null modeless))
+            (egaf-popup-close-on-outside-click popup) eff-close-outside
             (egaf-popup-on-outside-click popup) on-outside-click
             (egaf-popup-scrim-app popup) eff-scrim
             (egaf-popup-on-close popup) on-close
@@ -765,12 +862,16 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                    (egaf-overlay-set
                     eff-scrim :popup-scrim
                     (lambda (st _vw _vh)
-                      (egaf-portal
-                       :key "egaf-rt-popup-scrim" :placement 'center :z 228
-                       :backdrop (plist-get st :scrim)
-                       :on-dismiss (when close-on-outside-click
-                                     (lambda (_ev) (egaf-popup-abort popup)))
-                       (egaf-box :width 1.0 :height 1.0))))))))
+                      (let ((bd (if (plist-member (egaf-app-style-overrides eff-scrim) :scrim)
+                                    (plist-get st :scrim)
+                                  (egaf--resolve-scrim (plist-get st :scrim)
+                                                       (plist-get st :dark)))))
+                        (egaf-portal
+                         :key "egaf-rt-popup-scrim" :placement 'center :z 228
+                         :backdrop bd
+                         :on-dismiss (when eff-close-outside
+                                       (lambda (_ev) (egaf-popup-abort popup)))
+                         (egaf-box :width 1.0 :height 1.0)))))))))
           (if (or mock-p (not (egaf-popup-frame popup)))
               (funcall mount-scrim)
             ;; Defer host-app scrim backdrop by 1 frame so opening the native
@@ -781,13 +882,23 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                                     (remhash popup egaf--popup-scrim-timers)
                                     (funcall mount-scrim)))
                      egaf--popup-scrim-timers))))
+      (unless (eq (egaf-app-render-fn app) render)
+        (clrhash (egaf-app-instances app))
+        (clrhash (egaf-app-scroll-offsets app))
+        (clrhash (egaf-app-editable-map app))
+        (setf (egaf-app-focused-id app) nil
+              (egaf-app-hovered-key app) nil
+              (egaf-app-hovered-keys app) nil
+              (egaf-app-hovered-id app) nil
+              (egaf-app-hovered-lbox app) nil
+              (egaf-app-active-key app) nil))
       (setf (egaf-app-render-fn app) render
             (egaf-app-width app) (float width)
             (egaf-app-height app) (float height)
-            (egaf-app-palette-spec app) palette
-            (egaf-app-aesthetic-spec app) aesthetic
+            (egaf-app-palette-spec app) eff-pal
+            (egaf-app-aesthetic-spec app) eff-aes
             (egaf-app-typography-spec app) eff-typo
-            (egaf-app-style-overrides app) style-overrides
+            (egaf-app-style-overrides app) eff-ovr
             (egaf-app-style app) resolved-style
             (egaf-app-root-dirty app) t)
       (when (and (egaf-app-canvas app)
@@ -804,13 +915,15 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
               (setq p (cddr p))))))
       (when (and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
         (egaf--popup-apply-frame-theme (egaf-popup-frame popup) bg fg bdr))
-      (let* ((eff-km (if (functionp keymap) (funcall keymap app popup) keymap))
-             (emap (egaf--popup-build-emulation-map
-                    popup eff-km input-id on-self-insert on-edit-key
-                    close-on-outside-click on-outside-click)))
-        (setf (egaf-popup-emulation-map popup) emap))
+      (if modeless
+          (setf (egaf-popup-emulation-map popup) nil)
+        (let* ((eff-km (if (functionp keymap) (funcall keymap app popup) keymap))
+               (emap (egaf--popup-build-emulation-map
+                      popup eff-km input-id on-self-insert on-edit-key
+                      eff-close-outside on-outside-click)))
+          (setf (egaf-popup-emulation-map popup) emap)))
       (setq egaf--popup-stack (cons popup (delq popup egaf--popup-stack)))
-      (when input-id
+      (when (and input-id (not modeless))
         (setf (egaf-app-focused-id app) input-id
               (egaf-app-focus-visible app) t))
       (if (and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
@@ -837,10 +950,41 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                               :width (round (* (float width) sc))
                               :height (round (* (float height) sc))))))
         (egaf-refresh app))
-      (when input-id
+      (when (and input-id (not modeless))
         (egaf--sync-emulation-keymaps app))
       (egaf--popup-sync-emulation))
     popup))
+
+(defun egaf-popup-move (popup x y)
+  "Move open POPUP to parent-frame pixel coordinates `(X . Y)' and clamp.
+Updates POPUP's `:placement' to the clamped `(CLAMPED-X . CLAMPED-Y)' cons
+so host window resizes keep POPUP inside parent bounds, and returns that cons."
+  (when (egaf-popup-p popup)
+    (let* ((parent (egaf-popup-parent-frame popup))
+           (frame (egaf-popup-frame popup))
+           (sc (egaf-scale parent))
+           (pad (max 2 (round (* 4.0 sc))))
+           (pw (if (and (framep parent) (frame-live-p parent))
+                   (max 200 (frame-pixel-width parent))
+                 1600))
+           (ph (if (and (framep parent) (frame-live-p parent))
+                   (max 160 (frame-pixel-height parent))
+                 1000))
+           (fw (if (and (framep frame) (frame-live-p frame))
+                   (frame-pixel-width frame)
+                 (round (* (float (or (egaf-popup-width popup) 320)) sc))))
+           (fh (if (and (framep frame) (frame-live-p frame))
+                   (frame-pixel-height frame)
+                 (round (* (float (or (egaf-popup-height popup) 300)) sc))))
+           (cx (max pad (min (max pad (- pw fw pad)) (round x))))
+           (cy (max pad (min (max pad (- ph fh pad)) (round y))))
+           (pos (cons cx cy)))
+      (setf (egaf-popup-placement popup) pos)
+      (when (and (framep frame) (frame-live-p frame))
+        (let ((cur (frame-position frame)))
+          (unless (and (consp cur) (= (car cur) cx) (= (cdr cur) cy))
+            (set-frame-position frame cx cy))))
+      pos)))
 
 (defun egaf-popup-resize (popup width height &optional placement anchor-window)
   "Resize open POPUP to WIDTH x HEIGHT logical dp and optionally update PLACEMENT."

@@ -278,13 +278,20 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
                                (not (egaf-headless-p target-app))
                                target-app))
                (pal (or (and (egaf-live-p target-app)
-                             (egaf-style-get (egaf-style target-app) :palette))
+                             (or (egaf-app-palette-spec target-app)
+                                 (egaf-style-get (egaf-style target-app) :palette)))
                         egaf-default-palette
                         'emacs))
                (aes (or (and (egaf-live-p target-app)
-                             (egaf-style-get (egaf-style target-app) :aesthetic))
+                             (or (egaf-app-aesthetic-spec target-app)
+                                 (egaf-style-get (egaf-style target-app) :aesthetic)))
                         egaf-default-aesthetic
                         'modern))
+               (typo (and (egaf-live-p target-app)
+                          (or (egaf-app-typography-spec target-app)
+                              (egaf-style-get (egaf-style target-app) :typography))))
+               (ovr (and (egaf-live-p target-app)
+                         (copy-sequence (egaf-app-style-overrides target-app))))
                (spec (egaf--collect-panel-columns app-name rows))
                (columns (plist-get spec :columns))
                (all-items (plist-get spec :items))
@@ -294,7 +301,7 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
                                 (cl-loop for c in columns maximize (length (cdr c)))
                               4))
                (card-w (pcase ncols (1 500) (2 680) (_ 820)))
-               (card-h (min 510 (max 252 (+ 96 (* row-groups (+ 42 (* max-col-len 28)))))))
+               (card-h (min 560 (max 252 (+ 102 (* row-groups (+ 44 (* max-col-len 28)))))))
                (popup-box (list nil))
                (open-mode nil)
                (exec-item nil))
@@ -326,6 +333,8 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
                           :scrim-app scrim-app
                           :palette pal
                           :aesthetic aes
+                          :typography typo
+                          :style-overrides ovr
                           :placement 'center
                           :anchor-window src-win
                           :width card-w

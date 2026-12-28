@@ -941,10 +941,16 @@ across Elisp state and NDJSON boundaries.  Returns nil for nil or empty string."
                (dir (if (functionp raw-dir) (funcall raw-dir) raw-dir))
                (raw-env (egaf-worker-environment worker))
                (env (if (functionp raw-env) (funcall raw-env) raw-env))
+               (db-mod (and (fboundp 'egaf-db-node-module)
+                            (ignore-errors (egaf-db-node-module))))
                (default-directory (if dir
                                       (file-name-as-directory (expand-file-name dir))
                                     default-directory))
-               (process-environment (append env process-environment))
+               (process-environment
+                (append env
+                        (when (and (stringp db-mod) (file-exists-p db-mod))
+                          (list (concat "EGAF_DB_MODULE=" db-mod)))
+                        process-environment))
                (fresh
                 (make-process
                  :name nm

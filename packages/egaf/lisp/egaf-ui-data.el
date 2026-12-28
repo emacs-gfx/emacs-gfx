@@ -378,7 +378,7 @@
                                             on-scroll on-reach-end
                                             (row-height 28.0) (header-height 28.0)
                                             height (flex 1.0)
-                                            bg header-bg (row-radius 0.0)
+                                            bg header-bg row-bg (row-radius 0.0)
                                             (zebra t) (resizable t)
                                             empty-title empty-subtitle
                                             (scroll-id 'egaf-dt-scroll)
@@ -881,7 +881,11 @@
         (let* ((rid (funcall get-id row ridx))
                (is-checked (and multi-select multi-ht (gethash rid multi-ht)))
                (is-sel (or is-checked (equal rid eff-sel-id)))
-               (rbg (cond (is-sel sel-bg)
+               (custom-bg (cond ((functionp row-bg) (funcall row-bg row is-sel ridx st))
+                                ((stringp row-bg) row-bg)
+                                (t nil)))
+               (rbg (cond (custom-bg custom-bg)
+                          (is-sel sel-bg)
                           ((and zebra (= (mod ridx 2) 1)) zebra-bg)
                           (t nil))))
           (egaf-grid

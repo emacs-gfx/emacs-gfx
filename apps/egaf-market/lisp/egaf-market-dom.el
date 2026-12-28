@@ -151,14 +151,33 @@
                            (cdr toks)
                          toks))
                  (sym (car rest))
-                 (nums (cl-remove-if-not
-                        (lambda (x) (string-match-p "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'" x))
-                        (cdr rest)))
-                 (qty (and (nth 0 nums) (string-to-number (nth 0 nums))))
-                 (cost (and (nth 1 nums) (string-to-number (nth 1 nums)))))
-            (when (and sym qty (> qty 0))
-              (push (list :symbol sym :qty qty :cost (or cost 0.0) :note "")
-                    items)))))))
+                 (after-sym (cdr rest))
+                 (num-re "\\`[0-9]+\\(?:\\.[0-9]+\\)?\\'")
+                 (idx1 nil)
+                 (idx2 nil)
+                 (qty nil)
+                 (cost nil))
+            (cl-loop for tok in after-sym for idx from 0 do
+                     (when (string-match-p num-re tok)
+                       (cond
+                        ((null idx1)
+                         (setq idx1 idx qty (string-to-number tok)))
+                        ((null idx2)
+                         (setq idx2 idx cost (string-to-number tok))))))
+            (let* ((tail-toks (when idx1
+                                (nthcdr (1+ (or idx2 idx1)) after-sym)))
+                   (tail-note (if tail-toks (string-join tail-toks " ") ""))
+                   (old-note (or (and obj (plist-get obj :note)) ""))
+                   (note (if (not (string-empty-p tail-note))
+                             tail-note
+                           (if (and obj (<= (length rest) 3)) old-note ""))))
+              (when (and sym qty (> qty 0))
+                (push (list :symbol sym
+                            :name (or (and obj (plist-get obj :name)) "")
+                            :qty qty
+                            :cost (or cost 0.0)
+                            :note note)
+                      items))))))))
     (egaf-market-api-real-holdings-set app (nreverse items))))
 
 (provide 'egaf-market-dom)

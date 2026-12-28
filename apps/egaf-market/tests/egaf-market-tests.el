@@ -90,13 +90,15 @@
                 (should (>= (nth 2 (egaf-layout-rect app 'mkt-watch-table)) 230.0))
 
                 ;; 1b. Interactive K-line horizontal drag-to-pan, wheel zoom, trackpad swipe,
-                ;; `[回最新▸]' reset button, and zero-root-dirty crosshair hover isolation.
+                ;; permanent fixed-width `[▸|]' reset button (0px pan layout jump), and zero-root-dirty crosshair.
                 (let* ((kr (egaf-layout-rect app 'mkt-kline-crosshair))
+                       (tel-r0 (egaf-layout-rect app 'mkt-kline-telemetry))
+                       (lat-r0 (egaf-layout-rect app 'mkt-chart-latest))
                        (kx (+ (nth 0 kr) (* 0.5 (nth 2 kr))))
                        (ky (+ (nth 1 kr) (* 0.4 (nth 3 kr)))))
                   (should (= (egaf-get app :chart-offset) 0))
                   (should (= (egaf-get app :chart-count) 90))
-                  (should (null (egaf-layout-rect app 'mkt-chart-latest)))
+                  (should lat-r0)
                   ;; Scrubbing crosshair across 12 bars must NOT dirty root app or re-render base chart!
                   (let ((base-inst nil))
                     (maphash (lambda (_k v)
@@ -114,11 +116,12 @@
                   (funcall cap-drag (list :type 'drag-move :x (+ kx 180.0) :y ky))
                   (funcall cap-drag (list :type 'drag-end :x (+ kx 180.0) :y ky))
                   (should (> (egaf-get app :chart-offset) 12))
-                  (should (egaf-layout-rect app 'mkt-chart-latest))
-                  ;; Click `[回最新▸]' -> snaps straight back to offset 0!
+                  (should (equal (egaf-layout-rect app 'mkt-kline-telemetry) tel-r0))
+                  (should (equal (egaf-layout-rect app 'mkt-chart-latest) lat-r0))
+                  ;; Click `[▸|]' -> snaps straight back to offset 0 with 0px layout shift!
                   (click-id 'mkt-chart-latest)
                   (should (= (egaf-get app :chart-offset) 0))
-                  (should (null (egaf-layout-rect app 'mkt-chart-latest)))
+                  (should (equal (egaf-layout-rect app 'mkt-kline-telemetry) tel-r0))
                   ;; Trackpad smooth continuous zoom (`:code 1') vs discrete wheel (`:code 0'):
                   ;; A small trackpad delta (`:dy 3.0') must gently adjust by at most 1-2 bars
                   ;; (NOT slam 13+ bars!), and 15 trackpad frames (`:dy 2.0') must land smoothly
@@ -155,10 +158,16 @@
                 (click-id 'mkt-tabs-terminal)
                 (should (eq (egaf-get app :tab) 'terminal))
 
-                ;; 2. Full Eastmoney Periods (`分时', `周K', `月K'), Adjustment & Indicators.
+                ;; 2. Full Eastmoney Periods (`分时', `1分', `周K', `月K', `年K') & Multi-Row Stacked Indicators.
                 (click-id 'mkt-tf-1d)
                 (should (equal (egaf-get app :period) "1d"))
                 (should (equal (plist-get (egaf-get app :kline) :mode) "intraday"))
+                (click-id 'mkt-tf-1m)
+                (should (equal (egaf-get app :period) "1m"))
+                (should (equal (plist-get (egaf-get app :kline) :mode) "candle"))
+                (click-id 'mkt-tf-1Y)
+                (should (equal (egaf-get app :period) "1Y"))
+                (should (equal (plist-get (egaf-get app :kline) :mode) "candle"))
                 (click-id 'mkt-tf-1W)
                 (should (equal (egaf-get app :period) "1W"))
                 (should (equal (plist-get (egaf-get app :kline) :mode) "candle"))
@@ -166,12 +175,17 @@
                 (should (equal (egaf-get app :period) "1M"))
                 (click-id 'mkt-mind-boll)
                 (should (eq (egaf-get app :main-ind) 'boll))
-                (click-id 'mkt-sind-macd)
-                (should (eq (egaf-get app :sub-ind) 'macd))
+                ;; Default `:sub-inds' stacks `成交量' + `MACD' in parallel; clicking `KDJ' & `RSI' stacks 3..4 rows!
+                (should (equal (egaf-get app :sub-inds) '(vol macd)))
                 (click-id 'mkt-sind-kdj)
+                (should (equal (egaf-get app :sub-inds) '(vol macd kdj)))
                 (should (eq (egaf-get app :sub-ind) 'kdj))
                 (click-id 'mkt-sind-rsi)
+                (should (equal (egaf-get app :sub-inds) '(vol macd kdj rsi)))
                 (should (eq (egaf-get app :sub-ind) 'rsi))
+                ;; Toggling off `macd' leaves `(vol kdj rsi)' stacked cleanly
+                (click-id 'mkt-sind-macd)
+                (should (equal (egaf-get app :sub-inds) '(vol kdj rsi)))
 
                 ;; F5 right dock 4 sub-tabs (`五档' -> `简况' -> `资金' -> `异动').
                 (click-id 'mkt-f5-tabs-brief)
@@ -700,6 +714,776 @@
     (should (string-suffix-p "scripts/market-worker.mjs" script))
     (should (file-readable-p script))))
 
+(ert-deftest egaf-market-test-live-stream-zero-root-dirty-crosshair-lock-and-budget ()
+  "Verify 40 high-frequency `stream_tick' frames run 0 root renders, preserve crosshair & drag, and flush in low-ms budget."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (orig-canvas (symbol-function 'egfx-canvas))
+         (orig-root-render (symbol-function 'egaf-market--render))
+         (root-calls 0)
+         (cap-hover nil)
+         (cap-drag nil))
+    (save-window-excursion
+      (cl-letf (((symbol-function 'egfx-canvas)
+                 (lambda (&rest args)
+                   (unless cap-hover
+                     (setq cap-hover (plist-get args :on-hover)
+                           cap-drag (plist-get args :on-drag)))
+                   (apply orig-canvas args)))
+                ((symbol-function 'egaf-market--render)
+                 (lambda (&rest args)
+                   (cl-incf root-calls)
+                   (apply orig-root-render args))))
+        (let* ((buf (egaf-market))
+               (app (and buf (egaf-buffer-app buf))))
+          (unwind-protect
+              (progn
+                (should (egaf-live-p app))
+                (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+                (egaf-refresh app)
+
+                ;; 1. Switch to `1d' intraday and record baseline root render invocations
+                (egaf-app-click app 'mkt-tf-1d)
+                (should (equal (egaf-get app :period) "1d"))
+                (garbage-collect)
+                (let ((init-bars-n (length (egaf-get app :kline-bars)))
+                      (root-calls-before root-calls)
+                      (t0 (float-time)))
+                  ;; Stream 30 high-frequency intraday ticks (including a minute rollover `15:00' -> `15:01')
+                  (dotimes (i 30)
+                    (let* ((px (+ 18.10 (* i 0.02)))
+                           (min-lbl (if (< i 15) "15:00" "15:01"))
+                           (append-p (= i 15)))
+                      (egaf-market-api-ingest-stream-tick
+                       app
+                       (list :symbol "sh601899"
+                             :period "1d"
+                             :mode "intraday"
+                             :stream_mode "sse"
+                             :simulating nil
+                             :flash_seq (1+ i)
+                             :flash_dir (if (zerop (mod i 3)) "down" "up")
+                             :tick_dir (if (zerop (mod i 3)) "S" "B")
+                             :updated_at (format "14:59:%02d" (mod (* i 2) 60))
+                             :quote (list :symbol "sh601899" :name "紫金矿业" :market "CN"
+                                          :last px :prev_close 17.32 :open 17.40
+                                          :high (+ px 0.15) :low 17.35
+                                          :change (- px 17.32)
+                                          :change_pct (* 100.0 (/ (- px 17.32) 17.32))
+                                          :volume (+ 196400000 (* i 12000))
+                                          :amount (+ 3480000000 (* i 210000)))
+                             :f5 (list :symbol "sh601899"
+                                       :asks (list (list :level 1 :price (+ px 0.01) :vol (+ 120 (* i 7))))
+                                       :bids (list (list :level 1 :price px :vol (+ 260 (* i 11))))
+                                       :weibi 34.5 :weicha 180 :avg_price (- px 0.05)
+                                       :ticks (list (list :seq (1+ i) :time "14:59:58"
+                                                          :price px :vol (+ 80 (* i 15))
+                                                          :dir (if (zerop (mod i 3)) "S" "B"))))
+                             :tail_bar (list :day min-lbl :open 18.10 :close px
+                                             :high (+ px 0.04) :low 18.08
+                                             :volume (+ 5400 (* i 120))
+                                             :avg (- px 0.05))
+                             :append_bar append-p))))
+                  (let ((avg-ms (* 1000.0 (/ (- (float-time) t0) 30.0))))
+                    ;; Root `egaf-market--render' MUST execute 0 times across 30 live stream bursts!
+                    (should (= root-calls root-calls-before))
+                    (should (null (egaf-app-root-dirty app)))
+                    (should (< avg-ms 12.0))
+                    (should (= (length (egaf-get app :kline-bars)) (1+ init-bars-n)))
+                    (should (< (abs (- (plist-get (egaf-get app :live-quote) :last) 18.68)) 1e-4))
+                    (should (equal (plist-get (car (plist-get (egaf-get app :live-f5) :ticks)) :seq) 30))))
+
+                ;; 2. Switch to `1D' candlestick, hover crosshair on historical bar, and test drag-deferral
+                (egaf-app-click app 'mkt-tf-1D)
+                (should (equal (egaf-get app :period) "1D"))
+                (let* ((kr (egaf-layout-rect app 'mkt-kline-crosshair))
+                       (hx (+ (nth 0 kr) 120.0))
+                       (hy (+ (nth 1 kr) 100.0))
+                       (root-calls-1d root-calls))
+                  (funcall cap-hover (list :type 'hover :x hx :y hy))
+                  ;; Push 10 live candle ticks while crosshair is hovered on an older historical bar
+                  (dotimes (i 10)
+                    (let ((px (+ 19.00 (* i 0.05))))
+                      (egaf-market-api-ingest-stream-tick
+                       app
+                       (list :symbol "sh601899" :period "1D" :mode "candle"
+                             :stream_mode "sse"
+                             :quote (list :symbol "sh601899" :name "紫金矿业" :market "CN"
+                                          :last px :prev_close 17.32 :change_pct 9.8)
+                             :tail_bar (list :day "2026-12-28" :open 18.80 :high (+ px 0.1)
+                                             :low 18.75 :close px :volume 980000 :ma5 18.4)))))
+                  (should (= root-calls root-calls-1d))
+                  (should (< (abs (- (plist-get (car (last (egaf-get app :kline-bars))) :close) 19.45)) 1e-4))
+
+                  ;; Start drag-pan -> incoming tail_bar is deferred during drag, then applied on drag-end!
+                  (funcall cap-drag (list :type 'drag-start :x hx :y hy))
+                  (funcall cap-drag (list :type 'drag-move :x (+ hx 90.0) :y hy))
+                  (egaf-market-api-ingest-stream-tick
+                   app
+                   (list :symbol "sh601899" :period "1D" :mode "candle"
+                         :quote '(:symbol "sh601899" :name "紫金矿业" :market "CN" :last 19.88 :prev_close 17.32)
+                         :tail_bar '(:day "2026-12-28" :open 18.80 :high 19.95 :low 18.75 :close 19.88 :volume 1020000)))
+                  ;; Live quote header updates immediately even mid-drag, while chart bars wait for drag release:
+                  (should (< (abs (- (plist-get (egaf-get app :live-quote) :last) 19.88)) 1e-4))
+                  (should (< (abs (- (plist-get (car (last (egaf-get app :kline-bars))) :close) 19.45)) 1e-4))
+                  (funcall cap-drag (list :type 'drag-end :x (+ hx 90.0) :y hy))
+                  (should (< (abs (- (plist-get (car (last (egaf-get app :kline-bars))) :close) 19.88)) 1e-4))))
+            (when (buffer-live-p buf)
+              (kill-buffer buf))))))))
+
+(ert-deftest egaf-market-test-e2e-real-worker-eastmoney-sse-simulator ()
+  "End-to-end test driving real `market-worker.mjs' over a local HTTP `text/event-stream' exchange simulator."
+  (skip-unless (plist-get (egaf-market-api-node-info) :ok))
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (tmp-dir (make-temp-file "egaf-market-sse-e2e-" t))
+         (egaf-market-state-dir tmp-dir)
+         (sim-script (expand-file-name "mock-sse-exchange.mjs" tmp-dir))
+         (node-bin (plist-get (egaf-market-api-node-info) :path))
+         (srv-proc nil)
+         (srv-port nil)
+         (buf nil))
+    (unwind-protect
+        (save-window-excursion
+          (with-temp-file sim-script
+            (insert
+             "import http from 'node:http';\n"
+             "const streams = [];\n"
+             "const srv = http.createServer((req, res) => {\n"
+             "  res.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'});\n"
+             "  if (req.url.includes('/stock/sse')) {\n"
+             "    res.write('data: ' + JSON.stringify({full:1,data:{f58:'紫金矿业',f60:25.00,f43:25.05,f44:25.10,f45:24.95,f46:25.00,f47:20000,f48:50100000,f71:25.04,f39:25.06,f40:280,f19:25.05,f20:610}}) + '\\n\\n');\n"
+             "    streams.push({kind:'stock', res});\n"
+             "  } else if (req.url.includes('/details/sse')) {\n"
+             "    res.write('data: ' + JSON.stringify({full:1,data:{details:['09:30:05,25.05,150,4,2']}}) + '\\n\\n');\n"
+             "    streams.push({kind:'details', res});\n"
+             "  } else if (req.url.includes('/trends2/sse')) {\n"
+             "    res.write('data: ' + JSON.stringify({full:1,data:{preClose:25.00,trends:['2026-12-28 09:30,25.00,25.05,25.08,24.98,20000,50100000,25.04']}}) + '\\n\\n');\n"
+             "    streams.push({kind:'trends', res});\n"
+             "  } else if (req.url.includes('/burst')) {\n"
+             "    let step = 0;\n"
+             "    const iv = setInterval(() => {\n"
+             "      step += 1;\n"
+             "      const px = +(25.05 + step * 0.03).toFixed(2);\n"
+             "      const min = step < 6 ? '09:30' : (step < 12 ? '09:31' : '09:32');\n"
+             "      const hms = `${min}:${String((step * 4) % 60).padStart(2, '0')}`;\n"
+             "      for (const s of streams) {\n"
+             "        if (s.kind === 'details') s.res.write('data: ' + JSON.stringify({full:0,data:{details:[`${hms},${px},${100 + step * 25},3,2`]}}) + '\\n\\n');\n"
+             "        if (s.kind === 'stock') s.res.write('data: ' + JSON.stringify({full:0,data:{f43:px,f44:px,f47:20000 + step * 200,f48:(20000 + step * 200) * 100 * px,f71:+(25.04 + step * 0.015).toFixed(3),f39:+(px + 0.01).toFixed(2),f40:180 + step,f19:px,f20:520 + step * 10}}) + '\\n\\n');\n"
+             "      }\n"
+             "      if (step >= 15) clearInterval(iv);\n"
+             "    }, 28);\n"
+             "    res.end('ok');\n"
+             "  }\n"
+             "});\n"
+             "srv.listen(0, '127.0.0.1', () => { console.log('PORT=' + srv.address().port); });\n"))
+          (let ((out-buf (generate-new-buffer " *mkt-sse-sim-srv*")))
+            (setq srv-proc
+                  (make-process
+                   :name "mkt-sse-sim-srv"
+                   :buffer out-buf
+                   :noquery t
+                   :command (list node-bin sim-script)))
+            (let ((deadline (+ (float-time) 4.0)))
+              (while (and (< (float-time) deadline) (null srv-port))
+                (accept-process-output srv-proc 0.05)
+                (with-current-buffer out-buf
+                  (goto-char (point-min))
+                  (when (re-search-forward "PORT=\\([0-9]+\\)" nil t)
+                    (setq srv-port (string-to-number (match-string 1))))))))
+          (should (and (integerp srv-port) (> srv-port 0)))
+
+          (setq buf (egaf-market))
+          (let* ((app (egaf-buffer-app buf))
+                 (client (egaf-get app :client)))
+            (should (egaf-live-p app))
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+            (egaf-app-click app 'mkt-tf-1d)
+            ;; Switch client to real NDJSON `market-worker.mjs' connected to local SSE exchange!
+            (let ((seed-kl '(:symbol "sh601899" :period "1d" :mode "intraday" :prev_close 25.00
+                             :bars ((:day "09:30" :open 25.00 :close 25.05 :high 25.08 :low 24.98 :volume 20000 :avg 25.04))))
+                  (sub-ok nil))
+              (egaf-market-api-sync-live-kline app seed-kl)
+              (setf (egaf-market-client-mock-p client) nil
+                    (egaf-market-client-app client) app)
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sh601899"
+                     :period "1d"
+                     :sse_base (format "http://127.0.0.1:%d" srv-port)
+                     :secid "1.601899"
+                     :seed_kline seed-kl)
+               (lambda (ok _data _err) (setq sub-ok ok)))
+              (let ((dl (+ (float-time) 4.0)))
+                (while (and (< (float-time) dl)
+                            (or (not sub-ok)
+                                (not (equal (plist-get (egaf-get app :live-quote) :last) 25.05))))
+                  (accept-process-output nil 0.04)))
+              (should sub-ok)
+              (should (equal (plist-get (egaf-get app :live-quote) :last) 25.05)))
+
+            ;; Trigger 15 rapid SSE exchange ticks (28ms cadence, crossing `09:30' -> `09:31' -> `09:32')
+            (let* ((orig-root (symbol-function 'egaf-market--render))
+                   (e2e-root-calls 0))
+              (cl-letf (((symbol-function 'egaf-market--render)
+                         (lambda (&rest args)
+                           (cl-incf e2e-root-calls)
+                           (apply orig-root args))))
+                (let ((process-environment (append '("NO_PROXY=127.0.0.1,localhost"
+                                                     "no_proxy=127.0.0.1,localhost")
+                                                   process-environment)))
+                  (call-process node-bin nil nil nil "-e"
+                                (format "fetch('http://127.0.0.1:%d/burst').then(()=>process.exit(0))" srv-port)))
+                (let ((dl (+ (float-time) 4.0)))
+                  (while (and (< (float-time) dl)
+                              (< (or (plist-get (egaf-get app :live-quote) :last) 0.0) 25.49))
+                    (accept-process-output nil 0.03)))
+                ;; Verify live quote, 5-level order book, rolling tick prints, intraday minute growth & 0 root renders!
+                (should (< (abs (- (plist-get (egaf-get app :live-quote) :last) 25.50)) 1e-3))
+                (should (= e2e-root-calls 0))
+                (let ((days (mapcar (lambda (b) (plist-get b :day)) (egaf-get app :kline-bars))))
+                  (should (equal days '("09:30" "09:31" "09:32"))))
+                (let ((top-tk (car (plist-get (egaf-get app :live-f5) :ticks)))
+                      (bid1 (car (plist-get (egaf-get app :live-f5) :bids))))
+                  (should (< (abs (- (plist-get top-tk :price) 25.50)) 1e-3))
+                  (should (= (plist-get top-tk :vol) 475))
+                  (should (< (abs (- (plist-get bid1 :price) 25.50)) 1e-3)))))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (when (process-live-p srv-proc)
+        (when-let* ((sb (process-buffer srv-proc)))
+          (ignore-errors (delete-process srv-proc))
+          (ignore-errors (kill-buffer sb))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-p2-split-chart-cache-f5-vector-and-coalescing ()
+  "Verify P2 split live-tip chart cache, vector F5 orderbook, NDJSON coalescing, poll guard, and precision."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (orig-root-render (symbol-function 'egaf-market--render))
+         (root-calls 0))
+    ;; Precision helpers: 2-decimal stock must NEVER display `+0.0600' or `0.0100'
+    (should (equal (egaf-market-ui--fmt-delta 0.06 25.12 2) "+0.06"))
+    (should (equal (egaf-market-ui--fmt-delta -0.012 2.826 3) "-0.012"))
+    (should (equal (egaf-market-ui--fmt-price-prec 0.01 2) "0.01"))
+    (save-window-excursion
+      (cl-letf (((symbol-function 'egaf-market--render)
+                 (lambda (&rest args)
+                   (cl-incf root-calls)
+                   (apply orig-root-render args))))
+        (let* ((buf (egaf-market))
+               (app (and buf (egaf-buffer-app buf))))
+          (unwind-protect
+              (progn
+                (should (egaf-live-p app))
+                (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+                (egaf-refresh app)
+
+                ;; 1. Single-node GPU vector F5 order book & live-tip layer mounted
+                (should (egaf-layout-rect app 'mkt-f5-orderbook-vec))
+                (should (egaf-layout-rect app 'mkt-kline-live-tip))
+
+                ;; 2. Switch to `1d' intraday and test static-history + crosshair 100% cache hit
+                (egaf-app-click app 'mkt-tf-1d)
+                (egaf-refresh app)
+                (should (egaf-layout-rect app 'mkt-kline-live-tip))
+                (let ((base-inst nil)
+                      (tip-inst nil)
+                      (xh-inst nil))
+                  (maphash (lambda (_k v)
+                             (pcase (egaf-instance-comp-name v)
+                               ('egaf-market-chart-base (setq base-inst v))
+                               ('egaf-market-chart-live-tip (setq tip-inst v))
+                               ('egaf-market-chart-crosshair (setq xh-inst v))))
+                           (egaf-app-instances app))
+                  (should base-inst)
+                  (should tip-inst)
+                  (should xh-inst)
+                  (let* ((bars (egaf-get app :kline-bars))
+                         (tail (car (last bars)))
+                         (tday (plist-get tail :day))
+                         (base-c (float (or (plist-get tail :close) 17.86)))
+                         (base-v (float (or (plist-get tail :volume) 500000.0)))
+                         (b-rc0 (egaf-instance-render-count base-inst))
+                         (x-rc0 (egaf-instance-render-count xh-inst))
+                         (t-rc0 (egaf-instance-render-count tip-inst))
+                         (r-rc0 root-calls))
+                    ;; 20 in-range ticks must hit static history & crosshair cache 100% (0 re-renders!)
+                    (dotimes (i 20)
+                      (let ((px (+ base-c (* 0.002 (- (mod i 5) 2)))))
+                        (egaf-market-api-ingest-stream-tick
+                         app
+                         (list :symbol "sh601899" :period "1d" :mode "intraday"
+                               :stream_mode "sse"
+                               :quote (list :symbol "sh601899" :name "紫金矿业" :market "CN"
+                                            :decimals 2 :last px :prev_close 17.32
+                                            :change (- px 17.32) :change_pct 3.10)
+                               :tail_bar (list :day tday :open base-c :close px
+                                               :high (max base-c px) :low (min base-c px)
+                                               :volume (* base-v 0.8) :avg base-c)))))
+                    (should (= root-calls r-rc0))
+                    (should (= (egaf-instance-render-count base-inst) b-rc0))
+                    (should (= (egaf-instance-render-count xh-inst) x-rc0))
+                    (should (= (egaf-instance-render-count tip-inst) (+ t-rc0 20)))
+
+                    ;; 1 out-of-range breakout tick must bump history once to rescale Y-axis!
+                    (let ((hi-px (+ base-c 2.50)))
+                      (egaf-market-api-ingest-stream-tick
+                       app
+                       (list :symbol "sh601899" :period "1d" :mode "intraday"
+                             :stream_mode "sse"
+                             :quote (list :symbol "sh601899" :name "紫金矿业" :market "CN"
+                                          :decimals 2 :last hi-px :prev_close 17.32
+                                          :change (- hi-px 17.32) :change_pct 14.0)
+                             :tail_bar (list :day tday :open base-c :close hi-px
+                                             :high hi-px :low base-c
+                                             :volume (* base-v 0.8) :avg base-c))))
+                    (should (= (egaf-instance-render-count base-inst) (1+ b-rc0)))
+                    (should (= (egaf-instance-render-count xh-inst) x-rc0))))
+
+                ;; 3. Emacs multi-tick NDJSON coalescing in `egaf-market-api--handle-output'
+                (let* ((client (egaf-get app :client))
+                       (tmp-buf (generate-new-buffer " *mkt-coalesce-test*"))
+                       (orig-buf (egaf-market-client-buf client))
+                       (orig-ingest (symbol-function 'egaf-market-api-ingest-stream-tick))
+                       (ingest-calls 0)
+                       (chunk-lines nil))
+                  (unwind-protect
+                      (progn
+                        (setf (egaf-market-client-buf client) tmp-buf
+                              (egaf-market-client-app client) app)
+                        (egaf-set app :kline-bars
+                                  (list '(:day "14:58" :open 18.00 :close 18.02 :high 18.04 :low 17.99 :volume 1000 :avg 18.01)))
+                        (dotimes (i 12)
+                          (let* ((px (+ 18.05 (* i 0.01)))
+                                 (min-lbl (cond ((< i 4) "14:58") ((< i 8) "14:59") (t "15:00")))
+                                 (app-p (or (= i 4) (= i 8)))
+                                 (msg (list :event "stream_tick"
+                                            :data (list :symbol "sh601899" :period "1d" :mode "intraday"
+                                                        :stream_mode "sse"
+                                                        :flash_seq (1+ i) :flash_dir "up"
+                                                        :updated_at (format "14:59:%02d" i)
+                                                        :quote (list :symbol "sh601899" :name "紫金矿业"
+                                                                     :last px :prev_close 17.32)
+                                                        :tail_bar (list :day min-lbl :open 18.05 :close px
+                                                                        :high px :low 18.05 :volume (+ 500 i) :avg 18.08)
+                                                        :append_bar (if app-p t :false)))))
+                            (push (decode-coding-string
+                                   (json-serialize (egaf-market-api--to-jsonable msg)
+                                                   :null-object nil :false-object :false)
+                                   'utf-8)
+                                  chunk-lines)))
+                        (cl-letf (((symbol-function 'egaf-market-api-ingest-stream-tick)
+                                   (lambda (a d)
+                                     (cl-incf ingest-calls)
+                                     (funcall orig-ingest a d))))
+                          (egaf-market-api--handle-output
+                           client (concat (string-join (nreverse chunk-lines) "\n") "\n")))
+                        (should (= ingest-calls 1))
+                        (should (equal (mapcar (lambda (b) (plist-get b :day))
+                                               (egaf-get app :kline-bars))
+                                       '("14:58" "14:59" "15:00")))
+                        (should (< (abs (- (plist-get (egaf-get app :live-quote) :last) 18.16)) 1e-4)))
+                    (setf (egaf-market-client-buf client) orig-buf)
+                    (when (buffer-live-p tmp-buf) (kill-buffer tmp-buf))))
+
+                ;; 4. Poll/SSE race guard: `stream_healthy: t` poll must NOT clobber live SSE quote/bars/clock
+                (let ((live-px (plist-get (egaf-get app :live-quote) :last))
+                      (live-ts (egaf-get app :updated-at)))
+                  (egaf-market-api-apply-dashboard
+                   app
+                   (list :stream_healthy t
+                         :kline nil
+                         :benchmarks '((:symbol "sh000001" :name "上证指数" :last 3500.0 :change_pct 1.2))
+                         :updated_at "00:00:00")
+                   t)
+                  (should (equal (plist-get (egaf-get app :live-quote) :last) live-px))
+                  (should (equal (egaf-get app :updated-at) live-ts))
+                  (should (= (plist-get (car (egaf-get app :benchmarks)) :last) 3500.0))))
+            (when (buffer-live-p buf)
+              (kill-buffer buf))))))))
+
+(ert-deftest egaf-market-test-p0-p1-worker-crossday-crossyear-hfq-and-watchdog ()
+  "Verify real `market-worker.mjs' handles f530/f59, cross-day 1d reset, cross-year 5m + hfq scaling, and SSE watchdog reconnect."
+  (skip-unless (plist-get (egaf-market-api-node-info) :ok))
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (tmp-dir (make-temp-file "egaf-market-p0p1-e2e-" t))
+         (egaf-market-state-dir tmp-dir)
+         (sim-script (expand-file-name "mock-sse-p0p1.mjs" tmp-dir))
+         (node-bin (plist-get (egaf-market-api-node-info) :path))
+         (srv-proc nil)
+         (srv-port nil)
+         (buf nil))
+    (unwind-protect
+        (save-window-excursion
+          (with-temp-file sim-script
+            (insert
+             "import http from 'node:http';\n"
+             "let stockQuerySawF530 = false;\n"
+             "let wdConnCount = 0;\n"
+             "const srv = http.createServer((req, res) => {\n"
+             "  const u = new URL(req.url, 'http://127.0.0.1');\n"
+             "  if (u.pathname === '/status') {\n"
+             "    res.writeHead(200, {'Content-Type': 'application/json'});\n"
+             "    res.end(JSON.stringify({stockQuerySawF530, wdConnCount}));\n"
+             "    return;\n"
+             "  }\n"
+             "  const secid = u.searchParams.get('secid') || '';\n"
+             "  if (u.pathname.includes('/stock/sse')) {\n"
+             "    const fields = u.searchParams.get('fields') || '';\n"
+             "    if (fields.includes('f530') && fields.includes('f59') && fields.includes('f86')) stockQuerySawF530 = true;\n"
+             "    res.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'});\n"
+             "    if (secid === '1.601899') {\n"
+             "      // Cross-day 2026-12-28 09:30:05 Asia/Shanghai (f86=1798421405) + full 5-level book + f59=2\n"
+             "      res.write('data: ' + JSON.stringify({full:1,data:{\n"
+             "        f58:'紫金矿业',f59:2,f86:1798421405,f60:25.00,f43:25.50,f44:25.55,f45:25.40,f46:25.45,\n"
+             "        f47:15000,f48:38250000,f71:25.50,\n"
+             "        f31:25.55,f32:50,f33:25.54,f34:40,f35:25.53,f36:30,f37:25.52,f38:20,f39:25.51,f40:110,\n"
+             "        f19:25.50,f20:220,f17:25.49,f18:180,f15:25.48,f16:140,f13:25.47,f14:90,f11:25.46,f12:60\n"
+             "      }}) + '\\n\\n');\n"
+             "    } else if (secid === '1.600030') {\n"
+             "      // Cross-year 2027-01-04 09:32:10 Asia/Shanghai (f86=1799026330 -> 5m bar 09:35), spot=25.50 (hfqFactor=4.0 -> 102.00)\n"
+             "      res.write('data: ' + JSON.stringify({full:1,data:{\n"
+             "        f58:'中信证券',f59:2,f86:1799026330,f60:25.00,f43:25.50,f44:25.60,f45:25.40,f46:25.45,f47:12000,f48:30600000\n"
+             "      }}) + '\\n\\n');\n"
+             "    } else if (secid === '1.603259') {\n"
+             "      // Pre-market 08:30:09 Mon Dec 28 heartbeat: f86=today, f60=154.50, f43/f44/f45/f46/f47 = 0/'-'\n"
+             "      res.write('data: ' + JSON.stringify({full:1,data:{\n"
+             "        f58:'药明康德',f59:2,f86:1798417809,f60:154.50,f43:'-',f44:0,f45:0,f46:0,f47:0,f48:0\n"
+             "      }}) + '\\n\\n');\n"
+             "    } else if (secid === '1.600519') {\n"
+             "      // Watchdog test: conn #1 stalls silently; conn #2 delivers live quote\n"
+             "      wdConnCount += 1;\n"
+             "      if (wdConnCount >= 2) {\n"
+             "        res.write('data: ' + JSON.stringify({full:1,data:{f58:'贵州茅台',f59:2,f86:1798421405,f60:1500.0,f43:1555.0}}) + '\\n\\n');\n"
+             "      }\n"
+             "    } else if (secid === '0.300347') {\n"
+             "      // Post-close 2026-12-28 15:27:13 Asia/Shanghai (f86=1798442833): active session closed >15:00\n"
+             "      res.write('data: ' + JSON.stringify({full:1,data:{f58:'泰格医药',f59:2,f86:1798442833,f60:43.00,f43:41.67,f44:43.20,f45:41.50,f46:42.90,f47:85000,f48:356000000}}) + '\\n\\n');\n"
+             "    }\n"
+             "    return;\n"
+             "  }\n"
+             "  if (u.pathname.includes('/details/sse') && secid === '0.300347') {\n"
+             "    res.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'});\n"
+             "    res.write('data: ' + JSON.stringify({full:0,data:{details:['15:27:13,41.67,27,1,1']}}) + '\\n\\n');\n"
+             "    return;\n"
+             "  }\n"
+             "  if (u.pathname.includes('/trends2/sse') && secid === '0.300347') {\n"
+             "    res.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'});\n"
+             "    res.write('data: ' + JSON.stringify({full:1,data:{preClose:43.00,trends:[\n"
+             "      '2026-12-28 11:30,42.10,42.00,42.15,41.95,1200,5040000,42.20',\n"
+             "      '2026-12-28 13:00,42.00,42.00,42.00,42.00,0,0,42.20',\n"
+             "      '2026-12-28 13:01,42.00,41.85,42.02,41.80,1500,6280000,42.18',\n"
+             "      '2026-12-28 15:00,41.70,41.67,41.72,41.65,3200,13334400,42.05',\n"
+             "      '2026-12-28 15:06,41.67,41.67,41.67,41.67,36,150012,42.05',\n"
+             "      '2026-12-28 15:30,41.67,41.67,41.67,41.67,0,0,42.05'\n"
+             "    ]}}) + '\\n\\n');\n"
+             "    return;\n"
+             "  }\n"
+             "  res.writeHead(200, {'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache'});\n"
+             "});\n"
+             "srv.listen(0, '127.0.0.1', () => { console.log('PORT=' + srv.address().port); });\n"))
+          (let ((out-buf (generate-new-buffer " *mkt-sse-p0p1-srv*")))
+            (setq srv-proc
+                  (make-process
+                   :name "mkt-sse-p0p1-srv"
+                   :buffer out-buf
+                   :noquery t
+                   :command (list node-bin sim-script)))
+            (let ((deadline (+ (float-time) 4.0)))
+              (while (and (< (float-time) deadline) (null srv-port))
+                (accept-process-output srv-proc 0.05)
+                (with-current-buffer out-buf
+                  (goto-char (point-min))
+                  (when (re-search-forward "PORT=\\([0-9]+\\)" nil t)
+                    (setq srv-port (string-to-number (match-string 1))))))))
+          (should (and (integerp srv-port) (> srv-port 0)))
+
+          (setq buf (egaf-market))
+          (let* ((app (egaf-buffer-app buf))
+                 (client (egaf-get app :client))
+                 (base-url (format "http://127.0.0.1:%d" srv-port)))
+            (should (egaf-live-p app))
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+            (setf (egaf-market-client-mock-p client) nil
+                  (egaf-market-client-app client) app)
+
+            ;; Case 1: Cross-day `1d' intraday reset (yesterday's 2 bars ending 2026-12-25 15:00 -> reset to 1 bar 09:30)
+            (let ((yest-kl '(:symbol "sh601899" :period "1d" :adj "qfq" :mode "intraday" :prev_close 25.00
+                             :bars ((:day "14:59" :full_time "2026-12-25 14:59" :open 24.98 :close 25.00 :high 25.02 :low 24.97 :volume 1000 :avg 24.99)
+                                    (:day "15:00" :full_time "2026-12-25 15:00" :open 25.00 :close 25.00 :high 25.01 :low 24.99 :volume 1200 :avg 25.00)))))
+              (egaf-batch
+                (egaf-set app :selected-symbol "sh601899")
+                (egaf-set app :period "1d")
+                (egaf-set app :adj "qfq")
+                (egaf-market-api-sync-live-kline app yest-kl))
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sh601899" :period "1d" :adj "qfq"
+                     :sse_base base-url :secid "1.601899" :seed_kline yest-kl)
+               #'ignore)
+              (let ((dl (+ (float-time) 4.0)))
+                (while (and (< (float-time) dl)
+                            (not (= (length (egaf-get app :kline-bars)) 1)))
+                  (accept-process-output nil 0.03)))
+              (let ((bars (egaf-get app :kline-bars))
+                    (q (egaf-get app :live-quote))
+                    (f5 (egaf-get app :live-f5)))
+                (should (= (length bars) 1))
+                (should (equal (plist-get (car bars) :day) "09:30"))
+                (should (< (abs (- (plist-get (car bars) :close) 25.50)) 1e-3))
+                (should (= (plist-get q :decimals) 2))
+                (should (= (length (plist-get f5 :asks)) 5))
+                (should (= (length (plist-get f5 :bids)) 5))))
+
+            ;; Case 2: Cross-year `5m' rollover (`2026-12-31 15:00' -> `2027-01-04 09:35') + `hfq' scaling (4x)
+            (let ((hfq-kl '(:symbol "sh600030" :period "5m" :adj "hfq" :mode "candle" :prev_close 25.00
+                            :quote (:symbol "sh600030" :name "中信证券" :last 25.00 :prev_close 25.00)
+                            :bars ((:day "12-31 15:00" :full_time "2026-12-31 15:00"
+                                    :open 99.80 :high 100.20 :low 99.60 :close 100.00 :volume 10000)))))
+              (egaf-batch
+                (egaf-set app :selected-symbol "sh600030")
+                (egaf-set app :period "5m")
+                (egaf-set app :adj "hfq")
+                (egaf-market-api-sync-live-kline app hfq-kl))
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sh600030" :period "5m" :adj "hfq"
+                     :sse_base base-url :secid "1.600030" :seed_kline hfq-kl)
+               #'ignore)
+              (let ((dl (+ (float-time) 4.0)))
+                (while (and (< (float-time) dl)
+                            (< (length (egaf-get app :kline-bars)) 2))
+                  (accept-process-output nil 0.03)))
+              (let* ((bars (egaf-get app :kline-bars))
+                     (tail (car (last bars))))
+                (should (= (length bars) 2))
+                (should (equal (plist-get tail :day) "01-04 09:35"))
+                ;; 25.50 spot * 4.0 hfqFactor = 102.00 (NOT crashing to raw 25.50!)
+                (should (< (abs (- (plist-get tail :close) 102.00)) 0.05))))
+
+            ;; Case 2b: Pre-market 08:30 heartbeat (`f86=today, open=0, low=0, vol=0')
+            ;; must NOT append a fake 0.00 candle or pollute hero open/high/low with 0!
+            (let ((pre-kl '(:symbol "sh603259" :period "1D" :adj "qfq" :mode "candle" :prev_close 154.50
+                            :quote (:symbol "sh603259" :name "药明康德" :last 154.50 :prev_close 154.50 :open 0 :high 0 :low 0)
+                            :bars ((:day "2026-12-24" :open 152.0 :high 155.0 :low 151.2 :close 153.8 :volume 90000)
+                                   (:day "2026-12-25" :open 153.8 :high 155.4 :low 153.0 :close 154.5 :volume 110000)))))
+              (egaf-batch
+                (egaf-set app :selected-symbol "sh603259")
+                (egaf-set app :period "1D")
+                (egaf-set app :adj "qfq")
+                (egaf-market-api-sync-live-kline app pre-kl))
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sh603259" :period "1D" :adj "qfq"
+                     :sse_base base-url :secid "1.603259" :seed_kline pre-kl)
+               #'ignore)
+              (let ((dl (+ (float-time) 2.5)))
+                (while (and (< (float-time) dl)
+                            (not (null (plist-get (egaf-get app :live-quote) :open))))
+                  (accept-process-output nil 0.03)))
+              (let ((bars (egaf-get app :kline-bars))
+                    (q (egaf-get app :live-quote)))
+                ;; Still exactly 2 historical bars ending 2026-12-25 (NO fake 2026-12-28 0.00 bar!)
+                (should (= (length bars) 2))
+                (should (equal (plist-get (car (last bars)) :day) "2026-12-25"))
+                ;; Hero open/high/low normalized to nil (displayed as "—"), never 0.00!
+                (should (null (plist-get q :open)))
+                (should (null (plist-get q :high)))
+                (should (null (plist-get q :low)))
+                (should (< (abs (- (plist-get q :last) 154.50)) 1e-3)))
+              ;; Chart defense-in-depth: even if a corrupt 0.00 OHLC bar arrives from legacy snapshot,
+              ;; `egaf-market-ui--bar-ohlc' clamps it cleanly around close (> 0), never 0.0!
+              (let ((san (egaf-market-ui--bar-ohlc '(:day "2026-12-28" :open 0.0 :high 154.5 :low 0.0 :close 154.5))))
+                (should (= (nth 0 san) 154.5))
+                (should (= (nth 1 san) 154.5))
+                (should (= (nth 2 san) 154.5))
+                (should (= (nth 3 san) 154.5))))
+
+            ;; Case 3: SSE Watchdog auto-reconnect on silent TCP stall (`sse_watchdog_ms: 200`)
+            (let ((wd-kl '(:symbol "sh600519" :period "1D" :adj "qfq" :mode "candle" :prev_close 1500.0
+                           :quote (:symbol "sh600519" :name "贵州茅台" :last 1500.0 :prev_close 1500.0)
+                           :bars ((:day "2026-12-25" :open 1495.0 :high 1505.0 :low 1490.0 :close 1500.0 :volume 5000)))))
+              (egaf-batch
+                (egaf-set app :selected-symbol "sh600519")
+                (egaf-set app :period "1D")
+                (egaf-set app :adj "qfq")
+                (egaf-market-api-sync-live-kline app wd-kl))
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sh600519" :period "1D" :adj "qfq"
+                     :sse_base base-url :secid "1.600519"
+                     :sse_watchdog_ms 200 :seed_kline wd-kl)
+               #'ignore)
+              (let ((dl (+ (float-time) 4.0)))
+                (while (and (< (float-time) dl)
+                            (< (or (plist-get (egaf-get app :live-quote) :last) 0.0) 1554.0))
+                  (accept-process-output nil 0.04)))
+              (should (< (abs (- (plist-get (egaf-get app :live-quote) :last) 1555.0)) 0.01)))
+
+            ;; Case 4: Post-close (`15:06..15:30') fixed-price flat horizontal bars & `13:00' 0-vol bridge
+            ;; MUST be stripped on `1d' (`trends2/sse'), and post-close `15:27:13' ticks MUST NOT append
+            ;; a synthetic `15:30' flat horizontal-line candle onto `5m' minute K-lines!
+            (should (egaf-market-api--regular-subdaily-ts-p "sh603259" "1d" "2026-12-28 15:00" 6080))
+            (should-not (egaf-market-api--regular-subdaily-ts-p "sh603259" "1d" "2026-12-28 13:00" 0))
+            (should-not (egaf-market-api--regular-subdaily-ts-p "sh603259" "1d" "2026-12-28 15:06" 36))
+            (should-not (egaf-market-api--regular-subdaily-ts-p "sh603259" "5m" "2026-12-28 15:30" 0))
+            (let ((intra-seed '(:symbol "sz300347" :period "1d" :adj "qfq" :mode "intraday" :prev_close 43.00
+                                :bars ((:day "09:30" :full_time "2026-12-28 09:30" :open 42.90 :close 42.80 :high 42.95 :low 42.75 :volume 2000 :avg 42.85)))))
+              (egaf-batch
+                (egaf-set app :selected-symbol "sz300347")
+                (egaf-set app :period "1d")
+                (egaf-set app :adj "qfq")
+                (egaf-market-api-sync-live-kline app intra-seed))
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sz300347" :period "1d" :adj "qfq"
+                     :sse_base base-url :secid "0.300347" :seed_kline intra-seed)
+               #'ignore)
+              (let ((dl (+ (float-time) 3.0)))
+                (while (and (< (float-time) dl)
+                            (< (length (egaf-get app :kline-bars)) 3))
+                  (accept-process-output nil 0.03)))
+              (let ((days (mapcar (lambda (b) (plist-get b :day)) (egaf-get app :kline-bars))))
+                ;; `13:00' (0-vol) and `15:06'/`15:30' (post-close flat) stripped cleanly!
+                (should (equal days '("11:30" "13:01" "15:00")))))
+            (let ((m5-seed '(:symbol "sz300347" :period "5m" :adj "qfq" :mode "candle" :prev_close 43.00
+                             :quote (:symbol "sz300347" :name "泰格医药" :last 41.67 :prev_close 43.00)
+                             :bars ((:day "12-28 14:55" :full_time "2026-12-28 14:55" :open 41.75 :high 41.80 :low 41.68 :close 41.70 :volume 2100)
+                                    (:day "12-28 15:00" :full_time "2026-12-28 15:00" :open 41.70 :high 41.74 :low 41.64 :close 41.67 :volume 3200)))))
+              (egaf-batch
+                (egaf-set app :selected-symbol "sz300347")
+                (egaf-set app :period "5m")
+                (egaf-set app :adj "qfq")
+                (egaf-market-api-sync-live-kline app m5-seed))
+              (egaf-market-api-call
+               client "stream_subscribe"
+               (list :symbol "sz300347" :period "5m" :adj "qfq"
+                     :sse_base base-url :secid "0.300347" :seed_kline m5-seed)
+               #'ignore)
+              (accept-process-output nil 0.35)
+              (let ((days (mapcar (lambda (b) (plist-get b :day)) (egaf-get app :kline-bars))))
+                ;; MUST remain strictly at `15:00', zero phantom `15:30' flat horizontal-line candle!
+                (should (equal days '("12-28 14:55" "12-28 15:00")))))
+
+            ;; Verify server observed `f530+f59+f86` fields AND >=2 watchdog reconnect attempts
+            (let* ((process-environment (append '("NO_PROXY=127.0.0.1,localhost"
+                                                  "no_proxy=127.0.0.1,localhost")
+                                                process-environment))
+                   (st-json (with-temp-buffer
+                              (call-process node-bin nil t nil "-e"
+                                            (format "fetch('http://127.0.0.1:%d/status').then(r=>r.text()).then(t=>process.stdout.write(t))" srv-port))
+                              (json-parse-string (buffer-string) :object-type 'plist :false-object nil))))
+              (should (plist-get st-json :stockQuerySawF530))
+              (should (>= (plist-get st-json :wdConnCount) 2)))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (when (process-live-p srv-proc)
+        (when-let* ((sb (process-buffer srv-proc)))
+          (ignore-errors (delete-process srv-proc))
+          (ignore-errors (kill-buffer sb))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-audit-p0-p1-regressions ()
+  "Verify P0/P1 audit fixes: money formatting, report return%, mode-line, DOM note preservation, Options chart width & Chinese empty states."
+  ;; 1. Thousand-separator money formatter
+  (should (equal (egaf-market-ui--fmt-money 1000000.0) "1,000,000.00"))
+  (should (equal (egaf-market-ui--fmt-money 12345.67 t) "+12,345.67"))
+  (should (equal (egaf-market-ui--fmt-money -987654.3 t) "-987,654.30"))
+  (should (equal (egaf-market-ui--fmt-money 12500.4 t 0) "+12,500"))
+  (should (equal (egaf-market-ui--fmt-money 999.5) "999.50"))
+  (should (equal (egaf-market-ui--fmt-money nil) "—"))
+
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (saved-items nil))
+    (save-window-excursion
+      (let* ((buf (egaf-market))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+
+              ;; 2. `egaf-market-export-report' uses `:total_return_pct' + thousand separators
+              (egaf-set app :real-holdings
+                        '(:total_value_cny 231520.0
+                          :total_cost_cny 200000.0
+                          :today_pnl_cny 3200.5
+                          :total_pnl_cny 31520.0
+                          :total_return_pct 15.76
+                          :items ((:symbol "sh600519" :name "贵州茅台" :qty 100 :cost 1500.0 :last 1580.0))))
+              (egaf-set app :portfolio '(:equity 1000000.0 :unrealized_pnl 2500.0 :stop_risk -1200.0
+                                         :positions ((:id "p1" :symbol "sh601899"))))
+              (egaf-market-export-report buf)
+              (with-current-buffer "*Market Report*"
+                (let ((txt (buffer-string)))
+                  (should (string-match-p "231,520\\.00" txt))
+                  (should (string-match-p "\\+31,520\\.00" txt))
+                  (should (string-match-p "\\+15\\.76%" txt))
+                  (should (string-match-p "1,000,000\\.00" txt))))
+              (when (get-buffer "*Market Report*") (kill-buffer "*Market Report*"))
+
+              ;; 3. Mode-line shows exact `:decimals' & Real Holdings PnL (falling back to paper)
+              (egaf-set app :live-quote '(:symbol "sh510050" :name "50ETF" :last 2.845 :change_pct 1.25 :decimals 3))
+              (let ((ml1 (egaf-market--format-mode-line app)))
+                (should (string-match-p "2\\.845" ml1))
+                (should (string-match-p "实盘 \\+31,520" ml1)))
+              (egaf-set app :real-holdings '(:total_value_cny 0.0 :total_pnl_cny 0.0 :items nil))
+              (let ((ml2 (egaf-market--format-mode-line app)))
+                (should (string-match-p "模拟 \\+2,500" ml2)))
+
+              ;; 4. `egaf-market-dom-commit-real-holdings' preserves `:note' across all edit forms
+              (cl-letf (((symbol-function 'egaf-market-api-real-holdings-set)
+                         (lambda (_a items) (setq saved-items items))))
+                (egaf-market-dom-commit-real-holdings
+                 app
+                 (list :items
+                       (list (list :object '(:symbol "sh600519" :name "贵州茅台" :qty 100 :cost 1500.0 :note "核心底仓")
+                                   :edited t
+                                   :text "01 sh600519 贵州茅台 200 1500.000 核心底仓 长期持有")
+                             (list :object '(:symbol "hk00700" :name "腾讯控股" :qty 100 :cost 380.0 :note "港股核心")
+                                   :edited t
+                                   :text "hk00700 300 390")
+                             (list :object nil
+                                   :edited t
+                                   :text "yh_NVDA 50 120 AI算力龙头")))))
+              (should (= (length saved-items) 3))
+              (should (equal (plist-get (nth 0 saved-items) :note) "核心底仓 长期持有"))
+              (should (= (plist-get (nth 0 saved-items) :qty) 200))
+              (should (equal (plist-get (nth 1 saved-items) :note) "港股核心"))
+              (should (equal (plist-get (nth 2 saved-items) :note) "AI算力龙头"))
+
+              ;; 5. Options bottom dock IV Smile & OI Wall fill full width (>= 800px on 1280px viewport)
+              (egaf-market-ui-switch-tab app 'options)
+              (egaf-set app :opt-dock-sub 'smile)
+              (egaf-refresh app)
+              (let ((sr (egaf-layout-rect app 'mkt-iv-smile-chart)))
+                (should sr)
+                (should (>= (nth 2 sr) 800.0)))
+              (egaf-set app :opt-dock-sub 'oi)
+              (egaf-refresh app)
+              (let ((or-rect (egaf-layout-rect app 'mkt-opt-oi-chart)))
+                (should or-rect)
+                (should (>= (nth 2 or-rect) 800.0)))
+
+              ;; 6. Empty Real Holdings renders Chinese empty state (never English "No matching items")
+              (egaf-market-ui-switch-tab app 'paper)
+              (egaf-set app :paper-mode 'real)
+              (egaf-set app :real-holdings '(:total_value_cny 0.0 :total_cost_cny 0.0 :items nil))
+              (egaf-refresh app)
+              (let ((texts nil))
+                (cl-labels ((walk (lb)
+                              (when (egaf-lbox-p lb)
+                                (when-let* ((nd (egaf-lbox-node lb))
+                                            (tx (plist-get (egaf-node-props nd) :text)))
+                                  (push tx texts))
+                                (dolist (ch (egaf-lbox-children lb)) (walk ch)))))
+                  (walk (egaf-app-lbox app)))
+                (should (cl-some (lambda (s) (string-match-p "暂无实盘持仓记录" s)) texts))
+                (should-not (cl-some (lambda (s) (string-match-p "No matching items" s)) texts))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
 (ert-deftest egaf-market-test-nodejs-diagnostics-and-cache-invalidation ()
   "Verify `egaf-market' Node.js diagnostics handle bad paths, cache changes, and Windows UX."
   (let* ((tmp (make-temp-file "egaf-mkt-node-" t))
@@ -729,6 +1513,1080 @@
               (should (string-match-p "winget" win-hint)))))
       (egaf-nodejs-invalidate-cache)
       (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egaf-market-test-m1-to-m5-unified-product-workflows ()
+  "Verify M1-M5 workflows: F5 click-fill, j/k/RET, backtest strip, real analytics/txns, dossier, daily review, hooks & registries."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (tick-seen nil)
+         (alert-seen nil)
+         (egaf-market-tick-hook (list (lambda (_a q) (setq tick-seen (plist-get q :last)))))
+         (egaf-market-alert-hook (list (lambda (_a al) (setq alert-seen (plist-get al :kind)))))
+         (egaf-market--custom-indicators nil)
+         (egaf-market--custom-screeners nil))
+    (save-window-excursion
+      (let* ((buf (egaf-market))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+
+              ;; 1. Public Indicator & Screener Registries
+              (egaf-market-register-indicator
+               'mid-hl "HL2"
+               (lambda (bvec)
+                 (mapcar (lambda (b)
+                           (* 0.5 (+ (or (plist-get b :high) 0.0)
+                                     (or (plist-get b :low) 0.0))))
+                         (append bvec nil)))
+               "#38bdf8")
+              (egaf-market-register-screener
+               'high-roe "高ROE>15"
+               (lambda (row) (> (or (plist-get row :roe) 0.0) 15.0)))
+              (egaf-set app :main-ind 'mid-hl)
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-mind-mid-hl))
+              (should (egaf-layout-rect app 'mkt-mind-vwap))
+
+              ;; 2. Public Tick & Alert Hooks fire on live ingest / alert trigger
+              (egaf-market-api-ingest-stream-tick
+               app (list :symbol (egaf-get app :selected-symbol)
+                         :period (egaf-get app :period)
+                         :quote '(:symbol "sh601899" :name "紫金矿业" :last 18.25 :change_pct 2.18)
+                         :newly_triggered_alerts '((:id "AL1" :symbol "sh601899" :name "紫金矿业"
+                                                    :kind "ma_golden" :message "金叉触发"))))
+              (should (equal tick-seen 18.25))
+              (should (equal alert-seen "ma_golden"))
+
+              ;; 3. Unified `j' / `k' / `RET' keyboard flow
+              (egaf-market-ui-switch-tab app 'screener)
+              (egaf-market-api-load-screener app '(:preset "custom:high-roe"))
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-scr-p-custom:high-roe))
+              (egaf-market-ui-step-list app 1)
+              (should (stringp (egaf-get app :scr-selected-sym)))
+              (egaf-market-ui-activate-list app)
+              (should (eq (egaf-get app :tab) 'terminal))
+
+              ;; 4. Inline K-Line Backtest Strip + B/S markers + Layout Audit across widths
+              (egaf-set app :backtest-open t)
+              (egaf-market-api-run-backtest app "ma_cross")
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-bt-strip))
+              (should (>= (length (egaf-market-ui--collect-symbol-trade-markers
+                                   app (egaf-get app :selected-symbol)))
+                          4))
+
+              ;; 5. Multi-width Layout Audit across ALL new sub-views (400..1480px)
+              (dolist (spec '((terminal . bt)
+                              (review   . telegraph)
+                              (paper    . holdings)
+                              (paper    . analytics)
+                              (paper    . txns)
+                              (settings . db)))
+                (pcase spec
+                  ('(terminal . bt)
+                   (egaf-market-ui-switch-tab app 'terminal)
+                   (egaf-set app :backtest-open t))
+                  ('(review . telegraph)
+                   (egaf-market-ui-switch-tab app 'review)
+                   (egaf-set app :review-sub 'telegraph)
+                   (egaf-set app :review-tele-query "中芯"))
+                  ('(paper . holdings)
+                   (egaf-market-ui-switch-tab app 'paper)
+                   (egaf-set app :paper-mode 'real)
+                   (egaf-set app :real-sub 'holdings))
+                  ('(paper . analytics)
+                   (egaf-market-ui-switch-tab app 'paper)
+                   (egaf-set app :paper-mode 'real)
+                   (egaf-set app :real-sub 'analytics))
+                  ('(paper . txns)
+                   (egaf-market-ui-switch-tab app 'paper)
+                   (egaf-set app :paper-mode 'real)
+                   (egaf-set app :real-sub 'txns))
+                  ('(settings . db)
+                   (egaf-market-ui-switch-tab app 'settings)
+                   (egaf-market-api-db-stats app)))
+                (dolist (w '(400 480 640 860 1024 1480))
+                  (egfx-configure (egaf-canvas-of app) :width w :height 760)
+                  (egaf-refresh app)
+                  (let ((issues (egaf-layout-audit app)))
+                    (when issues
+                      (ert-fail (format "M1-M5 layout audit failed view=%S width=%dpx: %S"
+                                        spec w issues))))))
+
+              ;; 6. Centered GPU Modals (Alerts tech/history, Real Txn, CSV Import)
+              (let ((apop (egaf-market-ui-open-alerts app "sh601899")))
+                (should apop)
+                (egaf-popup-close apop))
+              (let ((tpop (egaf-market-ui-open-real-txn-editor app "sh601899")))
+                (should tpop)
+                (egaf-popup-close tpop))
+              (let ((cpop (egaf-market-ui-open-real-csv-modal app)))
+                (should cpop)
+                (egaf-popup-close cpop))
+
+              ;; 7. One-Click Structured Org Dossier & Daily Post-Market Review
+              (egaf-market-ui-switch-tab app 'terminal)
+              (egaf-market-export-dossier (egaf-get app :selected-symbol))
+              (let ((dbuf (cl-find-if (lambda (b) (string-prefix-p "*Market Dossier:" (buffer-name b)))
+                                      (buffer-list))))
+                (should dbuf)
+                (with-current-buffer dbuf
+                  (let ((txt (buffer-string)))
+                    (should (string-match-p "实时报价与盘面姿态" txt))
+                    (should (string-match-p "F5 盘口委比与主力资金" txt))
+                    (should (string-match-p "规则回测" txt))
+                    (should (string-match-p "C-c @" txt))))
+                (kill-buffer dbuf))
+              (egaf-market-daily-review)
+              (let ((rbuf (get-buffer "*Market Daily Review*")))
+                (should rbuf)
+                (with-current-buffer rbuf
+                  (let ((txt (buffer-string)))
+                    (should (string-match-p "市场温度与大盘广度" txt))
+                    (should (string-match-p "实盘组合当日盈亏归因" txt))
+                    (should (string-match-p "今日复盘结论与明日交易计划" txt))))
+                (kill-buffer rbuf)))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
+(ert-deftest egaf-market-test-worker-sqlite-ledger-csv-alerts-and-backtest ()
+  "Verify real Node.js ESM kernels: SQLite WAL, txn rebuild, CSV dedup, T+1/fees, alerts & backtest."
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-kern-" t)))
+    (skip-unless (and node-bin (file-directory-p worker-dir)))
+    (unwind-protect
+        (let* ((script
+                (format
+                 "import { rebuildHoldingsFromTxns, previewBrokerCsv, importBrokerCsv, exportRealPortfolioCsv, marketTradeRules, estimateOrderFees } from %S;
+import { evaluateTechnicalRuleOnBars } from %S;
+import { extractMentionedEntities } from %S;
+import { runBacktestOnBars } from %S;
+import { getDbStats, putCachedBars, getCachedBars, pruneBarsCache } from %S;
+const dir = %S;
+const rb = rebuildHoldingsFromTxns([
+  { symbol: 'sh601899', name: '紫金矿业', action: 'buy', qty: 1000, price: 15.0, fee: 5 },
+  { symbol: 'sh601899', action: 'split', split_ratio: 1.5 },
+  { symbol: 'sh601899', action: 'dividend', cash_delta: 300 },
+  { symbol: 'sh601899', action: 'sell', qty: 500, price: 14.0, fee: 8 }
+]);
+const csv = '成交日期,证券代码,买卖标志,成交数量,成交均价,手续费,备注\\n2026-10-10,600519,证券买入,100,1500,37.5,底仓\\n2026-11-05,00700.HK,买入,200,380,25,港股\\n';
+const p1 = await previewBrokerCsv(dir, csv);
+const i1 = await importBrokerCsv(dir, csv);
+const i2 = await importBrokerCsv(dir, csv);
+const exp = exportRealPortfolioCsv(dir);
+const bars = Array.from({length: 80}, (_, i) => {
+  const c = 15 + Math.sin(i * 0.25) * 2.5 + i * 0.03;
+  return { day: '2026-' + String(1 + Math.floor(i/28)).padStart(2,'0') + '-' + String(1 + (i%%28)).padStart(2,'0'), open: c-0.1, high: c+0.4, low: c-0.4, close: c, volume: i===79 ? 6000 : 1000 };
+});
+putCachedBars(dir, 'sh601899', '1D', 'qfq', { mode: 'candle', prev_close: 16, exhausted: false, bars });
+const cached = getCachedBars(dir, 'sh601899', '1D', 'qfq', 86400000);
+const bt = runBacktestOnBars(bars, { strategy: 'ma_cross' });
+const ents = extractMentionedEntities('工信部支持中芯国际与600519扩张，英伟达同步走强');
+const alertHit = evaluateTechnicalRuleOnBars({ symbol: 'sh600519', name: '茅台', kind: 'vol_breakout', threshold: 2.0 },
+  bars.map((b, i) => i === 79 ? { ...b, close: bars[78].close * 1.05, volume: 6000 } : b));
+const fees = estimateOrderFees('sh601899', true, 100000);
+const starRule = marketTradeRules('sh688981');
+const stats = getDbStats(dir);
+const pruned = pruneBarsCache(dir, 0);
+process.stdout.write(JSON.stringify({
+  qty: rb.holdings[0].qty,
+  realized: Math.round(rb.realizedBySym.get('sh601899') * 100) / 100,
+  prevValid: p1.valid_count,
+  imp1: i1.imported,
+  imp2: i2.imported,
+  skip2: i2.skipped,
+  expRows: exp.rows_count,
+  cachedLen: cached?.bars?.length || 0,
+  btMarkers: bt.markers.length,
+  entsLen: ents.length,
+  alertHit: Boolean(alertHit),
+  sellFee: fees.total_fee,
+  starMin: starRule.min_qty,
+  dbAvail: stats.available,
+  pruned: pruned.deleted
+}));"
+                 (expand-file-name "lib/portfolio.mjs" worker-dir)
+                 (expand-file-name "lib/alerts-engine.mjs" worker-dir)
+                 (expand-file-name "lib/symbols.mjs" worker-dir)
+                 (expand-file-name "lib/indicators.mjs" worker-dir)
+                 (expand-file-name "lib/storage.mjs" worker-dir)
+                 tmp-dir))
+               (out (with-temp-buffer
+                      (should (= 0 (call-process node-bin nil t nil "--input-type=module" "-e" script)))
+                      (json-parse-string (buffer-string) :object-type 'plist :false-object nil))))
+          (should (= (plist-get out :qty) 1000))
+          (should (< (abs (- (plist-get out :realized) 2290.35)) 0.1))
+          (should (= (plist-get out :prevValid) 2))
+          (should (= (plist-get out :imp1) 2))
+          (should (= (plist-get out :imp2) 0))
+          (should (= (plist-get out :skip2) 2))
+          (should (= (plist-get out :expRows) 2))
+          (should (= (plist-get out :cachedLen) 80))
+          (should (>= (plist-get out :btMarkers) 2))
+          (should (>= (plist-get out :entsLen) 3))
+          (should (plist-get out :alertHit))
+          (should (= (plist-get out :sellFee) 76))
+          (should (= (plist-get out :starMin) 200))
+          (should (plist-get out :dbAvail))
+          (should (>= (plist-get out :pruned) 1)))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-live-open-watchlist-sync-auction-and-ui-polish ()
+  "Verify call-auction match, CDN rollback guard, `quotes_tick', symbol-switch sync, and hero/F5 polish."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script))))
+    ;; 1. Node unit assertions: Sina call-auction `bid1==ask1`, 5-level hands, monotonic guard
+    (when (and node-bin (file-directory-p worker-dir))
+      (let* ((script
+              (format
+               "import { parseSinaRow, parseSinaOrderBook, guardFreshQuote } from %S;
+import { cacheSet } from %S;
+const auc = parseSinaRow('sh603259', [
+  '药明康德','0.000','154.500','0.000','0.000','0.000','152.900','152.900','0','0',
+  '1500','152.900','0','0','0','0','0','0','0','0',
+  '1500','152.900','0','0','0','0','0','0','0','0','2026-12-28','09:20:05'
+]);
+const book = parseSinaOrderBook('sh603259', [
+  '药明康德','152.9','154.5','155.0','155.5','152.6','154.99','155.00','100000','15500000',
+  '300','154.99','500','154.98','0','0','0','0','0','0',
+  '700','155.00','900','155.01','0','0','0','0','0','0','2026-12-28','09:31:00'
+]);
+cacheSet('q:sh603259', { symbol:'sh603259', last:155.5, change_pct:0.65, volume:2500000, time:'09:40:12', _day: new Date().toISOString().slice(0,10) });
+const gStale = guardFreshQuote('sh603259', { symbol:'sh603259', last:155.1, change_pct:0.39, volume:2400000, time:'09:40:09' });
+const gZero = guardFreshQuote('sh603259', { symbol:'sh603259', last:154.5, change_pct:0, volume:0, time:'09:40:12' });
+process.stdout.write(JSON.stringify({
+  aucLast: auc.last, aucPct: auc.change_pct,
+  bid1Vol: book.bids[0].vol, ask1Vol: book.asks[book.asks.length-1].vol,
+  staleLast: gStale.last, zeroLast: gZero.last
+}));"
+               (expand-file-name "lib/quotes.mjs" worker-dir)
+               (expand-file-name "lib/http.mjs" worker-dir)))
+             (out (with-temp-buffer
+                    (should (= 0 (call-process node-bin nil t nil "--input-type=module" "-e" script)))
+                    (json-parse-string (buffer-string) :object-type 'plist :false-object nil))))
+        (should (< (abs (- (plist-get out :aucLast) 152.9)) 1e-4))
+        (should (< (abs (- (plist-get out :aucPct) -1.04)) 1e-4))
+        (should (= (plist-get out :bid1Vol) 3))
+        (should (= (plist-get out :ask1Vol) 7))
+        (should (< (abs (- (plist-get out :staleLast) 155.5)) 1e-4))
+        (should (< (abs (- (plist-get out :zeroLast) 155.5)) 1e-4))))
+    ;; 2. Elisp live watchlist sync: `quotes_tick' preserves fresher active `:live-quote',
+    ;;    switching away flushes outgoing `:live-quote' into `:watchlist' without reverting to 0.00%
+    (save-window-excursion
+      (let* ((buf (egaf-market))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+              (egaf-refresh app)
+              (egaf-set app :selected-symbol "sh601899")
+              (egaf-set app :live-quote
+                        '(:symbol "sh601899" :name "紫金矿业" :market "CN"
+                          :last 25.12 :change 0.26 :change_pct 1.05 :time "09:41:06"))
+              (egaf-market-api-ingest-quotes-tick
+               app
+               '(:benchmarks ((:symbol "sh000001" :name "上证指数" :last 3560.0 :change_pct 0.06))
+                 :watchlist ((:symbol "sh601899" :name "紫金矿业" :market "CN"
+                              :last 24.86 :change 0.0 :change_pct 0.0 :time "09:41:03")
+                             (:symbol "hk00700" :name "腾讯控股" :market "HK"
+                              :last 354.0 :change -5.0 :change_pct -1.39 :time "09:41:06"))))
+              (let ((zrow (cl-find "sh601899" (egaf-get app :watchlist)
+                                   :test #'equal :key (lambda (r) (plist-get r :symbol))))
+                    (hrow (cl-find "hk00700" (egaf-get app :watchlist)
+                                   :test #'equal :key (lambda (r) (plist-get r :symbol)))))
+                (should (< (abs (- (plist-get zrow :last) 25.12)) 1e-4))
+                (should (< (abs (- (plist-get zrow :change_pct) 1.05)) 1e-4))
+                (should (< (abs (- (plist-get hrow :change_pct) -1.39)) 1e-4)))
+              ;; Switch away to `hk00700' -> `sh601899' must retain 25.12 / +1.05% in `:watchlist'
+              (egaf-market-api-select-symbol app "hk00700")
+              (let ((zrow2 (cl-find "sh601899" (egaf-get app :watchlist)
+                                    :test #'equal :key (lambda (r) (plist-get r :symbol)))))
+                (should (< (abs (- (plist-get zrow2 :last) 25.12)) 1e-4))
+                (should (< (abs (- (plist-get zrow2 :change_pct) 1.05)) 1e-4)))
+              ;; Ensure price-flash is never activated on stream ticks,
+              ;; while watchlist row-level subtle flash tracks live up/down ticks
+              (egaf-market-api-ingest-stream-tick
+               app
+               '(:symbol "hk00700" :period "1D" :flash_seq 99 :flash_dir "up"
+                 :quote (:symbol "hk00700" :name "腾讯控股" :market "HK"
+                         :last 355.0 :change -4.0 :change_pct -1.11 :time "09:41:09")))
+              (should (null (egaf-get app :price-flash)))
+              (egaf-market-api-ingest-quotes-tick
+               app
+               '(:watchlist ((:symbol "sh601899" :name "紫金矿业" :market "CN"
+                              :last 25.30 :change 0.44 :change_pct 1.77 :time "09:41:12")
+                             (:symbol "hk00700" :name "腾讯控股" :market "HK"
+                              :last 354.2 :change -4.8 :change_pct -1.34 :time "09:41:12"))))
+              (let ((fl (egaf-get app :watch-flashes)))
+                (should (eq (nth 1 (assoc "sh601899" fl)) 'up))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
+(ert-deftest egaf-market-test-breadth-volume-delta-popover-and-bg-stash-reveal ()
+  "Verify clickable breadth/volume-delta popover with 11-bucket histogram and background stash/reveal."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil))
+    (save-window-excursion
+      (let* ((buf (egaf-market))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+              (egaf-refresh app)
+              ;; 1. Breadth pill exists in top pulse tape and opens 11-bucket GPU histogram popover
+              (should (egaf-layout-rect app 'mkt-breadth-btn))
+              (egaf-app-click app 'mkt-breadth-btn)
+              (let ((pop (egaf-popup-active)))
+                (should pop)
+                (let ((papp (egaf-popup-app pop)))
+                  (should (egaf-live-p papp))
+                  (egaf-refresh papp)
+                  (should (egaf-layout-rect papp 'mkt-breadth-hist-vec))
+                  ;; Live breadth update propagates cleanly while popover is open
+                  (egaf-market-api-ingest-quotes-tick
+                   app
+                   '(:breadth (:up 2100 :down 2900 :flat 220 :turnover_yi 4120
+                               :turnover_delta_yi -180 :turnover_delta_text "-180亿"
+                               :preview_turnover_text "1.25万亿"
+                               :limit_up 28 :limit_down 19 :seal_rate_text "76%"
+                               :buckets ((:id "d10" :label "≤-8%" :short "≤-8" :count 40 :dir "down")
+                                         (:id "fl"  :label "平盘"  :short "平"   :count 220 :dir "flat")
+                                         (:id "u10" :label "≥8%"  :short "≥8"   :count 35 :dir "up")))))
+                  (should (= (plist-get (egaf-get app :breadth) :turnover_yi) 4120))
+                  ;; Click jump-to-boards closes popover & switches tab
+                  (egaf-app-click papp 'mkt-breadth-go-boards)
+                  (should (eq (egaf-get app :tab) 'boards))
+                  (should (null (egaf-popup-active)))))
+              ;; 2. Adaptive single-row watchlist group bar & content-driven pulse tape packing
+              (egaf-market-ui-switch-tab app 'terminal)
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+              (egaf-refresh app)
+              (should (= (nth 3 (egaf-layout-rect app 'mkt-watch-filter-bar)) 30.0))
+              (should (egaf-layout-rect app 'mkt-wf-grp-core))
+              (should (egaf-layout-rect app 'mkt-wf-grp-global))
+              (should (null (egaf-layout-rect app 'mkt-wf-more)))
+              ;; Half-screen 600px packs >= 3 benchmarks + compact breadth + `+N' overflow (no dead void!)
+              (egfx-configure (egaf-canvas-of app) :width 600 :height 800)
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-bm-sh000001))
+              (should (egaf-layout-rect app 'mkt-bm-sh000300))
+              (should (egaf-layout-rect app 'mkt-bm-sz399006))
+              (should (egaf-layout-rect app 'mkt-bm-more))
+              (should (egaf-layout-rect app 'mkt-breadth-btn))
+              ;; Extra custom groups trigger clean `⋯' overflow while staying strictly 30px tall
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+              (egaf-set app :watchlist-groups
+                        (append (egaf-get app :watchlist-groups)
+                                '((:id "ai" :name "算力" :symbols ("yh_NVDA"))
+                                  (:id "div" :name "红利" :symbols ("sh601088"))
+                                  (:id "bio" :name "医药" :symbols ("sh603259")))))
+              (egaf-refresh app)
+              (should (= (nth 3 (egaf-layout-rect app 'mkt-watch-filter-bar)) 30.0))
+              (should (egaf-layout-rect app 'mkt-wf-more))
+              ;; 2b. Clicking period / adj buttons while `:kline' still holds an older symbol
+              ;;     MUST stay locked on `:selected-symbol' and NEVER jump back to the old stock!
+              (egaf-set app :selected-symbol "sh600519")
+              (egaf-refresh app)
+              (egaf-app-click app 'mkt-tf-15m)
+              (should (equal (egaf-get app :selected-symbol) "sh600519"))
+              (should (equal (egaf-get app :period) "15m"))
+              (should (egaf-layout-rect app 'mkt-adj-menu))
+              (egaf-market-api-select-symbol
+               app (egaf-get app :selected-symbol) (egaf-get app :period) "hfq")
+              (should (equal (egaf-get app :selected-symbol) "sh600519"))
+              (should (equal (egaf-get app :adj) "hfq"))
+              ;; 3. Background stash while hidden -> zero GPU flush -> atomic flush on reveal
+              (let* ((client (egaf-get app :client))
+                     (rc0 (egaf-app-render-count app)))
+                (cl-letf (((symbol-function 'egaf-market-api--bg-hidden-p) (lambda (_a) t)))
+                  (egaf-market-api-ingest-quotes-tick
+                   app
+                   '(:benchmarks ((:symbol "sh000001" :name "上证指数" :last 3600.0 :change_pct 1.18))
+                     :breadth (:up 4010 :down 1100 :flat 110 :turnover_yi 5280
+                               :turnover_delta_yi 340 :turnover_delta_text "+340亿")))
+                  ;; Stashed without dirtying GPU render count
+                  (should (= (egaf-app-render-count app) rc0))
+                  (should (egaf-market-client-bg-pending client))
+                  (should (= (plist-get (egaf-get app :breadth) :turnover_yi) 4120)))
+                ;; Reveal flushes all stashed values atomically
+                (should (egaf-market-api-flush-bg-if-visible app t))
+                (should (null (egaf-market-client-bg-pending client)))
+                (should (= (plist-get (egaf-get app :breadth) :turnover_yi) 5280))
+                (should (= (plist-get (egaf-get app :breadth) :turnover_delta_yi) 340))
+                (should (= (plist-get (car (egaf-get app :benchmarks)) :last) 3600.0))))
+          (when-let* ((p (egaf-popup-active)))
+            (ignore-errors (egaf-popup-close p)))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
+(ert-deftest egaf-market-test-egaf-db-row-warehouse-c-sqlite-direct-read-and-delta ()
+  "Verify row-level `egaf-db' `ohlcv_bars', delta tail merge, `qfq' drift reset, `.dat/.blk' IO & C SQLite read."
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-egafdb-" t)))
+    (skip-unless (and node-bin (file-directory-p worker-dir) (egaf-db-available-p)))
+    (unwind-protect
+        (let* ((db-mod (egaf-db-node-module))
+               (process-environment
+                (if (and (stringp db-mod) (file-exists-p db-mod))
+                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                  process-environment))
+               (blk-file (expand-file-name "ZXG.blk" tmp-dir))
+               (dat-file (expand-file-name "UserStock.dat" tmp-dir))
+               (exp-file (expand-file-name "export.blk" tmp-dir))
+               (_ (with-temp-file blk-file
+                    (insert "1603259\n0300347\n0159915\n")))
+               (script
+                (format
+                 "import fs from 'node:fs';
+import zlib from 'node:zlib';
+import { openMarketDb, upsertOhlcvBars, queryOhlcvBars, upsertSymbolMeta, getDbStats, closeAllDbs } from %S;
+import { parseWatchlistBuffer, commitWatchlistImport, exportWatchlistToFile } from %S;
+const dir = %S;
+openMarketDb(dir);
+upsertSymbolMeta(dir, { symbol: 'sz159915', name: '创业板ETF易方达', market: 'CN', decimals: 3 });
+const baseBars = Array.from({ length: 120 }, (_, i) => ({
+  day: '2026-' + String(1 + Math.floor(i / 25)).padStart(2, '0') + '-' + String(1 + (i %% 25)).padStart(2, '0'),
+  open: 2.0 + i * 0.005,
+  high: 2.04 + i * 0.005,
+  low: 1.98 + i * 0.005,
+  close: 2.02 + i * 0.005,
+  volume: 50000 + i * 100,
+  amount: 10000000 + i * 20000,
+}));
+upsertOhlcvBars(dir, 'sz159915', '1D', 'qfq', baseBars, { mode: 'candle', prev_close: 2.0, exhausted_head: true });
+const deltaRes = upsertOhlcvBars(dir, 'sz159915', '1D', 'qfq', [
+  baseBars[119],
+  { day: '2026-12-25', open: 2.62, high: 2.66, low: 2.60, close: 2.645, volume: 82000, amount: 21689000 },
+  { day: '2026-12-28', open: 2.65, high: 2.69, low: 2.63, close: 2.678, volume: 91000, amount: 24369800 },
+], { mode: 'candle', allow_partial_drift_abort: true });
+const driftRes = upsertOhlcvBars(dir, 'sz159915', '1D', 'qfq', [
+  { ...baseBars[119], close: baseBars[119].close * 0.85 },
+  { day: '2026-12-29', open: 2.25, high: 2.28, low: 2.23, close: 2.26, volume: 70000 },
+], { mode: 'candle', allow_partial_drift_abort: true });
+const q = queryOhlcvBars(dir, 'sz159915', '1D', 'qfq', { limit: 200 });
+// Test gzipped binary Eastmoney `.dat` + Tongdaxin `.blk` parser + export
+const gzDat = zlib.gzipSync(Buffer.from('{\"stocks\":[\"1.600519\",\"0.300750\",\"116.00700\"]}', 'utf8'));
+fs.writeFileSync(%S, gzDat);
+const parsedBlk = parseWatchlistBuffer(fs.readFileSync(%S), '.blk');
+const parsedDat = parseWatchlistBuffer(fs.readFileSync(%S), '.dat');
+const committed = await commitWatchlistImport(dir, { symbols: [...parsedBlk.symbols, ...parsedDat.symbols], group_name: '券商导入', resolve_quotes: false });
+const exported = await exportWatchlistToFile(dir, { format: 'blk', file_path: %S, resolve_quotes: false });
+const stats = getDbStats(dir);
+closeAllDbs();
+process.stdout.write(JSON.stringify({
+  rows: q.bars.length,
+  maxTs: q.watermark?.max_cursor,
+  deltaDrift: deltaRes.drift_need_full_refresh,
+  exDivDrift: driftRes.drift_need_full_refresh,
+  blkCount: parsedBlk.symbols.length,
+  datCount: parsedDat.symbols.length,
+  importedTotal: committed.total_watchlist,
+  expCount: exported.count,
+  ohlcvRows: stats.ohlcv_rows,
+}));"
+                 (expand-file-name "lib/storage.mjs" worker-dir)
+                 (expand-file-name "lib/watchlist-io.mjs" worker-dir)
+                 tmp-dir
+                 dat-file blk-file dat-file exp-file))
+               (out (with-temp-buffer
+                      (should (= 0 (call-process node-bin nil (list (current-buffer) nil) nil
+                                                 "--input-type=module" "-e" script)))
+                      (json-parse-string (buffer-string) :object-type 'plist :false-object nil))))
+          (should (= (plist-get out :rows) 122))
+          (should (equal (plist-get out :maxTs) "2026-12-28"))
+          (should (null (plist-get out :deltaDrift)))
+          (should (eq (plist-get out :exDivDrift) t))
+          (should (= (plist-get out :blkCount) 3))
+          (should (= (plist-get out :datCount) 3))
+          (should (>= (plist-get out :importedTotal) 6))
+          (should (>= (plist-get out :expCount) 6))
+          (should (= (plist-get out :ohlcvRows) 122))
+          ;; Direct `< 0.5 ms` Elisp C SQLite main-thread zero-IPC read of the exact same `market.sqlite'!
+          (let* ((egaf-market-state-dir tmp-dir)
+                 (egfx-default-backend nil)
+                 (t0 (float-time))
+                 (local-kl (egaf-market-api--read-local-kline
+                            nil "sz159915" "1D" "qfq"
+                            '(:ma [5 10 20 60] :boll_n 20 :boll_k 2.0)))
+                 (elapsed-ms (* 1000.0 (- (float-time) t0)))
+                 (kl (cdr local-kl))
+                 (bars (plist-get kl :bars))
+                 (tail (car (last bars))))
+            (should (consp kl))
+            (should (eq (plist-get kl :from_local_db) t))
+            (should (equal (plist-get kl :name) "创业板ETF易方达"))
+            (should (= (plist-get (plist-get kl :quote) :decimals) 3))
+            (should (= (length bars) 122))
+            (should (< (abs (- (plist-get tail :close) 2.678)) 1e-4))
+            (should (numberp (plist-get tail :ma5)))
+            (should (numberp (plist-get tail :ma20)))
+            (should (numberp (plist-get tail :boll_up)))
+            (should (numberp (plist-get tail :vol_ma5)))
+            (should (< elapsed-ms 25.0))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-rapid-period-and-symbol-switch-zero-bleed-and-broker-ui ()
+  "Verify rapid 10-period & cross-symbol switching, F1/F2 modal, watchlist IO, pulse pos & modeless float."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil))
+    ;; `:json-false` / `:false` safety in `egaf-market-api--to-jsonable`
+    (should (stringp (json-serialize
+                      (egaf-market-api--to-jsonable
+                       '(:symbol "sh603259" :include_f5 :false :legacy :json-false))
+                      :null-object nil :false-object :false)))
+    (save-window-excursion
+      (let* ((buf (egaf-market))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+              (egaf-refresh app)
+
+              ;; 1. Rapid 10-period clicks + cross-symbol switch + stale `expected-gen` rejection:
+              ;;    NEVER jumps back to an old symbol or bleeds `prev_close` across stocks!
+              (let* ((client (egaf-get app :client))
+                     (stale-gen (egaf-market-client-kline-gen client)))
+                (egaf-market-api-select-symbol app "hk00700" "1d")
+                (dolist (tf '(mkt-tf-5d mkt-tf-5m mkt-tf-15m mkt-tf-30m mkt-tf-60m
+                              mkt-tf-1D mkt-tf-1W mkt-tf-1M mkt-tf-1Q mkt-tf-1d))
+                  (egaf-app-click app tf)
+                  (should (equal (egaf-get app :selected-symbol) "hk00700")))
+                (should (equal (egaf-get app :period) "1d"))
+                ;; Late poll arriving from `stale-gen` (`sh601899` `prev_close` 17.32) MUST NOT
+                ;; overwrite active `hk00700` symbol, period, or `prev_close`!
+                (egaf-market-api-apply-dashboard
+                 app (egaf-market-api--mock-dashboard "sh601899" "1D") nil stale-gen)
+                (should (equal (egaf-get app :selected-symbol) "hk00700"))
+                (should (equal (egaf-get app :period) "1d"))
+                (should (> (or (plist-get (egaf-get app :kline) :prev_close) 0.0) 300.0)))
+
+              ;; 2. Full-day `F1 成交明细` & `F2 分价表` virtualized GPU modal
+              (let ((tpop (egaf-market-ui-open-ticks-modal app 'ticks)))
+                (should tpop)
+                (let ((papp (egaf-popup-app tpop)))
+                  (should (egaf-live-p papp))
+                  (egaf-refresh papp)
+                  (should (egaf-layout-rect papp 'mkt-f1-ticks-table))
+                  (egaf-app-click papp 'mkt-tk-flt-big50)
+                  (should (eq (egaf-get papp :filter) 'big50))
+                  (egaf-set papp :sub 'levels)
+                  (egaf-refresh papp)
+                  (should (egaf-layout-rect papp 'mkt-f2-levels-table))
+                  (should (null (egaf-layout-audit papp))))
+                (egaf-popup-close tpop))
+
+              ;; 3. Zero-Login Watchlist `.dat / .blk / .csv` Import & Export GPU Modal
+              (let ((wpop (egaf-market-ui-open-watchlist-io app 'import)))
+                (should wpop)
+                (let ((papp (egaf-popup-app wpop)))
+                  (should (egaf-live-p papp))
+                  (egaf-set papp :paste-text "600519 002594 NVDA")
+                  (egaf-set papp :group-name "测试导入")
+                  (egaf-app-click papp 'mkt-wlio-preview-btn)
+                  (egaf-refresh papp)
+                  (should (>= (length (plist-get (egaf-get papp :preview) :items)) 3))
+                  (should (null (egaf-layout-audit papp)))
+                  (egaf-app-click papp 'mkt-wlio-commit)
+                  (should (equal (egaf-get app :watch-filter) "grp_imp"))))
+
+              ;; 4. Configurable Top / Bottom / Hidden Global Benchmark Pulse Bar
+              (dolist (pos '(bottom hidden top))
+                (egaf-set app :pulse-position pos)
+                (dolist (w '(500 860 1280))
+                  (egfx-configure (egaf-canvas-of app) :width w :height 800)
+                  (egaf-refresh app)
+                  (if (eq pos 'hidden)
+                      (should (null (egaf-layout-rect app 'mkt-pulse-tape)))
+                    (should (egaf-layout-rect app 'mkt-pulse-tape)))
+                  (should (null (egaf-layout-audit app)))))
+
+              ;; 5. Modeless EGAF Floating Companion Mini-Monitor (`M-x egaf-market-float')
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-btn-float))
+              (egaf-app-click app 'mkt-btn-float)
+              (should (egaf-market-ui-float-active-p))
+              (should (null (egaf-popup-active))) ;; Modeless float NEVER hijacks modal stack!
+              (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+                (should (egaf-live-p fapp))
+                (egaf-refresh fapp)
+                (should (egaf-layout-rect fapp 'mkt-float-spark))
+                (should (egaf-layout-rect fapp 'mkt-float-table))
+                (egaf-app-click fapp 'mkt-float-corner)
+                (should (eq (egaf-get app :float-placement) 'top-right))
+                (should (null (egaf-layout-audit fapp)))
+                (egaf-app-click fapp 'mkt-float-close))
+              (should (not (egaf-market-ui-float-active-p))))
+          (egaf-market-ui-close-float app)
+          (when-let* ((p (egaf-popup-active)))
+            (ignore-errors (egaf-popup-close p)))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
+(ert-deftest egaf-market-test-intraday-axis-pulse-f5-ticks-float-and-help-font ()
+  "Verify intraday 0-jump Y-axis, wide 9-benchmark pulse packing, full-height scrollable F5 ticks, float drag/filter, and `?` help panel font sync."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil))
+    (save-window-excursion
+      (let* ((buf (egaf-market))
+             (app (and buf (egaf-buffer-app buf))))
+        (unwind-protect
+            (progn
+              (should (egaf-live-p app))
+              (egfx-configure (egaf-canvas-of app) :width 1720 :height 960)
+              (egaf-refresh app)
+              ;; 1. Intraday (`1d') Y-axis MUST depend strictly on plotted `:close' & `:avg',
+              ;;    never jumping when SSE bars carry intra-minute `:high'/`:low' wicks vs close-only RPC bars.
+              (let* ((close-only-bars
+                      (list '(:day "09:30" :open 42.66 :high 42.66 :low 42.66 :close 42.66 :avg 42.66 :volume 800)
+                            '(:day "10:00" :open 42.10 :high 42.10 :low 42.10 :close 42.10 :avg 42.38 :volume 620)
+                            '(:day "10:15" :open 41.80 :high 41.80 :low 41.80 :close 41.80 :avg 41.95 :volume 540)))
+                     (wick-bars
+                      (list '(:day "09:30" :open 42.66 :high 43.24 :low 42.40 :close 42.66 :avg 42.66 :volume 800)
+                            '(:day "10:00" :open 42.10 :high 42.55 :low 40.91 :close 42.10 :avg 42.38 :volume 620)
+                            '(:day "10:15" :open 41.80 :high 42.05 :low 41.20 :close 41.80 :avg 41.95 :volume 540)))
+                     (render-vec
+                      (lambda (bars)
+                        (egaf-batch
+                          (egaf-set app :period "1d")
+                          (egaf-set app :kline
+                                    (list :symbol "sh601899" :name "紫金矿业" :period "1d" :adj "qfq"
+                                          :mode "intraday" :prev_close 43.03 :bars bars))
+                          (egaf-set app :kline-bars bars))
+                        (egaf-refresh app)
+                        (let ((found nil))
+                          (cl-labels ((walk (lb)
+                                        (when (and lb (not found))
+                                          (if (eq (egaf-lbox-id lb) 'mkt-kline-vector)
+                                              (setq found lb)
+                                            (dolist (c (egaf-lbox-children lb)) (walk c))))))
+                            (walk (egaf-app-lbox app)))
+                          (should found)
+                          (funcall (plist-get (egaf-node-props (egaf-lbox-node found)) :render)
+                                   800.0 500.0))))
+                     (cmds1 (funcall render-vec close-only-bars))
+                     (cmds2 (funcall render-vec wick-bars)))
+                (should (consp cmds1))
+                (should (equal cmds1 cmds2)))
+
+              ;; 2. Wide 1720px screen with 9 configured benchmarks + full breadth bar
+              ;;    displays ALL 9 benchmarks with ZERO `+2' folding!
+              (let ((nine-bms '("sh000001" "sz399001" "sz399006" "hkHSTECH"
+                                "yh_^IXIC" "yh_USDCNH=X" "hf_GC" "hf_CL" "sh000300")))
+                (egaf-set app :benchmark-symbols nine-bms)
+                (egaf-set app :benchmarks (egaf-market-api--mock-benchmarks nine-bms))
+                (egaf-set app :pulse-position 'bottom)
+                (egaf-refresh app)
+                (dolist (bs nine-bms)
+                  (should (egaf-layout-rect app (intern (format "mkt-bm-%s" bs)))))
+                (should (null (egaf-layout-rect app 'mkt-bm-more)))
+                (should (egaf-layout-rect app 'mkt-breadth-btn))
+                (should (null (egaf-layout-audit app))))
+
+              ;; 3. Clicking already-active `分时' (`1d') tab preserves live SSE bars with 0 jump
+              (egaf-app-click app 'mkt-tf-1d)
+              (should (equal (egaf-get app :period) "1d"))
+              (let* ((bars-before (egaf-get app :kline-bars))
+                     (live-patched (append (butlast bars-before)
+                                           (list (plist-put (copy-sequence (car (last bars-before)))
+                                                            :close 18.42)))))
+                (egaf-set app :kline-bars live-patched)
+                (plist-put (egaf-get app :kline) :bars live-patched)
+                (egaf-set app :chart-offset 5)
+                (egaf-refresh app)
+                (egaf-app-click app 'mkt-tf-1d)
+                (should (= (egaf-get app :chart-offset) 0))
+                (should (< (abs (- (plist-get (car (last (egaf-get app :kline-bars))) :close)
+                                   18.42))
+                           1e-5)))
+
+              ;; 4. Full-height right-dock `逐笔成交明细' (`mkt-f5-ticks-vec') fills to bottom & scrolls
+              (let ((trect (egaf-layout-rect app 'mkt-f5-ticks-vec)))
+                (should trect)
+                (should (>= (nth 3 trect) 400.0)) ;; Fills 400+ dp instead of truncating at 14 rows!
+                (should (>= (length (egaf-get app :dock-ticks)) 40))
+                ;; Default `:tick-order' is `'bottom' (`↓最新在下'): wheel UP (`dy > 0') browses earlier trades
+                (should (eq (egaf-get app :tick-order) 'bottom))
+                (should (egaf-layout-rect app 'mkt-f5-tick-order))
+                (egaf--handle-wheel
+                 app (list :x (+ (nth 0 trect) 40.0)
+                           :y (+ (nth 1 trect) 60.0)
+                           :dx 0.0 :dy 2.0))
+                (should (> (egaf-get app :f5-tick-offset) 0))
+                ;; Click `回最新↓' button (`mkt-f5-tick-latest') resets scroll to 0
+                (should (egaf-layout-rect app 'mkt-f5-tick-latest))
+                (egaf-app-click app 'mkt-f5-tick-latest)
+                (should (= (egaf-get app :f5-tick-offset) 0))
+                ;; Click `mkt-f5-tick-order' toggles to `'top' (`↑最新在上'), where wheel DOWN (`dy < 0') scrolls
+                (egaf-app-click app 'mkt-f5-tick-order)
+                (should (eq (egaf-get app :tick-order) 'top))
+                (egaf--handle-wheel
+                 app (list :x (+ (nth 0 trect) 40.0)
+                           :y (+ (nth 1 trect) 60.0)
+                           :dx 0.0 :dy -2.0))
+                (should (> (egaf-get app :f5-tick-offset) 0))
+                (egaf-app-click app 'mkt-f5-tick-order)
+                (should (eq (egaf-get app :tick-order) 'bottom))
+                (should (= (egaf-get app :f5-tick-offset) 0)))
+
+              ;; 4b. Index intraday yellow/price line sync even when bars arrive with nil/0 `:avg'
+              (let ((norm (egaf-market-api--ensure-intraday-avg
+                           '((:day "09:30" :full_time "2026-12-28 09:30" :close 3550.0 :volume 100 :avg nil)
+                             (:day "09:31" :full_time "2026-12-28 09:31" :close 3554.0 :volume 300 :avg 0.0)
+                             (:day "09:32" :full_time "2026-12-28 09:32" :close 3558.0 :volume 100 :avg nil)))))
+                (should (= (length norm) 3))
+                (dolist (b norm)
+                  (let ((av (plist-get b :avg)))
+                    (should (and (numberp av) (>= av 3550.0) (<= av 3558.0))))))
+
+              ;; 5. `?` Help panel (`egaf-market-dispatch') inherits active font preset (`wenkai')
+              (egaf-market-ui-apply-font-preset app 'wenkai t)
+              (puthash 'egaf-market app egaf--live-apps)
+              (egaf-market-dispatch)
+              (let* ((hpop (egaf-popup-active))
+                     (hst (and hpop (egaf-style (egaf-popup-app hpop)))))
+                (should hpop)
+                (should (string-match-p "WenKai" (or (egaf-style-get hst :font-sans) "")))
+                (should (string-match-p "PragmataPro" (or (egaf-style-get hst :font-mono) "")))
+                (egaf-popup-close hpop))
+
+              ;; 6. Floating companion window: mutually exclusive with main `*egaf-market*' window,
+              ;;    28x26 buttons, `持仓' group filter, custom drag pos, and `⤢' expand closes float!
+              (save-window-excursion
+                (switch-to-buffer buf)
+                (should (get-buffer-window buf))
+                (egaf-app-click app 'mkt-btn-float)
+                (should (egaf-market-ui-float-active-p))
+                ;; Main `*egaf-market*' buffer MUST yield the window immediately!
+                (should-not (get-buffer-window buf))
+                (let* ((fpop egaf-market-ui--float-popup)
+                       (fapp (egaf-popup-app fpop))
+                       (btn-c (egaf-layout-rect fapp 'mkt-float-corner))
+                       (btn-e (egaf-layout-rect fapp 'mkt-float-expand))
+                       (btn-x (egaf-layout-rect fapp 'mkt-float-close)))
+                  (should (equal (cddr btn-c) '(28.0 26.0)))
+                  (should (equal (cddr btn-e) '(28.0 26.0)))
+                  (should (equal (cddr btn-x) '(28.0 26.0)))
+                  (should (egaf-layout-rect fapp 'mkt-float-drag-bar))
+                  (egaf-app-click fapp 'mkt-ff-holdings)
+                  (should (eq (egaf-get app :float-filter) 'holdings))
+                  (let ((moved (egaf-popup-move fpop 220 180)))
+                    (should (consp moved))
+                    (should (equal (egaf-popup-placement fpop) moved)))
+                  ;; Clicking `⤢' (`mkt-float-expand') closes float so both forms NEVER coexist!
+                  (egaf-app-click fapp 'mkt-float-expand)
+                  (should-not (egaf-market-ui-float-active-p))
+                  (should (get-buffer-window buf)))))
+          (remhash 'egaf-market egaf--live-apps)
+          (egaf-market-ui-close-float app)
+          (when-let* ((p (egaf-popup-active)))
+            (ignore-errors (egaf-popup-close p)))
+          (ignore-errors (egaf-popup-destroy 'egaf-cmd-egaf-market-dispatch))
+          (when (egaf-live-p app) (egaf-unmount app))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
+
+(ert-deftest egaf-market-test-dataset-cache-immutable-and-zero-blank-hydration ()
+  "Verify `dataset_cache' in `market.sqlite' persists immutable filings & workspace datasets and hydrates Elisp in `< 1 ms' with zero blank loading states."
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (storage-mjs (expand-file-name "lib/storage.mjs" worker-dir))
+         (tmp-dir (make-temp-file "egaf-mkt-dscache-" t)))
+    (skip-unless (and node-bin (file-exists-p storage-mjs) (egaf-db-available-p)))
+    (unwind-protect
+        (let* ((db-mod (egaf-db-node-module))
+               (process-environment
+                (if (and (stringp db-mod) (file-exists-p db-mod))
+                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                  process-environment))
+               (rc (call-process
+                    node-bin nil nil nil
+                    "--input-type=module" "-e"
+                    (format
+                     "import { openMarketDb, putCachedDataset, getCachedDataset, pruneBarsCache, getDbStats, closeAllDbs } from %S;
+                      const dir = %S;
+                      openMarketDb(dir);
+                      putCachedDataset(dir, 'ann:AN20261220001', { art_code: 'AN20261220001', title: '分红实施公告', date: '2026-12-20', content: '每股派发现金红利0.98元', pdf_url: 'https://pdf.dfcfw.com/test.pdf' }, { scope: 'announcement', tradeDate: '2026-12-20', immutable: true });
+                      putCachedDataset(dir, 'f9:sh601899', { symbol: 'sh601899', overview: { symbol: 'sh601899', name: '紫金矿业', pe_ttm: 14.2 }, financials: [{ report: '2026三季报', revenue_yi: 2304.0 }] }, { scope: 'f9' });
+                      putCachedDataset(dir, 'review:macro', { kind: 'macro', date: '2026-12-28', cn10y: 1.712, us10y: 4.38, yield_series: [{ day: '12-25', cn10y: 1.72, us10y: 4.40 }, { day: '12-28', cn10y: 1.712, us10y: 4.38 }], assets: [{ code: 'USDCNH', name: '离岸人民币', last: 7.21 }] }, { scope: 'review', tradeDate: '2026-12-28' });
+                      putCachedDataset(dir, 'f1:sh601899', { symbol: 'sh601899', trade_date: '2026-12-28', total_count: 2, buy_vol: 120, sell_vol: 40, price_levels: [{ price: 17.86, vol: 160, buy_vol: 120, sell_vol: 40, ratio_pct: 100.0 }], ticks: [{ time: '14:59:55', price: 17.85, vol: 40, amount: 71400, dir: 'S', big: false }, { time: '15:00:00', price: 17.86, vol: 120, amount: 214320, dir: 'B', big: false }] }, { scope: 'f1_ticks', tradeDate: '2026-12-28' });
+                      pruneBarsCache(dir, 0, []);
+                      const annAfterPrune = getCachedDataset(dir, 'ann:AN20261220001');
+                      const stats = getDbStats(dir);
+                      if (!annAfterPrune || !annAfterPrune.immutable || stats.immutable_entries !== 1) process.exit(3);
+                      closeAllDbs();"
+                     storage-mjs tmp-dir))))
+          (should (eql rc 0))
+          ;; Verify direct C `egaf-db' main-thread reader finds immutable announcement even after 0-day prune!
+          (let ((egaf-market-state-dir tmp-dir)
+                (egfx-default-backend 'native))
+            (let ((ann-hit (egaf-market-api--read-local-dataset "ann:AN20261220001")))
+              (should (car ann-hit)) ;; immutable -> always fresh!
+              (should (equal (plist-get (cdr ann-hit) :content)
+                             "每股派发现金红利0.98元")))))
+      (ignore-errors (egaf-db-close (expand-file-name "market.sqlite" tmp-dir)))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-canonical-units-warehouse-invariants-and-zero-jump-pan ()
+  "Verify cross-provider canonical volume/amount units, warehouse dedup/drift gates, and 0px K-line pan stability."
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (units-mjs (expand-file-name "lib/units.mjs" worker-dir))
+         (storage-mjs (expand-file-name "lib/storage.mjs" worker-dir))
+         (tmp-dir (make-temp-file "egaf-mkt-units-" t)))
+    (skip-unless (and node-bin (file-exists-p units-mjs) (file-exists-p storage-mjs)))
+    (unwind-protect
+        (let* ((db-mod (egaf-db-node-module))
+               (process-environment
+                (if (and (stringp db-mod) (file-exists-p db-mod))
+                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                  process-environment))
+               (rc (call-process
+                    node-bin nil nil nil
+                    "--input-type=module" "-e"
+                    (format
+                     "import assert from 'node:assert/strict';
+                      import { normalizeProviderVolume, normalizeProviderAmount, canonicalVwapFromVolAmt } from %S;
+                      import { upsertOhlcvBars, queryOhlcvBars, closeAllDbs } from %S;
+                      const dir = %S;
+
+                      // 1. Shanghai Index (`sh000001`): Eastmoney, Tencent, Sina-Quote, Sina-Kline -> canonical `手`
+                      assert.equal(normalizeProviderVolume('sh000001', 380010475, 'eastmoney'), 380010475);
+                      assert.equal(normalizeProviderVolume('sh000001', 380010475, 'tencent-kline'), 380010475);
+                      assert.equal(normalizeProviderVolume('sh000001', 380010475, 'sina-quote'), 380010475);
+                      assert.equal(normalizeProviderVolume('sh000001', 38001047500, 'sina-kline'), 380010475);
+
+                      // 2. Shenzhen Index (`sz399001`): Sina reports `股` in both quote & kline -> `/ 100`
+                      assert.equal(normalizeProviderVolume('sz399001', 456099394, 'eastmoney'), 456099394);
+                      assert.equal(normalizeProviderVolume('sz399001', 45609939400, 'sina-quote'), 456099394);
+                      assert.equal(normalizeProviderVolume('sz399001', 45609939400, 'sina-kline'), 456099394);
+
+                      // 3. CN Main-Board Equity (`sh603259`) & STAR Market (`sh688981`) & Convertible Bond (`sz127085`)
+                      assert.equal(normalizeProviderVolume('sh603259', 19290500, 'sina-quote'), 192905);
+                      assert.equal(normalizeProviderVolume('sh603259', 19290500, 'sina-kline'), 192905);
+                      assert.equal(normalizeProviderVolume('sh603259', 192905, 'tencent-quote'), 192905);
+                      assert.equal(canonicalVwapFromVolAmt('sh603259', 192905, 2983782428), 154.6763);
+
+                      assert.equal(normalizeProviderVolume('sh688981', 369418, 'eastmoney'), 369418);
+                      assert.equal(normalizeProviderVolume('sh688981', 36941800, 'tencent-quote'), 369418);
+                      assert.equal(normalizeProviderVolume('sh688981', 36941800, 'tencent-kline'), 369418);
+                      assert.equal(normalizeProviderVolume('sh688981', 36941800, 'sina-kline'), 369418);
+
+                      assert.equal(normalizeProviderVolume('sz127085', 74353, 'eastmoney'), 74353);
+                      assert.equal(normalizeProviderVolume('sz127085', 743530, 'sina-quote'), 74353);
+                      assert.equal(normalizeProviderVolume('sz127085', 743530, 'sina-kline'), 74353);
+
+                      // 4. HK Equity vs HK Index turnover units
+                      assert.equal(normalizeProviderAmount('hkHSTECH', 5232662.635, 'tencent-quote'), 52326626350);
+                      assert.equal(normalizeProviderAmount('hk00700', 4865618873.46, 'tencent-quote'), 4865618873.46);
+                      assert.equal(normalizeProviderAmount('sh603259', 298378, 'tencent-quote'), 2983780000);
+
+                      // 5. Storage Gate A: Reject malformed date-only stub row inside minute `60m` series
+                      upsertOhlcvBars(dir, 'hkHSTECH', '60m', 'qfq', [
+                        { day: '12-28 10:30', full_time: '2026-12-28 10:30', open: 3500, high: 3520, low: 3490, close: 3510, volume: 620000000 },
+                        { day: '2026-12-28', full_time: '2026-12-28', open: 3487, high: 3487, low: 3487, close: 3487, volume: 2872870 },
+                      ]);
+                      const hk60 = queryOhlcvBars(dir, 'hkHSTECH', '60m', 'qfq', { limit: 10 });
+                      assert.equal(hk60.bars.length, 1);
+                      assert.equal(hk60.bars[0].full_time, '2026-12-28 10:30');
+
+                      // 6. Storage Gate B: Calendar-bucket dedup on `1M` (`2026-12-25` superseded by `2026-12-28`)
+                      upsertOhlcvBars(dir, 'sh000001', '1M', 'qfq', [
+                        { day: '2026-11-30', open: 3500, high: 3680, low: 3460, close: 3674, volume: 9800000000 },
+                        { day: '2026-12-25', open: 3670, high: 3700, low: 3540, close: 3557, volume: 8560000000 },
+                      ]);
+                      upsertOhlcvBars(dir, 'sh000001', '1M', 'qfq', [
+                        { day: '2026-12-28', open: 3670, high: 3700, low: 3540, close: 3553, volume: 8940000000 },
+                      ]);
+                      const m1 = queryOhlcvBars(dir, 'sh000001', '1M', 'qfq', { limit: 10 });
+                      assert.equal(m1.bars.length, 2);
+                      assert.equal(m1.bars[1].day, '2026-12-28');
+                      assert.equal(m1.bars[1].volume, 8940000000);
+
+                      // 7. Storage Gate C: Overlapping historical volume scale drift (`100x` mismatch) triggers full refresh
+                      upsertOhlcvBars(dir, 'sh000001', '1D', 'none', [
+                        { day: '2026-12-24', open: 3578, high: 3586, low: 3568, close: 3583, volume: 38076557500 },
+                        { day: '2026-12-25', open: 3577, high: 3600, low: 3555, close: 3557, volume: 38626198600 },
+                      ]);
+                      const driftRes = upsertOhlcvBars(dir, 'sh000001', '1D', 'none', [
+                        { day: '2026-12-24', open: 3578, high: 3586, low: 3568, close: 3583, volume: 380765575 },
+                        { day: '2026-12-25', open: 3577, high: 3600, low: 3555, close: 3557, volume: 386261986 },
+                        { day: '2026-12-28', open: 3548, high: 3562, low: 3545, close: 3553, volume: 380010475 },
+                      ], { allow_partial_drift_abort: true });
+                      assert.equal(driftRes.drift_need_full_refresh, true);
+
+                      closeAllDbs();"
+                     units-mjs storage-mjs tmp-dir))))
+          (should (eql rc 0))
+          ;; 8. Verify K-line pan (`chart-offset' 0 -> 25) produces 0.0 px vertical layout shift!
+          (save-window-excursion
+            (let* ((egfx-default-backend 'mock)
+                   (egaf-motion-enabled nil)
+                   (buf (egaf-market))
+                   (app (and buf (egaf-buffer-app buf))))
+              (unwind-protect
+                  (progn
+                    (egfx-configure (egaf-canvas-of app) :width 1440 :height 847)
+                    (let ((bars (cl-loop for i from 0 below 160
+                                         for px = (+ 3500.0 (* 8.0 (sin (* i 0.2))))
+                                         collect (list :day (format "2026-%02d-%02d"
+                                                                    (1+ (mod (/ i 28) 12))
+                                                                    (1+ (mod i 28)))
+                                                       :open (- px 4.0) :high (+ px 9.0)
+                                                       :low (- px 7.0) :close px
+                                                       :volume (+ 380000000 (* i 500000))
+                                                       :ma5 px :ma10 px :ma20 px :ma60 px))))
+                      (egaf-batch
+                        (egaf-set app :selected-symbol "sh000001")
+                        (egaf-set app :period "1D")
+                        (egaf-set app :kline (list :symbol "sh000001" :period "1D" :mode "candle"
+                                                   :prev_close 3550.0 :bars bars))
+                        (egaf-set app :kline-bars bars)
+                        (egaf-set app :chart-offset 0)
+                        (egaf-set app :chart-count 90))
+                      (egaf-refresh app)
+                      (let ((tel-0 (egaf-layout-rect app 'mkt-kline-telemetry))
+                            (kl-0 (egaf-layout-rect app 'mkt-kline-crosshair))
+                            (lat-0 (egaf-layout-rect app 'mkt-chart-latest)))
+                        (should tel-0)
+                        (should kl-0)
+                        (should lat-0)
+                        (egaf-market-ui-chart-pan app 25)
+                        (egaf-refresh app)
+                        (let ((tel-1 (egaf-layout-rect app 'mkt-kline-telemetry))
+                              (kl-1 (egaf-layout-rect app 'mkt-kline-crosshair))
+                              (lat-1 (egaf-layout-rect app 'mkt-chart-latest)))
+                          (should (= (egaf-get app :chart-offset) 25))
+                          (should (equal tel-0 tel-1))
+                          (should (equal kl-0 kl-1))
+                          (should (equal lat-0 lat-1))))))
+                (when (egaf-live-p app) (egaf-unmount app))
+                (when (buffer-live-p buf) (kill-buffer buf))))))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-float-view-mode-and-ui-hierarchy-invariants ()
+  "Verify cold `egaf-market-float', exclusive float/workstation transitions, peer-bar scale parity, and prefix label spacing."
+  (save-window-excursion
+    (let ((egfx-default-backend 'mock)
+          (egaf-motion-enabled nil))
+      (when-let* ((old (egaf-app-find 'egaf-market)))
+        (ignore-errors (egaf-unmount old)))
+      (when-let* ((ob (get-buffer "*egaf-market*")))
+        (ignore-errors (kill-buffer ob)))
+      (unwind-protect
+          (progn
+            ;; 1. Cold standalone `M-x egaf-market-float' with NO prior `egaf-market' buffer!
+            (should-not (egaf-app-find 'egaf-market))
+            (should-not (egaf-market-ui-float-active-p))
+            (egaf-market-float)
+            (let ((app (egaf-app-find 'egaf-market)))
+              (should (egaf-live-p app))
+              (should (egaf-market-ui-float-active-p))
+              (should (eq (egaf-get app :view-mode) 'float))
+              (should (egaf-get app :float-open))
+              ;; Popup app itself must NOT inherit `:headless t' from background data engine!
+              (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+                (should-not (egaf-headless-p fapp))
+                (egaf-refresh fapp)
+                (let ((pad-r (egaf-layout-rect fapp 'mkt-float-bottom-pad))
+                      (bdr-r (egaf-layout-rect fapp 'mkt-float-border))
+                      (tbl-r (egaf-layout-rect fapp 'mkt-float-table)))
+                  (should pad-r)
+                  (should bdr-r)
+                  (should tbl-r)
+                  (should (= (round (nth 3 pad-r)) 7))
+                  ;; Content strips inset by 1.5dp inside outer elevation border
+                  (should (> (nth 0 tbl-r) 1.0))))
+              ;; Second `egaf-market-float' toggles cleanly to `'closed'
+              (egaf-market-float)
+              (should-not (egaf-market-ui-float-active-p))
+              (should (eq (egaf-get app :view-mode) 'closed)))
+
+            ;; 2. Open full workstation -> verify peer-bar scale parity & prefix label gap
+            (let* ((buf (egaf-market))
+                   (app (and buf (egaf-buffer-app buf))))
+              (should (egaf-live-p app))
+              (should-not (egaf-market-ui-float-active-p))
+              (egfx-configure (egaf-canvas-of app) :width 1440 :height 847)
+              (egaf-set app :period "1D")
+              (egaf-refresh app)
+
+              ;; Peer-bar scale parity: Left Watchlist bar (`mkt-watch-filter-bar') & Right F5 bar (`mkt-f5-bar')
+              (let ((wl-bar (egaf-layout-rect app 'mkt-watch-filter-bar))
+                    (f5-bar (egaf-layout-rect app 'mkt-f5-bar))
+                    (wl-tab (egaf-layout-rect app 'mkt-wf-all))
+                    (f5-tab (egaf-layout-rect app 'mkt-f5-tabs-orderbook)))
+                (should wl-bar)
+                (should f5-bar)
+                (should wl-tab)
+                (should f5-tab)
+                ;; Exact same Y coordinate and 30dp bar height, and identical 21dp tab height!
+                (should (< (abs (- (nth 1 wl-bar) (nth 1 f5-bar))) 0.5))
+                (should (= (round (nth 3 wl-bar)) 30))
+                (should (= (round (nth 3 f5-bar)) 30))
+                (should (= (round (nth 3 wl-tab)) 21))
+                (should (= (round (nth 3 f5-tab)) 21)))
+
+              ;; Quote Hero `:align 'baseline': `19px' price, `13px' pct, `11px' delta must share one flat baseline!
+              (let ((r-px  (egaf-layout-rect app 'mkt-hero-px))
+                    (r-pct (egaf-layout-rect app 'mkt-hero-pct))
+                    (r-chg (egaf-layout-rect app 'mkt-hero-chg)))
+                (should r-px)
+                (should r-pct)
+                (should r-chg)
+                ;; Smaller font boxes must be pushed DOWN (`y_px < y_pct < y_chg'), never top-aligned!
+                (should (< (nth 1 r-px) (nth 1 r-pct)))
+                (should (< (nth 1 r-pct) (nth 1 r-chg)))
+                (let ((b-px  (+ (nth 1 r-px)  (* 0.5 (nth 3 r-px))  (* 0.34 19.0)))
+                      (b-pct (+ (nth 1 r-pct) (* 0.5 (nth 3 r-pct)) (* 0.34 13.0)))
+                      (b-chg (+ (nth 1 r-chg) (* 0.5 (nth 3 r-chg)) (* 0.34 11.0))))
+                  (should (< (abs (- b-px b-pct)) 0.25))
+                  (should (< (abs (- b-px b-chg)) 0.25))))
+
+              ;; Read-only prefix spacing: `"主图"' -> `[均线]' and `"副图"' -> `[成交量]'
+              (let ((mind-grp (egaf-layout-rect app 'mkt-mind-group))
+                    (mind-ma  (egaf-layout-rect app 'mkt-mind-ma))
+                    (sind-grp (egaf-layout-rect app 'mkt-sind-group))
+                    (sind-vol (egaf-layout-rect app 'mkt-sind-vol)))
+                (should mind-grp)
+                (should mind-ma)
+                (should sind-grp)
+                (should sind-vol)
+                ;; Prefix text (~19dp) + 8dp label-gap => first button starts >= 25dp inside group!
+                (should (>= (- (nth 0 mind-ma) (nth 0 mind-grp)) 24.0))
+                (should (>= (- (nth 0 sind-vol) (nth 0 sind-grp)) 24.0)))
+
+              ;; 3. Click `mkt-btn-float' inside workstation -> main window hidden AND float stays alive across hooks!
+              (set-window-buffer (selected-window) buf)
+              (should (eq (window-buffer (selected-window)) buf))
+              (egaf-app-click app 'mkt-btn-float)
+              (run-hooks 'buffer-list-update-hook)
+              (should (egaf-market-ui-float-active-p))
+              (should (eq (egaf-get app :view-mode) 'float))
+              (should-not (eq (window-buffer (selected-window)) buf))
+
+              ;; 4. Click `mkt-float-expand' inside float -> closes float & restores `*egaf-market*'!
+              (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+                (should (egaf-live-p fapp))
+                (egaf-app-click fapp 'mkt-float-expand)
+                (should-not (egaf-market-ui-float-active-p))
+                (should (eq (egaf-get app :view-mode) 'workstation))
+                (should (get-buffer-window buf)))))
+        (ignore-errors (egaf-market-ui-close-float))
+        (when-let* ((a (egaf-app-find 'egaf-market)))
+          (ignore-errors (egaf-unmount a)))
+        (when-let* ((b (get-buffer "*egaf-market*")))
+          (ignore-errors (kill-buffer b)))))))
 
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

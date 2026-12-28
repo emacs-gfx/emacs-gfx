@@ -282,49 +282,66 @@ SIZE is `xs', `sm', `md', or `lg'."
 (defun egaf-ui-segmented (items &rest args)
   "Create a zero-layout-shift segmented tab control supporting `:bind'.
 Accepts `(egaf-ui-segmented ITEMS [VALUE] &key BIND ON-CHANGE ITEM-WIDTH
-HEIGHT KEY ID STYLE)'."
+HEIGHT FONT-SIZE RADIUS KEY ID STYLE)'."
   (let ((value (when (and args (not (keywordp (car args))))
                  (pop args))))
     (cl-destructuring-bind (&key bind on-change item-width
-                                 (height 28.0) key id style)
+                                 (height 28.0) font-size radius key id style)
         args
       (let* ((st (egaf-ui--st style))
              (vw (car (egaf-use-viewport)))
+             (h (float (or height 28.0)))
              (nitems (max 1 (length items)))
+             (compact-h (<= h 23.5))
+             (mid-h (<= h 26.5))
+             (fsz (float (or font-size
+                             (cond (compact-h 10.5)
+                                   (mid-h 11.0)
+                                   (t 12.0)))))
+             (cfsz (max 9.5 (- fsz 1.0)))
+             (trk-pad (if compact-h 1.5 2.0))
              (eff-iw (when (numberp item-width)
-                       (let ((need (+ (* nitems (+ (float item-width) 2.0)) 32.0)))
+                       (let* ((min-iw (if compact-h 36.0 46.0))
+                              (need (+ (* nitems (+ (float item-width) 2.0)) 32.0)))
                          (if (< vw need)
-                             (max 46.0 (/ (- vw 34.0 (* 2.0 nitems)) (float nitems)))
+                             (max min-iw (/ (- vw 34.0 (* 2.0 nitems)) (float nitems)))
                            (float item-width)))))
-             (eff-pad (if (or (and eff-iw (< eff-iw 62.0))
-                              (and (>= nitems 4) (< vw 480.0)))
-                          '(0 7)
-                        '(0 12)))
+             (eff-pad (cond (compact-h '(0 6))
+                            ((or (and eff-iw (< eff-iw 62.0))
+                                 (and (>= nitems 4) (< vw 480.0)))
+                             '(0 7))
+                            (t '(0 12))))
              (eff-bind (egaf-ui--resolve-bind bind))
              (cur-val (egaf-ui--bind-read eff-bind value))
              (dark-p (egaf-ui--tok st :dark))
-             (rad (min 7.0 (float (or (egaf-ui--tok st :radius-control) 7.0))))
-             (in-rad (max 0.0 (- rad 1.5)))
+             (max-rad (cond (compact-h 4.5) (mid-h 5.5) (t 7.0)))
+             (rad (min max-rad
+                       (float (or radius
+                                  (egaf-ui--tok st :radius-control)
+                                  max-rad))))
+             (in-rad (max 2.0 (- rad trk-pad)))
              (bw (float (or (egaf-ui--tok st :border-width) 1.0)))
              (track-bg (if dark-p
-                           (egaf-color-alpha "#ffffff" 0.06)
+                           (egaf-color-alpha "#000000" 0.22)
                          (egaf-color-alpha "#000000" 0.055)))
              (pill-bg (if dark-p
-                          (egaf-color-alpha "#ffffff" 0.14)
+                          (egaf-ui--tok st :surface-2)
                         "#ffffff"))
              (pill-bd (if dark-p
-                          (egaf-color-alpha "#ffffff" 0.10)
+                          (egaf-ui--tok st :border)
                         (egaf-color-alpha "#000000" 0.07)))
              (pill-sh (if (and (<= bw 1.2) (not dark-p))
                           '(:x 0.0 :y 0.5 :blur 1.5 :color "#00000014")
                         nil)))
         (egaf-hstack
          :key key :id id :no-stretch t :flex-shrink 0.0
-         :height height :padding 2.0 :gap 2.0
+         :height h :padding trk-pad :gap (if compact-h 1.5 2.0)
          :align 'center
          :bg track-bg
-         :border (when (> bw 1.2) (egaf-ui--tok st :border))
-         :border-width (if (> bw 1.2) bw 0.0)
+         :border (if dark-p
+                     (list 1.0 (egaf-ui--tok st :border-subtle))
+                   (when (> bw 1.2) (egaf-ui--tok st :border)))
+         :border-width (if dark-p 1.0 (if (> bw 1.2) bw 0.0))
          :radius rad
          :dom (list :role 'tabs
                     :items
@@ -354,15 +371,14 @@ HEIGHT KEY ID STYLE)'."
                              (intern (format "%s-%s" id sym))
                            (cons 'seg sym))
                      :min-width eff-iw
-                     :height (- height 4.0)
+                     :height (- h (* 2.0 trk-pad))
                      :padding eff-pad
-                     :gap 5.0
+                     :gap 4.5
                      :align 'center
                      :justify (if cnt 'between 'center)
                      :radius in-rad
                      :bg (if is-active pill-bg nil)
-                     :border (if is-active pill-bd nil)
-                     :border-width (if is-active 0.5 0.0)
+                     :border (if is-active (list 1.0 pill-bd) nil)
                      :shadow (if is-active pill-sh nil)
                      :tooltip tip
                      :cursor 'hand
@@ -372,14 +388,14 @@ HEIGHT KEY ID STYLE)'."
                      :active-style (list :bg pill-bg)
                      :on-click (lambda (_ev)
                                  (egaf-ui--bind-write eff-bind on-change target))
-                     (egaf-text lbl :size 12.0 :align 'center
+                     (egaf-text lbl :size fsz :align 'center
                                 :color (if is-active
                                            (egaf-ui--tok st :text)
                                          (egaf-ui--tok st :text-muted))
-                                :weight 'medium
+                                :weight (if is-active 'bold 'medium)
                                 :ellipsis nil)
                      (when cnt
-                       (egaf-text (format "%s" cnt) :size 11.0
+                       (egaf-text (format "%s" cnt) :size cfsz
                                   :font (egaf-ui--num-font st)
                                   :color (if is-active
                                              (egaf-ui--tok st :text-secondary)
@@ -551,6 +567,8 @@ ARGS accepts `[VALUE] &key BIND ON-CHANGE VARIANT HEIGHT ACCENT KEY ID STYLE'."
                     (or value "")))
          (has-val (and (stringp cur-str) (not (string-empty-p (string-trim cur-str)))))
          (bg (egaf-ui--tok st :input-bg))
+         (fg (egaf-color-legible (egaf-ui--tok st :text) bg 7.0))
+         (ph-fg (egaf-color-legible (egaf-ui--tok st :text-muted) bg 3.6))
          (bd (if has-val (egaf-ui--tok st :border-strong) (egaf-ui--tok st :border)))
          (submit-fn (lambda (ev)
                       (egaf-stop-propagation ev)
@@ -576,8 +594,8 @@ ARGS accepts `[VALUE] &key BIND ON-CHANGE VARIANT HEIGHT ACCENT KEY ID STYLE'."
       :no-focus-ring t
       :model eff-model :value cur-str
       :placeholder placeholder
-      :size 12.0 :color (egaf-ui--tok st :text)
-      :placeholder-color (egaf-ui--tok st :text-subtle)
+      :size 12.0 :color fg
+      :placeholder-color ph-fg
       :caret-color (egaf-ui--tok st :accent)
       :on-focus on-focus :on-blur on-blur
       :on-change fire-change :on-submit on-submit)
@@ -674,6 +692,8 @@ eliminating Enter-only dead ends), `:submit-id', and optional `:debounce'."
                  (has-val (and (stringp cur-str)
                                (not (string-empty-p (string-trim cur-str)))))
                  (bg (egaf-ui--tok st :input-bg))
+                 (fg (egaf-color-legible (egaf-ui--tok st :text) bg 7.0))
+                 (ph-fg (egaf-color-legible (egaf-ui--tok st :text-muted) bg 3.6))
                  (bd (if has-val (egaf-ui--tok st :border-strong)
                        (egaf-ui--tok st :border)))
                  (submit-fn (lambda (ev)
@@ -697,8 +717,8 @@ eliminating Enter-only dead ends), `:submit-id', and optional `:debounce'."
                   :no-focus-ring t
                   :model eff-model :value cur-str
                   :placeholder placeholder
-                  :size 12.0 :color (egaf-ui--tok st :text)
-                  :placeholder-color (egaf-ui--tok st :text-subtle)
+                  :size 12.0 :color fg
+                  :placeholder-color ph-fg
                   :caret-color (egaf-ui--tok st :accent)
                   :on-focus on-focus :on-blur on-blur
                   :on-change fire-change :on-submit on-submit)
@@ -765,12 +785,16 @@ eliminating Enter-only dead ends), `:submit-id', and optional `:debounce'."
          (state-key (when has-pos-app (pop args))))
     (cl-destructuring-bind (&key bind model value label
                                  (placeholder "Type directly here…")
-                                 (prompt "Input: ") minibuffer width flex key id
+                                 (prompt "Input: ") minibuffer width height
+                                 font-size radius padding flex key id
                                  on-focus on-blur on-change on-submit style)
         args
       (let* ((st (egaf-ui--st style))
              (eff-model (egaf-ui--resolve-bind (or bind model)))
-             (rad (float (or (egaf-ui--tok st :radius-control) 7.0)))
+             (eff-h (float (or height 34.0)))
+             (eff-fsz (float (or font-size 12.5)))
+             (rad (float (or radius (egaf-ui--tok st :radius-control) 7.0)))
+             (eff-pad (or padding '(0 11)))
              (bw (float (or (egaf-ui--tok st :border-width) 1.0)))
              (val (cond (eff-model
                          (let ((v (egaf-sig-get eff-model)))
@@ -785,25 +809,26 @@ eliminating Enter-only dead ends), `:submit-id', and optional `:debounce'."
           (if minibuffer
               (let ((has-val (not (string-empty-p val))))
                 (egaf-hstack
-                 :id id :width (or width 'fill) :height 34.0 :padding '(0 12) :gap 8.0
+                 :id id :width (or width 'fill) :height eff-h :padding eff-pad :gap 8.0
                  :align 'center :bg (egaf-ui--tok st :input-bg)
                  :border (egaf-ui--tok st :border) :border-width bw :radius rad
                  :cursor 'text :focusable t
                  :hover-style (list :border (egaf-ui--tok st :border-strong)
                                     :bg (egaf-ui--tok st :surface))
                  :on-click (lambda (_ev) (egaf-prompt-input app state-key prompt on-submit))
-                 (egaf-text (if has-val val placeholder) :flex 1.0 :size 12.5
+                 (egaf-text (if has-val val placeholder) :flex 1.0 :size eff-fsz
                             :color (if has-val (egaf-ui--tok st :text) (egaf-ui--tok st :text-subtle))
                             :ellipsis t)
                  (egaf-ui-keycap "RET" :size 20.0 :style st)))
             (egaf-editable
              :key (or (and key (format "%s-ed" key)) id state-key "egaf-input")
              :id (or id state-key)
-             :width (or width 'fill) :height 34.0 :padding '(0 11)
+             :width (or width 'fill) :height eff-h :padding eff-pad
              :model eff-model :value val
              :placeholder placeholder
-             :size 12.5 :color (egaf-ui--tok st :text)
-             :placeholder-color (egaf-ui--tok st :text-subtle)
+             :size eff-fsz
+             :color (egaf-color-legible (egaf-ui--tok st :text) (egaf-ui--tok st :input-bg) 7.0)
+             :placeholder-color (egaf-color-legible (egaf-ui--tok st :text-muted) (egaf-ui--tok st :input-bg) 3.6)
              :caret-color (egaf-ui--tok st :accent)
              :bg (egaf-ui--tok st :input-bg)
              :border (list bw (egaf-ui--tok st :border))

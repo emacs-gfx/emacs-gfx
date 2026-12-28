@@ -4533,7 +4533,7 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
                    (expand-file-name "egaf.elc" new-dir)
                    (concat consumer-el "c")))
                  (out (with-output-to-string
-                        (let ((rc (call-process emacs-bin nil standard-output nil
+                        (let ((rc (call-process emacs-bin nil (list standard-output nil) nil
                                                 "-Q" "--batch" "--eval" verify-code)))
                           (should (= rc 0)))))
                  (res (read out)))
@@ -4621,7 +4621,42 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
                 (should (member "C:/Users/demo/scoop/shims" wdirs))
                 (should-not (cl-some (lambda (d)
                                        (string-match-p "AppData/Roaming/AppData/" d))
-                                     wdirs))))
+                                     wdirs)))
+              ;; 6b. Multi-token `%VAR%' expansion at arbitrary offsets (> token length).
+              (let ((expanded (egaf-nodejs--expand-win-env
+                               "C:\\Windows\\system32;%USERPROFILE%\\scoop\\shims;%APPDATA%\\npm")))
+                (should (equal expanded
+                               "C:\\Windows\\system32;C:\\Users\\demo\\scoop\\shims;C:\\Users\\demo\\AppData\\Roaming\\npm"))))
+
+            ;; 6c. `.zip.part' temp archive NEVER falls into GNU `/usr/bin/tar -xzf'
+            ;;     even when MSYS2/Git `/usr/bin/tar' is first on `exec-path'.
+            (let* ((poison-dir (expand-file-name "msys-bin" tmp))
+                   (poison-tar (expand-file-name "tar" poison-dir))
+                   (fake-sysroot (expand-file-name "FakeWindows" tmp))
+                   (fake-bsdtar (expand-file-name "System32/tar.exe" fake-sysroot))
+                   (fake-ps (expand-file-name
+                             "System32/WindowsPowerShell/v1.0/powershell.exe"
+                             fake-sysroot)))
+              (make-directory poison-dir t)
+              (make-directory (file-name-directory fake-bsdtar) t)
+              (make-directory (file-name-directory fake-ps) t)
+              (with-temp-file poison-tar (insert "#!/bin/sh\nexit 2\n"))
+              (set-file-modes poison-tar #o755)
+              (with-temp-file fake-bsdtar (insert ""))
+              (with-temp-file fake-ps (insert ""))
+              (let* ((system-type 'windows-nt)
+                     (exec-path (cons poison-dir exec-path))
+                     (process-environment
+                      (cons (concat "SystemRoot=" fake-sysroot) process-environment))
+                     (cmds (egaf-nodejs--extract-commands
+                            "c:/cache/node-v22.24.0-win-x64.zip.part.99"
+                            '(:archive "node-v22.24.0-win-x64.zip"
+                              :entry "node-v22.24.0-win-x64/node.exe")
+                            "c:/cache/stage" "c:/cache/stage/node.exe")))
+                (should (= (length cmds) 2))
+                (should (equal (caar cmds) fake-bsdtar))
+                (should-not (member "-xzf" (car cmds)))
+                (should (equal (car (cadr cmds)) fake-ps))))
 
             ;; 7. straight.el Windows copy-mode script locator resolves repo script.
             (let ((found (egaf-nodejs-locate-script
@@ -4693,6 +4728,264 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
                       (when (buffer-live-p buf) (kill-buffer buf)))))))))
       (egaf-nodejs-invalidate-cache)
       (ignore-errors (delete-directory tmp t)))))
+
+(ert-deftest egaf-test-numpad-input-and-omnibox-contrast ()
+  "Verify numpad keys (`kp-0'..`kp-9', `kp-decimal', `kp-enter') work in `egaf-editable' and `egaf-ui-omnibox-open', and search input text meets WCAG contrast."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (submitted nil)
+         (picked nil)
+         (buf (generate-new-buffer " *egaf-kp-test*"))
+         (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-mount
+                 :name 'egaf-kp-test
+                 :buffer buf :backend 'mock :width 600.0 :height 300.0
+                 :state '(:txt "")
+                 :render
+                 (lambda (_a _s _w _h)
+                   (egaf-vstack :width 'fill :height 'fill :padding '(12 12)
+                     (egaf-ui-input :bind :txt :id 'kp-input
+                                    :height 26.0 :radius 4.0 :font-size 11.0
+                                    :on-submit (lambda (v) (setq submitted v)))))))
+          (egaf-refresh app)
+          (egaf-focus app 'kp-input)
+          (dolist (k '("<kp-1>" "<kp-5>" "<kp-9>" "<kp-decimal>" "<kp-0>"))
+            (should (egaf-dispatch-key app k)))
+          (should (equal (egaf-get app :txt) "159.0"))
+          (should (egaf-dispatch-key app "<kp-enter>"))
+          (should (equal submitted "159.0"))
+          ;; Verify popup omnibox emulation map routes numpad digits + `<kp-enter>'
+          (let* ((pop (egaf-ui-omnibox-open
+                       :name 'egaf-kp-omni
+                       :host-app app
+                       :backend 'mock
+                       :items '("159915" "510300")
+                       :on-select (lambda (row q _mode) (setq picked (cons row q)))))
+                 (papp (egaf-popup-app pop))
+                 (em (egaf-popup-emulation-map pop)))
+            (unwind-protect
+                (progn
+                  (egaf-refresh papp)
+                  (should (keymapp em))
+                  (dolist (k '("<kp-1>" "<kp-5>" "<kp-9>"))
+                    (let ((cmd (lookup-key em (kbd k))))
+                      (should (commandp cmd))
+                      (call-interactively cmd)))
+                  (should (equal (egaf-get papp :query) "159"))
+                  (let ((enter-cmd (lookup-key em (kbd "<kp-enter>"))))
+                    (should (commandp enter-cmd))
+                    (call-interactively enter-cmd))
+                  (should (equal (cdr picked) "159")))
+              (when (and pop (egaf-popup-live-p pop))
+                (egaf-popup-close pop)))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-db-dual-runtime-wal-watermarks-and-modeless-popup ()
+  "Verify `egaf-db' Elisp + Node WAL interop, watermarks, and `:modeless' popups."
+  (when (egaf-db-available-p)
+    (let* ((tmp-dir (make-temp-file "egaf-db-test-" t))
+           (db-file (expand-file-name "shared.sqlite" tmp-dir))
+           (migs '((1 "CREATE TABLE IF NOT EXISTS bars (
+                         symbol TEXT NOT NULL,
+                         ts TEXT NOT NULL,
+                         close REAL NOT NULL,
+                         PRIMARY KEY (symbol, ts)
+                       ) WITHOUT ROWID")))
+           (db nil))
+      (unwind-protect
+          (progn
+            (setq db (egaf-db-open db-file :migrations migs))
+            (should (egaf-db-live-p db))
+            (should (= (egaf-db-get-meta db "schema_version") 1))
+            (egaf-db-put-meta db "owner" '(:app "test" :ver 2))
+            (should (equal (plist-get (egaf-db-get-meta db "owner") :app) "test"))
+            (egaf-db-with-transaction db
+              (egaf-db-exec db "INSERT INTO bars (symbol, ts, close) VALUES (?, ?, ?)"
+                            '("sh603259" "2026-12-25" 154.50))
+              (egaf-db-put-watermark db "ohlcv" "sh603259:1D:qfq"
+                                     :min-cursor "2026-12-25"
+                                     :max-cursor "2026-12-25"
+                                     :item-count 1))
+            ;; Cross-runtime check: when Node 22+ `node:sqlite' is present, open the
+            ;; exact same WAL database via `egaf-db.mjs', append settled history, and
+            ;; verify Emacs main-thread C `egaf-db-query' reads it immediately!
+            (let ((node (egaf-nodejs-executable nil 22))
+                  (mod-path (egaf-db-node-module)))
+              (when (and node mod-path (file-exists-p mod-path))
+                (let ((rc (call-process
+                           node nil nil nil
+                           "--input-type=module" "-e"
+                           (format
+                            "import { openEgafDb, putWatermark, getWatermark } from %S;
+                             const db = openEgafDb(%S);
+                             const wm = getWatermark(db, 'ohlcv', 'sh603259:1D:qfq');
+                             if (!wm || wm.max_cursor !== '2026-12-25') process.exit(2);
+                             db.prepare('INSERT INTO bars (symbol, ts, close) VALUES (?, ?, ?)').run('sh603259', '2026-12-28', 153.68);
+                             putWatermark(db, 'ohlcv', 'sh603259:1D:qfq', { max_cursor: '2026-12-28', item_count: 2, exhausted_head: true });"
+                            mod-path db-file))))
+                  (should (eql rc 0))
+                  (let ((wm2 (egaf-db-get-watermark db "ohlcv" "sh603259:1D:qfq"))
+                        (rows (egaf-db-query
+                               db "SELECT ts, close FROM bars WHERE symbol = ? ORDER BY ts ASC"
+                               '("sh603259") :columns '(:ts :close) :plist t)))
+                    (should (equal (plist-get wm2 :max-cursor) "2026-12-28"))
+                    (should (= (plist-get wm2 :item-count) 2))
+                    (should (eq (plist-get wm2 :exhausted-head) t))
+                    (should (= (length rows) 2))
+                    (should (< (abs (- (plist-get (cadr rows) :close) 153.68)) 1e-4))))))
+            (let ((st (egaf-db-stats db '("bars"))))
+              (should (plist-get st :available))
+              (should (>= (plist-get (plist-get st :tables) :bars) 1))))
+        (egaf-db-close db-file)
+        (ignore-errors (delete-directory tmp-dir t)))))
+  ;; Verify `:modeless t' companion popup never installs global emulation keymaps!
+  (let ((egfx-default-backend 'mock)
+        (pop nil))
+    (unwind-protect
+        (progn
+          (setq pop (egaf-popup-open
+                     :name 'egaf-test-modeless-float
+                     :backend 'mock
+                     :modeless t
+                     :placement 'bottom-right
+                     :width 300 :height 240
+                     :render (lambda (_a _s w h)
+                               (egaf-box :width w :height h
+                                 (egaf-text "Companion Float")))))
+          (should (egaf-popup-live-p pop))
+          (should (null (egaf-popup-emulation-map pop)))
+          (should (null egaf--popup-active-p)))
+      (when pop (egaf-popup-destroy pop)))))
+
+(ert-deftest egaf-test-scrim-opacity-custom-move-and-font-inheritance ()
+  "Verify `egaf-scrim-opacity', `egaf-popup-move', and host font/style inheritance."
+  ;; 1. Default `egaf-scrim-opacity' (0.22) + dynamic override scaling
+  (should (< (abs (- egaf-scrim-opacity 0.22)) 1e-4))
+  (let ((egaf-scrim-opacity 0.22))
+    (should (equal (egaf-style-get (egaf-style-resolve 'dark) :scrim) "#08090c38")))
+  (let ((egaf-scrim-opacity 0.10))
+    (should (equal (egaf-style-get (egaf-style-resolve 'dark) :scrim) "#08090c1a")))
+  ;; 2. Popup custom `(X . Y)' placement & `egaf-popup-move'
+  (let ((egfx-default-backend 'mock)
+        (buf (generate-new-buffer " *egaf-host-font-test*"))
+        (host nil)
+        (pop nil)
+        (fpop nil))
+    (unwind-protect
+        (progn
+          (setq host (egaf-mount
+                      :name 'egaf-test-font-host
+                      :buffer buf
+                      :in 'detached
+                      :backend 'mock
+                      :palette 'dark
+                      :style-overrides '(:font-sans "PragmataPro, LXGW WenKai"
+                                         :font-mono "PragmataPro")
+                      :width 1000 :height 700
+                      :render (lambda (_a _s w h)
+                                (egaf-box :width w :height h
+                                  (egaf-text "Host")))))
+          ;; Modal popup without explicit `:style-overrides' inherits host fonts!
+          (setq pop (egaf-popup-open
+                     :name 'egaf-test-inherit-modal
+                     :scrim-app host
+                     :backend 'mock
+                     :width 420 :height 260
+                     :render (lambda (_a _s w h)
+                               (egaf-box :width w :height h
+                                 (egaf-text "Inherited Font Modal")))))
+          (let ((pst (egaf-style (egaf-popup-app pop))))
+            (should (equal (egaf-style-get pst :font-sans)
+                           "PragmataPro, LXGW WenKai"))
+            (should (equal (egaf-style-get pst :font-mono)
+                           "PragmataPro")))
+          (egaf-popup-close pop)
+          ;; Command panel (`egaf--open-command-panel') inherits host fonts!
+          (puthash 'egaf-test-font-host host egaf--live-apps)
+          (egaf--open-command-panel
+           'egaf-test-cmd-font 'egaf-test-font-host nil
+           '((("导航" ("1" "看盘" ignore)))))
+          (let* ((cpop (egaf-popup-active))
+                 (cst (and cpop (egaf-style (egaf-popup-app cpop)))))
+            (should cpop)
+            (should (equal (egaf-style-get cst :font-sans)
+                           "PragmataPro, LXGW WenKai"))
+            (should (equal (egaf-style-get cst :font-mono)
+                           "PragmataPro"))
+            (egaf-popup-close cpop))
+          ;; Modeless float custom `(X . Y)' move & clamp
+          (setq fpop (egaf-popup-open
+                      :name 'egaf-test-movable-float
+                      :backend 'mock
+                      :modeless t
+                      :placement '(180 . 140)
+                      :width 320 :height 280
+                      :render (lambda (_a _s w h)
+                                (egaf-box :width w :height h))))
+          (should (equal (egaf-popup-placement fpop) '(180 . 140)))
+          (let ((moved (egaf-popup-move fpop 260 210)))
+            (should (consp moved))
+            (should (equal (egaf-popup-placement fpop) moved)))
+          ;; Reusing a pooled popup across different `:render' & `(width, height)'
+          ;; updates app/canvas dimensions to the exact target and clears stale scroll state!
+          (puthash 'sc-stale 140.0 (egaf-app-scroll-offsets (egaf-popup-app pop)))
+          (setq pop (egaf-popup-open
+                     :name 'egaf-test-font-modal
+                     :scrim-app host
+                     :backend 'mock
+                     :width 672 :height 420
+                     :render (lambda (_a _s _w _h)
+                               (egaf-box :id 'reused-672 :width 'fill :height 'fill
+                                 (egaf-text "Breadth 672x420")))))
+          (should (= (egaf-app-width (egaf-popup-app pop)) 672.0))
+          (should (= (egaf-app-height (egaf-popup-app pop)) 420.0))
+          (should (= (hash-table-count (egaf-app-scroll-offsets (egaf-popup-app pop))) 0))
+          (should (equal (cddr (egaf-layout-rect (egaf-popup-app pop) 'reused-672))
+                         '(672.0 420.0)))
+          (egaf-popup-close pop))
+      (remhash 'egaf-test-font-host egaf--live-apps)
+      (when pop (egaf-popup-destroy pop))
+      (when fpop (egaf-popup-destroy fpop))
+      (ignore-errors (egaf-popup-destroy 'egaf-cmd-egaf-test-cmd-font))
+      (when (egaf-live-p host) (egaf-unmount host))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-mode-zeroes-fringes-margins-scrollbars-and-tab-line ()
+  "Verify `egaf-mode' strips pre-existing window margins/fringes and restores on buffer switch."
+  (let ((orig-buf (current-buffer))
+        (win (selected-window))
+        (plain (generate-new-buffer " *egaf-test-plain*"))
+        (ebuf (generate-new-buffer " *egaf-test-chrome*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer plain
+            (setq-local left-margin-width 6
+                        right-margin-width 6))
+          (set-window-buffer win plain)
+          (set-window-margins win 6 6)
+          (should (equal (window-margins win) '(6 . 6)))
+          (set-window-buffer win ebuf)
+          (with-current-buffer ebuf
+            (egaf-mode)
+            (should (eql left-fringe-width 0))
+            (should (eql right-fringe-width 0))
+            (should (eql left-margin-width 0))
+            (should (eql right-margin-width 0))
+            (should (null vertical-scroll-bar))
+            (should (null horizontal-scroll-bar))
+            (should (null tab-line-format)))
+          (should (equal (window-margins win) '(nil)))
+          ;; Switching back to `plain' restores its 6-column margins automatically.
+          (set-window-buffer win plain)
+          (should (equal (window-margins win) '(6 . 6))))
+      (when (window-live-p win)
+        (set-window-buffer win orig-buf))
+      (when (buffer-live-p plain) (kill-buffer plain))
+      (when (buffer-live-p ebuf) (kill-buffer ebuf)))))
 
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

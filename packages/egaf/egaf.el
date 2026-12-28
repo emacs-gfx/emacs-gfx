@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.23
+;; Version: 0.1.24
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.29"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.30"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -367,6 +367,78 @@
 ;; Locate bundled worker script REL-PATH for PACKAGE across ELPA, dev, and straight/elpaca.
 ;;;###autoload (autoload 'egaf-nodejs-locate-script "egaf" nil nil)
 ;;
+;; --- Dual-Runtime SQLite WAL Persistence & Incremental Sync Watermarks (`egaf-db') ---
+;;
+;; Function: egaf-db-p (cl-x)
+;; Return non-nil when CL-X is a pooled `egaf-db' SQLite WAL handle.
+;;;###autoload (autoload 'egaf-db-p "egaf" nil nil)
+;;
+;; Function: egaf-db-path (cl-x)
+;; Return the expanded SQLite file path of `egaf-db' handle CL-X.
+;;
+;; Function: egaf-db-available-p ()
+;; Return non-nil when GNU Emacs built-in C SQLite3 support is available.
+;;;###autoload (autoload 'egaf-db-available-p "egaf" nil nil)
+;;
+;; Function: egaf-db-default-path (app-slug &optional filename)
+;; Return canonical `0700' SQLite file path for APP-SLUG and FILENAME.
+;;;###autoload (autoload 'egaf-db-default-path "egaf" nil nil)
+;;
+;; Function: egaf-db-node-module ()
+;; Return absolute path to EGAF's shared Node 22+ `scripts/egaf-db.mjs' module.
+;;;###autoload (autoload 'egaf-db-node-module "egaf" nil nil)
+;;
+;; Function: egaf-db-live-p (db)
+;; Return non-nil when DB is an open `egaf-db' backed by a live connection.
+;;;###autoload (autoload 'egaf-db-live-p "egaf" nil nil)
+;;
+;; Function: egaf-db-open (path &key migrations (busy-timeout 3000) readonly)
+;; Open or reuse pooled SQLite WAL database at PATH and apply MIGRATIONS.
+;;;###autoload (autoload 'egaf-db-open "egaf" nil nil)
+;;
+;; Function: egaf-db-close (db-or-path)
+;; Close pooled `egaf-db' handle or file path DB-OR-PATH.
+;;;###autoload (autoload 'egaf-db-close "egaf" nil nil)
+;;
+;; Function: egaf-db-close-all ()
+;; Close all pooled `egaf-db' SQLite handles.
+;;;###autoload (autoload 'egaf-db-close-all "egaf" nil nil)
+;;
+;; Macro: egaf-db-with-transaction (db &rest body)
+;; Execute BODY atomically inside a SQLite transaction on `egaf-db' DB.
+;;
+;; Function: egaf-db-exec (db sql &optional params)
+;; Execute DDL/DML statement SQL with PARAMS on `egaf-db' DB.
+;;;###autoload (autoload 'egaf-db-exec "egaf" nil nil)
+;;
+;; Function: egaf-db-query (db sql &optional params &key columns plist)
+;; Run SELECT query SQL with PARAMS on `egaf-db' DB (returning rows or plists).
+;;;###autoload (autoload 'egaf-db-query "egaf" nil nil)
+;;
+;; Function: egaf-db-query-one (db sql &optional params &key columns plist)
+;; Return the first row of SELECT query SQL with PARAMS on DB, or nil.
+;;;###autoload (autoload 'egaf-db-query-one "egaf" nil nil)
+;;
+;; Function: egaf-db-get-meta (db key &optional default)
+;; Read JSON-decoded metadata KEY from `_egaf_meta' on DB, or DEFAULT.
+;;;###autoload (autoload 'egaf-db-get-meta "egaf" nil nil)
+;;
+;; Function: egaf-db-put-meta (db key value)
+;; Write JSON-encoded metadata VALUE under KEY in `_egaf_meta' on DB.
+;;;###autoload (autoload 'egaf-db-put-meta "egaf" nil nil)
+;;
+;; Function: egaf-db-get-watermark (db scope series-key)
+;; Read incremental sync watermark plist for `(SCOPE, SERIES-KEY)' on DB.
+;;;###autoload (autoload 'egaf-db-get-watermark "egaf" nil nil)
+;;
+;; Function: egaf-db-put-watermark (db scope series-key &key min-cursor max-cursor item-count (exhausted-head nil exh-supplied-p) (meta nil meta-supplied-p))
+;; Upsert incremental sync watermark `(SCOPE, SERIES-KEY)' on DB.
+;;;###autoload (autoload 'egaf-db-put-watermark "egaf" nil nil)
+;;
+;; Function: egaf-db-stats (db &optional tables)
+;; Return storage and row-count diagnostics plist for `egaf-db' DB and TABLES.
+;;;###autoload (autoload 'egaf-db-stats "egaf" nil nil)
+;;
 ;; Function: egaf-animation-interpolate (from to progress)
 ;; Interpolate numbers, `#RRGGBB' colors, plists, or lists between FROM and TO.
 ;;;###autoload (autoload 'egaf-animation-interpolate "egaf" nil nil)
@@ -462,6 +534,9 @@
 ;;
 ;; Variable: egaf-default-typography
 ;; Default typography preset (`system', preset symbol, stack string, or plist).
+;;
+;; Variable: egaf-scrim-opacity
+;; Backdrop scrim opacity (`0.0' to `1.0', default `0.22') behind modal popups.
 ;;
 ;; Function: egaf-typography-preset (spec)
 ;; Resolve typography SPEC (preset symbol, stack string, or plist) to a token plist.
@@ -1480,9 +1555,13 @@
 ;; Return the Emacs window that was active when `egaf-popup' CL-X opened.
 ;;;###autoload (autoload 'egaf-popup-source-window "egaf" nil nil)
 ;;
-;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles (palette 'emacs) aesthetic typography style-overrides (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) scrim-app backend headless parent-frame)
+;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles palette aesthetic typography style-overrides (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) modeless scrim-app backend headless parent-frame)
 ;; Open or reuse a pooled floating `child-frame' EGAF popup surface.
 ;;;###autoload (autoload 'egaf-popup-open "egaf" nil nil)
+;;
+;; Function: egaf-popup-move (popup x y)
+;; Move an open `egaf-popup' to parent-frame pixel coordinates `(X . Y)' and clamp.
+;;;###autoload (autoload 'egaf-popup-move "egaf" nil nil)
 ;;
 ;; Function: egaf-popup-resize (popup width height &optional placement anchor-window)
 ;; Resize an open `egaf-popup' to WIDTH x HEIGHT pixels and update placement.
@@ -1557,7 +1636,7 @@
                             (or (file-exists-p (expand-file-name "egaf.el" dir))
                                 (file-exists-p (expand-file-name "egaf.elc" dir))))
                    (throw 'found sub)))))))
-        (mods '(egaf-signal egaf-store egaf-async egaf-nodejs egaf-animation egaf-theme
+        (mods '(egaf-signal egaf-store egaf-async egaf-nodejs egaf-db egaf-animation egaf-theme
                 egaf-css-selector egaf-css-cascade egaf-css egaf-style
                 egaf-node egaf-component egaf-layout egaf-motion egaf-scene
                 egaf-runtime egaf-popup egaf-headless
@@ -1609,6 +1688,7 @@
 (require 'egaf-store)
 (require 'egaf-async)
 (require 'egaf-nodejs)
+(require 'egaf-db)
 (require 'egaf-animation)
 (require 'egaf-theme)
 (require 'egaf-css-selector)

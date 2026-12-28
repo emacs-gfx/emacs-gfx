@@ -1,7 +1,12 @@
 EGFX_DIR ?= $(firstword $(wildcard ../../packages/egfx ../egfx ../../egfx))
 EGAF_DIR ?= $(firstword $(wildcard ../../packages/egaf ../egaf ../../egaf))
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR) -L $(EGAF_DIR)
-SOURCES = lisp/egaf-market-api.el lisp/egaf-market-dom.el lisp/egaf-market-ui.el lisp/egaf-market-emacs.el egaf-market.el
+SOURCES = lisp/egaf-market-api.el lisp/egaf-market-dom.el \
+	lisp/egaf-market-ui-core.el lisp/egaf-market-chart.el \
+	lisp/egaf-market-ui-modals.el lisp/egaf-market-ui-terminal.el \
+	lisp/egaf-market-ui-research.el lisp/egaf-market-ui-options.el \
+	lisp/egaf-market-ui-portfolio.el lisp/egaf-market-ui.el \
+	lisp/egaf-market-emacs.el egaf-market.el
 
 -include ../../mk/package.mk
 

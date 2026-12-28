@@ -1122,6 +1122,42 @@ omits the final `MAX-LINE-W' measurement pass."
   (when (egaf--can-fast-stretch-w-p lb target-w)
     (egaf--apply-fast-stretch-w lb target-w)))
 
+(defun egaf--lbox-baseline (lb)
+  "Return typographic first-line baseline Y offset from top edge of LBox LB."
+  (let* ((node (egaf-lbox-node lb))
+         (ntype (and node (egaf-node-type node)))
+         (props (and node (egaf-node-props node)))
+         (h (egaf-lbox-h lb)))
+    (pcase ntype
+      ('text
+       (let* ((pad (egaf--norm-padding (plist-get props :padding)))
+              (pt (nth 0 pad))
+              (pb (nth 2 pad))
+              (ih (max 0.0 (- h pt pb)))
+              (sz (float (or (plist-get props :size) 13.0)))
+              (lines (or (egaf-lbox-lines lb) '("")))
+              (valign (or (plist-get props :valign)
+                          (if (<= (length lines) 1) 'middle 'top))))
+         (pcase valign
+           ('bottom (max 0.0 (- (+ pt ih) (* 0.22 sz))))
+           ('top    (+ pt (* 0.86 sz)))
+           (_       (if (<= (length lines) 1)
+                        (+ pt (* 0.5 ih) (* 0.34 sz))
+                      (+ pt (* 0.86 sz)))))))
+      ('editable
+       (let* ((pad (egaf--norm-padding (plist-get props :padding)))
+              (pt (nth 0 pad))
+              (pb (nth 2 pad))
+              (ih (max 0.0 (- h pt pb)))
+              (sz (float (or (plist-get props :size) 13.0))))
+         (+ pt (* 0.5 ih) (* 0.34 sz))))
+      ('box
+       (let ((chs (egaf-lbox-children lb)))
+         (if chs
+             (+ (egaf-lbox-y (car chs)) (egaf--lbox-baseline (car chs)))
+           h)))
+      (_ h))))
+
 (defun egaf--layout-flex (node flow-pairs abs-pairs is-row is-rev
                                spec-w spec-h min-w max-w min-h max-h
                                inner-avail-w inner-avail-h
@@ -1256,130 +1292,154 @@ omits the final `MAX-LINE-W' measurement pass."
             (when (> cs max-cross) (setq max-cross cs)))
           (push (list lb marg m-cross) item-records)))
       (setq item-records (nreverse item-records))
-      ;; Resolve container dimensions & place items.
-      (let* ((nat-w (if is-row
-                        (if (and (null spec-w) inner-avail-w
+      ;; Pre-compute shared typographic baseline when any row child uses `:align 'baseline'.
+      (let ((max-base-asc 0.0)
+            (max-base-dsc 0.0)
+            (has-baseline nil))
+        (when is-row
+          (dolist (rec item-records)
+            (let* ((lb (nth 0 rec))
+                   (marg (nth 1 rec))
+                   (m-cross (nth 2 rec))
+                   (cprops (egaf-node-props (egaf-lbox-node lb)))
+                   (c-align (or (plist-get cprops :align-self) align)))
+              (when (eq c-align 'baseline)
+                (let* ((asc (+ (egaf--mnum (nth 0 marg)) (egaf--lbox-baseline lb)))
+                       (dsc (max 0.0 (- (+ (egaf-lbox-h lb) m-cross) asc))))
+                  (setq has-baseline t
+                        max-base-asc (max max-base-asc asc)
+                        max-base-dsc (max max-base-dsc dsc))))))
+          (when has-baseline
+            (setq max-cross (max max-cross (+ max-base-asc max-base-dsc)))))
+        ;; Resolve container dimensions & place items.
+        (let* ((nat-w (if is-row
+                          (if (and (null spec-w) inner-avail-w
+                                   (or (> auto-main-margins 0)
+                                       (memq justify '(between around evenly))))
+                              (+ inner-avail-w pl pr)
+                            (+ used-main total-gap pl pr))
+                        (+ max-cross pl pr)))
+               (nat-h (if is-row
+                          (+ max-cross pt pb)
+                        (if (and (null spec-h) inner-avail-h
                                  (or (> auto-main-margins 0)
                                      (memq justify '(between around evenly))))
-                            (+ inner-avail-w pl pr)
-                          (+ used-main total-gap pl pr))
-                      (+ max-cross pl pr)))
-             (nat-h (if is-row
-                        (+ max-cross pt pb)
-                      (if (and (null spec-h) inner-avail-h
-                               (or (> auto-main-margins 0)
-                                   (memq justify '(between around evenly))))
-                          (+ inner-avail-h pt pb)
-                        (+ used-main total-gap pt pb))))
-             (box-w (egaf--clamp-dim (or spec-w nat-w) min-w max-w))
-             (box-h (egaf--clamp-dim (or spec-h nat-h) min-h max-h))
-             (inner-w (max 0.0 (- box-w pl pr)))
-             (inner-h (max 0.0 (- box-h pt pb)))
-             (final-main (if is-row inner-w inner-h))
-             (final-cross (if is-row inner-h inner-w))
-             (free-main (max 0.0 (- final-main used-main total-gap)))
-             (auto-unit (if (> auto-main-margins 0)
-                            (/ free-main (float auto-main-margins))
-                          0.0))
-             (step-gap gap)
-             (cursor (if is-row pl pt))
-             (lboxes nil))
-        (when (= auto-main-margins 0)
-          (pcase justify
-            ('center  (setq cursor (+ cursor (/ free-main 2.0))))
-            ('end     (setq cursor (+ cursor free-main)))
-            ('between (when (> n 1)
-                        (setq step-gap (+ gap (/ free-main (float (1- n)))))))
-            ('around  (when (> n 0)
-                        (let ((pg (/ free-main (float n))))
-                          (setq cursor (+ cursor (/ pg 2.0))
-                                step-gap (+ gap pg)))))
-            ('evenly  (when (> n 0)
-                        (let ((pg (/ free-main (float (1+ n)))))
-                          (setq cursor (+ cursor pg)
-                                step-gap (+ gap pg)))))))
-        (dolist (rec item-records)
-          (let* ((lb (nth 0 rec))
-                 (marg (nth 1 rec))
-                 (m-cross (nth 2 rec))
-                 (m-lead (if is-row (nth 3 marg) (nth 0 marg)))
-                 (m-trail (if is-row (nth 1 marg) (nth 2 marg)))
-                 (m-c1 (if is-row (nth 0 marg) (nth 3 marg)))
-                 (m-c2 (if is-row (nth 2 marg) (nth 1 marg)))
-                 (ch (egaf-lbox-node lb))
-                 (cprops (egaf-node-props ch))
-                 (c-align (or (plist-get cprops :align-self) align))
-                 (c-has-cross (plist-get cprops (if is-row :height :width)))
-                 (sticky (and (not is-row)
-                              (eq (plist-get cprops :position) 'sticky)
-                              (float (or (plist-get cprops :top) 0.0)))))
-            (when sticky
-              (setf (egaf-lbox-sticky-offset lb) sticky))
-            (setq cursor (+ cursor (if (eq m-lead 'auto) auto-unit (egaf--mnum m-lead))))
-            (when (and (eq c-align 'stretch)
-                       (null c-has-cross)
-                       (not (eq m-c1 'auto))
-                       (not (eq m-c2 'auto))
-                       (not (plist-get cprops :no-stretch))
-                       (not (memq (egaf-node-type ch) '(icon spacer)))
-                       (null (plist-get cprops :aspect-ratio)))
-              (let ((avail-c (max 0.0 (- final-cross m-cross))))
-                (if is-row
-                    (when (> avail-c (+ (egaf-lbox-h lb) 0.5))
+                            (+ inner-avail-h pt pb)
+                          (+ used-main total-gap pt pb))))
+               (box-w (egaf--clamp-dim (or spec-w nat-w) min-w max-w))
+               (box-h (egaf--clamp-dim (or spec-h nat-h) min-h max-h))
+               (inner-w (max 0.0 (- box-w pl pr)))
+               (inner-h (max 0.0 (- box-h pt pb)))
+               (final-main (if is-row inner-w inner-h))
+               (final-cross (if is-row inner-h inner-w))
+               (base-shift (if (and is-row has-baseline)
+                               (* 0.5 (max 0.0 (- final-cross (+ max-base-asc max-base-dsc))))
+                             0.0))
+               (free-main (max 0.0 (- final-main used-main total-gap)))
+               (auto-unit (if (> auto-main-margins 0)
+                              (/ free-main (float auto-main-margins))
+                            0.0))
+               (step-gap gap)
+               (cursor (if is-row pl pt))
+               (lboxes nil))
+          (when (= auto-main-margins 0)
+            (pcase justify
+              ('center  (setq cursor (+ cursor (/ free-main 2.0))))
+              ('end     (setq cursor (+ cursor free-main)))
+              ('between (when (> n 1)
+                          (setq step-gap (+ gap (/ free-main (float (1- n)))))))
+              ('around  (when (> n 0)
+                          (let ((pg (/ free-main (float n))))
+                            (setq cursor (+ cursor (/ pg 2.0))
+                                  step-gap (+ gap pg)))))
+              ('evenly  (when (> n 0)
+                          (let ((pg (/ free-main (float (1+ n)))))
+                            (setq cursor (+ cursor pg)
+                                  step-gap (+ gap pg)))))))
+          (dolist (rec item-records)
+            (let* ((lb (nth 0 rec))
+                   (marg (nth 1 rec))
+                   (m-cross (nth 2 rec))
+                   (m-lead (if is-row (nth 3 marg) (nth 0 marg)))
+                   (m-trail (if is-row (nth 1 marg) (nth 2 marg)))
+                   (m-c1 (if is-row (nth 0 marg) (nth 3 marg)))
+                   (m-c2 (if is-row (nth 2 marg) (nth 1 marg)))
+                   (ch (egaf-lbox-node lb))
+                   (cprops (egaf-node-props ch))
+                   (c-align (or (plist-get cprops :align-self) align))
+                   (c-has-cross (plist-get cprops (if is-row :height :width)))
+                   (sticky (and (not is-row)
+                                (eq (plist-get cprops :position) 'sticky)
+                                (float (or (plist-get cprops :top) 0.0)))))
+              (when sticky
+                (setf (egaf-lbox-sticky-offset lb) sticky))
+              (setq cursor (+ cursor (if (eq m-lead 'auto) auto-unit (egaf--mnum m-lead))))
+              (when (and (eq c-align 'stretch)
+                         (null c-has-cross)
+                         (not (eq m-c1 'auto))
+                         (not (eq m-c2 'auto))
+                         (not (plist-get cprops :no-stretch))
+                         (not (memq (egaf-node-type ch) '(icon spacer)))
+                         (null (plist-get cprops :aspect-ratio)))
+                (let ((avail-c (max 0.0 (- final-cross m-cross))))
+                  (if is-row
+                      (when (> avail-c (+ (egaf-lbox-h lb) 0.5))
+                        (if (and (memq (egaf-node-type ch) '(box grid scroll))
+                                 (or (egaf-node-children ch)
+                                     (eq (egaf-node-type ch) 'scroll)))
+                            (unless (egaf--try-fast-stretch-h lb avail-c)
+                              (setq lb (egaf--layout-node ch (egaf-lbox-w lb) avail-c
+                                                          (egaf-lbox-key lb) ctx
+                                                          (egaf-lbox-w lb) avail-c)))
+                          (setf (egaf-lbox-h lb) avail-c)))
+                    (when (and (> avail-c (+ (egaf-lbox-w lb) 0.5))
+                               (not (eq (egaf-node-type ch) 'text)))
                       (if (and (memq (egaf-node-type ch) '(box grid scroll))
                                (or (egaf-node-children ch)
-                                   (eq (egaf-node-type ch) 'scroll)))
-                          (unless (egaf--try-fast-stretch-h lb avail-c)
-                            (setq lb (egaf--layout-node ch (egaf-lbox-w lb) avail-c
+                                     (eq (egaf-node-type ch) 'scroll)))
+                          (unless (egaf--try-fast-stretch-w lb avail-c)
+                            (setq lb (egaf--layout-node ch avail-c (egaf-lbox-h lb)
                                                         (egaf-lbox-key lb) ctx
-                                                        (egaf-lbox-w lb) avail-c)))
-                        (setf (egaf-lbox-h lb) avail-c)))
-                  (when (and (> avail-c (+ (egaf-lbox-w lb) 0.5))
-                             (not (eq (egaf-node-type ch) 'text)))
-                    (if (and (memq (egaf-node-type ch) '(box grid scroll))
-                             (or (egaf-node-children ch)
-                                   (eq (egaf-node-type ch) 'scroll)))
-                        (unless (egaf--try-fast-stretch-w lb avail-c)
-                          (setq lb (egaf--layout-node ch avail-c (egaf-lbox-h lb)
-                                                      (egaf-lbox-key lb) ctx
-                                                      avail-c nil)))
-                      (setf (egaf-lbox-w lb) avail-c))))))
-            (let* ((cs (if is-row (egaf-lbox-h lb) (egaf-lbox-w lb)))
-                   (rem-c (max 0.0 (- final-cross cs)))
-                   (cross-pos
-                    (cond
-                     ((and (eq m-c1 'auto) (eq m-c2 'auto))
-                      (+ (if is-row pt pl) (/ rem-c 2.0)))
-                     ((eq m-c1 'auto)
-                      (+ (if is-row pt pl) (max 0.0 (- rem-c (egaf--mnum m-c2)))))
-                     (t
-                      (pcase c-align
-                        ('center (+ (if is-row pt pl) (/ (- final-cross cs m-cross) 2.0) (egaf--mnum m-c1)))
-                        ('end    (+ (if is-row pt pl) (- final-cross cs (egaf--mnum m-c2))))
-                        (_       (+ (if is-row pt pl) (egaf--mnum m-c1))))))))
-              (if is-row
-                  (setf (egaf-lbox-x lb) cursor
-                        (egaf-lbox-y lb) cross-pos
-                        cursor (+ cursor (egaf-lbox-w lb)
+                                                        avail-c nil)))
+                        (setf (egaf-lbox-w lb) avail-c))))))
+              (let* ((cs (if is-row (egaf-lbox-h lb) (egaf-lbox-w lb)))
+                     (rem-c (max 0.0 (- final-cross cs)))
+                     (cross-pos
+                      (cond
+                       ((and (eq m-c1 'auto) (eq m-c2 'auto))
+                        (+ (if is-row pt pl) (/ rem-c 2.0)))
+                       ((eq m-c1 'auto)
+                        (+ (if is-row pt pl) (max 0.0 (- rem-c (egaf--mnum m-c2)))))
+                       ((and is-row (eq c-align 'baseline))
+                        (+ pt base-shift (- max-base-asc (egaf--lbox-baseline lb))))
+                       (t
+                        (pcase c-align
+                          ('center (+ (if is-row pt pl) (/ (- final-cross cs m-cross) 2.0) (egaf--mnum m-c1)))
+                          ('end    (+ (if is-row pt pl) (- final-cross cs (egaf--mnum m-c2))))
+                          (_       (+ (if is-row pt pl) (egaf--mnum m-c1))))))))
+                (if is-row
+                    (setf (egaf-lbox-x lb) cursor
+                          (egaf-lbox-y lb) cross-pos
+                          cursor (+ cursor (egaf-lbox-w lb)
+                                    (if (eq m-trail 'auto) auto-unit (egaf--mnum m-trail))
+                                    step-gap))
+                  (setf (egaf-lbox-x lb) cross-pos
+                        (egaf-lbox-y lb) cursor
+                        cursor (+ cursor (egaf-lbox-h lb)
                                   (if (eq m-trail 'auto) auto-unit (egaf--mnum m-trail))
-                                  step-gap))
-                (setf (egaf-lbox-x lb) cross-pos
-                      (egaf-lbox-y lb) cursor
-                      cursor (+ cursor (egaf-lbox-h lb)
-                                (if (eq m-trail 'auto) auto-unit (egaf--mnum m-trail))
-                                step-gap))))
-            (push lb lboxes)))
-        (let ((abs-lboxes (egaf--position-absolute-children
-                           abs-pairs box-w box-h path-key ctx))
-              (need-clip (and (null abs-pairs)
-                              (not (eq (plist-get (egaf-node-props node) :overflow) 'visible))
-                              (if is-row
-                                  (< box-w (- (+ used-main total-gap pl pr) 0.5))
-                                (< box-h (- (+ used-main total-gap pt pb) 0.5))))))
-          (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
-                           :x 0.0 :y 0.0 :w box-w :h box-h
-                           :auto-clip need-clip
-                           :children (nconc (nreverse lboxes) abs-lboxes)))))))
+                                  step-gap))))
+              (push lb lboxes)))
+          (let ((abs-lboxes (egaf--position-absolute-children
+                             abs-pairs box-w box-h path-key ctx))
+                (need-clip (and (null abs-pairs)
+                                (not (eq (plist-get (egaf-node-props node) :overflow) 'visible))
+                                (if is-row
+                                    (< box-w (- (+ used-main total-gap pl pr) 0.5))
+                                  (< box-h (- (+ used-main total-gap pt pb) 0.5))))))
+            (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
+                             :x 0.0 :y 0.0 :w box-w :h box-h
+                             :auto-clip need-clip
+                             :children (nconc (nreverse lboxes) abs-lboxes))))))))
 
 (defun egaf--layout-row-wrap (node flow-pairs abs-pairs
                                    spec-w spec-h min-w max-w min-h max-h
@@ -1488,17 +1548,34 @@ omits the final `MAX-LINE-W' measurement pass."
                        (let ((nlb (egaf--layout-node ch target-w nil ckey ctx target-w nil)))
                          (setf (egaf-lbox-w nlb) target-w)
                          (setcar it nlb))))))))
-           (dolist (it ritems)
-             (let ((h (+ (egaf-lbox-h (nth 0 it)) (nth 6 it))))
-               (when (> h rh) (setq rh h))))
-           (setq tot-rh (+ tot-rh rh (if (> ridx 0) row-gap 0.0)))
-           (push (list rh ritems) resolved-rows)))
+           (let ((r-base-asc 0.0)
+                 (r-base-dsc 0.0)
+                 (r-has-base nil))
+             (dolist (it ritems)
+               (let* ((lb (nth 0 it))
+                      (ch (nth 1 it))
+                      (cprops (egaf-node-props ch))
+                      (c-align (or (plist-get cprops :align-self) align))
+                      (h (+ (egaf-lbox-h lb) (nth 6 it))))
+                 (when (> h rh) (setq rh h))
+                 (when (eq c-align 'baseline)
+                   (let* ((mt0 (egaf--mnum (nth 0 (nth 4 it))))
+                          (asc (+ mt0 (egaf--lbox-baseline lb)))
+                          (dsc (max 0.0 (- h asc))))
+                     (setq r-has-base t
+                           r-base-asc (max r-base-asc asc)
+                           r-base-dsc (max r-base-dsc dsc))))))
+             (when r-has-base
+               (setq rh (max rh (+ r-base-asc r-base-dsc))))
+             (setq tot-rh (+ tot-rh rh (if (> ridx 0) row-gap 0.0)))
+             (push (list rh ritems r-base-asc) resolved-rows))))
         (setq resolved-rows (nreverse resolved-rows))
         (let ((box-h (egaf--clamp-dim (or spec-h (+ tot-rh pt pb)) min-h max-h))
               (cy pt))
           (dolist (rr resolved-rows)
             (let* ((rh (nth 0 rr))
                    (ritems (nth 1 rr))
+                   (r-base-asc (or (nth 2 rr) 0.0))
                    (rn (length ritems))
                    (rgaps (if (> rn 1) (* gap (1- rn)) 0.0))
                    (r-used (+ rgaps (cl-loop for it in ritems
@@ -1533,9 +1610,10 @@ omits the final `MAX-LINE-W' measurement pass."
                   (setf (egaf-lbox-x lb) cx
                         (egaf-lbox-y lb)
                         (pcase c-align
-                          ('center (+ cy mt (/ (- rh (egaf-lbox-h lb) mt mb) 2.0)))
-                          ('end    (+ cy (- rh (egaf-lbox-h lb) mb)))
-                          (_       (+ cy mt))))
+                          ('baseline (+ cy (- r-base-asc (egaf--lbox-baseline lb))))
+                          ('center   (+ cy mt (/ (- rh (egaf-lbox-h lb) mt mb) 2.0)))
+                          ('end      (+ cy (- rh (egaf-lbox-h lb) mb)))
+                          (_         (+ cy mt))))
                   (push lb placed)
                   (setq cx (+ cx (egaf-lbox-w lb) mr step-gap))))
               (setq cy (+ cy rh row-gap))))

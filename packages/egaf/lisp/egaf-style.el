@@ -119,6 +119,14 @@ family stack string, or a plist with `:font-sans', `:font-num', `:font-mono'."
                  (plist :tag "Custom Typography Plist"))
   :group 'egaf)
 
+(defcustom egaf-scrim-opacity 0.22
+  "Backdrop scrim opacity (`0.0' to `1.0') behind modal popups and dialogs.
+Defaults to `0.22' so underlying charts and workspace content stay legible
+while giving floating modal panels clean visual separation.  Set to `0.0' for
+a completely transparent backdrop."
+  :type 'number
+  :group 'egaf)
+
 (defun egaf-typography-preset (spec)
   "Resolve typography SPEC (preset symbol, stack string, or plist) to a plist."
   (cond
@@ -468,36 +476,36 @@ Zero heap allocations."
   (list
    :palette 'dark
    :dark t
-   :bg                "#16171a"
-   :bg-subtle         "#1c1d21"
-   :surface           "#202227"
-   :surface-2         "#282b31"
-   :surface-hover     "#30343c"
-   :surface-active    "#393e47"
-   :surface-elevated  "#262930"
-   :surface-chrome    "#141518"
-   :border-chrome     "#24272e"
-   :track             "#2e323a"
-   :input-bg          "#121316"
-   :scrim             "#08090cb8"
-   :border            "#2e323a"
-   :border-subtle     "#24272e"
-   :border-strong     "#454b57"
-   :border-focus      "#3b82f6"
-   :text              "#f2f4f7"
-   :text-secondary    "#c4c9d4"
-   :text-muted        "#8b92a0"
-   :text-subtle       "#646b78"
-   :text-inverse      "#16171a"
-   :accent            "#3b82f6"
-   :accent-hover      "#60a5fa"
-   :accent-soft       "#1d2a40"
-   :accent-border     "#2f4d7d"
+   :bg                "#12161f"
+   :bg-subtle         "#151a24"
+   :surface           "#161b26"
+   :surface-2         "#1e2636"
+   :surface-hover     "#242e40"
+   :surface-active    "#2b374c"
+   :surface-elevated  "#1b2230"
+   :surface-chrome    "#0f131a"
+   :border-chrome     "#1d2433"
+   :track             "#222b3b"
+   :input-bg          "#0e1118"
+   :scrim             "#08090c38"
+   :border            "#252f42"
+   :border-subtle     "#1d2433"
+   :border-strong     "#37455e"
+   :border-focus      "#4c8dff"
+   :text              "#e6ecf5"
+   :text-secondary    "#a8b3c7"
+   :text-muted        "#758199"
+   :text-subtle       "#556075"
+   :text-inverse      "#12161f"
+   :accent            "#4c8dff"
+   :accent-hover      "#6ba3ff"
+   :accent-soft       "#182844"
+   :accent-border     "#2b4c80"
    :accent-text       "#ffffff"
-   :cta-bg            "#f2f4f7"
+   :cta-bg            "#e6ecf5"
    :cta-hover         "#ffffff"
-   :cta-active        "#d0d5dd"
-   :cta-text          "#16171a"
+   :cta-active        "#cbd5e1"
+   :cta-text          "#12161f"
    :success           "#34c759"
    :success-soft      "#162c1e"
    :warning           "#f59e0b"
@@ -505,10 +513,10 @@ Zero heap allocations."
    :danger            "#ef4444"
    :danger-soft       "#30181b"
    :gold              "#eab308"
-   :shadow-sm         "#00000036"
-   :shadow-md         "#0000005c"
+   :shadow-sm         "#00000038"
+   :shadow-md         "#00000060"
    :shadow-lg         "#0000008c")
-  "Calm desktop graphite dark color palette for EGAF.")
+  "Calm desktop obsidian-slate dark color palette for EGAF.")
 
 (defconst egaf--light-palette
   (list
@@ -525,7 +533,7 @@ Zero heap allocations."
    :border-chrome     "#e5e8ef"
    :track             "#dfe3ea"
    :input-bg          "#ffffff"
-   :scrim             "#1118274d"
+   :scrim             "#0f172a33"
    :border            "#dfe3ea"
    :border-subtle     "#eceff4"
    :border-strong     "#b8c0cc"
@@ -786,6 +794,16 @@ RENDER-OVERRIDES is a plist of widget render override functions (e.g.
            egaf--style-registry)
   name)
 
+(defun egaf--resolve-scrim (base-scrim dark-p)
+  "Apply `egaf-scrim-opacity' onto BASE-SCRIM (falling back to DARK-P tint)."
+  (let ((op (max 0.0 (min 1.0 (float (if (numberp egaf-scrim-opacity)
+                                         egaf-scrim-opacity
+                                       0.22)))))
+        (rgb (if (and (stringp base-scrim) (>= (length base-scrim) 7))
+                 (substring base-scrim 0 7)
+               (if dark-p "#08090c" "#0f172a"))))
+    (egaf-color-alpha rgb op)))
+
 (defun egaf-style-resolve (&optional palette aesthetic overrides typography)
   "Resolve PALETTE x AESTHETIC x TYPOGRAPHY x OVERRIDES into a style plist.
 PALETTE is `dark', `light', `emacs', or a color plist.
@@ -885,8 +903,18 @@ string, or a plist with `:font-sans', `:font-num', and `:font-mono'."
         (setq merged (plist-put merged :font-sans egaf-font-family)))
       (setq merged (plist-put merged :font-num "tabular")
             merged (plist-put merged :font-mono mono))))
-    (if overrides
-        (egaf--merge-plists merged overrides)
+    (let ((explicit-scrim (or (and (listp pal-spec)
+                                   (keywordp (car pal-spec))
+                                   (plist-member pal-spec :scrim))
+                              (and custom-reg
+                                   (plist-member (plist-get custom-reg :tokens) :scrim))
+                              (and overrides
+                                   (plist-member overrides :scrim)))))
+      (when overrides
+        (setq merged (egaf--merge-plists merged overrides)))
+      (unless explicit-scrim
+        (setq merged (plist-put merged :scrim
+                                (egaf--resolve-scrim (plist-get merged :scrim) dark-p))))
       merged)))
 
 (defun egaf-style-get (style key &optional default)

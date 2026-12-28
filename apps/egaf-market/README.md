@@ -6,14 +6,14 @@
 
 > **Read-only projection.** This repository mirrors `apps/egaf-market/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
-**`egaf-market`** is a native 120 FPS GPU multi-market research, charting, screening, and options workstation (`M-x egaf-market`), docked watchlist sidebar (`M-x egaf-market-sidebar`), and headless programmable market engine for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx).
+**`egaf-market`** is a native 120 FPS GPU multi-market research, charting, screening, and options workstation (`M-x egaf-market`), modeless corner companion mini-monitor (`M-x egaf-market-float`), docked watchlist sidebar (`M-x egaf-market-sidebar`), and `egaf-db` row-level incremental time-series warehouse for stock **GNU Emacs 29.1+**, built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx).
 
 ## 1. Seven Workspaces & Core Capabilities
 
-1. **Multi-Market F5 Charting Terminal (`1` / `<f5>`)**:
-   - Real-time quotes and live exchange session badges across CN A-shares, Hong Kong equities, US equities, ETFs, and global benchmarks (`0 ms` instant cold-boot from `snapshot.json` with non-blocking background refresh);
-   - 10 periods (`分时`, `5日`, `5m`, `15m`, `30m`, `60m`, `日K`, `周K`, `月K`, `季K`), `前复权` / `不复权` / `后复权`, `MA` / `BOLL` / `EMA` + `VOL` / `MACD` / `KDJ` / `RSI`, right-side **CYQ Chip Distribution Profile** (`y`), relative `%` overlay comparison, multi-chart grids (`1x1`, `1x2`, `2x2`, `3-timeframe`), smooth trackpad zoom & horizontal pan with lazy infinite history;
-   - Interactive **K-Line Drawing Toolbox** (`d`: 2-point trendline rays, Fibonacci retracements `0%..100%`, horizontal support/resistance, undo & persistence), 2-bar range ruler (`r`), centered GPU **Research Memo Modal** (`n`, anchored directly onto K-line dates without splitting plain-text buffers), and right `F5` dock (5-level order book, tick tape, capital flow, and intraday anomaly radar).
+1. **Multi-Market F5 Charting Terminal (`1` / `<f5>` Intraday ↔ Daily Toggle)**:
+   - Real-time quotes and live exchange session badges across CN A-shares, Hong Kong equities, US equities, ETFs, and global benchmarks, backed by **`egaf-db` dual-runtime (`sqlite-*` C + `node:sqlite`) SQLite WAL row-level `ohlcv_bars`** (`WITHOUT ROWID` + `_egaf_watermarks` delta cursors: immutable settled history is fetched once, read directly in `< 1 ms` with zero network calls, delta-synced across missing trading days, and written live as bars settle);
+   - 10 periods (`分时`, `5日`, `5m`, `15m`, `30m`, `60m`, `日K`, `周K`, `月K`, `季K`), `前复权` / `不复权` / `后复权`, `MA` / `BOLL` / `EMA` / `VWAP` + `VOL` / `MACD` / `KDJ` / `RSI`, right-side **CYQ Chip Distribution Profile** (`y`), relative `%` overlay comparison, multi-chart grids (`1x1`, `1x2`, `2x2`, `3-timeframe`), smooth trackpad zoom & horizontal pan;
+   - Full-day virtualized **`F1` Time & Sales (`<f1>`) & `F2` Price-by-Volume (`<f2>`)** GPU modal, **zero-login Eastmoney `.dat/.ebk` & Tongdaxin `.blk/.sel` watchlist import/export** (`I`), configurable **Top / Bottom / Hidden** global pulse bar, **K-Line Drawing Toolbox** (`d`), 2-bar range ruler (`r`), centered GPU **Research Memo Modal** (`n`), and right `F5` dock.
 2. **Multi-Factor & Convertible-Bond Screener (`2`)**:
    - 10 presets covering main-force net inflow, top gainers, high turnover, low-PE/high-ROE value, STAR Market, ChiNext, **Convertible-Bond Double-Low** (`双低 / 溢价率 / 到期税前收益`), HK core, US/ADR leaders, and core ETFs, plus multi-dimensional market-cap, PE, `%Chg`, and turnover filters.
 3. **F9 Deep Fundamentals & Multi-Stock Side-by-Side PK (`3` / `<f9>`)**:
@@ -63,20 +63,25 @@ make autoloads
 ## 3. Interactive Commands & Keys
 
 ```elisp
-;; M-x egaf-market                ;; Open full 7-workspace GPU market workstation
-;; M-x egaf-market-sidebar        ;; Toggle compact docked watchlist & sparkline sidebar
-;; M-x egaf-market-search         ;; Open centered All-Market Symbol/Pinyin Search Omnibox
-;; M-x egaf-market-select         ;; Jump straight to a symbol's live candlestick chart
-;; M-x egaf-market-dispatch       ;; Open centered EGAF GPU command & shortcut panel
-;; M-x egaf-market-open-alerts    ;; Open centered GPU Real-Time Price/%Chg Alert Manager
-;; M-x egaf-market-open-note      ;; Open centered GPU Research Memo & K-line anchor modal
-;; M-x egaf-market-check-env      ;; Open centered GPU runtime & source latency diagnostics
-;; M-x egaf-market-mode-line-mode ;; Display live active quote & PnL in global-mode-string
+;; M-x egaf-market                  ;; Open full 7-workspace GPU market workstation
+;; M-x egaf-market-float            ;; Toggle modeless corner companion mini-monitor (zero focus steal)
+;; M-x egaf-market-sidebar          ;; Toggle compact docked watchlist & sparkline sidebar
+;; M-x egaf-market-open-ticks       ;; Open full-day F1 Time & Sales and F2 Price-by-Volume modal
+;; M-x egaf-market-import-watchlist ;; Import/export Eastmoney .dat/.ebk, Tongdaxin .blk, CSV watchlists
+;; M-x egaf-market-search           ;; Open centered All-Market Symbol/Pinyin Search Omnibox
+;; M-x egaf-market-select           ;; Jump straight to a symbol's live candlestick chart
+;; M-x egaf-market-dispatch         ;; Open centered EGAF GPU command & shortcut panel
+;; M-x egaf-market-open-alerts      ;; Open centered GPU Real-Time Price/%Chg Alert Manager
+;; M-x egaf-market-open-note        ;; Open centered GPU Research Memo & K-line anchor modal
+;; M-x egaf-market-check-env        ;; Open centered GPU runtime & source latency diagnostics
+;; M-x egaf-market-mode-line-mode   ;; Display live active quote & PnL in global-mode-string
 ```
 
 | Key (`*egaf-market*`) | Action |
 | --- | --- |
-| `1`–`7` / `<f5>` / `<f9>` / `O` / `S` | Switch across the 7 workspaces, Options desk (`O`), or interactive Settings (`S`) |
+| `1`–`7` / `<f9>` / `<f10>` / `O` / `S` | Switch across the 7 workspaces, F9 fundamentals, Options desk (`O`), or Settings (`S`) |
+| `<f1>` / `<f2>` / `<f3>` / `<f4>` / `<f5>` | Full-day `F1` ticks, `F2` price-volume, SSE Composite, SZSE Component, `分时 ↔ 日K` toggle |
+| `M` / `I` | Toggle modeless corner companion float / Open `.dat/.blk/.csv` Watchlist Import & Export |
 | `?` / `/` | Centered EGAF GPU Command Panel / Centered All-Market Symbol & Pinyin Search Omnibox |
 | `[` / `]` / `m` / `i` / `y` | Cycle timeframe (`分时..季K`), main overlay (`MA/BOLL/EMA`), sub-indicator, CYQ chip profile |
 | `,` / `.` / `-` / `=` / `0` | Pan K-line history left/right, zoom out/in (or smooth trackpad scroll), reset to latest |

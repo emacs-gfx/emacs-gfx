@@ -1,0 +1,1109 @@
+// Multi-source K-line & intraday fetcher backed by SQLite WAL cache and unified Indicator Kernel.
+import {
+  SINA_HEADERS, getDefaultStateDir, nowStamp,
+  cacheGet, cacheSet, lastGoodGet, toNum, roundN, fetchText, fetchEmJsonWithMirror,
+} from './http.mjs';
+import {
+  queryOhlcvBars, upsertOhlcvBars, getCachedBars, putCachedBars,
+  getDbStats, getMeta, setMeta, listSymbolDailyWatermarks,
+  canonicalBarTs, isRegularSubdailyTs,
+} from './storage.mjs';
+import {
+  enrichTechnicalIndicators, aggregateDailyBars, normalizeIndicatorConfig, ensureIntradayAvg,
+} from './indicators.mjs';
+import { liveStream, syncLiveStreamBaseline } from './live-state.mjs';
+import {
+  isCnFundSym, rememberCanonicalName, getCanonicalName,
+  resolveSymbol, marketTagOf, resolveEmSecid, normalizePeriodCode, toTencentKlineCode,
+} from './symbols.mjs';
+import {
+  isHkIndexSym, normalizeProviderVolume, normalizeProviderAmount, canonicalVwapFromVolAmt,
+} from './units.mjs';
+import { loadSymbolDrawings, scanSymbolOrgNoteDates } from './state-files.mjs';
+import { fetchQuotesMap, fetchTencentUsBatch, fetchF5Snapshot } from './quotes.mjs';
+
+let fgKlineSeq = 0;
+
+function formatYmdFrom8(raw) {
+  const s = String(raw || '').trim();
+  return /^\d{8}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
+}
+
+async function fetchTencentIntradayFallback(sym, ndays = 1) {
+  const tCode = toTencentKlineCode(sym);
+  if (!tCode || isHkIndexSym(sym)) return null;
+  const endpoint =
+    ndays > 1
+      ? `https://web.ifzq.gtimg.cn/appstock/app/day/query?code=${encodeURIComponent(tCode)}`
+      : `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${encodeURIComponent(tCode)}`;
+  const json = JSON.parse(await fetchText(endpoint, { timeoutMs: 5500 }));
+  const node = json?.data?.[tCode];
+  const qtRow = node?.qt?.[tCode];
+  if (Array.isArray(qtRow) && qtRow[1]) rememberCanonicalName(sym, qtRow[1]);
+  const qtPrevClose = Array.isArray(qtRow) ? toNum(qtRow[4]) : null;
+  let prevClose = ndays > 1 ? null : qtPrevClose;
+  const bars = [];
+  if (ndays > 1) {
+    const daysArr = Array.isArray(node?.data) ? node.data.slice().reverse() : [];
+    for (const dItem of daysArr) {
+      const dateStr = String(dItem?.date || '');
+      const ymd = formatYmdFrom8(dateStr);
+      const mmdd = dateStr.length === 8 ? `${dateStr.slice(4, 6)}-${dateStr.slice(6, 8)}` : dateStr;
+      if (prevClose === null && dItem?.prec) prevClose = toNum(dItem.prec);
+      let prevVol = 0;
+      let cumAmt = 0;
+      let cumVol = 0;
+      let cumPxW = 0;
+      let cumW = 0;
+      for (const row of dItem?.data || []) {
+        const p = String(row).split(' ');
+        const hhmm = p[0] ? `${p[0].slice(0, 2)}:${p[0].slice(2, 4)}` : '';
+        const px = toNum(p[1]);
+        const cVol = normalizeProviderVolume(sym, p[2], 'tencent-intra');
+        const cAmt = toNum(p[3], 0);
+        if (px === null) continue;
+        const dVol = roundN(Math.max(0, cVol - prevVol), 2);
+        prevVol = cVol;
+        cumVol += dVol;
+        cumAmt = cAmt > 0 ? cAmt : cumAmt + px * dVol;
+        const w = dVol > 0 ? dVol : 1;
+        cumPxW += px * w;
+        cumW += w;
+        const runAvg = cumW > 0 ? cumPxW / cumW : px;
+        const avgPx = canonicalVwapFromVolAmt(sym, cumVol, cAmt);
+        bars.push({
+          day: mmdd ? `${mmdd} ${hhmm}` : hhmm,
+          full_time: ymd && hhmm ? `${ymd} ${hhmm}` : (mmdd ? `${mmdd} ${hhmm}` : hhmm),
+          open: px,
+          close: px,
+          high: px,
+          low: px,
+          volume: dVol,
+          amount: cAmt,
+          avg: avgPx !== null && avgPx > px * 0.5 && avgPx < px * 1.5 ? avgPx : roundN(runAvg, 4),
+        });
+      }
+    }
+    if (prevClose === null) prevClose = bars[0]?.open ?? qtPrevClose;
+  } else {
+    const ymd = formatYmdFrom8(node?.data?.date);
+    const list = node?.data?.data || [];
+    let prevVol = 0;
+    let cumPxW = 0;
+    let cumW = 0;
+    for (const row of list) {
+      const p = String(row).split(' ');
+      const hhmm = p[0] ? `${p[0].slice(0, 2)}:${p[0].slice(2, 4)}` : '';
+      const px = toNum(p[1]);
+      const cVol = normalizeProviderVolume(sym, p[2], 'tencent-intra');
+      const cAmt = toNum(p[3], 0);
+      if (px === null) continue;
+      const dVol = roundN(Math.max(0, cVol - prevVol), 2);
+      prevVol = cVol;
+      const w = dVol > 0 ? dVol : 1;
+      cumPxW += px * w;
+      cumW += w;
+      const runAvg = cumW > 0 ? cumPxW / cumWeightSafe(cumW) : px;
+      const avgPx = canonicalVwapFromVolAmt(sym, cVol, cAmt);
+      bars.push({
+        day: hhmm,
+        full_time: ymd && hhmm ? `${ymd} ${hhmm}` : hhmm,
+        open: px,
+        close: px,
+        high: px,
+        low: px,
+        volume: dVol,
+        amount: cAmt,
+        avg: avgPx !== null && avgPx > px * 0.5 && avgPx < px * 1.5 ? avgPx : roundN(runAvg, 4),
+      });
+    }
+  }
+  return bars.length ? { bars: ensureIntradayAvg(bars), prevClose } : null;
+}
+
+function cumWeightSafe(w) {
+  return w > 0 ? w : 1;
+}
+
+async function fetchTencentMinuteBars(sym, pcode, fetchLim) {
+  if (!/^(sh|sz|bj)\d{6}$/.test(sym)) return [];
+  const mMap = { '1m': 'm1', '5m': 'm5', '15m': 'm15', '30m': 'm30', '60m': 'm60' };
+  const mKey = mMap[pcode];
+  if (!mKey) return [];
+  const lim = Math.min(640, Math.max(120, Number(fetchLim) || 360));
+  const u = `https://ifzq.gtimg.cn/appstock/app/kline/mkline?param=${encodeURIComponent(sym)},${mKey},,${lim}`;
+  const json = JSON.parse(await fetchText(u, { timeoutMs: 3600, retries: 0 }));
+  const node = json?.data?.[sym];
+  const qtRow = node?.qt?.[sym];
+  if (Array.isArray(qtRow) && qtRow[1]) rememberCanonicalName(sym, qtRow[1]);
+  const arr = node?.[mKey] || [];
+  return arr
+    .map((r) => {
+      const raw = String(r[0] || '');
+      const fullTime =
+        raw.length >= 12
+          ? `${raw.slice(0, 4)}-${raw.slice(4, 6)}-${raw.slice(6, 8)} ${raw.slice(8, 10)}:${raw.slice(10, 12)}`
+          : raw;
+      const day =
+        raw.length >= 12
+          ? `${raw.slice(4, 6)}-${raw.slice(6, 8)} ${raw.slice(8, 10)}:${raw.slice(10, 12)}`
+          : raw;
+      return {
+        day,
+        full_time: fullTime,
+        open: toNum(r[1]),
+        close: toNum(r[2]),
+        high: toNum(r[3]),
+        low: toNum(r[4]),
+        volume: normalizeProviderVolume(sym, r[5], 'tencent-kline'),
+      };
+    })
+    .filter((b) => b.close !== null);
+}
+
+async function fetchTencentCandleFallback(sym, pcode, adjMode, fetchLim) {
+  if (isHkIndexSym(sym)) return [];
+  let tCode = toTencentKlineCode(sym);
+  if (!tCode) return [];
+  if (tCode.startsWith('us') && !tCode.includes('.') && !['usIXIC', 'usINX', 'usDJI'].includes(tCode)) {
+    try {
+      const qm = await fetchTencentUsBatch([sym]);
+      if (qm[sym]?.us_full) tCode = `us${qm[sym].us_full}`;
+    } catch { /* keep bare code */ }
+  }
+  const pMap = { '1D': 'day', '1W': 'week', '1M': 'month', '1Q': 'month', '1Y': 'month' };
+  const tPer = pMap[pcode];
+  if (!tPer) return [];
+  const fq =
+    adjMode === 'none' || tCode.startsWith('sh000') || tCode.startsWith('sz399') || tCode.startsWith('hkHS')
+      ? ''
+      : adjMode === 'hfq'
+        ? 'hfq'
+        : 'qfq';
+  const lim =
+    pcode === '1Y'
+      ? Math.min(2000, Math.max(480, fetchLim * 12))
+      : pcode === '1Q'
+        ? Math.min(2000, fetchLim * 3)
+        : Math.min(2000, fetchLim);
+  const endpoint = tCode.startsWith('hk')
+    ? 'https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get'
+    : 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get';
+  const u = `${endpoint}?param=${encodeURIComponent(tCode)},${tPer},,,${lim},${fq}`;
+  const json = JSON.parse(await fetchText(u, { timeoutMs: 4200, retries: 0 }));
+  const node = json?.data?.[tCode];
+  const qtRow = node?.qt?.[tCode];
+  if (Array.isArray(qtRow) && qtRow[1]) rememberCanonicalName(sym, qtRow[1]);
+  const arr = node?.[`${fq}${tPer}`] || node?.[tPer] || [];
+  const isHkEq = tCode.startsWith('hk');
+  let rawBars = arr
+    .map((r) => ({
+      day: String(r[0] || '').slice(0, 10),
+      open: toNum(r[1]),
+      close: toNum(r[2]),
+      high: toNum(r[3]),
+      low: toNum(r[4]),
+      volume: normalizeProviderVolume(sym, r[5], 'tencent-kline'),
+      amount: isHkEq ? (normalizeProviderAmount(sym, r[8], 'tencent-hk-kline') ?? 0) : 0,
+    }))
+    .filter((b) => b.close !== null);
+  // Reject degenerate 1-bar US index stubs (e.g. `usINX`) so Eastmoney/Yahoo serves full history.
+  if (fetchLim >= 25 && rawBars.length < 4 && (tCode.startsWith('us') || sym.includes('^'))) {
+    return [];
+  }
+  if ((pcode === '1Q' || pcode === '1Y') && rawBars.length) {
+    rawBars = aggregateDailyBars(rawBars, pcode);
+  }
+  return rawBars;
+}
+
+function sanitizeBars(rawBars, sym = '', pcode = '1D') {
+  const out = [];
+  for (const b of rawBars || []) {
+    const c = toNum(b?.close);
+    if (c === null || c <= 0) continue;
+    if (sym && !isRegularSubdailyTs(sym, pcode, b?.full_time || canonicalBarTs(b, pcode), b?.volume)) {
+      continue;
+    }
+    const rawO = toNum(b?.open);
+    const rawH = toNum(b?.high);
+    const rawL = toNum(b?.low);
+    const o = rawO !== null && rawO > 0 ? rawO : c;
+    const h = Math.max(rawH !== null && rawH > 0 ? rawH : c, o, c);
+    const l = Math.min(rawL !== null && rawL > 0 ? rawL : c, o, c);
+    out.push({ ...b, open: o, high: h, low: l, close: c });
+  }
+  return out;
+}
+
+const bgKlineRefreshInFlight = new Set();
+
+function isMarketSessionOpenNow(sym = '') {
+  const s = String(sym || '');
+  if (s.startsWith('hf_') || s.includes('USDCNH')) return true;
+  if (s.startsWith('yh_')) {
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/New_York',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const parts = fmt.formatToParts(new Date());
+    const wd = parts.find((x) => x.type === 'weekday')?.value || '';
+    if (wd === 'Sat' || wd === 'Sun') return false;
+    const h = parts.find((x) => x.type === 'hour')?.value || '00';
+    const m = parts.find((x) => x.type === 'minute')?.value || '00';
+    const hhmm = `${h === '24' ? '00' : h}:${m}`;
+    return hhmm >= '04:00' && hhmm <= '20:05';
+  }
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(new Date());
+  const wd = parts.find((x) => x.type === 'weekday')?.value || '';
+  if (wd === 'Sat' || wd === 'Sun') return false;
+  const h = parts.find((x) => x.type === 'hour')?.value || '00';
+  const m = parts.find((x) => x.type === 'minute')?.value || '00';
+  const hhmm = `${h === '24' ? '00' : h}:${m}`;
+  if (s.startsWith('nf_')) {
+    return (hhmm >= '08:55' && hhmm <= '15:20') || hhmm >= '20:55' || hhmm <= '02:35';
+  }
+  const endHhmm = s.startsWith('hk') ? '16:15' : '15:10';
+  return hhmm >= '09:15' && hhmm <= endHhmm;
+}
+
+function isLocalSeriesUpToDate(localHit, sym, pcode, reqLim) {
+  if (!localHit?.bars?.length) return false;
+  if (localHit.bars.length < reqLim && !localHit.exhausted_head && pcode !== '1d' && pcode !== '5d') {
+    return false;
+  }
+  const maxCursor = String(localHit.watermark?.max_cursor || '');
+  const maxYmd = maxCursor.slice(0, 10);
+  const expYmd = latestExpectedTradeDate(sym);
+  const openNow = isMarketSessionOpenNow(sym);
+  const ageMs = Date.now() - (Number(localHit.updated_at) || 0);
+
+  if (pcode === '1D') {
+    return maxYmd >= expYmd && (!openNow || ageMs < 60000);
+  }
+  if (['1W', '1M', '1Q', '1Y'].includes(pcode)) {
+    const scopeLen = pcode === '1Y' ? 4 : 7;
+    return maxYmd.slice(0, scopeLen) >= expYmd.slice(0, scopeLen) && (!openNow ? maxYmd >= expYmd : ageMs < 120000);
+  }
+  if (['1m', '5m', '15m', '30m', '60m'].includes(pcode)) {
+    const openTtl = pcode === '1m' ? 15000 : 30000;
+    return (!openNow && maxYmd >= expYmd) || ageMs < openTtl;
+  }
+  if (pcode === '1d') {
+    return (!openNow && maxYmd >= expYmd && localHit.bars.length >= 180) || ageMs < 8000;
+  }
+  if (pcode === '5d') {
+    return (!openNow && maxYmd >= expYmd && localHit.bars.length >= 500) || ageMs < 15000;
+  }
+  return false;
+}
+
+function patchBarsWithLiveQuote(bars, quote, mode, pcode) {
+  if (!Array.isArray(bars) || !bars.length || mode !== 'candle' || !quote?.last) return bars;
+  const px = toNum(quote.last);
+  if (px === null || px <= 0) return bars;
+  const last = bars[bars.length - 1];
+  const today = new Date().toISOString().slice(0, 10);
+  const isToday =
+    (pcode === '1D' && String(last.day || '').startsWith(today)) ||
+    (['1W', '1M', '1Q'].includes(pcode) && String(last.day || '').slice(0, 7) === today.slice(0, 7)) ||
+    (pcode === '1Y' && String(last.day || '').slice(0, 4) === today.slice(0, 4));
+  if (!isToday) return bars;
+  const copy = bars.slice();
+  const nextTail = {
+    ...last,
+    close: px,
+    high: Math.max(toNum(last.high, px), toNum(quote.high, px), px),
+    low: Math.min(toNum(last.low, px), toNum(quote.low, px) || px, px),
+  };
+  if (pcode === '1D') {
+    const qVol = toNum(quote.volume, 0);
+    const qAmt = toNum(quote.amount, 0);
+    if (qVol > toNum(last.volume, 0)) nextTail.volume = qVol;
+    if (qAmt > toNum(last.amount, 0)) nextTail.amount = qAmt;
+  }
+  copy[copy.length - 1] = nextTail;
+  return copy;
+}
+
+async function fetchKline(
+  rawSymbol,
+  {
+    period, scale = 240, days = 360, adj = 'qfq', include_f5 = true,
+    indicator_cfg = null, state_dir, force_network = false, background = false,
+  } = {}
+) {
+  if (!background) fgKlineSeq += 1;
+  const sym = await resolveSymbol(rawSymbol);
+  const effStateDir = state_dir || getDefaultStateDir();
+  const pcode = normalizePeriodCode(period ?? scale);
+  const adjMode = ['qfq', 'hfq', 'none'].includes(String(adj)) ? String(adj) : 'qfq';
+  const indCfg = normalizeIndicatorConfig(indicator_cfg);
+  const cfgSig = `${indCfg.ma.join(',')}|${indCfg.boll_n}|${indCfg.boll_k}`;
+  const lim = Math.min(2000, Math.max(60, Number(days) || 360));
+  const storeLim = Math.max(360, lim);
+  const ckey = `k2:${sym}:${pcode}:${adjMode}:${cfgSig}`;
+  const isIntra = pcode === '1d' || pcode === '5d';
+  const isDailyPlus = ['1D', '1W', '1M', '1Q', '1Y'].includes(pcode);
+  const memTtl = isIntra ? 4500 : isDailyPlus ? 90000 : 22000;
+
+  if (
+    liveStream.simulating &&
+    liveStream.symbol === sym &&
+    liveStream.period === pcode &&
+    Array.isArray(liveStream.bars) &&
+    liveStream.bars.length
+  ) {
+    return {
+      symbol: sym,
+      name: getCanonicalName(sym) || liveStream.quote?.name || sym,
+      period: pcode,
+      adj: adjMode,
+      mode: liveStream.mode,
+      prev_close: liveStream.prevClose,
+      exhausted: false,
+      bars: liveStream.bars,
+      quote: liveStream.quote,
+      f5: liveStream.f5,
+      drawings: loadSymbolDrawings(effStateDir, sym),
+      note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+    };
+  }
+  const cached = force_network ? null : cacheGet(ckey, memTtl);
+  if (
+    cached &&
+    Array.isArray(cached.bars) &&
+    (cached.bars.length >= lim || cached.exhausted || isIntra)
+  ) {
+    const liveQ =
+      liveStream.active && liveStream.symbol === sym && liveStream.quote
+        ? liveStream.quote
+        : cacheGet(`q:${sym}`, 2500);
+    let nextQuote = cached.quote;
+    let nextF5 = cached.f5;
+    if (liveQ) {
+      nextQuote = liveQ;
+    } else if (include_f5) {
+      const [freshQ, freshF5] = await Promise.all([
+        fetchQuotesMap([sym]).catch(() => ({})),
+        fetchF5Snapshot(sym, cached.quote).catch(() => null),
+      ]);
+      if (freshQ[sym]) nextQuote = freshQ[sym];
+      if (freshF5) nextF5 = freshF5;
+    }
+    let nextBars = cached.bars;
+    if (
+      liveStream.active &&
+      liveStream.symbol === sym &&
+      liveStream.period === pcode &&
+      Array.isArray(liveStream.bars) &&
+      liveStream.bars.length >= cached.bars.length
+    ) {
+      nextBars = liveStream.bars.map((b) => ({ ...b }));
+    } else if (nextQuote) {
+      nextBars = patchBarsWithLiveQuote(cached.bars, nextQuote, cached.mode, pcode);
+    }
+    return {
+      ...cached,
+      quote: nextQuote,
+      f5: nextF5,
+      bars: nextBars,
+      name: getCanonicalName(sym) || nextQuote?.name || cached.name || sym,
+      drawings: loadSymbolDrawings(effStateDir, sym),
+      note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+    };
+  }
+
+  // Layer 1: Permanent SQLite row-level `ohlcv_bars` warehouse + `_egaf_watermarks`.
+  // Settled historical data (`isLocalSeriesUpToDate`) returns immediately with ZERO bar network I/O;
+  // when new trading days exist beyond `max_cursor`, serves local bars instantly and triggers only a
+  // small delta tail fetch (`delta_only: true`).
+  const localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
+    limit: Math.max(storeLim + 65, lim + 65),
+  });
+  const localUpToDate =
+    !force_network &&
+    localHit.bars.length > 0 &&
+    isLocalSeriesUpToDate(localHit, sym, pcode, Math.min(lim, 120));
+  if (
+    localUpToDate &&
+    (localHit.bars.length >= Math.min(lim, 60) || localHit.exhausted_head || isIntra)
+  ) {
+    const cleanDbBars = sanitizeBars(localHit.bars, sym, pcode);
+    if (cleanDbBars.length) {
+      let fastQ =
+        (liveStream.active && liveStream.symbol === sym && liveStream.quote) ||
+        cacheGet(`q:${sym}`, 5000) ||
+        lastGoodGet(`q:${sym}`);
+      let fastF5 =
+        include_f5
+          ? (liveStream.active && liveStream.symbol === sym && liveStream.f5) ||
+            cacheGet(`f5:${sym}`, 5000) ||
+            null
+          : null;
+      const upToDate = true;
+      if (!fastQ && include_f5 && isMarketSessionOpenNow(sym)) {
+        const [qm, f5Snap] = await Promise.all([
+          fetchQuotesMap([sym]).catch(() => ({})),
+          fetchF5Snapshot(sym).catch(() => null),
+        ]);
+        if (qm[sym]) fastQ = qm[sym];
+        if (f5Snap) fastF5 = f5Snap;
+      }
+      if (!fastQ) {
+        const tailClose = cleanDbBars[cleanDbBars.length - 1]?.close ?? null;
+        fastQ = {
+          symbol: sym,
+          name: getCanonicalName(sym) || sym,
+          market: marketTagOf(sym),
+          last: tailClose,
+          prev_close: localHit.prev_close,
+        };
+      }
+      if (localHit.mode === 'candle') {
+        enrichTechnicalIndicators(cleanDbBars, indCfg);
+      } else {
+        ensureIntradayAvg(cleanDbBars);
+      }
+      const viewBars = cleanDbBars.slice(-storeLim);
+      const patchedBars = patchBarsWithLiveQuote(viewBars, fastQ, localHit.mode, pcode);
+      const fastPrevClose =
+        pcode === '5d'
+          ? localHit.prev_close ?? viewBars[0]?.open ?? null
+          : toNum(fastQ.prev_close) ?? localHit.prev_close;
+      const fastRes = cacheSet(ckey, {
+        symbol: sym,
+        name: getCanonicalName(sym) || fastQ.name || sym,
+        period: pcode,
+        adj: adjMode,
+        mode: localHit.mode,
+        prev_close: fastPrevClose,
+        exhausted: !!localHit.exhausted_head,
+        from_local_db: true,
+        up_to_date: upToDate,
+        bars: patchedBars,
+        quote: fastQ,
+        f5: fastF5,
+        drawings: loadSymbolDrawings(effStateDir, sym),
+        note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+      });
+      syncLiveStreamBaseline(fastRes);
+      // Only fetch missing tail delta when watermark shows unsettled / newer sessions exist!
+      if (!upToDate && !bgKlineRefreshInFlight.has(ckey)) {
+        bgKlineRefreshInFlight.add(ckey);
+        fetchKline(sym, {
+          period: pcode, days: lim, adj: adjMode, include_f5: false,
+          indicator_cfg, state_dir: effStateDir, force_network: true, background: true,
+        })
+          .catch(() => {})
+          .finally(() => bgKlineRefreshInFlight.delete(ckey));
+      }
+      return fastRes;
+    }
+  }
+
+  // Compute optimal network fetch size: when `ohlcv_bars` already holds deep immutable history
+  // (`[min_cursor .. max_cursor]`) and we only need missing tail bars (`> max_cursor`), fetch
+  // ONLY the small delta window (`gap + overlap`) instead of re-downloading 425+ historical bars!
+  const localMaxYmd = String(localHit.watermark?.max_cursor || '').slice(0, 10);
+  const expTradeYmd = latestExpectedTradeDate(sym);
+  const canDeltaTail =
+    !isIntra &&
+    localHit.bars.length >= Math.max(lim, 120) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(localMaxYmd);
+  const gapWeekdays = canDeltaTail ? countWeekdaysBetween(localMaxYmd, expTradeYmd) : 999;
+  const candleFetchLim = canDeltaTail
+    ? pcode === '1D'
+      ? Math.min(storeLim + 65, Math.max(10, gapWeekdays + 5))
+      : ['1W', '1M', '1Q', '1Y'].includes(pcode)
+        ? Math.min(storeLim + 65, Math.max(10, Math.ceil(gapWeekdays / 4) + 5))
+        : Math.min(640, Math.max(48, Math.max(1, gapWeekdays) * (pcode === '1m' ? 240 : 48) + 24))
+    : storeLim + 65;
+
+  // Layer 2: Parallel quote/F5 + Fast-Primary Tencent/Sina bar fetch (zero push2his WAF stall)
+  const wantQuote =
+    !(liveStream.active && liveStream.symbol === sym && liveStream.quote && !include_f5);
+  const metaPromise = Promise.all([
+    wantQuote ? fetchQuotesMap([sym]).catch(() => ({})) : Promise.resolve({ [sym]: liveStream.quote }),
+    include_f5 ? fetchF5Snapshot(sym).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  const secidPromise = resolveEmSecid(sym);
+  const isCnOrHk = /^(sh|sz|bj)\d{6}$/.test(sym) || sym.startsWith('hk');
+  let mode = isIntra ? 'intraday' : 'candle';
+  let bars = [];
+  let prevClose = null;
+
+  if (mode === 'intraday') {
+    const ndays = pcode === '5d' ? 5 : 1;
+    // Tencent minute/5d is ~86-130ms with zero WAF drops; use primary for CN/HK
+    if (isCnOrHk) {
+      try {
+        const tcIntra = await fetchTencentIntradayFallback(sym, ndays);
+        if (tcIntra?.bars?.length) {
+          bars = tcIntra.bars;
+          if (prevClose === null) prevClose = tcIntra.prevClose;
+        }
+      } catch { /* fall back to Eastmoney below */ }
+    }
+    const secid = !bars.length ? await secidPromise : null;
+    if (!bars.length && secid) {
+      try {
+        const trendsHost = ndays > 1 ? 'push2his.eastmoney.com' : 'push2.eastmoney.com';
+        const u = `https://${trendsHost}/api/qt/stock/trends2/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays}&iscr=0`;
+        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 2400 }))?.data;
+        prevClose = toNum(d?.preClose);
+        if (Array.isArray(d?.trends) && d.trends.length) {
+          bars = d.trends.map((line) => {
+            const p = String(line).split(',');
+            const close = toNum(p[2]);
+            const rawAvg = toNum(p[7]);
+            return {
+              day: ndays === 1 ? String(p[0]).slice(11, 16) : String(p[0]).slice(5, 16),
+              full_time: p[0],
+              open: toNum(p[1], close),
+              close,
+              high: toNum(p[3], close),
+              low: toNum(p[4], close),
+              volume: toNum(p[5], 0),
+              amount: toNum(p[6], 0),
+              avg:
+                rawAvg !== null && close !== null && rawAvg > close * 0.5 && rawAvg < close * 1.5
+                  ? rawAvg
+                  : null,
+            };
+          });
+          ensureIntradayAvg(bars);
+        }
+      } catch { /* fallback below */ }
+    }
+    if (!bars.length && !isCnOrHk) {
+      try {
+        const tcIntra = await fetchTencentIntradayFallback(sym, ndays);
+        if (tcIntra?.bars?.length) {
+          bars = tcIntra.bars;
+          if (prevClose === null) prevClose = tcIntra.prevClose;
+        }
+      } catch { /* fall back to 5m candle below */ }
+    }
+    if (!bars.length) mode = 'candle';
+  }
+
+  // Fast Tencent Primary for CN/HK candles (90-196ms, zero Eastmoney push2his WAF stall)
+  const runCandleFetch = async (targetFetchLim) => {
+    let fetched = [];
+    if (isDailyPlus && (isCnOrHk || sym.startsWith('yh_'))) {
+      try {
+        const tcBars = await fetchTencentCandleFallback(sym, pcode, adjMode, targetFetchLim);
+        if (tcBars.length) fetched = tcBars;
+      } catch { /* fail over below */ }
+    }
+    if (!fetched.length && ['1m', '5m', '15m', '30m', '60m'].includes(pcode) && /^(sh|sz|bj)\d{6}$/.test(sym)) {
+      try {
+        const tcMin = await fetchTencentMinuteBars(sym, pcode, targetFetchLim);
+        if (tcMin.length) fetched = tcMin;
+      } catch { /* fail over to Sina / Eastmoney below */ }
+    }
+    const kltMap = {
+      '1m': 1, '5m': 5, '15m': 15, '30m': 30, '60m': 60,
+      '1D': 101, '1W': 102, '1M': 103, '1Q': 104, '1Y': 106,
+    };
+    const fqtMap = { none: 0, qfq: 1, hfq: 2 };
+    const secid = !fetched.length ? await secidPromise : null;
+    if (!fetched.length && secid && kltMap[pcode]) {
+      try {
+        const u = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${kltMap[pcode]}&fqt=${fqtMap[adjMode] ?? 1}&end=20500101&lmt=${targetFetchLim}`;
+        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 2200 }))?.data;
+        if (Array.isArray(d?.klines) && d.klines.length) {
+          fetched = d.klines
+            .map((line) => {
+              const p = String(line).split(',');
+              const rawDt = String(p[0] || '');
+              return {
+                day: pcode.endsWith('m') ? rawDt.slice(5, 16) : rawDt.slice(0, 10),
+                full_time: rawDt,
+                open: toNum(p[1]),
+                close: toNum(p[2]),
+                high: toNum(p[3]),
+                low: toNum(p[4]),
+                volume: toNum(p[5], 0),
+                amount: toNum(p[6], 0),
+                amplitude: toNum(p[7]),
+                change_pct: toNum(p[8]),
+                change: toNum(p[9]),
+                turnover: toNum(p[10]),
+              };
+            })
+            .filter((b) => b.close !== null);
+        }
+      } catch { /* fail over below */ }
+    }
+    return fetched;
+  };
+
+  let fetchedFromFullPull = !canDeltaTail;
+  if (mode === 'candle') {
+    bars = await runCandleFetch(candleFetchLim);
+  }
+
+  if (!bars.length) {
+    mode = 'candle';
+    const isAgg = pcode === '1W' || pcode === '1M' || pcode === '1Q' || pcode === '1Y';
+    const scMap = { '1d': 5, '5d': 15, '1m': 1, '5m': 5, '15m': 15, '30m': 30, '60m': 60 };
+    const sc = scMap[pcode] || 240;
+    const fetchLim = pcode === '1Y' ? 2000 : isAgg ? 800 : storeLim + 65;
+    let rawBars = [];
+    try {
+      if (sym.startsWith('nf_')) {
+        const fut = sym.slice(3);
+        if (sc === 240) {
+          const url = `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${fut}=/InnerFuturesNewService.getDailyKLine?symbol=${fut}`;
+          const txt = await fetchText(url, { headers: SINA_HEADERS });
+          const l = txt.indexOf('[');
+          const r = txt.lastIndexOf(']');
+          if (l >= 0 && r > l) {
+            rawBars = JSON.parse(txt.slice(l, r + 1))
+              .slice(-fetchLim)
+              .map((x) => ({
+                day: x.d,
+                open: toNum(x.o),
+                high: toNum(x.h),
+                low: toNum(x.l),
+                close: toNum(x.c),
+                volume: toNum(x.v, 0),
+              }));
+          }
+        } else {
+          const effSc = [1, 5, 15, 30, 60].includes(sc) ? sc : 15;
+          const url = `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${fut}_${effSc}/InnerFuturesNewService.getFewMinLine?symbol=${fut}&type=${effSc}`;
+          const txt = await fetchText(url, { headers: SINA_HEADERS, encoding: 'gb18030' });
+          const l = txt.indexOf('[');
+          const r = txt.lastIndexOf(']');
+          if (l >= 0 && r > l) {
+            rawBars = JSON.parse(txt.slice(l, r + 1))
+              .slice(-fetchLim)
+              .map((x) => ({
+                day: String(x.d || '').slice(5, 16),
+                open: toNum(x.o),
+                high: toNum(x.h),
+                low: toNum(x.l),
+                close: toNum(x.c),
+                volume: toNum(x.v, 0),
+              }));
+          }
+        }
+      } else if (sym.startsWith('yh_') || sym.startsWith('hf_')) {
+        const yhMap = { hf_GC: 'GC=F', hf_SI: 'SI=F', hf_CL: 'CL=F', hf_OIL: 'BZ=F', hf_HG: 'HG=F' };
+        const yh = sym.startsWith('yh_') ? sym.slice(3) : yhMap[sym] || sym.slice(3);
+        const interval = pcode === '1Y' ? '1mo' : sc === 240 ? '1d' : `${sc}m`;
+        const range =
+          pcode === '1Y'
+            ? 'max'
+            : sc === 240
+              ? isAgg || fetchLim > 520
+                ? '10y'
+                : '2y'
+              : sc === 60
+                ? '3mo'
+                : sc >= 15
+                  ? '1mo'
+                  : '5d';
+        const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yh)}?range=${range}&interval=${interval}`;
+        const payload = JSON.parse(await fetchText(url));
+        const res = payload?.chart?.result?.[0];
+        if (res) {
+          const ts = res.timestamp || [];
+          const q = res.indicators?.quote?.[0] || {};
+          for (let i = 0; i < ts.length; i++) {
+            const o = toNum(q.open?.[i]);
+            const h = toNum(q.high?.[i]);
+            const l = toNum(q.low?.[i]);
+            const c = toNum(q.close?.[i]);
+            if (o === null || h === null || l === null || c === null) continue;
+            const d = new Date(ts[i] * 1000);
+            const dayStr =
+              sc === 240
+                ? d.toISOString().slice(0, 10)
+                : `${d.toISOString().slice(5, 10)} ${d.toISOString().slice(11, 16)}`;
+            rawBars.push({ day: dayStr, open: o, high: h, low: l, close: c, volume: toNum(q.volume?.[i], 0) });
+          }
+        }
+      } else if (/^(sh|sz|bj)\d{6}$/.test(sym)) {
+        const effSc = [5, 15, 30, 60, 240].includes(sc) ? sc : 240;
+        const url = `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${sym}&scale=${effSc}&ma=no&datalen=${fetchLim}`;
+        const arr = JSON.parse(await fetchText(url, { headers: SINA_HEADERS })) || [];
+        rawBars = arr
+          .map((r) => ({
+            day: effSc === 240 ? String(r.day).slice(0, 10) : String(r.day).slice(5, 16),
+            full_time: effSc === 240 ? String(r.day).slice(0, 10) : String(r.day).slice(0, 16),
+            open: toNum(r.open),
+            high: toNum(r.high),
+            low: toNum(r.low),
+            close: toNum(r.close),
+            volume: normalizeProviderVolume(sym, r.volume, 'sina-kline'),
+          }))
+          .filter((b) => b.close !== null);
+      }
+      if (isAgg) rawBars = aggregateDailyBars(rawBars, pcode);
+      enrichTechnicalIndicators(rawBars, indCfg);
+      bars = rawBars.slice(-storeLim);
+    } catch { /* fall through to lastGoodCache below */ }
+  }
+
+  const [qmap, f5] = await metaPromise;
+  const rawQuote = qmap[sym] || { symbol: sym, name: sym, market: marketTagOf(sym) };
+  const canonName = getCanonicalName(sym);
+  const quote = canonName
+    ? { ...rawQuote, name: canonName, decimals: isCnFundSym(sym) ? 3 : rawQuote.decimals ?? null }
+    : rawQuote;
+  if (prevClose === null) prevClose = toNum(quote.prev_close);
+
+  let isSyntheticStub = false;
+  if (!bars.length) {
+    const stale = lastGoodGet(ckey);
+    if (stale?.bars?.length) {
+      return {
+        ...stale,
+        quote: quote?.last ? quote : stale.quote,
+        f5: f5 || stale.f5,
+        stale: true,
+      };
+    }
+    const dbHit = getCachedBars(effStateDir, sym, pcode, adjMode, 0);
+    if (dbHit?.bars?.length) {
+      const cleanDbBars = sanitizeBars(dbHit.bars, sym, pcode);
+      if (cleanDbBars.length) {
+        if (indicator_cfg && dbHit.mode === 'candle') {
+          enrichTechnicalIndicators(cleanDbBars, indCfg);
+        }
+        return {
+          symbol: sym, name: quote.name || sym, period: pcode, adj: adjMode,
+          mode: dbHit.mode, prev_close: prevClose ?? dbHit.prev_close,
+          exhausted: dbHit.exhausted, bars: cleanDbBars, quote, f5,
+          drawings: loadSymbolDrawings(effStateDir, sym),
+          note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+          stale: true,
+        };
+      }
+    }
+    if (quote?.last) {
+      const px = quote.last;
+      isSyntheticStub = true;
+      bars = [
+        {
+          day: new Date().toISOString().slice(0, 10),
+          open: toNum(quote.open, px),
+          high: toNum(quote.high, px),
+          low: toNum(quote.low, px),
+          close: px,
+          volume: toNum(quote.volume, 0),
+          amount: toNum(quote.amount, 0),
+          ma5: px,
+          ma10: px,
+          ma20: px,
+        },
+      ];
+    }
+  }
+
+  // Never persist emergency 1-bar quote stubs into permanent `ohlcv_bars` or 90s memCache!
+  if (isSyntheticStub) {
+    return {
+      symbol: sym,
+      name: getCanonicalName(sym) || quote.name || sym,
+      period: pcode,
+      adj: adjMode,
+      mode,
+      prev_close: prevClose,
+      exhausted: false,
+      stale: true,
+      bars,
+      quote,
+      f5,
+      drawings: loadSymbolDrawings(effStateDir, sym),
+      note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+    };
+  }
+
+  let finalExhausted = Boolean(localHit.exhausted_head);
+  if (bars.length) {
+    bars = sanitizeBars(bars, sym, pcode);
+    if (mode === 'intraday') {
+      ensureIntradayAvg(bars);
+      const refOpen = toNum(bars[0]?.open) ?? toNum(bars[0]?.close);
+      if (
+        refOpen &&
+        refOpen > 0 &&
+        (!Number.isFinite(prevClose) || prevClose <= 0 || prevClose < refOpen * 0.35 || prevClose > refOpen * 2.8)
+      ) {
+        prevClose = refOpen;
+      }
+    }
+    const exh =
+      mode === 'candle' &&
+      fetchedFromFullPull &&
+      bars.length > 0 &&
+      bars.length < storeLim - 25;
+    let upRes = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, bars, {
+      mode,
+      prev_close: prevClose,
+      exhausted_head: fetchedFromFullPull ? exh : undefined,
+      allow_partial_drift_abort: canDeltaTail,
+    });
+    // If delta overlap detected a `qfq`/`hfq` dividend/split shift, re-pull full adjusted series once!
+    if (upRes.drift_need_full_refresh && mode === 'candle') {
+      const fullFetched = sanitizeBars(await runCandleFetch(storeLim + 65), sym, pcode);
+      if (fullFetched.length) {
+        fetchedFromFullPull = true;
+        const fullExh = fullFetched.length < storeLim - 25;
+        upRes = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, fullFetched, {
+          mode,
+          prev_close: prevClose,
+          exhausted_head: fullExh,
+          replace_all: true,
+        });
+      }
+    }
+    const mergedRowHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
+      limit: storeLim + 65,
+    });
+    if (mergedRowHit.bars.length) {
+      const mergedBars = sanitizeBars(mergedRowHit.bars, sym, pcode);
+      if (mode === 'candle') {
+        enrichTechnicalIndicators(mergedBars, indCfg);
+      } else {
+        ensureIntradayAvg(mergedBars);
+      }
+      bars = mergedBars.slice(-storeLim);
+      finalExhausted = Boolean(mergedRowHit.exhausted_head);
+    } else if (mode === 'candle') {
+      enrichTechnicalIndicators(bars, indCfg);
+      bars = bars.slice(-storeLim);
+      finalExhausted = exh;
+    }
+  }
+  const result = cacheSet(ckey, {
+    symbol: sym,
+    name: getCanonicalName(sym) || quote.name || sym,
+    period: pcode,
+    adj: adjMode,
+    mode,
+    prev_close: prevClose,
+    exhausted: finalExhausted,
+    bars,
+    quote,
+    f5,
+    drawings: loadSymbolDrawings(effStateDir, sym),
+    note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+  });
+  syncLiveStreamBaseline(result);
+  return result;
+}
+
+// Bounded-concurrency sibling-period warmer for instant (0ms) period switching.
+// Yields immediately whenever a new foreground `fetchKline` click arrives.
+async function prefetchKlinePeriods(
+  rawSymbol,
+  { periods = [], adj = 'qfq', days = 360, indicator_cfg = null, state_dir } = {}
+) {
+  const startFg = fgKlineSeq;
+  const sym = await resolveSymbol(rawSymbol);
+  const effStateDir = state_dir || getDefaultStateDir();
+  const list = Array.isArray(periods) ? periods.filter(Boolean).slice(0, 12) : [];
+  const items = [];
+  const conc = 2;
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(conc, list.length) }, async () => {
+      while (cursor < list.length) {
+        if (fgKlineSeq !== startFg) break;
+        const pcode = list[cursor++];
+        try {
+          const kl = await fetchKline(sym, {
+            period: pcode,
+            days,
+            adj,
+            include_f5: false,
+            indicator_cfg,
+            state_dir: effStateDir,
+            background: true,
+          });
+          if (kl?.bars?.length) items.push(kl);
+        } catch { /* best-effort prefetch */ }
+      }
+    })
+  );
+  return { symbol: sym, items };
+}
+
+
+// Latest expected trading weekday (`YYYY-MM-DD') in SYMBOL's native exchange timezone
+// (New York `< 09:30 ET` for US symbols `yh_*`, Shanghai `< 09:25 CST` for CN/HK).
+function latestExpectedTradeDate(sym = '') {
+  const s = String(sym || '');
+  const isUs = s.startsWith('yh_') && !s.includes('USDCNH');
+  const tz = isUs ? 'America/New_York' : 'Asia/Shanghai';
+  const openCutoff = isUs ? '09:30' : '09:25';
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    weekday: 'short',
+    hour12: false,
+  });
+  const now = new Date();
+  const parts = fmt.formatToParts(now);
+  const get = (t) => parts.find((p) => p.type === t)?.value || '';
+  const hhmm = `${get('hour') === '24' ? '00' : get('hour')}:${get('minute')}`;
+  const stepBackInitial = hhmm < openCutoff ? 1 : 0;
+  const cursor = new Date(now.getTime() - stepBackInitial * 86400000);
+  for (let guard = 0; guard < 5; guard++) {
+    const p = fmt.formatToParts(cursor);
+    const wd = p.find((x) => x.type === 'weekday')?.value || '';
+    if (wd !== 'Sat' && wd !== 'Sun') {
+      const y = p.find((x) => x.type === 'year')?.value;
+      const m = p.find((x) => x.type === 'month')?.value;
+      const d = p.find((x) => x.type === 'day')?.value;
+      return `${y}-${m}-${d}`;
+    }
+    cursor.setTime(cursor.getTime() - 86400000);
+  }
+  return now.toISOString().slice(0, 10);
+}
+
+function countWeekdaysBetween(fromYmd, toYmd) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromYmd) || !/^\d{4}-\d{2}-\d{2}$/.test(toYmd)) return 0;
+  if (fromYmd >= toYmd) return 0;
+  const t0 = Date.parse(`${fromYmd}T00:00:00Z`);
+  const t1 = Date.parse(`${toYmd}T00:00:00Z`);
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) return 0;
+  let days = 0;
+  for (let t = t0 + 86400000; t <= t1; t += 86400000) {
+    const wd = new Date(t).getUTCDay();
+    if (wd !== 0 && wd !== 6) days += 1;
+  }
+  return days;
+}
+
+function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols = []) {
+  const effStateDir = stateDir || getDefaultStateDir();
+  const targets = [...new Set([...(benchmarkSymbols || []), ...(watchSymbols || [])].filter(Boolean))];
+  const expectedDate = latestExpectedTradeDate();
+  const lastSyncDate = getMeta(effStateDir, 'last_sync_trade_date') || '';
+  const lastSyncAt = getMeta(effStateDir, 'last_sync_at') || '';
+  const watermarks = listSymbolDailyWatermarks(effStateDir, targets);
+  const unsynced = [];
+  for (const sym of targets) {
+    const wm = watermarks.get(sym);
+    const symExpected = latestExpectedTradeDate(sym);
+    if (!wm || !wm.last_day || wm.last_day < symExpected || wm.count < 60) {
+      unsynced.push(sym);
+    }
+  }
+  const missingDays = lastSyncDate
+    ? countWeekdaysBetween(lastSyncDate, expectedDate)
+    : unsynced.length > 0
+      ? 1
+      : 0;
+  const stats = getDbStats(effStateDir);
+  return {
+    expected_trade_date: expectedDate,
+    last_sync_date: lastSyncDate,
+    last_sync_at: lastSyncAt,
+    target_count: targets.length,
+    synced_count: Math.max(0, targets.length - unsynced.length),
+    unsynced_count: unsynced.length,
+    unsynced_symbols: unsynced.slice(0, 32),
+    missing_trade_days: unsynced.length > 0 ? Math.max(1, missingDays) : 0,
+    needs_sync: unsynced.length > 0,
+    db_stats: stats,
+  };
+}
+
+let activeWarehouseSyncPromise = null;
+
+async function syncMarketDataWarehouse(
+  stateDir,
+  { symbols = [], periods = ['1D', '1W', '1M', '60m'], days = 750, onProgress = null } = {}
+) {
+  if (activeWarehouseSyncPromise) return activeWarehouseSyncPromise;
+  const effStateDir = stateDir || getDefaultStateDir();
+  const uniqSyms = [];
+  for (const s of symbols || []) {
+    try {
+      const n = await resolveSymbol(s);
+      if (n && !uniqSyms.includes(n)) uniqSyms.push(n);
+    } catch { /* skip */ }
+  }
+  const effPeriods = Array.isArray(periods) && periods.length ? periods : ['1D', '1W', '1M', '60m'];
+  activeWarehouseSyncPromise = (async () => {
+    const t0 = Date.now();
+    let done = 0;
+    let seriesUpdated = 0;
+    const conc = 3;
+    let idx = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(conc, uniqSyms.length) }, async () => {
+        while (idx < uniqSyms.length) {
+          const sym = uniqSyms[idx++];
+          for (const pcode of effPeriods) {
+            try {
+              const kl = await fetchKline(sym, {
+                period: pcode,
+                days: pcode === '1D' ? days : 360,
+                adj: 'qfq',
+                include_f5: false,
+                state_dir: effStateDir,
+                force_network: false,
+                background: true,
+              });
+              if (kl?.bars?.length) seriesUpdated += 1;
+            } catch { /* best-effort per symbol */ }
+          }
+          done += 1;
+          if (typeof onProgress === 'function') {
+            try {
+              onProgress({ done, total: uniqSyms.length, symbol: sym, series_updated: seriesUpdated });
+            } catch { /* ignore */ }
+          }
+        }
+      })
+    );
+    const tradeDate = latestExpectedTradeDate();
+    const stamp = nowStamp();
+    setMeta(effStateDir, 'last_sync_trade_date', tradeDate);
+    setMeta(effStateDir, 'last_sync_at', stamp);
+    return {
+      synced_symbols: done,
+      total_symbols: uniqSyms.length,
+      series_updated: seriesUpdated,
+      trade_date: tradeDate,
+      synced_at: stamp,
+      elapsed_ms: Date.now() - t0,
+      db_stats: getDbStats(effStateDir),
+    };
+  })().finally(() => {
+    activeWarehouseSyncPromise = null;
+  });
+  return activeWarehouseSyncPromise;
+}
+
+
+export {
+  fetchTencentIntradayFallback, fetchTencentMinuteBars, fetchTencentCandleFallback,
+  fetchKline, prefetchKlinePeriods, isMarketSessionOpenNow,
+  latestExpectedTradeDate, getMarketDataSyncStatus, syncMarketDataWarehouse,
+};

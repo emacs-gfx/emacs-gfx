@@ -1,7 +1,7 @@
 EGFX_DIR ?= $(firstword $(wildcard ../egfx ../../packages/egfx))
 LOAD_PATH = -L . -L lisp -L tests -L $(EGFX_DIR)
 SOURCES = lisp/egaf-signal.el lisp/egaf-store.el lisp/egaf-async.el lisp/egaf-nodejs.el \
-          lisp/egaf-animation.el lisp/egaf-theme.el \
+          lisp/egaf-db.el lisp/egaf-animation.el lisp/egaf-theme.el \
           lisp/egaf-css-selector.el lisp/egaf-css-cascade.el lisp/egaf-css.el \
           lisp/egaf-style.el lisp/egaf-node.el \
           lisp/egaf-component.el lisp/egaf-layout.el lisp/egaf-motion.el \

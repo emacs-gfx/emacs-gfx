@@ -322,10 +322,14 @@ and toolchain variables directly instead of assuming `~' equals `%USERPROFILE%'.
                   (and progfiles86 (egaf-nodejs--join-dir progfiles86 "nodejs"))
                   "C:/Program Files/nodejs"
                   "C:/Program Files (x86)/nodejs"
+                  "C:/nvm4w/nodejs"
+                  "D:/nvm4w/nodejs"
                   "D:/Program Files/nodejs"
                   "D:/Apps/nodejs"
                   "D:/nodejs"
                   "C:/nodejs"
+                  "E:/Program Files/nodejs"
+                  "E:/nodejs"
                   (and localapp (egaf-nodejs--join-dir localapp "Programs/nodejs"))
                   (and localapp (egaf-nodejs--join-dir localapp "Volta/bin"))
                   (and userprof (egaf-nodejs--join-dir userprof ".volta/bin"))
@@ -333,6 +337,12 @@ and toolchain variables directly instead of assuming `~' equals `%USERPROFILE%'.
                   (and scoop (egaf-nodejs--join-dir scoop "shims"))
                   (and scoop (egaf-nodejs--join-dir scoop "apps/nodejs/current"))
                   (and scoop (egaf-nodejs--join-dir scoop "apps/nodejs-lts/current"))
+                  "C:/scoop/shims"
+                  "C:/scoop/apps/nodejs/current"
+                  "C:/scoop/apps/nodejs-lts/current"
+                  "D:/scoop/shims"
+                  "D:/scoop/apps/nodejs/current"
+                  "D:/scoop/apps/nodejs-lts/current"
                   (and scoop-glob (egaf-nodejs--join-dir scoop-glob "shims"))
                   (and mise-data (egaf-nodejs--join-dir mise-data "shims"))
                   (and nodist (egaf-nodejs--join-dir nodist "bin"))
@@ -342,8 +352,11 @@ and toolchain variables directly instead of assuming `~' equals `%USERPROFILE%'.
                   "C:/msys64/mingw64/bin"
                   "C:/msys64/usr/bin")
             (when localapp
-              (egaf-nodejs--safe-wildcards
-               (egaf-nodejs--join-dir localapp "fnm_multishells/*")))
+              (append
+               (egaf-nodejs--safe-wildcards
+                (egaf-nodejs--join-dir localapp "fnm_multishells/*"))
+               (egaf-nodejs--safe-wildcards
+                (egaf-nodejs--join-dir localapp "Microsoft/WinGet/Packages/OpenJS.NodeJS*/*"))))
             (egaf-nodejs--sort-versions-desc
              (append
               (when fnm-dir
@@ -400,40 +413,50 @@ and toolchain variables directly instead of assuming `~' equals `%USERPROFILE%'.
     (cl-delete-duplicates (mapcar #'expand-file-name dirs)
                           :test #'equal :from-end t)))
 
+(defun egaf-nodejs--getenv-ci (name)
+  "Look up environment variable NAME case-insensitively."
+  (or (getenv name)
+      (let ((needle (concat (downcase name) "=")))
+        (cl-loop for entry in process-environment
+                 when (string-prefix-p needle (downcase entry))
+                 return (substring entry (length needle))))))
+
 (defun egaf-nodejs--expand-win-env (str)
-  "Expand `%VAR%' Windows environment references in STR."
+  "Expand `%VAR%' Windows environment references in STR safely at any offset."
   (replace-regexp-in-string
    "%\\([^%]+\\)%"
    (lambda (m)
-     (or (getenv (match-string 1 m)) m))
+     (let ((var (substring m 1 (1- (length m)))))
+       (or (egaf-nodejs--getenv-ci var) m)))
    str t t))
 
 (defun egaf-nodejs--windows-registry-path-dirs ()
   "Read fresh User & Machine `Path' entries from Windows Registry.
 Recovers newly installed Node.js without requiring an Emacs restart."
   (when (eq system-type 'windows-nt)
-    (let* ((sysroot (or (egaf-nodejs--env-dir "SystemRoot") "C:/Windows"))
-           (reg (or (let ((p (expand-file-name "System32/reg.exe" sysroot)))
-                      (and (file-exists-p p) p))
-                    (executable-find "reg.exe")))
-           (out nil))
-      (when reg
-        (dolist (key '("HKCU\\Environment"
-                       "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"))
-          (when-let* ((raw
-                       (ignore-errors
-                         (with-temp-buffer
-                           (when (zerop (call-process reg nil t nil "query" key "/v" "Path"))
-                             (buffer-string))))))
-            (when (string-match "REG_\\(?:EXPAND_\\)?SZ[ \t]+\\(.+\\)" raw)
-              (let ((val (egaf-nodejs--expand-win-env (string-trim (match-string 1 raw)))))
-                (dolist (seg (split-string val ";" t "[ \t\r\n\"]+"))
-                  (let ((d (replace-regexp-in-string "\\\\" "/" seg)))
-                    (when (and (not (string-empty-p d))
-                               (file-directory-p d)
-                               (not (member d out)))
-                      (push d out)))))))))
-      (nreverse out))))
+    (ignore-errors
+      (let* ((sysroot (or (egaf-nodejs--env-dir "SystemRoot") "C:/Windows"))
+             (reg (or (let ((p (expand-file-name "System32/reg.exe" sysroot)))
+                        (and (file-exists-p p) p))
+                      (executable-find "reg.exe")))
+             (out nil))
+        (when reg
+          (dolist (key '("HKCU\\Environment"
+                         "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"))
+            (when-let* ((raw
+                         (ignore-errors
+                           (with-temp-buffer
+                             (when (zerop (call-process reg nil t nil "query" key "/v" "Path"))
+                               (buffer-string))))))
+              (when (string-match "REG_\\(?:EXPAND_\\)?SZ[ \t]+\\(.+\\)" raw)
+                (let ((val (egaf-nodejs--expand-win-env (string-trim (match-string 1 raw)))))
+                  (dolist (seg (split-string val ";" t "[ \t\r\n\"]+"))
+                    (let ((d (replace-regexp-in-string "\\\\" "/" seg)))
+                      (when (and (not (string-empty-p d))
+                                 (file-directory-p d)
+                                 (not (member d out)))
+                        (push d out)))))))))
+        (nreverse out)))))
 
 (defun egaf-nodejs--install-hint (&optional sys-type)
   "Return OS-appropriate Node.js installation guidance string."
@@ -696,31 +719,76 @@ repository layouts on Windows where build directories omit `scripts/'."
     (insert-file-contents-literally file)
     (downcase (secure-hash 'sha256 (current-buffer)))))
 
-(defun egaf-nodejs--curl-command (url dest)
-  "Return `(PROGRAM . ARGS)' for downloading URL into DEST via `curl', or nil."
+(defun egaf-nodejs--win-path (path)
+  "Convert PATH to native Windows backslash form safely on all builds."
+  (if (fboundp 'w32-convert-standard-filename)
+      (convert-standard-filename path)
+    (replace-regexp-in-string "/" "\\\\" path)))
+
+(defun egaf-nodejs--download-commands (url dest)
+  "Return ordered shell-free command lists downloading URL into DEST.
+On Windows, chains `System32/curl.exe' (`--ssl-no-revoke') -> PowerShell
+`Invoke-WebRequest' (`Tls12' + WinINET system proxy support) so downloads
+succeed across direct, Clash/SingBox proxy, and enterprise TLS environments."
   (let* ((win-p (eq system-type 'windows-nt))
          (sysroot (and win-p (or (egaf-nodejs--env-dir "SystemRoot") "C:/Windows")))
          (sys-curl (and sysroot
                         (let ((p (expand-file-name "System32/curl.exe" sysroot)))
                           (and (file-exists-p p) p))))
-         (curl (or sys-curl (executable-find "curl"))))
+         (curl (or sys-curl (executable-find "curl")))
+         (out-path (if win-p (egaf-nodejs--win-path dest) dest))
+         (cmds nil))
     (when curl
-      (cons curl
-            (append (list "-fsSL" "--retry" "2" "--retry-delay" "1"
-                          "--connect-timeout" "15" "--max-time" "300")
-                    (when sys-curl '("--ssl-no-revoke"))
-                    (list "-o" dest url))))))
+      (push (cons curl
+                  (append (list "-fsSL" "--retry" "2" "--retry-delay" "1"
+                                "--connect-timeout" "15" "--max-time" "300")
+                          (when sys-curl '("--ssl-no-revoke"))
+                          (list "-o" out-path url)))
+            cmds))
+    (when win-p
+      (let ((ps (or (and sysroot
+                         (let ((p (expand-file-name
+                                   "System32/WindowsPowerShell/v1.0/powershell.exe"
+                                   sysroot)))
+                           (and (file-exists-p p) p)))
+                    (executable-find "powershell.exe")
+                    (executable-find "pwsh")))
+            (esc (lambda (s) (replace-regexp-in-string "'" "''" s t t))))
+        (when ps
+          (push (list ps "-NoProfile" "-NonInteractive" "-ExecutionPolicy" "Bypass"
+                      "-Command"
+                      (format
+                       "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '%s' -OutFile '%s'"
+                       (funcall esc url) (funcall esc out-path)))
+                cmds))))
+    (nreverse cmds)))
 
-(defun egaf-nodejs--extract-command (archive entry stage-dir dest-bin)
-  "Return shell-free command list extracting ENTRY from ARCHIVE into STAGE-DIR.
-On Windows `.zip' archives, prefers built-in `System32/tar.exe' (bsdtar,
-avoiding MSYS2 GNU tar which cannot read ZIP), with PowerShell single-entry
-`ZipFile' extraction as fallback."
-  (let ((zip-p (string-suffix-p ".zip" (downcase archive))))
+(defun egaf-nodejs--curl-command (url dest)
+  "Return primary `(PROGRAM . ARGS)' command for downloading URL into DEST."
+  (car (egaf-nodejs--download-commands url dest)))
+
+(defun egaf-nodejs--compact-err (text)
+  "Collapse multi-line subprocess stderr TEXT into a concise single line."
+  (let ((flat (string-trim
+               (replace-regexp-in-string "[ \t\r\n]+" " " (or text "")))))
+    (if (> (length flat) 160)
+        (concat (substring flat 0 157) "…")
+      flat)))
+
+(defun egaf-nodejs--extract-commands (archive spec stage-dir dest-bin)
+  "Return ordered list of shell-free command lists extracting SPEC from ARCHIVE.
+Checks `(plist-get SPEC :archive)' (never a `.part' suffix!) to detect `.zip',
+and on Windows chains `System32/tar.exe' (bsdtar) -> PowerShell `ZipFile'
+single-entry extraction so MSYS2/Git `/usr/bin/tar' is never invoked on ZIPs
+and any failure in `tar.exe' automatically falls back to PowerShell."
+  (let* ((spec-arc (or (plist-get spec :archive) archive))
+         (entry (plist-get spec :entry))
+         (zip-p (or (string-suffix-p ".zip" (downcase spec-arc))
+                    (string-suffix-p ".zip" (downcase archive)))))
     (cond
      ((not zip-p)
       (let ((tar (executable-find "tar")))
-        (when tar (list tar "-xzf" archive "-C" stage-dir entry))))
+        (when tar (list (list tar "-xzf" archive "-C" stage-dir entry)))))
      ((eq system-type 'windows-nt)
       (let* ((sysroot (or (egaf-nodejs--env-dir "SystemRoot") "C:/Windows"))
              (bsdtar (let ((p (expand-file-name "System32/tar.exe" sysroot)))
@@ -729,19 +797,25 @@ avoiding MSYS2 GNU tar which cannot read ZIP), with PowerShell single-entry
                                "System32/WindowsPowerShell/v1.0/powershell.exe" sysroot)))
                        (and (file-exists-p p) p))
                      (executable-find "powershell.exe")
-                     (executable-find "pwsh"))))
-        (cond
-         (bsdtar
-          (list bsdtar "-xf" archive "-C" stage-dir entry))
-         (ps
+                     (executable-find "pwsh")))
+             (win-arc (egaf-nodejs--win-path archive))
+             (win-stage (egaf-nodejs--win-path stage-dir))
+             (win-dest (egaf-nodejs--win-path dest-bin))
+             (cmds nil))
+        (when bsdtar
+          (push (list bsdtar "-xf" win-arc "-C" win-stage entry) cmds))
+        (when ps
           (let ((esc (lambda (s) (replace-regexp-in-string "'" "''" s t t))))
-            (list ps "-NoProfile" "-NonInteractive" "-Command"
-                  (format
-                   "Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead('%s'); try { $e=$z.GetEntry('%s'); if(-not $e){throw 'entry missing'}; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e,'%s',$true) } finally { $z.Dispose() }"
-                   (funcall esc archive) (funcall esc entry) (funcall esc dest-bin))))))))
+            (push (list ps "-NoProfile" "-NonInteractive" "-ExecutionPolicy" "Bypass"
+                        "-Command"
+                        (format
+                         "Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead('%s'); try { $e=$z.GetEntry('%s'); if(-not $e){throw 'entry missing'}; [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e,'%s',$true) } finally { $z.Dispose() }"
+                         (funcall esc win-arc) (funcall esc entry) (funcall esc win-dest)))
+                  cmds)))
+        (nreverse cmds)))
      (t
       (let ((unzip (executable-find "unzip")))
-        (when unzip (list unzip "-o" "-q" archive entry "-d" stage-dir)))))))
+        (when unzip (list (list unzip "-o" "-q" archive entry "-d" stage-dir))))))))
 
 (defun egaf-nodejs--mirror-candidate-urls (archive)
   "Build ordered download URLs for ARCHIVE from `egaf-nodejs-mirror-urls'."
@@ -753,8 +827,44 @@ avoiding MSYS2 GNU tar which cannot read ZIP), with PowerShell single-entry
              archive))
    (or egaf-nodejs-mirror-urls '("https://nodejs.org/dist"))))
 
+(defun egaf-nodejs--run-download-cmds (cmds archive on-ok on-fail last-err)
+  "Try download CMDS sequentially for ARCHIVE; call ON-OK or ON-FAIL."
+  (if (null cmds)
+      (funcall on-fail last-err)
+    (when (file-exists-p archive) (ignore-errors (delete-file archive)))
+    (let ((cmd (car cmds))
+          (rest (cdr cmds))
+          (process-connection-type nil)
+          (err-buf (generate-new-buffer " *egaf-nodejs-dl*")))
+      (setq egaf-nodejs--active-proc
+            (make-process
+             :name "egaf-nodejs-download"
+             :buffer err-buf
+             :noquery t
+             :command cmd
+             :sentinel
+             (lambda (proc _ev)
+               (when (memq (process-status proc) '(exit signal))
+                 (let ((rc (process-exit-status proc))
+                       (out (when (buffer-live-p err-buf)
+                              (with-current-buffer err-buf
+                                (egaf-nodejs--compact-err (buffer-string))))))
+                   (when (buffer-live-p err-buf) (kill-buffer err-buf))
+                   (if (and (eq (process-status proc) 'exit)
+                            (zerop rc)
+                            (file-exists-p archive)
+                            (> (or (file-attribute-size (file-attributes archive)) 0) 0))
+                       (funcall on-ok)
+                     (when (file-exists-p archive) (ignore-errors (delete-file archive)))
+                     (egaf-nodejs--run-download-cmds
+                      rest archive on-ok on-fail
+                      (format "%s exit %s%s"
+                              (file-name-nondirectory (car cmd))
+                              rc
+                              (if (and out (not (string-empty-p out)))
+                                  (concat ": " out) ""))))))))))))
+
 (defun egaf-nodejs--file-url-to-path (url)
-  "Convert `file://' URL to a local filesystem path."
   (let* ((raw (if (string-match-p "\\`file://[A-Za-z]:" url)
                   (url-unhex-string (substring url 7))
                 (url-unhex-string
@@ -764,14 +874,101 @@ avoiding MSYS2 GNU tar which cannot read ZIP), with PowerShell single-entry
         (substring raw 1)
       raw)))
 
-(defun egaf-nodejs--install-extract-and-verify (archive spec target-bin stage-dir)
+(defun egaf-nodejs--staging-dir (cache)
+  "Return a writable staging directory for `curl'/`tar' (pure-ASCII on Windows).
+Windows `System32/curl.exe' uses narrow CRT `fopen' and fails with exit 23 on
+non-ASCII paths (e.g. Chinese Windows usernames); falling back to `%PUBLIC%'
+keeps external download/extract tools on pure-ASCII paths while Emacs wide-char
+file primitives move the verified `node.exe' into CACHE."
+  (if (and (eq system-type 'windows-nt)
+           (string-match-p "[^\000-\177]" cache))
+      (let* ((pub (or (egaf-nodejs--env-dir "PUBLIC") "C:/Users/Public"))
+             (cand (expand-file-name
+                    (format "egaf-nodejs-stage-%d" (emacs-pid)) pub)))
+        (condition-case nil
+            (progn
+              (make-directory cand t)
+              cand)
+          (error cache)))
+    cache))
+
+(defun egaf-nodejs--atomic-install-binary (src target-bin)
+  "Atomically install extracted binary SRC to TARGET-BIN across drives/encodings."
+  (make-directory (file-name-directory target-bin) t)
+  (let ((tmp-dest (format "%s.tmp.%d" target-bin (emacs-pid))))
+    (unwind-protect
+        (progn
+          (copy-file src tmp-dest t)
+          (unless (eq system-type 'windows-nt)
+            (set-file-modes tmp-dest #o755))
+          (rename-file tmp-dest target-bin t))
+      (when (file-exists-p tmp-dest)
+        (ignore-errors (delete-file tmp-dest))))))
+
+(defun egaf-nodejs--run-extract-chain (cmds staged-bin direct-bin target-bin cleanup last-err)
+  "Try extraction CMDS sequentially until STAGED-BIN or DIRECT-BIN exists."
+  (if (null cmds)
+      (progn
+        (funcall cleanup)
+        (egaf-nodejs--finish-install
+         nil nil (or last-err "解压失败 (所有解压方式均未成功)")))
+    (let ((cmd (car cmds))
+          (rest (cdr cmds))
+          (process-connection-type nil)
+          (err-buf (generate-new-buffer " *egaf-nodejs-extract*")))
+      (setq egaf-nodejs--active-proc
+            (make-process
+             :name "egaf-nodejs-extract"
+             :buffer err-buf
+             :noquery t
+             :command cmd
+             :sentinel
+             (lambda (proc _ev)
+               (when (memq (process-status proc) '(exit signal))
+                 (let* ((rc (process-exit-status proc))
+                        (raw-out (when (buffer-live-p err-buf)
+                                   (with-current-buffer err-buf
+                                     (buffer-string))))
+                        (out (egaf-nodejs--compact-err raw-out))
+                        (src (and (eq (process-status proc) 'exit)
+                                  (zerop rc)
+                                  (cond ((file-exists-p staged-bin) staged-bin)
+                                        ((file-exists-p direct-bin) direct-bin)
+                                        (t nil)))))
+                   (when (buffer-live-p err-buf) (kill-buffer err-buf))
+                   (if (null src)
+                       (egaf-nodejs--run-extract-chain
+                        rest staged-bin direct-bin target-bin cleanup
+                        (format "解压失败 (exit %s)%s"
+                                rc (if (string-empty-p out) "" (concat ": " out))))
+                     (condition-case err
+                         (progn
+                           (egaf-nodejs--atomic-install-binary src target-bin)
+                           (funcall cleanup)
+                           (let ((info (egaf-nodejs--probe-binary
+                                        target-bin 18 'managed nil)))
+                             (if (plist-get info :ok)
+                                 (egaf-nodejs--finish-install t info nil)
+                               (ignore-errors (delete-file target-bin))
+                               (egaf-nodejs--finish-install
+                                nil nil
+                                (or (plist-get info :detail)
+                                    "内置 Node.js 自检失败")))))
+                       (error
+                        (funcall cleanup)
+                        (egaf-nodejs--finish-install
+                         nil nil (error-message-string err)))))))))))))
+
+(defun egaf-nodejs--install-extract-and-verify (archive spec target-bin stage-dir &optional stage-root)
   "Verify ARCHIVE SHA-256, extract single Node binary into TARGET-BIN, smoke-test."
   (let ((want-sha (downcase (plist-get spec :sha256)))
         (entry (plist-get spec :entry))
         (cleanup (lambda ()
                    (when (file-exists-p archive) (ignore-errors (delete-file archive)))
                    (when (file-directory-p stage-dir)
-                     (ignore-errors (delete-directory stage-dir t))))))
+                     (ignore-errors (delete-directory stage-dir t)))
+                   (when (and stage-root (file-directory-p stage-root))
+                     (ignore-errors (delete-directory stage-root t))))))
     (egaf-nodejs--set-install-state t 'verifying "正在校验内置 Node.js SHA-256 完整性…")
     (let ((actual (condition-case err
                       (egaf-nodejs--file-sha256 archive)
@@ -790,71 +987,28 @@ avoiding MSYS2 GNU tar which cannot read ZIP), with PowerShell single-entry
           (make-directory (file-name-directory target-bin) t)
           (let* ((staged-bin (expand-file-name entry stage-dir))
                  (direct-bin (expand-file-name (file-name-nondirectory target-bin) stage-dir))
-                 (cmd (egaf-nodejs--extract-command archive entry stage-dir direct-bin)))
-            (if (null cmd)
+                 (cmds (egaf-nodejs--extract-commands archive spec stage-dir direct-bin)))
+            (if (null cmds)
                 (progn
                   (funcall cleanup)
                   (egaf-nodejs--finish-install nil nil "系统缺少解压工具 (tar / powershell / unzip)"))
               (egaf-nodejs--set-install-state
                t 'extracting (format "正在解压 %s…" (file-name-nondirectory target-bin)))
-              (let ((process-connection-type nil)
-                    (err-buf (generate-new-buffer " *egaf-nodejs-extract*")))
-                (setq egaf-nodejs--active-proc
-                      (make-process
-                       :name "egaf-nodejs-extract"
-                       :buffer err-buf
-                       :noquery t
-                       :command cmd
-                       :sentinel
-                       (lambda (proc _ev)
-                         (when (memq (process-status proc) '(exit signal))
-                           (let ((rc (process-exit-status proc))
-                                 (out (when (buffer-live-p err-buf)
-                                        (with-current-buffer err-buf
-                                          (string-trim (buffer-string))))))
-                             (when (buffer-live-p err-buf) (kill-buffer err-buf))
-                             (if (not (and (eq (process-status proc) 'exit) (zerop rc)))
-                                 (progn
-                                   (funcall cleanup)
-                                   (egaf-nodejs--finish-install
-                                    nil nil (format "解压失败 (exit %s)%s"
-                                                    rc (if (and out (not (string-empty-p out)))
-                                                           (concat ": " out) ""))))
-                               (let ((src (cond ((file-exists-p staged-bin) staged-bin)
-                                                ((file-exists-p direct-bin) direct-bin)
-                                                (t nil))))
-                                 (if (null src)
-                                     (progn
-                                       (funcall cleanup)
-                                       (egaf-nodejs--finish-install
-                                        nil nil "压缩包中未找到 Node.js 可执行文件"))
-                                   (condition-case err
-                                       (progn
-                                         (unless (eq system-type 'windows-nt)
-                                           (set-file-modes src #o755))
-                                         (rename-file src target-bin t)
-                                         (funcall cleanup)
-                                         (let ((info (egaf-nodejs--probe-binary
-                                                      target-bin 18 'managed nil)))
-                                           (if (plist-get info :ok)
-                                               (egaf-nodejs--finish-install t info nil)
-                                             (ignore-errors (delete-file target-bin))
-                                             (egaf-nodejs--finish-install
-                                              nil nil
-                                              (or (plist-get info :detail)
-                                                  "内置 Node.js 自检失败")))))
-                                     (error
-                                      (funcall cleanup)
-                                      (egaf-nodejs--finish-install
-                                       nil nil (error-message-string err))))))))))))))))))))
+              (egaf-nodejs--run-extract-chain
+               cmds staged-bin direct-bin target-bin cleanup nil))))))))
 
-(defun egaf-nodejs--download-mirror-step (urls idx total archive spec target-bin stage-dir)
+(defun egaf-nodejs--download-mirror-step (urls idx total archive spec target-bin stage-dir &optional stage-root last-err)
   "Try downloading URLS starting at IDX into ARCHIVE asynchronously."
   (if (>= idx (length urls))
       (progn
         (when (file-exists-p archive) (ignore-errors (delete-file archive)))
+        (when (and stage-root (file-directory-p stage-root))
+          (ignore-errors (delete-directory stage-root t)))
         (egaf-nodejs--finish-install
-         nil nil "所有镜像下载均失败，请检查网络连接或稍后重试"))
+         nil nil (format "所有镜像下载均失败%s"
+                         (if (and last-err (not (string-empty-p last-err)))
+                             (concat " (" last-err ")")
+                           "，请检查网络连接或稍后重试"))))
     (let* ((url (nth idx urls))
            (host (or (url-host (url-generic-parse-url url)) "local")))
       (egaf-nodejs--set-install-state
@@ -870,46 +1024,37 @@ avoiding MSYS2 GNU tar which cannot read ZIP), with PowerShell single-entry
               (progn
                 (copy-file src archive t)
                 (egaf-nodejs--install-extract-and-verify
-                 archive spec target-bin stage-dir))
+                 archive spec target-bin stage-dir stage-root))
             (egaf-nodejs--download-mirror-step
-             urls (1+ idx) total archive spec target-bin stage-dir))))
-       ((egaf-nodejs--curl-command url archive)
-        (let* ((cmd (egaf-nodejs--curl-command url archive))
-               (process-connection-type nil)
-               (err-buf (generate-new-buffer " *egaf-nodejs-dl*")))
-          (setq egaf-nodejs--active-proc
-                (make-process
-                 :name "egaf-nodejs-download"
-                 :buffer err-buf
-                 :noquery t
-                 :command cmd
-                 :sentinel
-                 (lambda (proc _ev)
-                   (when (memq (process-status proc) '(exit signal))
-                     (let ((rc (process-exit-status proc)))
-                       (when (buffer-live-p err-buf) (kill-buffer err-buf))
-                       (if (and (eq (process-status proc) 'exit)
-                                (zerop rc)
-                                (file-exists-p archive)
-                                (> (or (file-attribute-size (file-attributes archive)) 0) 0))
-                           (egaf-nodejs--install-extract-and-verify
-                            archive spec target-bin stage-dir)
-                         (when (file-exists-p archive) (ignore-errors (delete-file archive)))
-                         (egaf-nodejs--download-mirror-step
-                          urls (1+ idx) total archive spec target-bin stage-dir)))))))))
+             urls (1+ idx) total archive spec target-bin stage-dir
+             stage-root "file not readable"))))
+       ((egaf-nodejs--download-commands url archive)
+        (egaf-nodejs--run-download-cmds
+         (egaf-nodejs--download-commands url archive)
+         archive
+         (lambda ()
+           (egaf-nodejs--install-extract-and-verify
+            archive spec target-bin stage-dir stage-root))
+         (lambda (err-msg)
+           (egaf-nodejs--download-mirror-step
+            urls (1+ idx) total archive spec target-bin stage-dir
+            stage-root err-msg))
+         nil))
        (t
-        (condition-case nil
+        (condition-case err
             (progn
               (url-copy-file url archive t)
               (if (and (file-exists-p archive)
                        (> (or (file-attribute-size (file-attributes archive)) 0) 0))
                   (egaf-nodejs--install-extract-and-verify
-                   archive spec target-bin stage-dir)
+                   archive spec target-bin stage-dir stage-root)
                 (egaf-nodejs--download-mirror-step
-                 urls (1+ idx) total archive spec target-bin stage-dir)))
+                 urls (1+ idx) total archive spec target-bin stage-dir
+                 stage-root "empty download")))
           (error
            (egaf-nodejs--download-mirror-step
-            urls (1+ idx) total archive spec target-bin stage-dir))))))))
+            urls (1+ idx) total archive spec target-bin stage-dir
+            stage-root (error-message-string err)))))))))
 
 (cl-defun egaf-nodejs-install-async (&key callback on-progress force program-var)
   "Asynchronously download and verify EGAF's shared portable Node.js 22 LTS.
@@ -943,14 +1088,16 @@ Single-flight: concurrent calls attach to the active download."
      (t
       (push (list callback on-progress program-var) egaf-nodejs--install-waiters)
       (let* ((cache (egaf-nodejs-cache-dir))
+             (stage-base (egaf-nodejs--staging-dir cache))
+             (ext-stage-root (unless (equal stage-base cache) stage-base))
              (archive (expand-file-name
-                       (format "%s.part.%d" (plist-get spec :archive) (emacs-pid))
-                       cache))
+                       (format "part-%d-%s" (emacs-pid) (plist-get spec :archive))
+                       stage-base))
              (stage-dir (expand-file-name
-                         (format "stage-%d" (emacs-pid)) cache))
+                         (format "stage-%d" (emacs-pid)) stage-base))
              (urls (egaf-nodejs--mirror-candidate-urls (plist-get spec :archive))))
         (egaf-nodejs--download-mirror-step
-         urls 0 (length urls) archive spec target-bin stage-dir)))))
+         urls 0 (length urls) archive spec target-bin stage-dir ext-stage-root)))))
   nil)
 
 (defun egaf-nodejs-install (&optional force)
