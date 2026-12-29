@@ -94,6 +94,7 @@
    (format "(defun %s--build-initial-state (theme)\n" slug)
    "  \"Construct initial reactive state plist using default THEME.\"\n"
    "  (list :theme (if (memq theme '(dark light emacs)) theme 'emacs)\n"
+   "        :font-preset 'system\n"
    "        :tab 'all\n"
    "        :query \"\"\n"
    "        :selected-id 1\n"
@@ -170,10 +171,14 @@
    "       (egaf-ui-segmented '((all \"All\") (core \"Core\") (ui \"UI\"))\n"
    (format "                          :bind :tab :id '%s-tabs :item-width 72.0)\n" slug)
    "       :right\n"
-   "       (list (egaf-ui-button (pcase (egaf-get app :theme 'emacs)\n"
-   "                               ('light \"Light\") ('dark \"Dark\") (_ \"Emacs\"))\n"
-   (format "                             :id '%s-btn-theme :variant 'ghost :size 'xs\n" slug)
-   "                             :on-click (lambda (_e) (egaf-cycle-palette app)))\n"
+   "       (list (let ((th (egaf-get app :theme 'emacs)))\n"
+   "               (egaf-ui-button (egaf-theme-label th)\n"
+   (format "                               :id '%s-btn-theme :variant 'ghost :size 'xs\n" slug)
+   "                               :icon (egaf-theme-icon th st)\n"
+   "                               :on-click (lambda (_e) (egaf-cycle-palette app))))\n"
+   (format "             (egaf-ui-icon-button 'settings :id '%s-btn-prefs :size 26.0 :variant 'ghost\n" slug)
+   "                                  :tooltip \"偏好设置 (,)\"\n"
+   "                                  :on-click (lambda (_e) (egaf-ui-preferences-open app)))\n"
    (format "             (egaf-ui-search-bar :bind :query :id '%s-search\n" slug)
    (format "                                 :input-id '%s-search-input\n" slug)
    "                                 :width (if (< vw 560.0) 128.0 172.0)\n"
@@ -286,6 +291,7 @@
    (format "  :buffer \"*%s*\"\n" slug)
    "  :width 1080 :height 720\n"
    "  :palette :theme\n"
+   "  :typography :font-preset\n"
    "  :aesthetic 'modern\n"
    (format "  :keymap %s-map\n" slug)
    (format "  :state #'%s--initial-state\n" slug)
@@ -301,7 +307,9 @@
    "        (list :filter (lambda (a q) (egaf-set a :query (or q \"\")))\n"
    "              :doc \"Set search filter query\")\n"
    "        (list :cycle-theme #'egaf-cycle-palette\n"
-   "              :doc \"Cycle Dark / Light / Emacs theme\" :keys \"t\"))\n"
+   "              :doc \"Cycle Native / Dark / Light theme\" :keys \"t\")\n"
+   "        (list :preferences #'egaf-ui-preferences-open\n"
+   "              :doc \"Open appearance & typography preferences\" :keys \",\"))\n"
    "  :queries\n"
    "  (list (list :summary\n"
    "              (lambda (a)\n"

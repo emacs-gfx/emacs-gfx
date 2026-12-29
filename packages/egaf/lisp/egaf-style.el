@@ -61,63 +61,384 @@ custom styles registered via `egaf-register-style' are also accepted."
                  (string :tag "Monospace Font Family"))
   :group 'egaf)
 
+(defconst egaf-cjk-optical-scale-alist
+  '(("LXGW WenKai Mono" . 1.04)
+    ("霞鹜文楷等宽"     . 1.04)
+    ("LXGW WenKai"      . 1.05)
+    ("霞鹜文楷"         . 1.05)
+    ("聚珍新仿"         . 1.05)
+    ("JuZhenXinFang"    . 1.05)
+    ("Source Han Serif" . 1.02)
+    ("Noto Serif CJK"   . 1.02)
+    ("思源宋体"         . 1.02)
+    ("Source Han Sans"  . 1.0)
+    ("Noto Sans CJK"    . 1.0)
+    ("思源黑体"         . 1.0)
+    ("Sarasa"           . 1.0)
+    ("更纱黑体"         . 1.0)
+    ("Cascadia Next"    . 1.0)
+    ("CascadiaNext"     . 1.0)
+    ("PingFang"         . 1.0)
+    ("HarmonyOS Sans"   . 1.0))
+  "Optical scale factors equalizing CJK glyph face size against modern Latin.")
+
+(defun egaf-cjk-optical-scale (family)
+  "Return optical `@scale' factor for CJK font FAMILY (default 1.0)."
+  (if (not (stringp family))
+      1.0
+    (let ((clean (car (split-string (string-trim family) "@"))))
+      (or (cdr (cl-assoc clean egaf-cjk-optical-scale-alist
+                         :test (lambda (needle prefix)
+                                 (string-prefix-p (downcase prefix)
+                                                  (downcase needle)))))
+          1.0))))
+
+(defun egaf--format-scaled-font (family &optional scale)
+  "Format font FAMILY with explicit `@SCALE' suffix when differing from 1.0."
+  (let* ((clean (string-trim (car (split-string (or family "") "@"))))
+         (sc (float (or scale (egaf-cjk-optical-scale clean) 1.0))))
+    (if (or (string-empty-p clean) (<= (abs (- sc 1.0)) 0.009))
+        clean
+      (format "%s@%.2f" clean sc))))
+
+(defconst egaf-latin-font-catalog
+  '(("PragmataPro"
+     :label "PragmataPro"
+     :hint "极客紧凑"
+     :fallback "JetBrains Mono"
+     :num "PragmataPro, JetBrains Mono"
+     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas")
+    ("Inter"
+     :label "Inter"
+     :hint "现代无衬线"
+     :fallback "SF Pro Text, Segoe UI Variable, Segoe UI"
+     :num "Inter, SF Pro Text, Segoe UI Variable"
+     :mono "JetBrains Mono, SF Mono, Menlo, Consolas")
+    ("JetBrains Mono"
+     :label "JetBrains Mono"
+     :hint "现代编程"
+     :fallback "PragmataPro, Menlo, Consolas"
+     :num "JetBrains Mono, PragmataPro, Menlo, Consolas"
+     :mono "JetBrains Mono, PragmataPro, Menlo, Consolas")
+    ("Charter"
+     :label "Charter"
+     :hint "屏显厚衬线"
+     :fallback "Bookerly, Source Serif 4, Georgia"
+     :num "Charter, Bookerly, JetBrains Mono"
+     :mono "PragmataPro, JetBrains Mono, SF Mono, Menlo")
+    ("Bookerly"
+     :label "Bookerly"
+     :hint "人文阅读衬线"
+     :fallback "Charter, Iowan Old Style, Georgia"
+     :num "Bookerly, Charter, JetBrains Mono"
+     :mono "PragmataPro, JetBrains Mono, SF Mono, Menlo")
+    ("Avenir Next"
+     :label "Avenir Next"
+     :hint "清朗几何"
+     :fallback "Inter, SF Pro Text, Segoe UI Variable"
+     :num "Avenir Next, Inter, SF Pro Text"
+     :mono "SF Mono, JetBrains Mono, Menlo, Consolas")
+    ("SF Pro Text"
+     :label "系统西文"
+     :hint "平台现代 UI"
+     :fallback "-apple-system, Segoe UI Variable, Inter"
+     :num "tabular"
+     :mono "SF Mono, JetBrains Mono, Menlo, Consolas"))
+  "Curated Latin font catalog for custom Latin x CJK typography pairing.")
+
+(defconst egaf-cjk-font-catalog
+  '(("LXGW WenKai"
+     :label "霞鹜文楷"
+     :aliases ("霞鹜文楷")
+     :mono "LXGW WenKai Mono, 霞鹜文楷等宽"
+     :scale 1.05)
+    ("Source Han Sans SC"
+     :label "思源黑体"
+     :aliases ("Source Han Sans SC VF" "思源黑体" "Noto Sans CJK SC")
+     :mono "Sarasa Mono SC"
+     :scale 1.0)
+    ("Source Han Serif SC"
+     :label "思源宋体"
+     :aliases ("思源宋体" "Noto Serif CJK SC")
+     :mono "Sarasa Mono Slab SC"
+     :scale 1.02)
+    ("Sarasa UI SC"
+     :label "更纱黑体"
+     :aliases ("Sarasa Gothic SC" "更纱黑体 UI SC" "Sarasa Mono SC")
+     :mono "Sarasa Mono SC"
+     :scale 1.0)
+    ("聚珍新仿"
+     :label "聚珍新仿"
+     :aliases ("JuZhenXinFang")
+     :mono "LXGW WenKai Mono"
+     :scale 1.05)
+    ("Cascadia Next SC"
+     :label "Cascadia Next"
+     :aliases ("CascadiaNextSC")
+     :mono "Cascadia Next SC"
+     :scale 1.0)
+    ("PingFang SC"
+     :label "系统中文"
+     :aliases ("HarmonyOS Sans SC" "Microsoft YaHei UI" "Noto Sans CJK SC")
+     :mono nil
+     :scale 1.0))
+  "Curated screen-grade CJK font catalog (excluding legacy print/bitmap fonts).")
+
+(defvar egaf--font-installed-cache (make-hash-table :test #'equal :size 64)
+  "Memoized cache for `egaf-font-installed-p'.")
+
+(defun egaf-font-installed-p (family)
+  "Return non-nil when font FAMILY (or any catalog alias) is installed.
+Returns t in non-graphic headless/batch sessions for deterministic testing."
+  (if (not (and (stringp family) (not (string-empty-p family))))
+      nil
+    (if (not (and (display-graphic-p) (fboundp 'find-font) (fboundp 'font-spec)))
+        t
+      (let ((clean (car (split-string (string-trim family) "@"))))
+        (if (not (eq (gethash clean egaf--font-installed-cache 'miss) 'miss))
+            (gethash clean egaf--font-installed-cache)
+          (let* ((cjk-entry (assoc clean egaf-cjk-font-catalog))
+                 (cands (cons clean (plist-get (cdr cjk-entry) :aliases)))
+                 (hit (cl-some (lambda (nm)
+                                 (or (equal nm "SF Pro Text")
+                                     (equal nm "PingFang SC")
+                                     (ignore-errors
+                                       (not (null (find-font (font-spec :family nm)))))))
+                               cands)))
+            (puthash clean (not (null hit)) egaf--font-installed-cache)))))))
+
+(defun egaf-available-font-choices (axis)
+  "Return curated `(FAMILY :label STR :installed BOOL ...)' list for AXIS.
+AXIS is `'latin' or `'cjk'."
+  (let ((cat (if (eq axis 'cjk) egaf-cjk-font-catalog egaf-latin-font-catalog)))
+    (mapcar (lambda (entry)
+              (let ((fam (car entry))
+                    (pl (cdr entry)))
+                (append (list fam :installed (egaf-font-installed-p fam)) pl)))
+            cat)))
+
+(defun egaf-typography-pair (latin cjk)
+  "Build an optically balanced `:typography' plist pairing LATIN and CJK."
+  (let* ((lat (string-trim (or latin "PragmataPro")))
+         (han (string-trim (or cjk "LXGW WenKai")))
+         (lat-pl (cdr (assoc lat egaf-latin-font-catalog)))
+         (cjk-pl (cdr (assoc han egaf-cjk-font-catalog)))
+         (lat-lbl (or (plist-get lat-pl :label) lat))
+         (cjk-lbl (or (plist-get cjk-pl :label) han))
+         (sc (or (plist-get cjk-pl :scale) (egaf-cjk-optical-scale han)))
+         (cjk-chain
+          (mapconcat (lambda (nm) (egaf--format-scaled-font nm sc))
+                     (cons han (plist-get cjk-pl :aliases))
+                     ", "))
+         (ui-fallback "PingFang SC, HarmonyOS Sans SC, Microsoft YaHei UI, Noto Sans CJK SC")
+         (lat-fb (plist-get lat-pl :fallback))
+         (lat-head (if (and lat-fb (not (string-empty-p lat-fb)))
+                       (concat lat ", " lat-fb)
+                     lat))
+         (lat-num (or (plist-get lat-pl :num) lat-head))
+         (lat-mono (or (plist-get lat-pl :mono) "PragmataPro, JetBrains Mono, Menlo, Consolas"))
+         (cjk-mono (plist-get cjk-pl :mono))
+         (sans-stack (concat lat-head ", " cjk-chain ", " ui-fallback))
+         (num-stack (if (equal lat-num "tabular")
+                        "tabular"
+                      (concat lat-num ", " cjk-chain ", " ui-fallback)))
+         (mono-stack (if (and cjk-mono (not (string-empty-p cjk-mono)))
+                         (concat lat-mono ", " cjk-mono)
+                       lat-mono)))
+    (list :typography 'custom
+          :latin lat
+          :cjk han
+          :label (format "%s" cjk-lbl)
+          :hint (format "%s × %s" lat-lbl cjk-lbl)
+          :font-sans sans-stack
+          :font-num num-stack
+          :font-mono mono-stack)))
+
+(defun egaf--emacs-frame-typography-plist ()
+  "Derive `:font-sans', `:font-num', and `:font-mono' from active Emacs frame."
+  (let* ((lat-raw (and (facep 'default)
+                       (ignore-errors (face-attribute 'default :family nil t))))
+         (lat (if (and (stringp lat-raw)
+                       (not (string-empty-p lat-raw))
+                       (not (member lat-raw '("unspecified" "default"))))
+                  lat-raw
+                "PragmataPro, JetBrains Mono, Menlo"))
+         (cjk-raw (when (display-graphic-p)
+                    (or (when (fboundp 'internal-char-font)
+                          (let* ((pair (ignore-errors (internal-char-font nil ?永)))
+                                 (fobj (if (consp pair) (car pair) pair))
+                                 (fam (and fobj (fboundp 'font-get)
+                                           (ignore-errors (font-get fobj :family)))))
+                            (and fam (format "%s" fam))))
+                        (when (fboundp 'fontset-font)
+                          (let ((spec (ignore-errors
+                                        (fontset-font (frame-parameter nil 'font) ?永))))
+                            (cond
+                             ((and (consp spec) (stringp (car spec))
+                                   (not (string-empty-p (car spec))))
+                              (car spec))
+                             ((and (fboundp 'font-get)
+                                   (ignore-errors (font-get spec :family)))
+                              (format "%s" (font-get spec :family)))
+                             (t nil)))))))
+         (cjk (if (and (stringp cjk-raw) (not (string-empty-p cjk-raw)))
+                  cjk-raw
+                "LXGW WenKai"))
+         (cjk-scaled (egaf--format-scaled-font cjk))
+         (ui-fb "PingFang SC, HarmonyOS Sans SC, Microsoft YaHei UI, Noto Sans CJK SC")
+         (stack (concat lat ", " cjk-scaled ", " ui-fb)))
+    (list :typography 'emacs
+          :label "跟随 Emacs"
+          :hint (format "%s × %s"
+                        (car (split-string lat ","))
+                        cjk)
+          :font-sans stack
+          :font-num stack
+          :font-mono (concat lat ", " cjk ", Menlo, Consolas"))))
+
 (defcustom egaf-typography-presets
-  '((system
-     :label "系统黑体"
-     :hint "SF Pro + 苹方 (平台原生清晰)"
+  '((wenkai
+     :label "霞鹜文楷"
+     :hint "PragmataPro × 霞鹜文楷"
+     :latin "PragmataPro"
+     :cjk "LXGW WenKai"
+     :font-sans "PragmataPro, JetBrains Mono, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, HarmonyOS Sans SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :font-num "PragmataPro, JetBrains Mono, LXGW WenKai Mono@1.04, 霞鹜文楷等宽@1.04, LXGW WenKai@1.05, PingFang SC"
+     :font-mono "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, JetBrains Mono, SF Mono, Menlo, Consolas")
+    (source-sans
+     :label "思源黑体"
+     :hint "Inter × 思源黑体"
+     :latin "Inter"
+     :cjk "Source Han Sans SC"
+     :font-sans "Inter, SF Pro Text, Segoe UI Variable, Segoe UI, Source Han Sans SC VF, Source Han Sans SC, 思源黑体, Noto Sans CJK SC, PingFang SC, Microsoft YaHei UI"
+     :font-num "Inter, SF Pro Text, Segoe UI Variable, Source Han Sans SC VF, Source Han Sans SC, Noto Sans CJK SC, PingFang SC"
+     :font-mono "JetBrains Mono, PragmataPro, Sarasa Mono SC, SF Mono, Menlo, Consolas")
+    (source-serif
+     :label "思源宋体"
+     :hint "Charter × 思源宋体"
+     :latin "Charter"
+     :cjk "Source Han Serif SC"
+     :font-sans "Charter, Bookerly, Source Serif 4, Iowan Old Style, Noto Serif, Georgia, Source Han Serif SC@1.02, 思源宋体@1.02, Noto Serif CJK SC@1.02, PingFang SC, Microsoft YaHei UI"
+     :font-num "Charter, Bookerly, JetBrains Mono, Source Han Serif SC@1.02, Noto Serif CJK SC@1.02, PingFang SC"
+     :font-mono "PragmataPro, JetBrains Mono, Sarasa Mono Slab SC, SF Mono, Menlo, Consolas")
+    (sarasa
+     :label "更纱黑体"
+     :hint "JetBrains Mono × 更纱黑体"
+     :latin "JetBrains Mono"
+     :cjk "Sarasa UI SC"
+     :font-sans "JetBrains Mono, PragmataPro, Cascadia Next SC, Sarasa UI SC, Sarasa Gothic SC, 更纱黑体 UI SC, Noto Sans CJK SC, PingFang SC, Microsoft YaHei UI"
+     :font-num "JetBrains Mono, PragmataPro, Sarasa Mono SC, Menlo, Consolas"
+     :font-mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Cascadia Mono, Menlo, Consolas")
+    (emacs
+     :label "跟随 Emacs"
+     :hint "同步当前 Emacs 西文与中文字体"
+     :dynamic emacs)
+    (system
+     :label "系统原生"
+     :hint "SF Pro × 苹方 / 平台现代 UI"
+     :latin "SF Pro Text"
+     :cjk "PingFang SC"
      :font-sans nil
      :font-num "tabular"
-     :font-mono nil)
-    (wenkai
-     :label "霞鹜文楷"
-     :hint "PragmataPro + 霞鹜文楷 (温润人文)"
-     :font-sans "PragmataPro, LXGW WenKai, 霞鹜文楷, PingFang SC"
-     :font-num "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, PingFang SC"
-     :font-mono "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, Menlo")
-    (editorial
-     :label "人文宋体"
-     :hint "Charter + 思源/宋刻衬线 (纸书杂志感)"
-     :font-sans "Charter, Georgia, Source Han Serif SC, Songti SC, STSong, Noto Serif CJK SC, PingFang SC"
-     :font-num "Charter, Georgia, Source Han Serif SC, Songti SC, PingFang SC"
-     :font-mono "PragmataPro, Menlo, Songti SC")
-    (modern-round
-     :label "几何圆体"
-     :hint "Avenir Next + 苹方 (通透现代)"
-     :font-sans "Avenir Next, Helvetica Neue, PingFang SC, Hiragino Sans GB"
-     :font-num "Avenir Next, SF Mono, PingFang SC"
-     :font-mono "SF Mono, Menlo, PingFang SC")
-    (classic-kai
-     :label "书卷楷体"
-     :hint "Palatino + 楷体 (书斋慢读)"
-     :font-sans "Palatino, Baskerville, Kaiti SC, STKaiti, LXGW WenKai, PingFang SC"
-     :font-num "Palatino, Menlo, Kaiti SC, PingFang SC"
-     :font-mono "PragmataPro, Menlo, Kaiti SC")
-    (sarasa-geek
-     :label "更纱极客"
-     :hint "PragmataPro / JetBrains + 更纱黑体 (等高对齐)"
-     :font-sans "PragmataPro, JetBrains Mono, Sarasa UI SC, Sarasa Gothic SC, PingFang SC"
-     :font-num "PragmataPro, JetBrains Mono, Sarasa Mono SC, Menlo"
-     :font-mono "PragmataPro, JetBrains Mono, Sarasa Mono SC, Menlo"))
+     :font-mono nil))
   "Curated CJK x Latin typography presets available across all EGAF apps.
 Each entry is `(ID :label STR :hint STR :font-sans STACK :font-num STACK
 :font-mono STACK)'.  Native CoreText, DirectWrite, and Pango backends cascade
-across comma-separated font families per glyph."
+across comma-separated font families per glyph with `@scale' optical sizing."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egaf)
+
+(defconst egaf-typography-aliases
+  '((editorial    . source-serif)
+    (modern-round . source-sans)
+    (classic-kai  . wenkai)
+    (modern-kai   . wenkai)
+    (sarasa-geek  . sarasa))
+  "Compatibility aliases mapping legacy preset symbols to canonical IDs.")
+
+(defun egaf-normalize-typography-id (spec)
+  "Normalize symbol SPEC across `egaf-typography-aliases' when needed."
+  (if (and (symbolp spec)
+           (not (assq spec egaf-typography-presets))
+           (assq spec egaf-typography-aliases))
+      (cdr (assq spec egaf-typography-aliases))
+    spec))
 
 (defcustom egaf-default-typography 'system
   "Default typography preset for EGAF applications.
 May be a symbol key from `egaf-typography-presets' (default `system'), a font
 family stack string, or a plist with `:font-sans', `:font-num', `:font-mono'."
-  :type '(choice (const :tag "System Sans (SF Pro + PingFang)" system)
-                 (const :tag "LXGW WenKai (PragmataPro + WenKai)" wenkai)
-                 (const :tag "Editorial Serif (Charter + Songti)" editorial)
-                 (const :tag "Modern Geometric (Avenir Next + PingFang)" modern-round)
-                 (const :tag "Classic Kai (Palatino + Kaiti)" classic-kai)
-                 (const :tag "Sarasa Geek (JetBrains/Pragmata + Sarasa)" sarasa-geek)
+  :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
+                 (const :tag "跟随 Emacs (当前 Frame 字体)" emacs)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
                  (string :tag "Custom Font Family Stack")
                  (plist :tag "Custom Typography Plist"))
   :group 'egaf)
+
+(defcustom egaf-appearance-file
+  (locate-user-emacs-file "egaf/appearance.eld")
+  "File persisting user-saved global EGAF appearance preferences (`0600')."
+  :type 'file
+  :group 'egaf)
+
+(defvar egaf-scale)
+
+(defun egaf-save-global-appearance (&rest prefs)
+  "Persist global EGAF appearance PREFS (`:palette', `:typography', `:scale').
+Updates `egaf-default-palette', `egaf-default-typography', and optionally
+`egaf-scale' in memory, writing atomically (`0600') to `egaf-appearance-file'."
+  (when (plist-member prefs :palette)
+    (setq egaf-default-palette (plist-get prefs :palette)))
+  (when (plist-member prefs :typography)
+    (setq egaf-default-typography (plist-get prefs :typography)))
+  (when (plist-member prefs :scale)
+    (setq egaf-scale (plist-get prefs :scale))
+    (when (fboundp 'egaf--refresh-all-scales)
+      (egaf--refresh-all-scales))
+    (run-hooks 'egaf-scale-change-hook))
+  (when (and (stringp egaf-appearance-file)
+             (or (not noninteractive)
+                 (plist-get prefs :force-write)))
+    (let* ((dir (file-name-directory egaf-appearance-file))
+           (tmp (format "%s.tmp.%d" egaf-appearance-file (emacs-pid)))
+           (payload (list :palette egaf-default-palette
+                          :typography egaf-default-typography
+                          :scale egaf-scale)))
+      (make-directory dir t)
+      (let ((coding-system-for-write 'utf-8-unix))
+        (with-temp-file tmp
+          (insert ";; EGAF global appearance preferences -*- mode: lisp-data -*-\n")
+          (prin1 payload (current-buffer))
+          (insert "\n")))
+      (ignore-errors (set-file-modes tmp #o600))
+      (rename-file tmp egaf-appearance-file t)))
+  (list :palette egaf-default-palette
+        :typography egaf-default-typography
+        :scale egaf-scale))
+
+(defun egaf-load-global-appearance (&optional file)
+  "Load saved global EGAF appearance defaults from FILE (`egaf-appearance-file')."
+  (let ((target (or file egaf-appearance-file)))
+    (when (and (stringp target) (file-readable-p target))
+      (condition-case nil
+          (let ((pl (with-temp-buffer
+                      (insert-file-contents target)
+                      (read (current-buffer)))))
+            (when (and (consp pl) (keywordp (car pl)))
+              (when (plist-member pl :palette)
+                (setq egaf-default-palette (plist-get pl :palette)))
+              (when (plist-member pl :typography)
+                (setq egaf-default-typography (plist-get pl :typography)))
+              (when (plist-member pl :scale)
+                (setq egaf-scale (plist-get pl :scale)))
+              pl))
+        (error nil)))))
+
+(unless noninteractive
+  (egaf-load-global-appearance))
 
 (defcustom egaf-scrim-opacity 0.22
   "Backdrop scrim opacity (`0.0' to `1.0') behind modal popups and dialogs.
@@ -138,17 +459,32 @@ a completely transparent backdrop."
           :font-num spec
           :font-mono nil))
    ((and (consp spec) (keywordp (car spec)))
-    (append (list :typography (or (plist-get spec :typography) 'custom)
-                  :label (or (plist-get spec :label) "自定义排版"))
-            spec))
+    (if (and (plist-get spec :latin)
+             (plist-get spec :cjk)
+             (not (plist-get spec :font-sans)))
+        (egaf--merge-plists
+         (egaf-typography-pair (plist-get spec :latin) (plist-get spec :cjk))
+         spec)
+      (append (list :typography (or (plist-get spec :typography) 'custom)
+                    :label (or (plist-get spec :label) "自定义排版"))
+              spec)))
    (t
-    (let* ((sym (if (symbolp spec) spec egaf-default-typography))
-           (hit (or (assq sym egaf-typography-presets)
+    (let* ((raw-sym (if (symbolp spec) spec egaf-default-typography))
+           (sym (if (symbolp raw-sym)
+                    (egaf-normalize-typography-id raw-sym)
+                  'system))
+           (hit (or (and (symbolp sym) (assq sym egaf-typography-presets))
                     (assq 'system egaf-typography-presets))))
-      (if hit
-          (append (list :typography (car hit)) (cdr hit))
-        (list :typography 'system :label "系统黑体"
-              :font-sans nil :font-num "tabular" :font-mono nil))))))
+      (cond
+       ((and hit (eq (plist-get (cdr hit) :dynamic) 'emacs))
+        (egaf--emacs-frame-typography-plist))
+       (hit
+        (append (list :typography (car hit)) (cdr hit)))
+       ((and (consp raw-sym) (keywordp (car raw-sym)))
+        (egaf-typography-preset raw-sym))
+       (t
+        (list :typography 'system :label "系统原生"
+              :font-sans nil :font-num "tabular" :font-mono nil)))))))
 
 (defcustom egaf-motion-enabled t
   "When non-nil, enable smooth 60 FPS spring and declarative transitions."
@@ -889,7 +1225,10 @@ string, or a plist with `:font-sans', `:font-num', and `:font-mono'."
     ;; Apply typography axis (`system' explicitly clears non-terminal sans to OS default
     ;; when requested directly; named CJKxLatin presets supply `:font-sans'/`:font-num'/`:font-mono').
     (setq merged (plist-put merged :typography typo-id)
-          merged (plist-put merged :typography-label (plist-get typo-pl :label)))
+          merged (plist-put merged :typography-label (plist-get typo-pl :label))
+          merged (plist-put merged :typography-hint (plist-get typo-pl :hint))
+          merged (plist-put merged :typography-latin (plist-get typo-pl :latin))
+          merged (plist-put merged :typography-cjk (plist-get typo-pl :cjk)))
     (cond
      ((not (eq typo-id 'system))
       (when-let* ((fs (plist-get typo-pl :font-sans)))

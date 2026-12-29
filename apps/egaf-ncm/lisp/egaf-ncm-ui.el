@@ -858,28 +858,30 @@
               (egaf-text "SVIP" :size 9.5 :weight 'bold
                          :color (if em-p (egaf-style-get st :warning) "#F5D08A")
                          :ellipsis nil)))))
-       (if tight
-           (egaf-ui-icon-button
-            'palette :id 'ncm-theme-btn :size 30.0 :variant 'ghost :style st
-            :tooltip "切换主题 (t)"
+       (let ((th-ico (egaf-theme-icon theme st))
+             (th-lbl (egaf-theme-label theme)))
+         (if tight
+             (egaf-ui-icon-button
+              th-ico :id 'ncm-theme-btn :size 30.0 :variant 'ghost :style st
+              :tooltip (format "切换主题：%s (t)" th-lbl)
+              :on-click (lambda (_e)
+                          (let* ((next (pcase (egaf-untracked (egaf-get app :theme))
+                                         ('netease-light 'netease-dark)
+                                         ('netease-dark  'emacs)
+                                         (_              'netease-light))))
+                            (egaf-set app :theme next)
+                            (egaf-set-style app :palette (egaf-ncm-ui-palette next)))))
+           (egaf-ui-button
+            th-lbl
+            :id 'ncm-theme-btn :icon th-ico :variant 'ghost :size 'xs :style st
+            :tooltip "切换主题：原生 / 浅色 / 深色 (t)"
             :on-click (lambda (_e)
                         (let* ((next (pcase (egaf-untracked (egaf-get app :theme))
                                        ('netease-light 'netease-dark)
                                        ('netease-dark  'emacs)
                                        (_              'netease-light))))
                           (egaf-set app :theme next)
-                          (egaf-set-style app :palette (egaf-ncm-ui-palette next)))))
-         (egaf-ui-button
-          (pcase theme ('netease-dark "深色") ('emacs "Emacs") (_ "浅色"))
-          :id 'ncm-theme-btn :icon 'palette :variant 'ghost :size 'xs :style st
-          :tooltip "切换主题 (t)"
-          :on-click (lambda (_e)
-                      (let* ((next (pcase (egaf-untracked (egaf-get app :theme))
-                                     ('netease-light 'netease-dark)
-                                     ('netease-dark  'emacs)
-                                     (_              'netease-light))))
-                        (egaf-set app :theme next)
-                        (egaf-set-style app :palette (egaf-ncm-ui-palette next))))))))))
+                          (egaf-set-style app :palette (egaf-ncm-ui-palette next)))))))))))
 
 (egaf-defcomponent egaf-ncm-ui--header (&key st cw mobile-p)
   "Isolated top bar avoiding re-render & layout on sibling content switches."

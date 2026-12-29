@@ -114,7 +114,8 @@
          (th (if (memq egaf-monitor-default-theme '(dark light emacs))
                  egaf-monitor-default-theme
                'emacs)))
-    (list :tracker tr :snapshot snap :theme th :tab 'cpu :paused nil
+    (list :tracker tr :snapshot snap :theme th :font-preset 'system
+          :tab 'cpu :paused nil
           :inspector-open nil :query "" :proc-view 'all
           :selected-pid (emacs-pid) :disk-sel "/" :net-sel "en0"
           :emacs-sub 'buffers :emacs-sel 0)))
@@ -233,6 +234,7 @@
   :buffer "*egaf-monitor*"
   :width 1200 :height 760
   :palette :theme
+  :typography :font-preset
   :aesthetic 'modern
   :keymap egaf-monitor-map
   :state #'egaf-monitor--initial-state
@@ -259,7 +261,13 @@
         (list :filter (lambda (a q) (egaf-set a :query (or q "")))
               :doc "Filter process table by query string")
         (list :cycle-theme #'egaf-cycle-palette
-              :doc "Cycle Dark / Light / Emacs host theme" :keys "t")
+              :doc "Cycle Native / Dark / Light theme" :keys "t")
+        (list :cycle-font #'egaf-cycle-typography
+              :doc "Cycle CJK x Latin typography preset" :keys "F")
+        (list :preferences
+              (lambda (a)
+                (egaf-ui-preferences-open a :title "监控器偏好设置"))
+              :doc "Open appearance and typography preferences" :keys ",")
         (list :set-node #'egaf-monitor--switch-host
               :doc "Switch inspected target host (`\"local\"' or remote Mesh host)")
         (list :export-report (lambda (a) (egaf-monitor-export-report (egaf-app-buffer a)))
@@ -321,7 +329,9 @@
     ("SPC" "Pause / Resume"   :action :toggle-pause :transient t)
     ("h"   "Tree / Flat View" :action :toggle-tree :transient t)
     ("i"   "Inspector Drawer" :action :toggle-inspector)
-    ("t"   "Cycle Theme"      :action :cycle-theme :transient t))
+    ("t"   "Cycle Theme"      :action :cycle-theme :transient t)
+    ("F"   "Cycle Font"       :action :cycle-font :transient t)
+    (","   "Preferences"      :action :preferences))
    ("Emacs"
     ("w" "In-GUI Visual Edit (C-x C-q)" #'egaf-dom-toggle-edit)
     ("j" "Jump Collection (C-c C-j)"    #'egaf-dom-goto-collection)

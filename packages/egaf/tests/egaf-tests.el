@@ -4180,7 +4180,25 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
 
               ;; Mutate `:font' and unmount -> persisted to `pfile', hydrated on fresh mount!
               (egaf-cycle-typography app1)
-              (should (eq (egaf-get app1 :font) 'editorial))
+              (should (eq (egaf-get app1 :font) 'source-sans))
+              ;; Verify legacy alias resolution, CJK optical `@scale' pairing,
+              ;; new SDF icons, and unified `egaf-ui-appearance-button' / `egaf-ui-preferences-open'.
+              (should (eq (egaf-normalize-typography-id 'editorial) 'source-serif))
+              (should (eq (egaf-normalize-typography-id 'modern-round) 'source-sans))
+              (should (eq (egaf-normalize-typography-id 'classic-kai) 'wenkai))
+              (should (eq (egaf-normalize-typography-id 'sarasa-geek) 'sarasa))
+              (dolist (entry egaf-typography-presets)
+                (let ((sans (or (plist-get (cdr entry) :font-sans) "")))
+                  (should-not (string-search "SimSun" sans))
+                  (should-not (string-search "KaiTi" sans))
+                  (should-not (string-search "STKaiti" sans))))
+              (let ((pair (egaf-typography-pair "Bookerly" "LXGW WenKai")))
+                (should (string-search "Bookerly" (plist-get pair :font-sans)))
+                (should (string-search "LXGW WenKai@1.05" (plist-get pair :font-sans))))
+              (should (eq (egaf-theme-icon 'emacs) 'contrast))
+              (should (equal (egaf-theme-label 'emacs) "原生"))
+              (should (eq (egaf-theme-icon 'light) 'sun))
+              (should (eq (egaf-theme-icon 'dark) 'moon))
               (egaf-unmount app1)
               (should (file-readable-p pfile))
 

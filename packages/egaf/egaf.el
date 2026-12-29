@@ -529,11 +529,54 @@
 ;; Variable: egaf-mono-font-family
 ;; Optional monospace font family stack for code and keycaps.
 ;;
+;; Variable: egaf-cjk-optical-scale-alist
+;; Optical scale factors equalizing CJK glyph face size against modern Latin.
+;;
+;; Function: egaf-cjk-optical-scale (family)
+;; Return optical `@scale' factor for CJK font FAMILY (default 1.0).
+;;;###autoload (autoload 'egaf-cjk-optical-scale "egaf" nil nil)
+;;
+;; Variable: egaf-latin-font-catalog
+;; Curated screen-grade Latin font catalog for custom Latin x CJK pairing.
+;;
+;; Variable: egaf-cjk-font-catalog
+;; Curated screen-grade CJK font catalog (excluding legacy bitmap/print fonts).
+;;
+;; Function: egaf-font-installed-p (family)
+;; Return non-nil when font FAMILY (or any catalog alias) is installed.
+;;;###autoload (autoload 'egaf-font-installed-p "egaf" nil nil)
+;;
+;; Function: egaf-available-font-choices (axis)
+;; Return curated `(FAMILY :label STR :installed BOOL ...)' choices for `'latin' or `'cjk'.
+;;;###autoload (autoload 'egaf-available-font-choices "egaf" nil nil)
+;;
+;; Function: egaf-typography-pair (latin cjk)
+;; Build an optically balanced `:typography' plist pairing LATIN and CJK.
+;;;###autoload (autoload 'egaf-typography-pair "egaf" nil nil)
+;;
 ;; Variable: egaf-typography-presets
-;; Curated CJK x Latin typography presets (`system', `wenkai', `editorial', `modern-round', `classic-kai', `sarasa-geek').
+;; Curated CJK x Latin typography presets (`wenkai', `source-sans', `source-serif', `sarasa', `emacs', `system').
+;;
+;; Variable: egaf-typography-aliases
+;; Compatibility aliases mapping legacy typography preset symbols to canonical IDs.
+;;
+;; Function: egaf-normalize-typography-id (spec)
+;; Normalize symbol SPEC across `egaf-typography-aliases' when needed.
+;;;###autoload (autoload 'egaf-normalize-typography-id "egaf" nil nil)
 ;;
 ;; Variable: egaf-default-typography
 ;; Default typography preset (`system', preset symbol, stack string, or plist).
+;;
+;; Variable: egaf-appearance-file
+;; File persisting user-saved global EGAF appearance preferences (`0600').
+;;
+;; Function: egaf-save-global-appearance (&rest prefs)
+;; Persist global EGAF appearance PREFS (`:palette', `:typography', `:scale') atomically.
+;;;###autoload (autoload 'egaf-save-global-appearance "egaf" nil nil)
+;;
+;; Function: egaf-load-global-appearance (&optional file)
+;; Load saved global EGAF appearance defaults from FILE (`egaf-appearance-file').
+;;;###autoload (autoload 'egaf-load-global-appearance "egaf" nil nil)
 ;;
 ;; Variable: egaf-scrim-opacity
 ;; Backdrop scrim opacity (`0.0' to `1.0', default `0.22') behind modal popups.
@@ -1311,9 +1354,33 @@
 ;; Open a runtime-managed Portal context menu on APP at EVENT-OR-XY.
 ;;;###autoload (autoload 'egaf-ui-popup-menu "egaf" nil nil)
 ;;
-;; Function: egaf-ui-typography-button (&key app presets (size 'xs) (variant 'ghost) (radius 999.0) (prefix "字 ") compact on-select tooltip key id style)
-;; Create a drop-in typography switcher button opening a preset popup menu.
+;; Function: egaf-theme-icon (theme &optional style)
+;; Return state-reflective vector icon (`contrast', `sun', or `moon') for THEME.
+;;;###autoload (autoload 'egaf-theme-icon "egaf" nil nil)
+;;
+;; Function: egaf-theme-label (theme &optional long)
+;; Return natural Chinese display label for THEME (`原生', `浅色', `深色', etc.).
+;;;###autoload (autoload 'egaf-theme-label "egaf" nil nil)
+;;
+;; Function: egaf-ui-typography-button (&key app presets current apply-typography (size 'xs) (variant 'ghost) (radius 8.0) prefix label compact on-select tooltip key id style)
+;; Create a standard `[Aa 字体名]' switcher opening a live-font preview menu.
 ;;;###autoload (autoload 'egaf-ui-typography-button "egaf" nil nil)
+;;
+;; Function: egaf-ui-theme-button (&key app themes current apply-theme (size 'xs) (variant 'ghost) (radius 8.0) compact cycle on-select tooltip key id style)
+;; Create a state-reflective `[◐ 原生 / ☀ 浅色 / ☾ 深色]' theme switcher button.
+;;;###autoload (autoload 'egaf-ui-theme-button "egaf" nil nil)
+;;
+;; Function: egaf-ui-appearance-button (&key app themes current-theme apply-theme presets current-typography apply-typography (label "外观") (size 'xs) (variant 'ghost) (radius 8.0) compact on-theme-select on-font-select on-open-settings (settings-label "更多偏好设置…") (settings-shortcut ",") tooltip key id style)
+;; Create a unified `[Aa 外观]' control opening a live Quick Appearance Popover.
+;;;###autoload (autoload 'egaf-ui-appearance-button "egaf" nil nil)
+;;
+;; Function: egaf-ui-appearance-settings-section (&key app (title "外观与中英排版") (subtitle "定制明暗主题、精选字体栈与中英文光学配平") themes current-theme apply-theme presets current-typography apply-typography (show-combinator t) (show-scale t) (show-global-save t) on-change key id style)
+;; Create a framework-standard `Appearance & CJK×Latin Typography' settings card.
+;;;###autoload (autoload 'egaf-ui-appearance-settings-section "egaf" nil nil)
+;;
+;; Function: egaf-ui-preferences-open (&optional app &key (title "偏好设置") subtitle themes current-theme apply-theme presets current-typography apply-typography extra-sections (width 640.0))
+;; Open a standard centered Portal Preferences dialog on single-view EGAF APP.
+;;;###autoload (autoload 'egaf-ui-preferences-open "egaf" nil t)
 ;;
 ;; Function: egaf-ui-modal (open &key title subtitle (width 460.0) on-close footer key body style)
 ;; Create a top-level Focus-Trapped Portal modal dialog when OPEN is non-nil.

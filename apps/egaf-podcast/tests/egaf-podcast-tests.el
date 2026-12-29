@@ -91,18 +91,33 @@
                   (funcall cap-resize (egaf-canvas-of app) 1240 820))
                 (should (null (egaf-layout-audit app)))
 
-                ;; 1. Host theme `'emacs' default + cycle & 6-preset typography.
+                ;; 1. Native `'emacs' default + Quick Appearance Popover & Settings View.
                 (should (eq (egaf-get app :theme) 'emacs))
                 (should (eq (egaf-style-get (egaf-style app) :palette) 'emacs))
                 (should (eq (egaf-get app :font-preset) 'wenkai))
-                (click-id 'pod-theme-btn)
+                (click-id 'pod-appearance-btn)
+                (should (egaf-layout-rect app 'egaf-appearance-popover))
+                (click-id 'egaf-app-theme-seg-daylight)
                 (should (eq (egaf-get app :theme) 'daylight))
-                (click-id 'pod-theme-btn)
+                (click-id 'egaf-app-theme-seg-cosmos)
                 (should (eq (egaf-get app :theme) 'cosmos))
-                (click-id 'pod-theme-btn)
+                (click-id 'egaf-app-theme-seg-emacs)
                 (should (eq (egaf-get app :theme) 'emacs))
+                (click-id 'egaf-app-typo-opt-source-serif)
+                (should (eq (egaf-get app :font-preset) 'source-serif))
+                ;; Jump from Quick Appearance Popover directly into full Settings View!
+                (click-id 'egaf-app-open-settings)
+                (should (eq (egaf-get app :nav) 'settings))
+                (should (egaf-layout-rect app 'pod-settings-view))
+                (should (null (egaf-layout-audit app)))
+                ;; Switch font in Settings View and return cleanly to `discover'.
+                (click-id 'egaf-set-typo-wenkai 'pod-settings-scroll)
+                (should (eq (egaf-get app :font-preset) 'wenkai))
+                (click-id 'pod-settings-done-btn 'pod-settings-scroll)
+                (should (eq (egaf-get app :nav) 'discover))
+                ;; Legacy `'editorial' normalizes cleanly to canonical `'source-serif'.
                 (egaf-app-call 'egaf-podcast :set-font 'editorial)
-                (should (eq (egaf-get app :font-preset) 'editorial))
+                (should (eq (egaf-get app :font-preset) 'source-serif))
                 (egaf-app-call 'egaf-podcast :set-font 'wenkai)
                 (should (eq (egaf-get app :font-preset) 'wenkai))
 

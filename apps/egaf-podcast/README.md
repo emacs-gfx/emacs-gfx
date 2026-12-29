@@ -17,8 +17,8 @@
    - Floating mini-player capsule (`egaf-ui-progress-ring`) expanding into a host-theme Episode Player studio (`e`) — adapting seamlessly between a 2-column desktop studio and a compact full-bleed split-pane studio — with a frameless **symmetric `egaf-vector` soundwave scrubber** (hover timestamp preview `→ MM:SS`, click/drag seeking, local bookmark pills `m`).
    - Audio & Podcast DSP modal (`A`): `0..100%` volume slider, mute (`M`), `0.8x..2.5x` speed selector (`v`), and native `mpv` **Trim Silence** (`S`) & **Voice Boost** (`B`) filters.
    - Rich Shownotes (clickable inline `[MM:SS]` timestamps & `https://` links, `{` / `}` chapter stepping) and windowed searchable auto-following transcripts (Podcasting 2.0 native or Whisper via `egaf-podcast-transcribe-command`).
-3. **Host-Adaptive Typography & Deep Emacs Integration**:
-   - Follows the `'emacs` OKLCH host theme out of the box (with `'daylight` and `'cosmos` palettes via `t`) and ships 6 curated CJK/Latin typography presets (`F`).
+3. **Native Emacs Theme Harmony, Curated CJK × Latin Typography & Unified Preferences (`,`)**:
+   - Follows the `'emacs` OKLCH native theme out of the box (with `'daylight` and `'cosmos` palettes via `t` or the `[Aa 外观]` Quick Appearance Popover), ships 6 curated CJK × Latin typography presets (`wenkai`, `source-sans`, `source-serif`, `sarasa`, `emacs`, `system` via `F`), and provides a dedicated **Preferences** view (`,` / `[⚙]` / `M-x egaf-podcast-settings`) with live-font specimens, independent Latin × CJK font pairing, UI zoom scale, audio DSP defaults, OPML backup, and Org note settings.
    - Includes centered GPU Omnibox quick-jump (`J`), centered GPU command panel (`?` / `M-x egaf-podcast-dispatch`), `*Podcast Shownotes*` (`N`), `*Podcast Transcript*` (`L`), and `*Podcast Notes*` (`X` full Org export) buffers, `[[podcast:episode:<eid>@<sec>]]` Org links (`O`), 1-key ±20s Org clip capture (`C`), and `C-x C-q` Spatial Text-DOM editing for the queue, subscriptions, and favorites.
 
 ## 2. Installation
@@ -55,5 +55,6 @@ make autoloads
 ;; M-x egaf-podcast-capture-clip   ;; Capture active timestamp & ±20s quote to Org notes (C)
 ;; M-x egaf-podcast-export-notes   ;; Export full episode chapters, bookmarks & transcript to Org (X)
 ;; M-x egaf-podcast-mode-line-mode ;; Display live clickable progress in mode-line
+;; M-x egaf-podcast-settings       ;; Open graphical Preferences (appearance, fonts, DSP & Org) (,)
 ;; M-x egaf-podcast-quit           ;; Save progress, stop mpv, and close buffers (Q)
 ```

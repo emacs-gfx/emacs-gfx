@@ -35,6 +35,7 @@
 (declare-function egaf-podcast--open-player-tab "egaf-podcast" (app tab))
 (declare-function egaf-podcast-ui-apply-style "egaf-podcast-ui"
                   (app &optional theme font-preset))
+(declare-function egaf-podcast-ui-toggle-settings "egaf-podcast-ui" (app))
 (declare-function egaf-podcast-ui--select-nav "egaf-podcast-ui" (app target))
 (declare-function egaf-podcast-ui--open-podcast "egaf-podcast-ui" (app podcast))
 (declare-function egaf-podcast-ui--open-episode-player "egaf-podcast-ui"
@@ -280,26 +281,33 @@ When ENSURE is any other non-nil value (such as t), silently starts
 (defun egaf-podcast-set-font (preset)
   "Switch `egaf-podcast' typography to font combination PRESET."
   (interactive
-   (let* ((choices
-           (cl-loop for (sym . pl) in egaf-podcast-font-presets
-                    collect (cons (format "%s : %s (%s)"
-                                          (plist-get pl :label)
-                                          (plist-get pl :desc)
-                                          sym)
+   (let* ((entries (or egaf-podcast-font-presets egaf-typography-presets))
+          (choices
+           (cl-loop for (sym . pl) in entries
+                    for hint = (or (plist-get pl :hint) (plist-get pl :desc) "")
+                    collect (cons (if (string-empty-p hint)
+                                      (format "%s (%s)" (plist-get pl :label) sym)
+                                    (format "%s : %s (%s)"
+                                            (plist-get pl :label) hint sym))
                                   sym)))
-          (picked (completing-read "选择播客字体组合: "
+          (picked (completing-read "选择播客排版字体: "
                                    (mapcar #'car choices) nil t)))
      (list (or (alist-get picked choices nil nil #'equal) 'wenkai))))
   (let* ((a (egaf-podcast-app 'gui))
-         (sym (if (symbolp preset) preset (intern (format "%s" preset))))
-         (meta (alist-get sym egaf-podcast-font-presets)))
+         (raw (if (or (symbolp preset) (consp preset))
+                  preset
+                (intern (format "%s" preset))))
+         (norm (if (symbolp raw) (egaf-normalize-typography-id raw) raw))
+         (meta (egaf-typography-preset norm))
+         (hint (or (plist-get meta :hint) (plist-get meta :desc) "")))
     (when a
-      (egaf-podcast-ui-apply-style a nil sym)
+      (egaf-podcast-ui-apply-style a nil norm)
       (egaf-podcast-api-save-local-queue a)
       (egaf-podcast-api-notify
-       a (format "已切换字体：%s（%s）"
-                 (or (plist-get meta :label) sym)
-                 (or (plist-get meta :desc) ""))
+       a (if (string-empty-p hint)
+             (format "已切换字体：%s" (or (plist-get meta :label) norm))
+           (format "已切换字体：%s（%s）"
+                   (or (plist-get meta :label) norm) hint))
        'info 1.8))))
 
 (defun egaf-podcast-set-sleep-timer (&optional mode)
@@ -559,12 +567,17 @@ When ENSURE is any other non-nil value (such as t), silently starts
    (list (intern (completing-read
                   "跳转播客视图: "
                   '("discover" "charts" "categories" "podcasts"
-                    "subscriptions" "profile"
+                    "subscriptions" "profile" "settings"
                     "history" "favorites" "bookmarks" "downloads")
                   nil t))))
   (let ((a (egaf-podcast-app 'gui)))
     (when a
       (egaf-podcast-ui--select-nav a view))))
+
+(defun egaf-podcast-settings ()
+  "Open the `egaf-podcast' graphical preferences view."
+  (interactive)
+  (egaf-podcast-goto 'settings))
 
 (defun egaf-podcast-quit ()
   "Sync progress, stop background `mpv', and close `egaf-podcast' buffers."
@@ -1114,11 +1127,15 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
          :doc "循环切换内置中英文字体组合" :keys "F")
    (list :set-font
          (lambda (a preset)
-           (let ((sym (if (symbolp preset) preset
-                        (intern (format "%s" preset)))))
-             (egaf-podcast-ui-apply-style a nil sym)
+           (let ((spec (if (or (symbolp preset) (consp preset))
+                           preset
+                         (intern (format "%s" preset)))))
+             (egaf-podcast-ui-apply-style a nil spec)
              (egaf-podcast-api-save-local-queue a)))
          :doc "切换到指定中英文字体组合")
+   (list :open-settings
+         #'egaf-podcast-ui-toggle-settings
+         :doc "打开或关闭播客偏好设置视图" :keys ",")
    (list :adjust-volume
          (lambda (a d)
            (egaf-podcast-api-adjust-volume (egaf-podcast--client a) a d))
@@ -1247,6 +1264,7 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
     ("1" "发现 · 精选/榜单/分类" :action :goto :args (discover))
     ("2" "订阅 · RSS 更新收件箱" :action :goto :args (subscriptions))
     ("3" "我的 · 统计/书签/离线" :action :goto :args (profile))
+    ("," "偏好设置（外观/音频/存储）" #'egaf-podcast-settings)
     ("Q" "退出客户端 (停 mpv)"   #'egaf-podcast-quit))
    ("Emacs 知识联动"
     ("C" "一键摘录片段到 Org"        #'egaf-podcast-capture-clip)

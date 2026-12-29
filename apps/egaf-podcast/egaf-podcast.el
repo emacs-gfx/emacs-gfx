@@ -38,7 +38,7 @@
 ;; Default visual theme (`emacs' following Emacs theme, `daylight', or `cosmos').
 ;;
 ;; Variable: egaf-podcast-default-font
-;; Default typography preset (`wenkai', `editorial', `modern-round', `classic-kai', `sarasa-geek', or `system').
+;; Default typography preset (`wenkai', `source-sans', `source-serif', `sarasa', `emacs', or `system').
 ;;
 ;; Variable: egaf-podcast-font-presets
 ;; Alist of built-in and user-extensible CJK/Latin font combinations for `egaf-podcast'.
@@ -273,8 +273,12 @@
 ;;;###autoload (autoload 'egaf-podcast-play-inbox "egaf-podcast" nil t)
 ;;
 ;; Function: egaf-podcast-goto (view)
-;; Open or focus `egaf-podcast' GUI at VIEW (`discover', `subscriptions', `profile', etc.).
+;; Open or focus `egaf-podcast' GUI at VIEW (`discover', `subscriptions', `profile', `settings', etc.).
 ;;;###autoload (autoload 'egaf-podcast-goto "egaf-podcast" nil t)
+;;
+;; Function: egaf-podcast-settings ()
+;; Open the `egaf-podcast' graphical preferences view.
+;;;###autoload (autoload 'egaf-podcast-settings "egaf-podcast" nil t)
 ;;
 ;; Function: egaf-podcast-quit ()
 ;; Save playback progress, stop background `mpv', and close `egaf-podcast' buffers.
@@ -312,69 +316,30 @@
 
 (defcustom egaf-podcast-default-theme 'emacs
   "Default visual theme for `egaf-podcast'.
-Defaults to `emacs' (OKLCH single-hue host theme); also supports
+Defaults to `emacs' (OKLCH single-hue native Emacs theme); also supports
 `daylight' and `cosmos' palettes."
-  :type '(choice (const :tag "Emacs Host Theme" emacs)
-                 (const :tag "Editorial Daylight" daylight)
-                 (const :tag "Deep Cosmos" cosmos))
+  :type '(choice (const :tag "原生（跟随 Emacs 主题）" emacs)
+                 (const :tag "浅色（明亮纸感）" daylight)
+                 (const :tag "深空（沉静夜间）" cosmos))
   :group 'egaf-podcast)
 
-(defcustom egaf-podcast-font-presets
-  '((system
-     :label "系统原生"
-     :short "系统"
-     :desc "跟随系统默认 UI 字体"
-     :sans nil
-     :num "tabular"
-     :mono nil)
-    (wenkai
-     :label "霞鹜文楷"
-     :short "文楷"
-     :desc "PragmataPro × 霞鹜文楷"
-     :sans "PragmataPro,Avenir Next,Segoe UI,LXGW WenKai@1.05,PingFang SC,Microsoft YaHei UI,Noto Sans CJK SC"
-     :num "PragmataPro,JetBrains Mono,Consolas,LXGW WenKai Mono@1.04,LXGW WenKai@1.05,PingFang SC,Microsoft YaHei UI,Noto Sans CJK SC"
-     :mono "PragmataPro,LXGW WenKai Mono,JetBrains Mono,Menlo,Consolas,DejaVu Sans Mono")
-    (editorial
-     :label "人文宋体"
-     :short "人文宋"
-     :desc "Georgia × 思源宋体"
-     :sans "Georgia,Baskerville,Source Han Serif SC,Noto Serif CJK SC,Songti SC,SimSun"
-     :num "Georgia,Source Han Serif SC,Noto Serif CJK SC,Songti SC,SimSun"
-     :mono "JetBrains Mono,Sarasa Mono Slab SC,Menlo,Consolas,DejaVu Sans Mono")
-    (modern-round
-     :label "现代几何"
-     :short "几何黑"
-     :desc "Avenir Next × 思源黑体"
-     :sans "Avenir Next,Segoe UI,Inter,Hiragino Maru Gothic ProN,Source Han Sans SC VF,PingFang SC,Microsoft YaHei UI,Noto Sans CJK SC"
-     :num "Avenir Next,Segoe UI,Inter,Source Han Sans SC VF,PingFang SC,Microsoft YaHei UI,Noto Sans CJK SC"
-     :mono "JetBrains Mono,Sarasa Mono SC,Menlo,Consolas,DejaVu Sans Mono")
-    (classic-kai
-     :label "书卷雅楷"
-     :short "书卷楷"
-     :desc "Baskerville × 传统楷体"
-     :sans "Baskerville, Georgia, Kaiti SC, STKaiti, KaiTi, LXGW WenKai@1.05, Songti SC, SimSun"
-     :num "Baskerville, Georgia, Kaiti SC, STKaiti, KaiTi, LXGW WenKai@1.05, SimSun"
-     :mono "PragmataPro, LXGW WenKai Mono, Menlo, Consolas, DejaVu Sans Mono")
-    (sarasa-geek
-     :label "极客更纱"
-     :short "更纱黑"
-     :desc "JetBrains Mono × 更纱黑体"
-     :sans "JetBrains Mono, PragmataPro, Consolas, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "JetBrains Mono, PragmataPro, Consolas, Sarasa Mono SC, Sarasa Fixed SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas, DejaVu Sans Mono"))
-  "Curated CJK/Latin typography combinations available in `egaf-podcast'."
+(defcustom egaf-podcast-font-presets egaf-typography-presets
+  "Curated CJK x Latin typography presets available in `egaf-podcast'.
+Defaults to `egaf-typography-presets' so all EGAF applications share a unified
+high-aesthetic font matrix."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egaf-podcast)
 
 (defcustom egaf-podcast-default-font 'wenkai
   "Default typography preset symbol from `egaf-podcast-font-presets'."
   :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
-                 (const :tag "人文宋体 (Georgia × 思源宋体)" editorial)
-                 (const :tag "现代几何 (Avenir Next × 思源黑体)" modern-round)
-                 (const :tag "书卷雅楷 (Baskerville × 楷体)" classic-kai)
-                 (const :tag "极客更纱 (JetBrains Mono × 更纱黑体)" sarasa-geek)
-                 (const :tag "系统原生 (跟随系统默认 UI 字体)" system)
-                 symbol)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
+                 (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
+                 symbol
+                 plist)
   :group 'egaf-podcast)
 
 (defcustom egaf-podcast-subscription-icon-size 'auto
@@ -536,6 +501,9 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
         :tx-auto-follow t
         :tx-hide-music nil
         :tx-window-start nil
+        :seek-back-sec egaf-podcast-seek-backward-seconds
+        :seek-fwd-sec egaf-podcast-seek-forward-seconds
+        :sub-icon-dp egaf-podcast-subscription-icon-size
         :player-open nil
         :player-tab 'shownotes
         :queue-open nil
@@ -556,6 +524,14 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
 
 (defun egaf-podcast--on-mount (app)
   "Hydrate open-RSS state after APP mounts (lightweight when headless)."
+  (when-let* ((sb (egaf-untracked (egaf-get app :seek-back-sec))))
+    (when (and (integerp sb) (> sb 0))
+      (setq egaf-podcast-seek-backward-seconds sb)))
+  (when-let* ((sf (egaf-untracked (egaf-get app :seek-fwd-sec))))
+    (when (and (integerp sf) (> sf 0))
+      (setq egaf-podcast-seek-forward-seconds sf)))
+  (when-let* ((sdp (egaf-untracked (egaf-get app :sub-icon-dp))))
+    (setq egaf-podcast-subscription-icon-size sdp))
   (egaf-podcast-ui-apply-style app nil nil)
   (let ((cl (egaf-untracked (egaf-get app :client))))
     (if (egaf-headless-p app)
@@ -619,21 +595,30 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
 
 (defun egaf-podcast--cycle-font (app)
   "Cycle typography across `egaf-podcast-font-presets'."
-  (let* ((keys (mapcar #'car egaf-podcast-font-presets))
-         (cur (egaf-untracked (egaf-get app :font-preset)))
-         (pos (or (cl-position cur keys :test #'eq) 0))
-         (next (nth (mod (1+ pos) (max 1 (length keys))) keys))
-         (meta (alist-get next egaf-podcast-font-presets)))
+  (let* ((entries (or egaf-podcast-font-presets egaf-typography-presets))
+         (keys (mapcar #'car entries))
+         (raw-cur (egaf-untracked (egaf-get app :font-preset)))
+         (cur (if (symbolp raw-cur)
+                  (egaf-normalize-typography-id raw-cur)
+                nil))
+         (pos (cl-position cur keys :test #'eq))
+         (next (if pos
+                   (nth (mod (1+ pos) (max 1 (length keys))) keys)
+                 (car keys)))
+         (meta (or (alist-get next entries)
+                   (egaf-typography-preset next)))
+         (hint (or (plist-get meta :hint) (plist-get meta :desc) "")))
     (egaf-podcast-ui-apply-style app nil next)
     (egaf-podcast-api-save-local-queue app)
     (egaf-podcast-api-notify
-     app (format "字体组合：%s（%s）"
-                 (or (plist-get meta :label) next)
-                 (or (plist-get meta :desc) ""))
+     app (if (string-empty-p hint)
+             (format "排版字体：%s" (or (plist-get meta :label) next))
+           (format "排版字体：%s（%s）"
+                   (or (plist-get meta :label) next) hint))
      'info 1.8)))
 
 (defun egaf-podcast--on-escape (app)
-  "Dismiss topmost modal, drawer, or full-screen episode player."
+  "Dismiss topmost modal, drawer, full-screen player, or subpage."
   (cond
    ((egaf-untracked (egaf-get app :add-feed-open))
     (egaf-set app :add-feed-open nil)
@@ -647,11 +632,13 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
    ((egaf-untracked (egaf-get app :player-open))
     (egaf-set app :player-open nil)
     t)
-   ((and (memq (egaf-untracked (egaf-get app :nav)) '(podcast-detail search))
+   ((and (memq (egaf-untracked (egaf-get app :nav))
+               '(podcast-detail search settings))
          (egaf-untracked (egaf-get app :nav-history)))
     (egaf-podcast-ui--go-back app)
     t)
-   ((memq (egaf-untracked (egaf-get app :nav)) '(podcast-detail search))
+   ((memq (egaf-untracked (egaf-get app :nav))
+          '(podcast-detail search settings))
     (egaf-set app :nav 'discover)
     t)
    (t nil)))
@@ -726,6 +713,7 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
    (cons "/"   (lambda (a) (egaf-focus a 'pod-search-input)))
    (cons "t"   #'egaf-podcast--cycle-theme)
    (cons "F"   #'egaf-podcast--cycle-font)
+   (cons ","   #'egaf-podcast-ui-toggle-settings)
    (cons "g"   (lambda (a)
                  (let ((cl (egaf-untracked (egaf-get a :client))))
                    (egaf-podcast-api-clear-cache cl)
@@ -742,7 +730,9 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
   :typography :font-preset
   :persist (list :keys '(:theme :font-preset :directory-country :sub-sort
                          :playback-speed :volume :muted :trim-silence
-                         :voice-boost :tx-auto-follow :podcast-prefs)
+                         :voice-boost :tx-auto-follow :tx-hide-music
+                         :seek-back-sec :seek-fwd-sec :sub-icon-dp
+                         :podcast-prefs)
                  :file (lambda ()
                          (unless (or noninteractive
                                      (and (boundp 'egfx-default-backend)

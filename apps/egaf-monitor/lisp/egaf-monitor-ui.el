@@ -220,22 +220,38 @@
      (egaf-ui-segmented '((cpu "CPU") (memory "Memory") (disk "Disk")
                        (network "Network") (emacs "Emacs"))
                      :bind :tab :key 'mon-main-tabs :id 'mon-seg-main
-                     :item-width 74.0 :height 28.0)
+                     :item-width 78.0 :height 28.0)
      :right
      (list (egaf-ui-button (if paused "Paused" "Live") :key 'btn-pause :id 'mon-btn-pause
                         :variant 'ghost :size 'xs :active paused :dot t
                         :dot-color (egaf-style-get st (if paused :warning :success))
                         :tooltip "Pause or resume sampling (SPC)"
                         :on-click (lambda (_e) (egaf-update app :paused #'not)))
-           (egaf-ui-button (pcase (egaf-get app :theme 'emacs)
-                          ('light "Light") ('dark "Dark") (_ "Emacs"))
-                        :key 'btn-theme :id 'mon-btn-theme :variant 'ghost :size 'xs
-                        :tooltip "Cycle Dark / Light / Emacs theme (t)"
-                        :on-click (lambda (_e) (egaf-cycle-palette app)))
+           (let ((th (egaf-get app :theme 'emacs))
+                 (compact-th (< vw 980.0)))
+             (if compact-th
+                 (egaf-ui-icon-button
+                  (egaf-theme-icon th st)
+                  :key 'btn-theme :id 'mon-btn-theme :size 26.0 :variant 'ghost
+                  :tooltip "切换原生 / 深色 / 浅色主题 (t)"
+                  :on-click (lambda (_e) (egaf-cycle-palette app)))
+               (egaf-ui-button (egaf-theme-label th)
+                               :key 'btn-theme :id 'mon-btn-theme
+                               :icon (egaf-theme-icon th st)
+                               :variant 'ghost :size 'xs
+                               :tooltip "切换原生 / 深色 / 浅色主题 (t)"
+                               :on-click (lambda (_e) (egaf-cycle-palette app)))))
+           (when (>= vw 1040.0)
+             (egaf-ui-icon-button
+              'settings :key 'btn-prefs :id 'mon-btn-prefs :size 26.0 :variant 'ghost
+              :tooltip "偏好设置 (,)"
+              :on-click (lambda (_e)
+                          (egaf-ui-preferences-open
+                           app :title "监控器偏好设置"))))
            (egaf-ui-search-bar :bind :query :key 'mon-search-bar :input-id 'mon-search
                             :width (cond ((< vw 560.0) 124.0)
-                                         ((< vw 1020.0) 136.0)
-                                         (t 172.0))
+                                         ((< vw 1120.0) 136.0)
+                                         (t 156.0))
                             :height 27.0
                             :placeholder "Filter" :tooltip "Filter rows (/)"
                             :on-change (lambda (_t)

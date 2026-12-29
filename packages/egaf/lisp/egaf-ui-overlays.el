@@ -691,53 +691,718 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
          :on-dismiss nil))))
   t)
 
-(cl-defun egaf-ui-typography-button (&key app presets (size 'xs) (variant 'ghost)
-                                          (radius 999.0) (prefix "字 ")
+;;;; Standard Theme Icons, Typography Switcher, Quick Appearance & Preferences
+
+(defconst egaf-ui--default-themes
+  '((emacs "原生" :long "原生（跟随 Emacs）" :desc "自动同步 Emacs 主题色相与明暗")
+    (light "浅色" :long "浅色"               :desc "清爽明亮桌面配色")
+    (dark  "深色" :long "深色"               :desc "沉静深色桌面配色"))
+  "Standard 3-state appearance options shared across EGAF applications.")
+
+(defun egaf-theme-icon (theme &optional style)
+  "Return state-reflective vector icon (`contrast', `sun', or `moon') for THEME."
+  (pcase theme
+    ('emacs 'contrast)
+    ((or 'light 'daylight 'tg-day 'netease-light) 'sun)
+    ((or 'dark 'cosmos 'tg-night 'netease-dark) 'moon)
+    (_ (if (plist-get (or style (and (consp theme) theme)) :dark)
+           'moon
+         'contrast))))
+
+(defun egaf-theme-label (theme &optional long)
+  "Return natural Chinese display label for THEME (`原生', `浅色', `深色', etc.)."
+  (pcase theme
+    ('emacs (if long "原生（跟随 Emacs）" "原生"))
+    ((or 'light 'daylight 'tg-day 'netease-light) "浅色")
+    ('cosmos "深空")
+    ('tg-night "暗夜")
+    ((or 'dark 'netease-dark) "深色")
+    (_ (if long "原生（跟随 Emacs）" "原生"))))
+
+(defun egaf-ui--resolve-app-theme (app style &optional current)
+  "Read active theme symbol on APP (preferring explicit CURRENT or state source)."
+  (or current
+      (and (egaf-app-p app)
+           (let ((src (egaf-app-palette-source app)))
+             (cond
+              ((and (keywordp src) (not (memq src '(:dark :light :emacs))))
+               (egaf-get app src))
+              ((egaf-ref-p src)
+               (egaf-value src))
+              (t nil))))
+      (plist-get style :palette)
+      (and (egaf-app-p app) (symbolp (egaf-app-palette-spec app))
+           (egaf-app-palette-spec app))
+      'emacs))
+
+(defun egaf-ui--set-app-theme (app theme &optional apply-theme on-select label)
+  "Apply THEME symbol onto APP via APPLY-THEME or default palette binding."
+  (when (and app (egaf-live-p app))
+    (if (functionp apply-theme)
+        (funcall apply-theme theme)
+      (let ((src (egaf-app-palette-source app)))
+        (cond
+         ((and (keywordp src) (not (memq src '(:dark :light :emacs))))
+          (egaf-set app src theme))
+         ((egaf-ref-p src)
+          (egaf-set-value src theme))
+         (t
+          (egaf-set-palette app theme)))))
+    (when (functionp on-select)
+      (funcall on-select theme (or label (egaf-theme-label theme))))))
+
+(defun egaf-ui--resolve-app-typography (app style &optional current)
+  "Read active typography spec (normalized symbol or custom plist) on APP."
+  (let ((raw (or current
+                 (and (egaf-app-p app)
+                      (let ((src (egaf-app-typography-source app)))
+                        (cond
+                         ((keywordp src) (egaf-get app src))
+                         ((egaf-ref-p src) (egaf-value src))
+                         (t (egaf-app-typography-spec app)))))
+                 (plist-get style :typography)
+                 'system)))
+    (if (symbolp raw)
+        (egaf-normalize-typography-id raw)
+      raw)))
+
+(defun egaf-ui--set-app-typography (app spec &optional apply-typography on-select label)
+  "Apply typography SPEC (symbol or custom pair plist) onto APP."
+  (when (and app (egaf-live-p app))
+    (if (functionp apply-typography)
+        (funcall apply-typography spec)
+      (let ((src (egaf-app-typography-source app)))
+        (cond
+         ((keywordp src) (egaf-set app src spec))
+         ((egaf-ref-p src) (egaf-set-value src spec))
+         (t (egaf-set-typography app spec)))))
+    (when (functionp on-select)
+      (let ((lbl (or label
+                     (plist-get (egaf-typography-preset spec) :label)
+                     "字体")))
+        (funcall on-select spec lbl)))))
+
+(defun egaf-ui--typography-entry-meta (entry)
+  "Normalize preset ENTRY `(ID . PLIST)' into full typography metadata plist."
+  (let* ((pid (car entry))
+         (pl (cdr entry))
+         (resolved (if (eq (plist-get pl :dynamic) 'emacs)
+                       (egaf-typography-preset 'emacs)
+                     pl))
+         (sans (or (plist-get resolved :font-sans)
+                   (plist-get resolved :sans))))
+    (list :id pid
+          :label (or (plist-get resolved :label) (plist-get pl :label) (symbol-name pid))
+          :hint (or (plist-get resolved :hint) (plist-get pl :desc) "")
+          :font-sans sans)))
+
+(defun egaf-ui--render-typography-option-row (st entry cur-spec on-pick &optional id-prefix)
+  "Render one live-font-preview typography row for ENTRY against CUR-SPEC."
+  (let* ((meta (egaf-ui--typography-entry-meta entry))
+         (pid (plist-get meta :id))
+         (lbl (plist-get meta :label))
+         (hint (plist-get meta :hint))
+         (f-sans (plist-get meta :font-sans))
+         (is-cur (and (symbolp cur-spec)
+                      (eq (egaf-normalize-typography-id cur-spec) pid)))
+         (acc (plist-get st :accent))
+         (rad (max 4.0 (- (float (or (plist-get st :radius-control) 8.0)) 2.0))))
+    (egaf-hstack
+     :key (format "%s-%s" (or id-prefix "typo-row") pid)
+     :id (intern (format "%s-%s" (or id-prefix "egaf-typo-opt") pid))
+     :width 'fill :padding '(6 10) :gap 8.0 :align 'center :radius rad
+     :cursor 'hand
+     :bg (when is-cur (plist-get st :accent-soft))
+     :hover (unless is-cur (list :bg (plist-get st :surface-hover)))
+     :on-click (lambda (ev) (funcall on-pick pid lbl ev))
+     (if is-cur
+         (egaf-icon 'check :size 12.0 :color acc)
+       (egaf-spacer :width 12.0 :height 12.0))
+     (egaf-vstack :flex 1.0 :gap 1.5 :overflow 'hidden
+       (egaf-text lbl :size 12.5 :weight (if is-cur 'bold 'medium)
+                  :font f-sans
+                  :color (if is-cur acc (plist-get st :text))
+                  :ellipsis t)
+       (unless (string-empty-p hint)
+         (egaf-text hint :size 10.5 :color (plist-get st :text-muted)
+                    :ellipsis t)))
+     (egaf-text "Aa 永" :size 12.0 :font f-sans
+                :color (if is-cur acc (plist-get st :text-secondary))
+                :ellipsis nil))))
+
+(cl-defun egaf-ui-typography-button (&key app presets current apply-typography
+                                          (size 'xs) (variant 'ghost)
+                                          (radius 8.0) prefix label
                                           compact on-select tooltip key id style)
-  "Create a drop-in typography switcher button opening a preset popup menu."
+  "Create a standard `[Aa 字体名]' switcher opening a live-font preview menu."
   (let* ((st (egaf-ui--st style))
          (target-app (or app (egaf-use-app) (egaf-buffer-app)))
          (entries (or presets egaf-typography-presets))
-         (cur-id (or (egaf-ui--tok st :typography) 'system))
-         (cur-pl (or (cdr (assq cur-id entries))
-                     (egaf-typography-preset cur-id)))
-         (cur-lbl (or (plist-get cur-pl :label) "字体"))
-         (cur-hint (or (plist-get cur-pl :hint)
-                       (plist-get cur-pl :desc)
-                       ""))
-         (btn-lbl (if compact
-                      (string-trim (or prefix "字"))
-                    (concat (or prefix "") cur-lbl))))
-    (egaf-ui-button
-     btn-lbl
-     :key (or key id 'egaf-typography-btn)
-     :id (or id 'egaf-typography-btn)
-     :variant variant :size size :radius radius :style st
-     :tooltip (or tooltip
+         (cur-spec (egaf-ui--resolve-app-typography target-app st current))
+         (cur-pl (or (and (symbolp cur-spec) (cdr (assq cur-spec entries)))
+                     (egaf-typography-preset cur-spec)))
+         (cur-lbl (or label (plist-get cur-pl :label) "字体"))
+         (cur-hint (or (plist-get cur-pl :hint) (plist-get cur-pl :desc) ""))
+         (clean-pfx (and (stringp prefix)
+                         (not (equal (string-trim prefix) "字"))
+                         prefix))
+         (btn-id (or id 'egaf-typography-btn))
+         (tip (or tooltip
                   (if (string-empty-p cur-hint)
-                      (format "字体组合: %s" cur-lbl)
-                    (format "字体组合: %s (%s)" cur-lbl cur-hint)))
-     :on-click
-     (lambda (ev)
-       (when (and target-app (egaf-live-p target-app))
-         (let ((menu-items
+                      (format "排版字体：%s (F)" cur-lbl)
+                    (format "排版字体：%s · %s (F)" cur-lbl cur-hint))))
+         (open-menu
+          (lambda (ev)
+            (when (and target-app (egaf-live-p target-app))
+              (let ((x (float (or (and (consp ev) (plist-get ev :x)) 24.0)))
+                    (y (float (or (and (consp ev) (plist-get ev :y)) 36.0))))
+                (egaf-overlay-clear target-app :tooltip)
+                (egaf-overlay-set
+                 target-app :popup
+                 (lambda (ov-st vw vh)
+                   (let* ((live-cur (egaf-ui--resolve-app-typography
+                                     target-app ov-st current))
+                          (rad-c (float (or (plist-get ov-st :radius-control) 8.0)))
+                          (bw (float (or (plist-get ov-st :border-width) 1.0)))
+                          (mw (min 262.0 (max 196.0 (- (float vw) 16.0))))
+                          (est-h (+ 16.0 (* 40.0 (float (length entries)))))
+                          (px (max 8.0 (min (- (float vw) mw 8.0) (- x (* 0.5 mw)))))
+                          (py (max 8.0 (min (- (float vh) est-h 8.0) (+ y 12.0)))))
+                     (egaf-portal
+                      :key "egaf-rt-typo-popup" :x px :y py :z 270
+                      :on-dismiss (lambda (_e) (egaf-overlay-clear target-app :popup))
+                      (egaf-vstack
+                       :width mw :padding 6.0 :gap 2.0
+                       :bg (plist-get ov-st :surface-elevated)
+                       :border (plist-get ov-st :border-strong) :border-width bw
+                       :radius rad-c
+                       :shadow (list :blur 18.0 :dy 6.0 :color (plist-get ov-st :shadow-md))
+                       :on-click #'ignore
+                       (mapcar
+                        (lambda (entry)
+                          (egaf-ui--render-typography-option-row
+                           ov-st entry live-cur
+                           (lambda (pid lbl _e)
+                             (egaf-overlay-clear target-app :popup)
+                             (egaf-ui--set-app-typography
+                              target-app pid apply-typography on-select lbl))))
+                        entries)))))))))))
+    (if compact
+        (egaf-ui-icon-button
+         'typography
+         :key (or key btn-id) :id btn-id
+         :size 28.0 :variant variant :radius radius :style st
+         :tooltip tip :on-click open-menu)
+      (egaf-ui-button
+       (concat (or clean-pfx "") cur-lbl)
+       :key (or key btn-id) :id btn-id
+       :icon 'typography
+       :variant variant :size size :radius radius :style st
+       :tooltip tip :on-click open-menu))))
+
+(cl-defun egaf-ui-theme-button (&key app themes current apply-theme
+                                     (size 'xs) (variant 'ghost) (radius 8.0)
+                                     compact cycle on-select tooltip key id style)
+  "Create a state-reflective `[◐ 原生 / ☀ 浅色 / ☾ 深色]' theme button."
+  (let* ((st (egaf-ui--st style))
+         (target-app (or app (egaf-use-app) (egaf-buffer-app)))
+         (entries (or themes egaf-ui--default-themes))
+         (cur-th (egaf-ui--resolve-app-theme target-app st current))
+         (cur-row (assq cur-th entries))
+         (cur-lbl (or (nth 1 cur-row) (egaf-theme-label cur-th)))
+         (cur-ico (or (plist-get (nthcdr 2 cur-row) :icon)
+                      (egaf-theme-icon cur-th st)))
+         (btn-id (or id 'egaf-theme-btn))
+         (tip (or tooltip
+                  (format "外观主题：%s (t 快捷切换)" cur-lbl)))
+         (on-press
+          (lambda (ev)
+            (when (and target-app (egaf-live-p target-app))
+              (if cycle
+                  (let* ((ids (mapcar #'car entries))
+                         (tail (cdr (memq cur-th ids)))
+                         (nxt (or (car tail) (car ids)))
+                         (nlbl (or (nth 1 (assq nxt entries))
+                                   (egaf-theme-label nxt))))
+                    (egaf-ui--set-app-theme
+                     target-app nxt apply-theme on-select nlbl))
+                (let ((menu-items
+                       (mapcar
+                        (lambda (row)
+                          (let* ((tid (nth 0 row))
+                                 (tlbl (or (nth 1 row) (egaf-theme-label tid)))
+                                 (rest (nthcdr 2 row))
+                                 (long-lbl (or (plist-get rest :long) tlbl))
+                                 (ico (or (plist-get rest :icon)
+                                          (egaf-theme-icon tid st)))
+                                 (act (eq tid cur-th)))
+                            (list long-lbl
+                                  (lambda (_e)
+                                    (egaf-ui--set-app-theme
+                                     target-app tid apply-theme on-select tlbl))
+                                  :icon (if act 'check ico)
+                                  :shortcut (when act "t"))))
+                        entries)))
+                  (egaf-ui-popup-menu target-app ev menu-items)))))))
+    (if compact
+        (egaf-ui-icon-button
+         cur-ico
+         :key (or key btn-id) :id btn-id
+         :size 28.0 :variant variant :radius radius :style st
+         :tooltip tip :on-click on-press)
+      (egaf-ui-button
+       cur-lbl
+       :key (or key btn-id) :id btn-id
+       :icon cur-ico
+       :variant variant :size size :radius radius :style st
+       :tooltip tip :on-click on-press))))
+
+(cl-defun egaf-ui-appearance-button (&key app themes current-theme apply-theme
+                                          presets current-typography apply-typography
+                                          (label "外观") (size 'xs) (variant 'ghost)
+                                          (radius 8.0) compact
+                                          on-theme-select on-font-select
+                                          on-open-settings
+                                          (settings-label "更多偏好设置…")
+                                          (settings-shortcut ",")
+                                          tooltip key id style)
+  "Create a unified `[Aa 外观]' control opening a Quick Appearance Popover."
+  (let* ((st (egaf-ui--st style))
+         (target-app (or app (egaf-use-app) (egaf-buffer-app)))
+         (th-entries (or themes egaf-ui--default-themes))
+         (ty-entries (or presets egaf-typography-presets))
+         (cur-th (egaf-ui--resolve-app-theme target-app st current-theme))
+         (cur-ty (egaf-ui--resolve-app-typography target-app st current-typography))
+         (cur-th-lbl (or (nth 1 (assq cur-th th-entries))
+                         (egaf-theme-label cur-th)))
+         (cur-ty-lbl (or (plist-get (egaf-typography-preset cur-ty) :label) "字体"))
+         (btn-id (or id 'egaf-appearance-btn))
+         (tip (or tooltip
+                  (format "外观与排版：%s · %s (t 切主题 / F 切字体)"
+                          cur-th-lbl cur-ty-lbl)))
+         (open-popover
+          (lambda (ev)
+            (when (and target-app (egaf-live-p target-app))
+              (let ((x (float (or (and (consp ev) (plist-get ev :x)) 48.0)))
+                    (y (float (or (and (consp ev) (plist-get ev :y)) 36.0))))
+                (egaf-overlay-clear target-app :tooltip)
+                (egaf-overlay-set
+                 target-app :popup
+                 (lambda (ov-st vw vh)
+                   (let* ((live-th (egaf-ui--resolve-app-theme
+                                    target-app ov-st nil))
+                          (live-ty (egaf-ui--resolve-app-typography
+                                    target-app ov-st nil))
+                          (ui-pct (round (* 100.0 (egaf-app-effective-scale target-app))))
+                          (rad-c (float (or (plist-get ov-st :radius-control) 8.0)))
+                          (bw (float (or (plist-get ov-st :border-width) 1.0)))
+                          (mw (min 286.0 (max 220.0 (- (float vw) 16.0))))
+                          (est-h (+ 126.0
+                                    (* 39.0 (float (length ty-entries)))
+                                    (if on-open-settings 38.0 0.0)))
+                          (px (max 8.0 (min (- (float vw) mw 8.0) (- x (* 0.65 mw)))))
+                          (py (max 8.0 (min (- (float vh) est-h 8.0) (+ y 14.0)))))
+                     (egaf-portal
+                      :key "egaf-rt-appearance-pop" :x px :y py :z 270
+                      :on-dismiss (lambda (_e) (egaf-overlay-clear target-app :popup))
+                      (egaf-vstack
+                       :id 'egaf-appearance-popover
+                       :width mw :padding 8.0 :gap 6.0
+                       :bg (plist-get ov-st :surface-elevated)
+                       :border (plist-get ov-st :border-strong) :border-width bw
+                       :radius rad-c
+                       :shadow (list :blur 22.0 :dy 8.0 :color (plist-get ov-st :shadow-lg))
+                       :on-click #'ignore
+                       ;; 1. 3-State Theme Segmented Control
+                       (egaf-hstack
+                        :width 'fill :height 30.0 :padding 2.5 :gap 3.0 :align 'center
+                        :radius (max 5.0 (- rad-c 1.0))
+                        :bg (plist-get ov-st :bg-subtle)
+                        :border (list 1.0 (plist-get ov-st :border-subtle))
+                        (mapcar
+                         (lambda (row)
+                           (let* ((tid (nth 0 row))
+                                  (tlbl (or (nth 1 row) (egaf-theme-label tid)))
+                                  (rest (nthcdr 2 row))
+                                  (ico (or (plist-get rest :icon)
+                                           (egaf-theme-icon tid ov-st)))
+                                  (act (eq tid live-th))
+                                  (fg (if act
+                                          (plist-get ov-st :text)
+                                        (plist-get ov-st :text-secondary))))
+                             (egaf-hstack
+                              :key (format "ap-th-%s" tid)
+                              :id (intern (format "egaf-app-theme-seg-%s" tid))
+                              :flex 1.0 :height 24.0 :gap 4.5 :radius (max 4.0 (- rad-c 3.0))
+                              :align 'center :justify 'center :cursor 'hand
+                              :bg (when act (plist-get ov-st :surface-elevated))
+                              :border (when act (list 1.0 (plist-get ov-st :border)))
+                              :hover (unless act (list :bg (plist-get ov-st :surface-hover)))
+                              :on-click
+                              (lambda (_e)
+                                (egaf-ui--set-app-theme
+                                 target-app tid apply-theme on-theme-select tlbl))
+                              (egaf-icon ico :size 12.0
+                                         :color (if act (plist-get ov-st :accent) fg))
+                              (egaf-text tlbl :size 11.5
+                                         :weight (if act 'bold 'medium)
+                                         :color fg :ellipsis nil))))
+                         th-entries))
+                       (egaf-divider :color (plist-get ov-st :border-subtle))
+                       ;; 2. Live-Font-Rendered Typography List
+                       (egaf-vstack :width 'fill :gap 2.0
+                         (mapcar
+                          (lambda (entry)
+                            (egaf-ui--render-typography-option-row
+                             ov-st entry live-ty
+                             (lambda (pid lbl _e)
+                               (egaf-ui--set-app-typography
+                                target-app pid apply-typography on-font-select lbl))
+                             "egaf-app-typo-opt"))
+                          ty-entries))
+                       (egaf-divider :color (plist-get ov-st :border-subtle))
+                       ;; 3. Compact Zoom Scale Row
+                       (egaf-hstack :width 'fill :padding '(2 6) :justify 'between :align 'center
+                         (egaf-text "界面缩放" :size 11.5 :color (plist-get ov-st :text-muted))
+                         (egaf-hstack :gap 4.0 :align 'center
+                           (egaf-ui-button "−" :id 'egaf-app-zoom-out
+                                           :variant 'ghost :size 'xs :width 24.0
+                                           :style ov-st
+                                           :on-click (lambda (_e) (egaf-zoom-out target-app)))
+                           (egaf-ui-button (format "%d%%" ui-pct)
+                                           :id 'egaf-app-zoom-reset
+                                           :variant 'secondary :size 'xs
+                                           :style ov-st
+                                           :tooltip "点击重置为自动 DPI 缩放"
+                                           :on-click (lambda (_e) (egaf-zoom-reset target-app)))
+                           (egaf-ui-button "+" :id 'egaf-app-zoom-in
+                                           :variant 'ghost :size 'xs :width 24.0
+                                           :style ov-st
+                                           :on-click (lambda (_e) (egaf-zoom-in target-app)))))
+                       ;; 4. Optional Jump to Full Preferences View
+                       (when (functionp on-open-settings)
+                         (list
+                          (egaf-divider :color (plist-get ov-st :border-subtle))
+                          (egaf-hstack
+                           :id 'egaf-app-open-settings
+                           :width 'fill :padding '(6 10) :gap 8.0 :align 'center
+                           :radius (max 4.0 (- rad-c 2.0)) :cursor 'hand
+                           :hover (list :bg (plist-get ov-st :surface-hover))
+                           :on-click (lambda (_e)
+                                       (egaf-overlay-clear target-app :popup)
+                                       (funcall on-open-settings))
+                           (egaf-icon 'settings :size 13.0
+                                      :color (plist-get ov-st :text-secondary))
+                           (egaf-text settings-label :flex 1.0 :size 12.0
+                                      :color (plist-get ov-st :text) :ellipsis t)
+                           (when settings-shortcut
+                             (egaf-text settings-shortcut :size 11.0
+                                        :font (plist-get ov-st :font-mono)
+                                        :color (plist-get ov-st :text-subtle)
+                                        :ellipsis nil)))))))))))))))
+    (if compact
+        (egaf-ui-icon-button
+         'typography
+         :key (or key btn-id) :id btn-id
+         :size 28.0 :variant variant :radius radius :style st
+         :tooltip tip :on-click open-popover)
+      (egaf-ui-button
+       (or label "外观")
+       :key (or key btn-id) :id btn-id
+       :icon 'typography
+       :variant variant :size size :radius radius :style st
+       :tooltip tip :on-click open-popover))))
+
+(cl-defun egaf-ui-appearance-settings-section (&key app
+                                                    (title "外观与中英排版")
+                                                    (subtitle "定制明暗主题、精选字体栈与中英文光学配平")
+                                                    themes current-theme apply-theme
+                                                    presets current-typography apply-typography
+                                                    (show-combinator t)
+                                                    (show-scale t)
+                                                    (show-global-save t)
+                                                    on-change key id style)
+  "Create a framework-standard `Appearance & CJK×Latin Typography' settings card."
+  (let* ((st (egaf-ui--st style))
+         (target-app (or app (egaf-use-app) (egaf-buffer-app)))
+         (th-entries (or themes egaf-ui--default-themes))
+         (ty-entries (or presets egaf-typography-presets))
+         (cur-th (egaf-ui--resolve-app-theme target-app st current-theme))
+         (cur-ty (egaf-ui--resolve-app-typography target-app st current-typography))
+         (ty-pl (egaf-typography-preset cur-ty))
+         (cur-lat (or (plist-get ty-pl :latin)
+                      (egaf-ui--tok st :typography-latin)
+                      "PragmataPro"))
+         (cur-cjk (or (plist-get ty-pl :cjk)
+                      (egaf-ui--tok st :typography-cjk)
+                      "LXGW WenKai"))
+         (lat-choices (or (cl-remove-if-not
+                           (lambda (e) (plist-get (cdr e) :installed))
+                           (egaf-available-font-choices 'latin))
+                          (egaf-available-font-choices 'latin)))
+         (cjk-choices (or (cl-remove-if-not
+                           (lambda (e) (plist-get (cdr e) :installed))
+                           (egaf-available-font-choices 'cjk))
+                          (egaf-available-font-choices 'cjk)))
+         (cur-lat-lbl (or (plist-get (cdr (assoc cur-lat egaf-latin-font-catalog)) :label)
+                          cur-lat))
+         (cur-cjk-lbl (or (plist-get (cdr (assoc cur-cjk egaf-cjk-font-catalog)) :label)
+                          cur-cjk))
+         (ui-pct (if (and target-app (egaf-app-p target-app))
+                     (round (* 100.0 (egaf-app-effective-scale target-app)))
+                   100))
+         (notify-change (lambda ()
+                          (when (functionp on-change)
+                            (funcall on-change)))))
+    (egaf-ui-settings-section
+     title
+     :key (or key 'egaf-sec-appearance)
+     :id (or id 'egaf-sec-appearance)
+     :subtitle subtitle
+     :style st
+     :right
+     (when (and show-global-save target-app)
+       (egaf-ui-button
+        "设为全局默认"
+        :id 'egaf-set-save-global
+        :variant 'ghost :size 'xs :icon 'check :style st
+        :tooltip "将当前主题与字体保存为所有 EGAF 应用的默认外观"
+        :on-click
+        (lambda (_e)
+          (let ((std-pal (if (memq cur-th '(emacs light dark))
+                             cur-th
+                           (if (plist-get st :dark) 'dark 'light))))
+            (egaf-save-global-appearance :palette std-pal :typography cur-ty)
+            (egaf-ui-notify target-app "已保存为 EGAF 全局默认外观"
+                            :variant 'success)))))
+     ;; Row 1: Theme Mode
+     (egaf-ui-settings-row
+      "界面外观主题"
+      (egaf-hstack :gap 6.0 :align 'center :wrap t
+        (mapcar
+         (lambda (row)
+           (let* ((tid (nth 0 row))
+                  (tlbl (or (nth 1 row) (egaf-theme-label tid)))
+                  (rest (nthcdr 2 row))
+                  (long-lbl (or (plist-get rest :long) tlbl))
+                  (ico (or (plist-get rest :icon) (egaf-theme-icon tid st)))
+                  (act (eq tid cur-th)))
+             (egaf-ui-button
+              long-lbl
+              :key (format "set-th-%s" tid)
+              :id (intern (format "egaf-set-theme-%s" tid))
+              :icon ico :size 'xs :radius 6.0
+              :variant (if act 'secondary 'ghost)
+              :active act :style st
+              :on-click
+              (lambda (_e)
+                (egaf-ui--set-app-theme target-app tid apply-theme nil tlbl)
+                (funcall notify-change)))))
+         th-entries))
+      :description "原生模式基于 OKLCH 自动提取当前 Emacs 背景色相与明暗层次 (快捷键 t)"
+      :style st)
+     ;; Row 2: Curated Typography Presets + Read-Only Live Specimen
+     (egaf-ui-settings-row
+      "精选排版组合"
+      (egaf-vstack :gap 8.0 :align 'end
+        (egaf-hstack :gap 6.0 :align 'center :justify 'end :wrap t
+          (mapcar
+           (lambda (entry)
+             (let* ((meta (egaf-ui--typography-entry-meta entry))
+                    (pid (plist-get meta :id))
+                    (lbl (plist-get meta :label))
+                    (hint (plist-get meta :hint))
+                    (act (and (symbolp cur-ty)
+                              (eq (egaf-normalize-typography-id cur-ty) pid))))
+               (egaf-ui-button
+                lbl
+                :key (format "set-ty-%s" pid)
+                :id (intern (format "egaf-set-typo-%s" pid))
+                :size 'xs :radius 6.0
+                :variant (if act 'secondary 'ghost)
+                :active act :style st
+                :tooltip hint
+                :on-click
+                (lambda (_e)
+                  (egaf-ui--set-app-typography target-app pid apply-typography nil lbl)
+                  (funcall notify-change)))))
+           ty-entries))
+        (egaf-hstack :padding '(5 10) :radius 6.0 :gap 8.0 :align 'center
+                     :bg (egaf-ui--tok st :bg-subtle)
+          (egaf-text (format "%s · The quick brown fox 跃过 12:34 的桌面时光"
+                             (or (plist-get ty-pl :hint)
+                                 (plist-get ty-pl :label)
+                                 "排版预览"))
+                     :size 12.0
+                     :font (plist-get st :font-sans)
+                     :color (egaf-ui--tok st :text-secondary)
+                     :ellipsis t)))
+      :description "内置中英字面率光学缩放补偿与等宽数字通道，切换主题不重置字体 (快捷键 F)"
+      :style st)
+     ;; Row 3: Custom Latin x CJK Independent Combinator
+     (when show-combinator
+       (egaf-ui-settings-row
+        "中英文自由搭配"
+        (egaf-hstack :gap 6.0 :align 'center :wrap t
+          (egaf-ui-button
+           (format "西文：%s" cur-lat-lbl)
+           :id 'egaf-set-latin-btn
+           :variant 'secondary :size 'xs :radius 6.0
+           :icon-right 'chevron-down :style st
+           :tooltip "单独选择英文、数字与半角符号字体"
+           :on-click
+           (lambda (ev)
+             (when (and target-app (egaf-live-p target-app))
+               (egaf-ui-popup-menu
+                target-app ev
                 (mapcar
-                 (lambda (entry)
-                   (let* ((pid (car entry))
-                          (pl (cdr entry))
-                          (lbl (or (plist-get pl :label) (symbol-name pid)))
-                          (is-cur (eq pid cur-id)))
-                     (list (format "%s%s" (if is-cur "✓ " "   ") lbl)
+                 (lambda (ent)
+                   (let* ((fam (car ent))
+                          (pl (cdr ent))
+                          (lbl (or (plist-get pl :label) fam))
+                          (hint (or (plist-get pl :hint) ""))
+                          (act (equal fam cur-lat)))
+                     (list (if (string-empty-p hint)
+                               lbl
+                             (format "%s · %s" lbl hint))
                            (lambda (_e)
-                             (let ((src (egaf-app-typography-source target-app)))
-                               (cond
-                                ((keywordp src) (egaf-set target-app src pid))
-                                ((egaf-ref-p src) (egaf-set-value src pid))
-                                (t (egaf-set-typography target-app pid))))
-                             (when (functionp on-select)
-                               (funcall on-select pid lbl))))))
-                 entries)))
-           (egaf-ui-popup-menu target-app ev menu-items)))))))
+                             (let ((pair (egaf-typography-pair fam cur-cjk)))
+                               (egaf-ui--set-app-typography
+                                target-app pair apply-typography nil
+                                (plist-get pair :hint))
+                               (funcall notify-change)))
+                           :icon (when act 'check))))
+                 lat-choices)))))
+          (egaf-text "×" :size 12.0 :color (egaf-ui--tok st :text-muted))
+          (egaf-ui-button
+           (format "中文：%s" cur-cjk-lbl)
+           :id 'egaf-set-cjk-btn
+           :variant 'secondary :size 'xs :radius 6.0
+           :icon-right 'chevron-down :style st
+           :tooltip "单独选择汉字与中文标点字体（自动匹配字面率光学缩放）"
+           :on-click
+           (lambda (ev)
+             (when (and target-app (egaf-live-p target-app))
+               (egaf-ui-popup-menu
+                target-app ev
+                (mapcar
+                 (lambda (ent)
+                   (let* ((fam (car ent))
+                          (pl (cdr ent))
+                          (lbl (or (plist-get pl :label) fam))
+                          (sc (or (plist-get pl :scale) 1.0))
+                          (act (equal fam cur-cjk)))
+                     (list (if (> (abs (- sc 1.0)) 0.009)
+                               (format "%s (@%.2fx 光学配平)" lbl sc)
+                             lbl)
+                           (lambda (_e)
+                             (let ((pair (egaf-typography-pair cur-lat fam)))
+                               (egaf-ui--set-app-typography
+                                target-app pair apply-typography nil
+                                (plist-get pair :hint))
+                               (funcall notify-change)))
+                           :icon (when act 'check))))
+                 cjk-choices))))))
+        :description "仅列出本机已安装的精品屏幕字体，混搭时自动按汉字字面率补齐 @scale 系数"
+        :style st))
+     ;; Row 4: UI Scale Ratio
+     (when (and show-scale target-app)
+       (let* ((sc-spec (egaf-app-scale-spec target-app))
+              (auto-sc-p (memq sc-spec '(nil auto inherit))))
+         (egaf-ui-settings-row
+          "界面矢量缩放"
+          (egaf-hstack :gap 5.0 :align 'center :wrap t
+            (egaf-ui-button (if auto-sc-p (format "自动 (%d%%)" ui-pct) "自动")
+                            :id 'egaf-set-scale-auto
+                            :size 'xs :radius 6.0 :style st
+                            :variant (if auto-sc-p 'secondary 'ghost)
+                            :active auto-sc-p
+                            :tooltip "跟随屏幕系统 DPI 与 Emacs 基准字号自动缩放"
+                            :on-click (lambda (_e)
+                                        (egaf-zoom-reset target-app)
+                                        (funcall notify-change)))
+            (cl-loop for pct in '(90 100 115 125 150)
+                     collect
+                     (let ((p pct)
+                           (act (and (not auto-sc-p) (= ui-pct pct))))
+                       (egaf-ui-button
+                        (format "%d%%" p)
+                        :key (format "set-sc-%d" p)
+                        :id (intern (format "egaf-set-scale-%d" p))
+                        :size 'xs :radius 6.0 :style st
+                        :variant (if act 'secondary 'ghost)
+                        :active act
+                        :on-click
+                        (lambda (_e)
+                          (egaf-set-scale target-app (cons :fixed (/ (float p) 100.0)))
+                          (funcall notify-change)))))
+            (egaf-ui-button "−" :id 'egaf-set-scale-dec
+                            :variant 'ghost :size 'xs :width 26.0 :radius 6.0 :style st
+                            :on-click (lambda (_e)
+                                        (egaf-zoom-out target-app)
+                                        (funcall notify-change)))
+            (egaf-ui-button "+" :id 'egaf-set-scale-inc
+                            :variant 'ghost :size 'xs :width 26.0 :radius 6.0 :style st
+                            :on-click (lambda (_e)
+                                        (egaf-zoom-in target-app)
+                                        (funcall notify-change))))
+          :description "纯矢量 1x dp 坐标系，调节缩放不模糊文字与图标 (C-x C-+ / C-x C-- / C-x C-0)"
+          :style st))))))
+
+(cl-defun egaf-ui-preferences-open (&optional app &key (title "偏好设置")
+                                              subtitle themes current-theme apply-theme
+                                              presets current-typography apply-typography
+                                              extra-sections (width 640.0))
+  "Open a standard centered Portal Preferences dialog on single-view EGAF APP."
+  (interactive)
+  (let ((a (or app (egaf-buffer-app))))
+    (when (and a (egaf-live-p a))
+      (if (assq :modal (egaf-app-overlays a))
+          (egaf-overlay-clear a :modal)
+        (let ((close-fn (lambda (&rest _) (egaf-overlay-clear a :modal))))
+          (egaf-overlay-set
+           a :modal
+           (lambda (style vw vh)
+             (let* ((bw (float (or (plist-get style :border-width) 1.0)))
+                    (card-w (min (float width) (max 280.0 (- (float vw) 32.0))))
+                    (max-body-h (max 220.0 (- (float vh) 140.0))))
+               (egaf-portal
+                :key "egaf-rt-prefs" :placement 'center :z 245
+                :backdrop (egaf--resolve-scrim (plist-get style :scrim)
+                                               (plist-get style :dark))
+                :focus-trap t
+                :on-dismiss close-fn
+                (egaf-vstack
+                 :id 'egaf-preferences-modal
+                 :width card-w :padding 18.0 :gap 14.0
+                 :bg (plist-get style :surface-elevated)
+                 :border (plist-get style :border-strong) :border-width bw
+                 :radius (float (or (plist-get style :radius-xl) 12.0))
+                 :shadow (list :blur 26.0 :dy 8.0 :color (plist-get style :shadow-lg))
+                 :on-click #'ignore
+                 (egaf-hstack :width 'fill :justify 'between :align 'center :gap 10.0
+                   (egaf-vstack :gap 2.0 :flex 1.0
+                     (egaf-text title :size 15.5 :weight 'bold
+                                :color (plist-get style :text))
+                     (when subtitle
+                       (egaf-text subtitle :size 11.5
+                                  :color (plist-get style :text-muted) :wrap t)))
+                   (egaf-ui-button "完成" :id 'egaf-prefs-done-btn
+                                   :variant 'secondary :size 'xs :radius 6.0
+                                   :style style :on-click close-fn))
+                 (egaf-scroll :key 'egaf-prefs-scroll :scroll-id 'egaf-prefs-scroll
+                              :width 'fill :max-height max-body-h
+                              :overflow-x 'hidden :show-scrollbar t
+                   (egaf-vstack :width 'fill :gap 14.0
+                     (egaf-ui-appearance-settings-section
+                      :app a :style style
+                      :themes themes :current-theme current-theme :apply-theme apply-theme
+                      :presets presets :current-typography current-typography
+                      :apply-typography apply-typography)
+                     (when (functionp extra-sections)
+                       (funcall extra-sections a style))))))))
+           :on-dismiss nil)))))
+  t)
 
 ;;;; Animated Modal, Toast, Slide-Over Drawer & Centered GPU Omnibox
 

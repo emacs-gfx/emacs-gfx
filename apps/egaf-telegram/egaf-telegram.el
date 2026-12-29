@@ -208,16 +208,16 @@ Telegram Desktop `tg-night' and `tg-day' palettes."
      :num "JetBrains Mono, PragmataPro, Consolas, Sarasa Mono SC, PingFang SC"
      :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas, DejaVu Sans Mono")
     (editorial
-     :label "人文宋体"
+     :label "思源宋体"
      :desc "Charter × 思源宋体"
-     :sans "Charter, Georgia, Source Han Serif SC, Noto Serif CJK SC, Songti SC, STSong, SimSun, PingFang SC"
-     :num "Charter, Georgia, Source Han Serif SC, Songti SC, PingFang SC"
-     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas, Songti SC")
+     :sans "Charter, Bookerly, Source Serif 4, Georgia, Source Han Serif SC@1.02, Noto Serif CJK SC@1.02, PingFang SC"
+     :num "Charter, Bookerly, JetBrains Mono, Source Han Serif SC@1.02, PingFang SC"
+     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas")
     (modern-round
-     :label "几何黑体"
-     :desc "Avenir Next × 思源黑体"
-     :sans "Avenir Next, Segoe UI, Inter, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "Avenir Next, Segoe UI, Inter, Source Han Sans SC VF, PingFang SC"
+     :label "思源黑体"
+     :desc "Inter × 思源黑体"
+     :sans "Inter, SF Pro Text, Segoe UI Variable, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "Inter, SF Pro Text, Source Han Sans SC VF, PingFang SC"
      :mono "JetBrains Mono, PragmataPro, SF Mono, Menlo, Consolas")
     (system
      :label "系统原生"

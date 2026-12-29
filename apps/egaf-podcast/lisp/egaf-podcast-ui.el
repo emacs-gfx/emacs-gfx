@@ -44,12 +44,15 @@
                   (&optional sec quote-text))
 (declare-function egaf-podcast-import-opml "egaf-podcast-emacs" (&optional file))
 (declare-function egaf-podcast-export-opml "egaf-podcast-emacs" (&optional file))
+(declare-function egaf-podcast-mode-line-mode "egaf-podcast-emacs" (&optional arg))
 
 (defvar egaf-podcast-seek-backward-seconds)
 (defvar egaf-podcast-seek-forward-seconds)
 (defvar egaf-podcast-font-presets)
 (defvar egaf-podcast-default-font)
 (defvar egaf-podcast-subscription-icon-size)
+(defvar egaf-podcast-notes-file)
+(defvar egaf-podcast-mode-line-mode)
 
 ;;;; Palettes & Color Helpers
 
@@ -87,6 +90,12 @@
         :cta-text "#FFFFFF")
   "Deep cosmos dark palette for `egaf-podcast'.")
 
+(defconst egaf-podcast-ui--themes
+  '((emacs    "原生" :long "原生（跟随 Emacs）" :desc "自动同步 Emacs 主题色相与明暗")
+    (daylight "浅色" :long "浅色"               :desc "明亮纸感编辑室配色")
+    (cosmos   "深空" :long "深空"               :desc "沉静深空夜间配色"))
+  "Three-state appearance metadata for `egaf-podcast'.")
+
 (defun egaf-podcast-ui-palette (theme)
   "Resolve THEME (`emacs', `daylight', `cosmos') to an EGAF palette."
   (pcase theme
@@ -95,28 +104,42 @@
     (_         'emacs)))
 
 (defun egaf-podcast-ui-font-overrides (preset)
-  "Return non-nil EGAF style `:overrides' plist for font PRESET symbol."
-  (let* ((entry (and (boundp 'egaf-podcast-font-presets)
-                     (alist-get preset egaf-podcast-font-presets)))
-         (sans (plist-get entry :sans))
-         (num (or (plist-get entry :num) sans "tabular"))
-         (mono (plist-get entry :mono)))
-    (list :font-sans sans
-          :font-num num
-          :font-mono mono)))
+  "Return non-nil EGAF style `:overrides' plist for font PRESET."
+  (if (and (consp preset) (keywordp (car preset)))
+      (let ((resolved (egaf-typography-preset preset)))
+        (list :font-sans (plist-get resolved :font-sans)
+              :font-num (or (plist-get resolved :font-num) "tabular")
+              :font-mono (plist-get resolved :font-mono)))
+    (let* ((norm (egaf-normalize-typography-id preset))
+           (entry (or (and (boundp 'egaf-podcast-font-presets)
+                           (alist-get norm egaf-podcast-font-presets))
+                      (egaf-typography-preset norm)))
+           (sans (or (plist-get entry :font-sans) (plist-get entry :sans)))
+           (num (or (plist-get entry :font-num) (plist-get entry :num) sans "tabular"))
+           (mono (or (plist-get entry :font-mono) (plist-get entry :mono))))
+      (list :font-sans sans
+            :font-num num
+            :font-mono mono))))
 
 (defun egaf-podcast-ui-apply-style (app &optional theme font-preset)
   "Apply THEME and FONT-PRESET onto APP via EGAF `:palette' and `:typography'."
   (let* ((eff-theme (or theme (egaf-untracked (egaf-get app :theme)) 'emacs))
-         (eff-font (or font-preset
+         (raw-font (or font-preset
                        (egaf-untracked (egaf-get app :font-preset))
                        (and (boundp 'egaf-podcast-default-font)
                             egaf-podcast-default-font)
                        'wenkai))
-         (typo-spec (if (assq eff-font egaf-typography-presets)
-                        eff-font
+         (eff-font (if (symbolp raw-font)
+                       (egaf-normalize-typography-id raw-font)
+                     raw-font))
+         (typo-spec (cond
+                     ((and (consp eff-font) (keywordp (car eff-font)))
+                      (egaf-typography-preset eff-font))
+                     ((assq eff-font egaf-typography-presets)
+                      eff-font)
+                     (t
                       (append (list :typography eff-font)
-                              (egaf-podcast-ui-font-overrides eff-font)))))
+                              (egaf-podcast-ui-font-overrides eff-font))))))
     (egaf-batch
       (egaf-set app :theme eff-theme)
       (egaf-set app :font-preset eff-font))
@@ -424,6 +447,12 @@
             (egaf-set app :nav-history (cdr nh)))
         (egaf-set app :nav 'discover)))))
 
+(defun egaf-podcast-ui-toggle-settings (app)
+  "Toggle `settings' preferences view on APP."
+  (if (eq (egaf-untracked (egaf-get app :nav)) 'settings)
+      (egaf-podcast-ui--go-back app)
+    (egaf-podcast-ui--push-nav app 'settings)))
+
 (defun egaf-podcast-ui--open-podcast (app podcast)
   "Open `podcast-detail' page for PODCAST plist on APP."
   (when (and podcast (plist-get podcast :pid))
@@ -570,15 +599,13 @@
 ;;;; Top Clean Search & Open-RSS Chrome
 
 (defun egaf-podcast-ui--top-search-header (app st vw)
-  "Render airy top search bar + open RSS/OPML & style actions."
+  "Render airy top search bar + open RSS/OPML & appearance/settings actions."
   (let* ((cl (egaf-podcast-ui--client app))
          (nav (egaf-get app :nav 'discover))
-         (subpage-p (memq nav '(podcast-detail search)))
+         (subpage-p (memq nav '(podcast-detail search settings)))
+         (in-settings-p (eq nav 'settings))
          (theme (egaf-get app :theme 'emacs))
-         (theme-lbl (pcase theme
-                      ('daylight "浅色")
-                      ('cosmos   "深空")
-                      (_         "宿主")))
+         (font-preset (egaf-get app :font-preset 'wenkai))
          (compact-p (< vw 680.0)))
     (egaf-hstack
      :id 'pod-topbar :width 'fill :height 50.0 :flex-shrink 0.0
@@ -627,25 +654,29 @@
                               :on-click (lambda (_e)
                                           (egaf-podcast-api-clear-cache cl)
                                           (egaf-podcast-api-load-home cl app t))))
-       (egaf-ui-typography-button
-        :app app :id 'pod-font-btn
-        :compact compact-p :prefix "字 " :radius 10.0
-        :tooltip "切换中英文字体组合 (F)"
-        :on-select (lambda (pid lbl)
-                     (egaf-podcast-ui-apply-style app nil pid)
-                     (egaf-podcast-api-notify
-                      app (format "已切换字体：%s" lbl) 'info 1.8)))
-       (egaf-ui-button (if compact-p "" theme-lbl)
-                       :id 'pod-theme-btn :variant 'ghost :size 'xs
-                       :icon 'palette :radius 10.0
-                       :tooltip "切换主题：宿主 / 浅色 / 深空 (t)"
-                       :on-click (lambda (_e)
-                                   (let ((nxt (pcase (egaf-untracked
-                                                      (egaf-get app :theme))
-                                                ('emacs    'daylight)
-                                                ('daylight 'cosmos)
-                                                (_         'emacs))))
-                                     (egaf-podcast-ui-apply-style app nxt nil))))))))
+       (egaf-ui-appearance-button
+        :app app :id 'pod-appearance-btn
+        :compact compact-p :radius 10.0
+        :themes egaf-podcast-ui--themes
+        :current-theme theme
+        :apply-theme (lambda (th)
+                       (egaf-podcast-ui-apply-style app th nil)
+                       (egaf-podcast-api-save-local-queue-async app))
+        :presets (or egaf-podcast-font-presets egaf-typography-presets)
+        :current-typography font-preset
+        :apply-typography (lambda (fp)
+                            (egaf-podcast-ui-apply-style app nil fp)
+                            (egaf-podcast-api-save-local-queue-async app))
+        :on-font-select (lambda (_pid lbl)
+                          (egaf-podcast-api-notify
+                           app (format "已切换字体：%s" lbl) 'info 1.8))
+        :on-open-settings (lambda () (egaf-podcast-ui-toggle-settings app)))
+       (egaf-ui-icon-button
+        'settings :id 'pod-settings-btn :size 28.0
+        :variant (if in-settings-p 'secondary 'ghost)
+        :active in-settings-p :radius 10.0
+        :tooltip "偏好设置 (,)"
+        :on-click (lambda (_e) (egaf-podcast-ui-toggle-settings app)))))))
 
 ;;;; Memoized Episode Rows & Windowed Editorial Feed Sheet
 
@@ -1942,21 +1973,29 @@
              :id 'pod-profile-tabs :bind :profile-tab
              :item-width (if (< cw 500.0) 68.0 84.0)
              :on-change (lambda (_nxt) (egaf-set app :history-limit 16)))
-            (when (eq ptab 'downloads)
-              (egaf-hstack :gap 10.0 :align 'center
-                (when (> total-bytes 0)
-                  (egaf-text (format "占用 %s"
-                                     (egaf-podcast-api-format-bytes total-bytes))
-                             :size 12.0 :font (egaf-podcast-ui--num-font st)
-                             :color (egaf-style-get st :text-muted)
-                             :ellipsis nil))
-                (egaf-ui-button "打开下载目录"
-                                :id 'pod-open-dl-dir-btn :variant 'ghost :size 'xs
-                                :icon 'folder :radius 999.0
-                                :on-click (lambda (_e)
-                                            (let ((d (egaf-podcast-api-download-dir)))
-                                              (make-directory d t)
-                                              (dired-other-window d)))))))
+            (egaf-hstack :gap 8.0 :align 'center :wrap t
+              (when (eq ptab 'downloads)
+                (egaf-hstack :gap 10.0 :align 'center
+                  (when (> total-bytes 0)
+                    (egaf-text (format "占用 %s"
+                                       (egaf-podcast-api-format-bytes total-bytes))
+                               :size 12.0 :font (egaf-podcast-ui--num-font st)
+                               :color (egaf-style-get st :text-muted)
+                               :ellipsis nil))
+                  (egaf-ui-button "打开下载目录"
+                                  :id 'pod-open-dl-dir-btn :variant 'ghost :size 'xs
+                                  :icon 'folder :radius 999.0
+                                  :on-click (lambda (_e)
+                                              (let ((d (egaf-podcast-api-download-dir)))
+                                                (make-directory d t)
+                                                (dired-other-window d))))))
+              (egaf-ui-button "偏好设置"
+                              :id 'pod-profile-settings-btn
+                              :variant 'ghost :size 'xs
+                              :icon 'settings :radius 999.0
+                              :tooltip "打开播客偏好设置 (,)"
+                              :on-click (lambda (_e)
+                                          (egaf-podcast-ui-toggle-settings app)))))
 
           (when (and (eq ptab 'downloads) dl-prog)
             (let* ((pct (min 100 (max 0 (or (plist-get dl-prog :percent) 0))))
@@ -3519,6 +3558,263 @@
                       :width 'fill :size 11.5 :line-height 1.45 :wrap t
                       :color (egaf-style-get st :text-muted))))))))
 
+;;;; Unified Desktop Preferences View (`settings')
+
+(defun egaf-podcast-ui--render-settings (app st cw)
+  "Render structured desktop Preferences page (`外观 · 音频 · 存储 · Emacs')."
+  (let* ((cl (egaf-podcast-ui--client app))
+         (pad-x (if (< cw 600.0) 14.0 26.0))
+         (theme (egaf-get app :theme 'emacs))
+         (font-preset (egaf-get app :font-preset 'wenkai))
+         (spd (float (or (egaf-get app :playback-speed) 1.0)))
+         (trim-s (not (null (egaf-get app :trim-silence))))
+         (vboost (not (null (egaf-get app :voice-boost))))
+         (sb-sec (or (egaf-get app :seek-back-sec)
+                     egaf-podcast-seek-backward-seconds
+                     15))
+         (sf-sec (or (egaf-get app :seek-fwd-sec)
+                     egaf-podcast-seek-forward-seconds
+                     30))
+         (country (or (egaf-get app :directory-country) "CN"))
+         (sub-dp (or (egaf-get app :sub-icon-dp)
+                     egaf-podcast-subscription-icon-size
+                     'auto))
+         (auto-follow (egaf-get app :tx-auto-follow t))
+         (hide-music (not (null (egaf-get app :tx-hide-music))))
+         (ml-on (bound-and-true-p egaf-podcast-mode-line-mode))
+         (dl-dir (abbreviate-file-name (egaf-podcast-api-download-dir)))
+         (notes-f (abbreviate-file-name
+                   (or (and (boundp 'egaf-podcast-notes-file)
+                            egaf-podcast-notes-file)
+                       "~/.emacs.d/egaf-podcast/notes.org"))))
+    (egaf-scroll :key 'pod-settings-scroll :scroll-id 'pod-settings-scroll
+                 :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
+                 :show-scrollbar t
+      (egaf-vstack :id 'pod-settings-view
+                   :width 'fill :max-width 760.0 :margin '(0 auto)
+                   :padding (list 12 pad-x 96 pad-x) :gap 18.0
+        ;; Page Header
+        (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0 :wrap t
+          (egaf-vstack :gap 3.0 :flex 1.0
+            (egaf-text "偏好设置" :size 18.0 :weight 'bold
+                       :color (egaf-style-get st :text))
+            (egaf-text "所有改动即时生效并自动持久化至本地，按 ESC 或 q 返回上一视图。"
+                       :size 11.5 :color (egaf-style-get st :text-muted) :wrap t))
+          (egaf-ui-button "完成返回"
+                          :id 'pod-settings-done-btn
+                          :variant 'secondary :size 'xs :radius 8.0
+                          :on-click (lambda (_e)
+                                      (egaf-podcast-ui--go-back app))))
+
+        ;; Section 1: Framework-Standard Appearance & CJK x Latin Typography
+        (egaf-ui-appearance-settings-section
+         :app app :id 'pod-sec-appearance :style st
+         :themes egaf-podcast-ui--themes
+         :current-theme theme
+         :apply-theme (lambda (th)
+                        (egaf-podcast-ui-apply-style app th nil)
+                        (egaf-podcast-api-save-local-queue-async app))
+         :presets (or egaf-podcast-font-presets egaf-typography-presets)
+         :current-typography font-preset
+         :apply-typography (lambda (fp)
+                             (egaf-podcast-ui-apply-style app nil fp)
+                             (egaf-podcast-api-save-local-queue-async app)))
+
+        ;; Section 2: Playback & Podcast Audio DSP
+        (egaf-ui-settings-section
+         "播放与播客声学增强"
+         :id 'pod-sec-audio :style st
+         :subtitle "配置默认语速、快退快进步长与 mpv 实时人声滤镜"
+         (egaf-ui-settings-row
+          "播放倍速"
+          (egaf-hstack :gap 5.0 :align 'center :wrap t
+            (cl-loop for s in '(0.8 1.0 1.25 1.5 1.75 2.0 2.5)
+                     for act = (< (abs (- s spd)) 0.04)
+                     collect
+                     (let ((target-s s))
+                       (egaf-ui-button
+                        (egaf-podcast-api-format-speed s)
+                        :key (format "set-spd-%s" s)
+                        :id (intern (format "pod-set-spd-%d" (round (* s 100))))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click (lambda (_e)
+                                    (egaf-podcast-api-set-speed cl app target-s))))))
+          :description "支持针对单个播客节目在详情页覆盖独立倍速 (快捷键 v 循环)"
+          :style st)
+         (egaf-ui-settings-row
+          "快退与快进秒数"
+          (egaf-hstack :gap 8.0 :align 'center :wrap t
+            (egaf-text "快退" :size 11.5 :color (egaf-style-get st :text-muted))
+            (cl-loop for b in '(10 15 30)
+                     for act = (= b sb-sec)
+                     collect
+                     (let ((sec b))
+                       (egaf-ui-button
+                        (format "-%ds" sec)
+                        :key (format "set-sb-%d" sec)
+                        :id (intern (format "pod-set-sb-%d" sec))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click (lambda (_e)
+                                    (setq egaf-podcast-seek-backward-seconds sec)
+                                    (egaf-set app :seek-back-sec sec)))))
+            (egaf-text "快进" :size 11.5 :color (egaf-style-get st :text-muted))
+            (cl-loop for f in '(15 30 60)
+                     for act = (= f sf-sec)
+                     collect
+                     (let ((sec f))
+                       (egaf-ui-button
+                        (format "+%ds" sec)
+                        :key (format "set-sf-%d" sec)
+                        :id (intern (format "pod-set-sf-%d" sec))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click (lambda (_e)
+                                    (setq egaf-podcast-seek-forward-seconds sec)
+                                    (egaf-set app :seek-fwd-sec sec))))))
+          :description "同步作用于播放器按钮与键盘快捷键 [ / ]"
+          :style st)
+         (egaf-ui-settings-row
+          "静音跳过 (Trim Silence)"
+          (egaf-ui-toggle
+           trim-s :id 'pod-set-trim-toggle :style st
+           :on-change (lambda (v)
+                        (egaf-podcast-api-set-audio-filters cl app v vboost)))
+          :description "自动切掉对谈停顿空白，不改变自然说话音调 (快捷键 S)"
+          :style st)
+         (egaf-ui-settings-row
+          "人声增强 (Voice Boost)"
+          (egaf-ui-toggle
+           vboost :id 'pod-set-boost-toggle :style st
+           :on-change (lambda (v)
+                        (egaf-podcast-api-set-audio-filters cl app trim-s v)))
+          :description "动态响度压缩与低频滤噪，平衡多人远近麦音量差 (快捷键 B)"
+          :style st))
+
+        ;; Section 3: Directory, Subscriptions & Offline Storage
+        (egaf-ui-settings-section
+         "订阅、目录与本地存储"
+         :id 'pod-sec-storage :style st
+         :subtitle "开放协议 RSS / OPML 2.0 订阅迁移与本地离线缓存"
+         (egaf-ui-settings-row
+          "发现页播客目录"
+          (egaf-hstack :gap 6.0 :align 'center
+            (egaf-ui-button "中文目录"
+                            :id 'pod-set-dir-cn
+                            :variant (if (equal country "CN") 'secondary 'ghost)
+                            :active (equal country "CN")
+                            :size 'xs :radius 6.0 :style st
+                            :on-click (lambda (_e)
+                                        (unless (equal country "CN")
+                                          (egaf-set app :directory-country "CN")
+                                          (egaf-podcast-api-save-local-queue-async app)
+                                          (egaf-podcast-api-load-home cl app t))))
+            (egaf-ui-button "Global 国际"
+                            :id 'pod-set-dir-us
+                            :variant (if (not (equal country "CN")) 'secondary 'ghost)
+                            :active (not (equal country "CN"))
+                            :size 'xs :radius 6.0 :style st
+                            :on-click (lambda (_e)
+                                        (when (equal country "CN")
+                                          (egaf-set app :directory-country "US")
+                                          (egaf-podcast-api-save-local-queue-async app)
+                                          (egaf-podcast-api-load-home cl app t)))))
+          :description "切换精选榜单与分类频道的默认语区"
+          :style st)
+         (egaf-ui-settings-row
+          "订阅架封面尺寸"
+          (egaf-hstack :gap 6.0 :align 'center
+            (cl-loop for pair in '((40 "紧凑") (auto "标准") (58 "舒展"))
+                     for val = (car pair)
+                     for lbl = (cadr pair)
+                     for act = (equal sub-dp val)
+                     collect
+                     (let ((v val))
+                       (egaf-ui-button
+                        lbl
+                        :key (format "set-subdp-%s" v)
+                        :id (intern (format "pod-set-subdp-%s" v))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click
+                        (lambda (_e)
+                          (setq egaf-podcast-subscription-icon-size v)
+                          (egaf-set app :sub-icon-dp v))))))
+          :description "调整「订阅」页顶部常听播客封面墙的图标密度"
+          :style st)
+         (egaf-ui-settings-row
+          "OPML 2.0 订阅导入与备份"
+          (egaf-hstack :gap 6.0 :align 'center
+            (egaf-ui-button "导入 OPML" :id 'pod-set-opml-in
+                            :variant 'secondary :size 'xs :radius 6.0 :style st
+                            :on-click (lambda (_e) (egaf-podcast-import-opml)))
+            (egaf-ui-button "导出 OPML" :id 'pod-set-opml-out
+                            :variant 'ghost :size 'xs :radius 6.0 :style st
+                            :on-click (lambda (_e) (egaf-podcast-export-opml))))
+          :description "与 Apple Podcasts、Overcast、Pocket Casts 无缝双向迁移"
+          :style st)
+         (egaf-ui-settings-row
+          "离线单集缓存目录"
+          (egaf-hstack :gap 8.0 :align 'center :wrap t
+            (egaf-text dl-dir :size 11.5
+                       :font (egaf-style-get st :font-mono)
+                       :color (egaf-style-get st :text-secondary)
+                       :ellipsis t)
+            (egaf-ui-button "打开目录" :id 'pod-set-open-dl
+                            :variant 'ghost :size 'xs :icon 'folder :radius 6.0 :style st
+                            :on-click (lambda (_e)
+                                        (let ((d (egaf-podcast-api-download-dir)))
+                                          (make-directory d t)
+                                          (dired-other-window d)))))
+          :description "通过 `egaf-podcast-download-dir' 自定义离线音频存放位置"
+          :style st))
+
+        ;; Section 4: Emacs Ecosystem & Org Capture Integration
+        (egaf-ui-settings-section
+         "Emacs 协同与知识摘录"
+         :id 'pod-sec-emacs :style st
+         :subtitle "原生 mode-line 进度联动、逐字稿跟随与 Org 时间戳笔记"
+         (egaf-ui-settings-row
+          "状态栏实时播放进度"
+          (egaf-ui-toggle
+           ml-on :id 'pod-set-modeline-toggle :style st
+           :on-change (lambda (v)
+                        (egaf-podcast-mode-line-mode (if v 1 -1))
+                        (egaf-refresh app)))
+          :description "在全局 Emacs `mode-line' 显示当前播客进度，点击即可暂停或唤起窗口"
+          :style st)
+         (egaf-ui-settings-row
+          "逐字稿自动跟随进度"
+          (egaf-ui-toggle
+           auto-follow :id 'pod-set-txfollow-toggle :style st
+           :on-change (lambda (v) (egaf-set app :tx-auto-follow v)))
+          :description "单集播放页切至「逐字稿」时自动滚动高亮当前时间点句段"
+          :style st)
+         (egaf-ui-settings-row
+          "隐藏逐字稿过场音乐标记"
+          (egaf-ui-toggle
+           hide-music :id 'pod-set-txmusic-toggle :style st
+           :on-change (lambda (v) (egaf-set app :tx-hide-music v)))
+          :description "自动过滤 `[Music]` / `【音乐】` 纯伴奏段落"
+          :style st)
+         (egaf-ui-settings-row
+          "Org 一键摘录笔记文件"
+          (egaf-hstack :gap 8.0 :align 'center :wrap t
+            (egaf-text notes-f :size 11.5
+                       :font (egaf-style-get st :font-mono)
+                       :color (egaf-style-get st :text-secondary)
+                       :ellipsis t)
+            (egaf-ui-button "打开笔记" :id 'pod-set-open-notes
+                            :variant 'ghost :size 'xs :radius 6.0 :style st
+                            :on-click
+                            (lambda (_e)
+                              (let ((f (expand-file-name notes-f)))
+                                (make-directory (file-name-directory f) t)
+                                (find-file-other-window f)))))
+          :description "按 C 键摘录当前时间戳链接与前后 20 秒文稿写入该 Org 文件"
+          :style st))))))
+
 ;;;; Root Renderer & Docked Mini-Player Sidebar
 
 (egaf-defcomponent egaf-podcast-ui--top-bar-pane (&key vw)
@@ -3535,6 +3831,7 @@
     (pcase nav
       ('subscriptions  (egaf-podcast-ui--render-subscriptions app st vw))
       ('profile        (egaf-podcast-ui--render-profile app st vw))
+      ('settings       (egaf-podcast-ui--render-settings app st vw))
       ('podcast-detail (egaf-podcast-ui--render-podcast-detail app st vw))
       ('search         (egaf-podcast-ui--render-search app st vw))
       (_               (egaf-podcast-ui--render-discover app st vw)))))

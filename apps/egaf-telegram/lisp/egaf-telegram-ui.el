@@ -3161,13 +3161,13 @@
            (egaf-ui-typography-button
             :app app :id 'tg-btn-font
             :presets egaf-telegram-font-presets
-            :compact narrow-p :prefix "字 " :radius 8.0
+            :compact narrow-p :radius 8.0
             :tooltip "切换中英文字体组合 (F)"
             :on-select (lambda (pid lbl)
                          (egaf-telegram-ui-apply-style app nil pid)
                          (egaf-telegram-api-save-settings app)
                          (egaf-telegram-api-notify
-                          app (format "Typography: %s" lbl) 'info 1.6)))
+                          app (format "已切换字体：%s" lbl) 'info 1.6)))
            (egaf-box
             :id 'tg-btn-chat-search :width 36.0 :height 36.0 :radius 8.0
             :align 'center :justify 'center :cursor 'hand
@@ -5692,12 +5692,12 @@ updating unread badges touches zero message bubbles."
                                    :border "#00000022" :border-width 1.0))
                        (egaf-text lbl :size 12.0 :weight (if act-p 'bold 'medium)
                                   :color (if act-p ac fg) :ellipsis nil))))
-                  (list (list 'emacs "Emacs"
+                  (list (list 'emacs "原生"
                               host-def-bg
                               host-hl-bg
                               (or (egaf-style-get st :accent) "#5A9EE6"))
-                        (list 'tg-night "Night" "#1E2126" "#252930" "#21374F")
-                        (list 'tg-day   "Day"   "#F8F9FB" "#FFFFFF" "#DFECFA"))))
+                        (list 'tg-night "暗夜" "#1E2126" "#252930" "#21374F")
+                        (list 'tg-day   "浅色" "#F8F9FB" "#FFFFFF" "#DFECFA"))))
                (let* ((cur-fp (or (egaf-get app :font-preset)
                                   egaf-telegram-default-font
                                   'wenkai))
