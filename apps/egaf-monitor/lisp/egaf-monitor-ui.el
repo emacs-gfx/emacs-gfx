@@ -227,8 +227,14 @@
                         :dot-color (egaf-style-get st (if paused :warning :success))
                         :tooltip "Pause or resume sampling (SPC)"
                         :on-click (lambda (_e) (egaf-update app :paused #'not)))
+           (egaf-ui-appearance-button
+            :app app :key 'btn-appearance :id 'mon-btn-appearance
+            :compact (< vw 1120.0) :size 'xs :radius 6.0 :style st
+            :on-open-settings (lambda ()
+                                (egaf-ui-preferences-open
+                                 app :title "监控器偏好设置")))
            (let ((th (egaf-get app :theme 'emacs))
-                 (compact-th (< vw 980.0)))
+                 (compact-th (< vw 1060.0)))
              (if compact-th
                  (egaf-ui-icon-button
                   (egaf-theme-icon th st)
@@ -241,17 +247,16 @@
                                :variant 'ghost :size 'xs
                                :tooltip "切换原生 / 深色 / 浅色主题 (t)"
                                :on-click (lambda (_e) (egaf-cycle-palette app)))))
-           (when (>= vw 1040.0)
-             (egaf-ui-icon-button
-              'settings :key 'btn-prefs :id 'mon-btn-prefs :size 26.0 :variant 'ghost
-              :tooltip "偏好设置 (,)"
-              :on-click (lambda (_e)
-                          (egaf-ui-preferences-open
-                           app :title "监控器偏好设置"))))
+           (egaf-ui-icon-button
+            'settings :key 'btn-prefs :id 'mon-btn-prefs :size 26.0 :variant 'ghost
+            :tooltip "偏好设置 (,)"
+            :on-click (lambda (_e)
+                        (egaf-ui-preferences-open
+                         app :title "监控器偏好设置")))
            (egaf-ui-search-bar :bind :query :key 'mon-search-bar :input-id 'mon-search
-                            :width (cond ((< vw 560.0) 124.0)
-                                         ((< vw 1120.0) 136.0)
-                                         (t 156.0))
+                            :width (cond ((< vw 560.0) 116.0)
+                                         ((< vw 1120.0) 132.0)
+                                         (t 144.0))
                             :height 27.0
                             :placeholder "Filter" :tooltip "Filter rows (/)"
                             :on-change (lambda (_t)

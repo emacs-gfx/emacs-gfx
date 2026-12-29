@@ -102,11 +102,15 @@
 ;; ---------------------------------------------------------------------------
 
 (defun egaf-mesh--chrome-icon (glyph tk &rest props)
-  "Render quiet borderless `24x24' chrome icon GLYPH."
-  (let ((id (plist-get props :id))
-        (active (plist-get props :active))
-        (tooltip (plist-get props :tooltip))
-        (on-click (plist-get props :on-click)))
+  "Render quiet borderless `24x24' chrome icon GLYPH (or vector `:icon')."
+  (let* ((id (plist-get props :id))
+         (ico (plist-get props :icon))
+         (active (plist-get props :active))
+         (tooltip (plist-get props :tooltip))
+         (on-click (plist-get props :on-click))
+         (fg (if active
+                 (egaf-mesh--tok tk :accent)
+               (egaf-mesh--tok tk :text-3))))
     (egaf-box
      :key id :id id :no-stretch t :flex-shrink 0.0
      :width 24.0 :height 24.0 :radius 4.0
@@ -114,11 +118,10 @@
      :bg (if active (egaf-mesh--tok tk :selected) "#00000000")
      :hover (list :bg (egaf-mesh--tok tk :hover))
      :tooltip tooltip :on-click on-click
-     (egaf-text glyph :size 12.0 :weight 'medium
-                :color (if active
-                           (egaf-mesh--tok tk :accent)
-                         (egaf-mesh--tok tk :text-3))
-                :ellipsis nil))))
+     (if ico
+         (egaf-icon ico :size 13.0 :color fg)
+       (egaf-text glyph :size 12.0 :weight 'medium
+                  :color fg :ellipsis nil)))))
 
 (defun egaf-mesh--action-btn (label tk &rest props)
   "Render clean equal-width action button LABEL (`+ Terminal', `Dired', `+ Web')."
@@ -778,10 +781,17 @@
         :id (if is-sb 'mesh-btn-expand 'mesh-btn-dock)
         :tooltip (if is-sb "Expand to full window (S)" "Dock as sidebar (S)")
         :on-click (lambda (_e) (egaf-mesh--toggle-dock-or-expand app)))
-       (egaf-mesh--chrome-icon
-        "◐" tk :id 'mesh-btn-theme
-        :tooltip "Cycle Emacs / Dark / Light theme (t)"
-        :on-click (lambda (_e) (egaf-cycle-palette app)))))))
+       (egaf-ui-appearance-button
+        :app app :id 'mesh-btn-appearance :compact t :radius 4.0
+        :on-open-settings (lambda ()
+                            (egaf-ui-preferences-open
+                             app :title "Mesh 工作台偏好设置")))
+       (let ((th (egaf-get app :theme 'emacs)))
+         (egaf-mesh--chrome-icon
+          "" tk :id 'mesh-btn-theme
+          :icon (egaf-theme-icon th)
+          :tooltip (format "切换主题：%s (t)" (egaf-theme-label th))
+          :on-click (lambda (_e) (egaf-cycle-palette app))))))))
 
 (defun egaf-mesh--render-host-card (app nd sel-id inbox tk)
   "Render one tiled machine card inside the expandable host switcher grid."
@@ -929,10 +939,24 @@
         "◧" tk :id 'mesh-btn-dock
         :tooltip "Dock as sidebar (S)"
         :on-click (lambda (_e) (egaf-mesh--toggle-dock-or-expand app)))
+       (egaf-ui-appearance-button
+        :app app :id 'mesh-btn-appearance :compact t :radius 4.0
+        :on-open-settings (lambda ()
+                            (egaf-ui-preferences-open
+                             app :title "Mesh 工作台偏好设置")))
+       (let ((th (egaf-get app :theme 'emacs)))
+         (egaf-mesh--chrome-icon
+          "" tk :id 'mesh-btn-theme
+          :icon (egaf-theme-icon th)
+          :tooltip (format "切换主题：%s (t)" (egaf-theme-label th))
+          :on-click (lambda (_e) (egaf-cycle-palette app))))
        (egaf-mesh--chrome-icon
-        "◐" tk :id 'mesh-btn-theme
-        :tooltip "Cycle Emacs / Dark / Light theme (t)"
-        :on-click (lambda (_e) (egaf-cycle-palette app)))))))
+        "" tk :id 'mesh-btn-prefs
+        :icon 'settings
+        :tooltip "偏好设置 (,)"
+        :on-click (lambda (_e)
+                    (egaf-ui-preferences-open
+                     app :title "Mesh 工作台偏好设置")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Selected Machine Body: `+ Terminal | Dired | + Web` + `Terminals | Services | Pages`

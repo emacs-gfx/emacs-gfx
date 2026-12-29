@@ -185,14 +185,21 @@
 
 (defcustom reel-default-theme 'emacs
   "Default visual appearance for `reel' (`emacs', `dark', or `light')."
-  :type '(choice (const :tag "Follow Emacs Host Theme" emacs)
-                 (const :tag "Studio Dark" dark)
-                 (const :tag "Paper Light" light))
+  :type '(choice (const :tag "原生（跟随 Emacs 主题）" emacs)
+                 (const :tag "深色（剪辑暗房）" dark)
+                 (const :tag "浅色（纸感亮色）" light))
   :group 'reel)
 
 (defcustom reel-font-preset 'system
   "Default CJK x Latin typography preset for `reel'."
-  :type 'symbol
+  :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
+                 (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
+                 symbol
+                 plist)
   :group 'reel)
 
 (defcustom reel-bin-width 'auto
@@ -935,7 +942,13 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
    (list :export-qa (lambda (a) (reel-model-trigger-export a 'qa-sheet))
          :doc "生成 3x3 全片九宫格分镜质检表" :keys "V")
    (list :export-snapshot (lambda (a) (reel-model-trigger-export a 'snapshot))
-         :doc "复制当前舞台光影美化快照到剪贴板" :keys "S"))
+         :doc "复制当前舞台光影美化快照到剪贴板" :keys "S")
+   (list :cycle-font #'egaf-cycle-typography
+         :doc "切换精选 CJK × Latin 界面排版字体" :keys "F")
+   (list :preferences
+         (lambda (a)
+           (egaf-ui-preferences-open a :title "Reel 舞台与排版偏好设置"))
+         :doc "打开外观与中英排版偏好设置" :keys "C-,"))
   :queries
   (list
    (list :project-summary
@@ -1064,7 +1077,9 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
     ("G" "导出体积自适应 GIF"   :action :export-gif)
     ("C" "生成 16:9+4:3 双封面" :action :export-covers)
     ("V" "生成 3x3 分镜质检表"  :action :export-qa)
-    ("S" "复制当前舞台快照"     :action :export-snapshot))))
+    ("S" "复制当前舞台快照"     :action :export-snapshot)
+    ("F" "切换中英排版字体"     :action :cycle-font :transient t)
+    ("C-," "外观与排版偏好设置" :action :preferences))))
 
 (provide 'reel)
 ;;; reel.el ends here

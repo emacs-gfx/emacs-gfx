@@ -405,6 +405,16 @@ native GPU and `'mock' modes) with memoization."
          :height 26.0 :pad-x 7.5 :radius 5.0 :font-size 11.0
          :tooltip "打开/折叠 AI 投研副驾面板 (单股诊股/多股PK/选股/复盘 · 快捷键 A)"
          :on-click (lambda (_e) (egaf-market-ui-toggle-ai app))))
+      (egaf-ui-appearance-button
+       :app app :id 'mkt-btn-appearance
+       :compact (< vw 1320.0) :radius 5.0 :style st
+       :themes egaf-market-ui--themes
+       :current-theme (egaf-get app :theme 'emacs)
+       :apply-theme (lambda (th) (egaf-market-ui-set-theme app th))
+       :presets egaf-market-ui-font-presets
+       :current-typography (egaf-get app :font-preset 'quant)
+       :apply-typography (lambda (fp) (egaf-market-ui-apply-font-preset app fp))
+       :on-open-settings (lambda () (egaf-market-ui-toggle-settings app)))
       (egaf-market-ui--chip
        "设置"
        :id 'mkt-btn-settings :st st

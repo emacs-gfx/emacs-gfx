@@ -27,26 +27,53 @@
 
 (defconst egaf-market-ui-font-presets
   '((quant
-     :label "JetBrains+思源"
-     :menu "量化黑体 · JetBrains Mono + 思源黑体 (推荐)"
-     :font-sans "Source Han Sans SC, PingFang SC, Inter, sans-serif"
-     :font-mono "JetBrains Mono, Source Han Sans SC, PingFang SC, monospace")
+     :label "思源黑体"
+     :hint "JetBrains Mono × 思源黑体"
+     :menu "量化黑体 · JetBrains Mono × 思源黑体 (推荐)"
+     :font-sans "Inter, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Noto Sans CJK SC"
+     :font-mono "JetBrains Mono, Source Han Sans SC, PingFang SC, Menlo, Consolas")
+    (wenkai
+     :label "霞鹜文楷"
+     :hint "PragmataPro × 霞鹜文楷"
+     :menu "温润雅致 · PragmataPro 等宽数字 × 霞鹜文楷"
+     :font-sans "PragmataPro, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Noto Sans CJK SC"
+     :font-mono "PragmataPro, LXGW WenKai Mono@1.04, JetBrains Mono, PingFang SC")
+    (source-serif
+     :label "思源宋体"
+     :hint "Charter × 思源宋体"
+     :menu "研报衬线 · JetBrains 数字 × Charter × 思源宋体"
+     :font-sans "Charter, Bookerly, Source Han Serif SC@1.02, Noto Serif CJK SC@1.02, PingFang SC"
+     :font-mono "JetBrains Mono, PragmataPro, Source Han Serif SC@1.02, PingFang SC")
+    (sarasa
+     :label "更纱黑体"
+     :hint "JetBrains Mono × 更纱黑体"
+     :menu "极客等宽 · JetBrains Mono × 更纱黑体"
+     :font-sans "JetBrains Mono, PragmataPro, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Noto Sans CJK SC"
+     :font-mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas")
     (pragmata
      :label "Pragmata+苹方"
-     :menu "紧凑极客 · PragmataPro 窄幅高密度 + 苹方"
-     :font-sans "PragmataPro, PingFang SC, Source Han Sans SC, sans-serif"
-     :font-mono "PragmataPro, PingFang SC, monospace")
-    (wenkai
-     :label "Pragmata+文楷"
-     :menu "温润雅致 · PragmataPro 数字 + 霞鹜文楷"
-     :font-sans "PragmataPro, LXGW WenKai, PingFang SC, sans-serif"
-     :font-mono "PragmataPro, LXGW WenKai Mono, PingFang SC, monospace")
+     :hint "PragmataPro × 苹方"
+     :menu "紧凑极客 · PragmataPro 窄幅高密度 × 苹方"
+     :font-sans "PragmataPro, PingFang SC, Source Han Sans SC, Noto Sans CJK SC"
+     :font-mono "PragmataPro, JetBrains Mono, PingFang SC, Menlo")
+    (emacs
+     :label "跟随 Emacs"
+     :hint "同步当前 Frame 字体"
+     :menu "原生同步 · 跟随当前 Emacs Frame 字体"
+     :dynamic emacs)
     (system
-     :label "SF Tabular"
-     :menu "系统原生 · SF Pro 等宽数字 + 苹方"
-     :font-sans "PingFang SC, -apple-system, sans-serif"
+     :label "系统原生"
+     :hint "SF Pro × 苹方"
+     :menu "系统原生 · SF Pro 等宽数字 × 苹方"
+     :font-sans "SF Pro Text, -apple-system, Segoe UI Variable, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
      :font-mono "tabular"))
   "Curated typography stacks pairing aligned numerals with crisp CJK text.")
+
+(defconst egaf-market-ui--themes
+  '((emacs "原生" :long "原生（跟随 Emacs）")
+    (light "浅色" :long "浅色研报")
+    (dark  "深色" :long "深色终端"))
+  "Three-state appearance options for `egaf-market'.")
 
 (defun egaf-market-ui--num-font (st)
   "Return aligned numeric font stack from active style ST."
@@ -54,10 +81,22 @@
 
 (defun egaf-market-ui-font-overrides (preset)
   "Return `:font-sans' and `:font-mono' override plist for PRESET."
-  (let ((pl (cdr (or (assq preset egaf-market-ui-font-presets)
-                     (assq 'quant egaf-market-ui-font-presets)))))
-    (list :font-sans (plist-get pl :font-sans)
-          :font-mono (plist-get pl :font-mono))))
+  (cond
+   ((and (consp preset) (keywordp (car preset)))
+    (let ((res (egaf-typography-preset preset)))
+      (list :font-sans (plist-get res :font-sans)
+            :font-mono (or (plist-get res :font-mono)
+                           (plist-get res :font-num)
+                           "tabular"))))
+   ((eq preset 'emacs)
+    (let ((res (egaf-typography-preset 'emacs)))
+      (list :font-sans (plist-get res :font-sans)
+            :font-mono (or (plist-get res :font-mono) "tabular"))))
+   (t
+    (let ((pl (cdr (or (assq preset egaf-market-ui-font-presets)
+                       (assq 'quant egaf-market-ui-font-presets)))))
+      (list :font-sans (plist-get pl :font-sans)
+            :font-mono (plist-get pl :font-mono))))))
 
 (defun egaf-market-ui--dark-palette-p (&optional app palette-hint)
   "Return non-nil when APP or PALETTE-HINT resolves to a dark surface."
@@ -88,17 +127,28 @@
 
 (defun egaf-market-ui-font-label (preset)
   "Return compact toolbar label for font PRESET."
-  (let ((pl (cdr (or (assq preset egaf-market-ui-font-presets)
-                     (assq 'quant egaf-market-ui-font-presets)))))
-    (or (plist-get pl :label) "字体")))
+  (if (and (consp preset) (keywordp (car preset)))
+      (or (plist-get preset :label) "自定义")
+    (let ((pl (cdr (or (assq preset egaf-market-ui-font-presets)
+                       (assq 'quant egaf-market-ui-font-presets)))))
+      (or (plist-get pl :label) "字体"))))
 
 (defvar egaf-market-ui--float-popup nil
   "Active modeless `egaf-popup' handle for `egaf-market-float', or nil.")
 
 (defun egaf-market-ui-apply-font-preset (app preset &optional quiet)
   "Apply typography and cobalt accent overrides for PRESET live on APP."
-  (let* ((eff (if (assq preset egaf-market-ui-font-presets) preset 'quant))
-         (pl (cdr (assq eff egaf-market-ui-font-presets)))
+  (let* ((eff (cond
+               ((and (consp preset) (keywordp (car preset))) preset)
+               ((assq preset egaf-market-ui-font-presets) preset)
+               (t 'quant)))
+         (pl (if (consp eff)
+                 eff
+               (cdr (assq eff egaf-market-ui-font-presets))))
+         (menu-lbl (or (plist-get pl :menu)
+                       (plist-get pl :hint)
+                       (plist-get pl :label)
+                       "字体"))
          (dark-p (egaf-market-ui--dark-palette-p app))
          (ovr (egaf-market-ui-style-overrides eff dark-p)))
     (egaf-set app :font-preset eff)
@@ -109,7 +159,7 @@
       (egaf-set-style (egaf-popup-app egaf-market-ui--float-popup) :overrides ovr))
     (unless quiet
       (egaf-market-api-save-settings app)
-      (egaf-ui-notify app (format "已切换字体: %s" (plist-get pl :menu))
+      (egaf-ui-notify app (format "已切换字体：%s" menu-lbl)
                    :variant 'info :placement 'top-center))
     eff))
 

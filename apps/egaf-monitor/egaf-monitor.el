@@ -29,6 +29,9 @@
 ;; Variable: egaf-monitor-default-theme
 ;; Default appearance (`dark', `light', or `emacs').
 ;;
+;; Variable: egaf-monitor-default-font
+;; Default CJK x Latin typography preset (`system', `wenkai', `source-sans', etc.).
+;;
 ;; Variable: egaf-monitor-sidebar-width
 ;; Width in character columns for `egaf-monitor-sidebar' (default 36).
 ;;
@@ -91,9 +94,21 @@
 
 (defcustom egaf-monitor-default-theme 'emacs
   "Default appearance for `egaf-monitor' (`emacs', `dark', or `light')."
-  :type '(choice (const :tag "Follow Emacs Theme" emacs)
-                 (const :tag "Graphite Dark" dark)
-                 (const :tag "Desktop Light" light))
+  :type '(choice (const :tag "原生（跟随 Emacs 主题）" emacs)
+                 (const :tag "深色（石墨暗夜）" dark)
+                 (const :tag "浅色（明亮桌面）" light))
+  :group 'egaf-monitor)
+
+(defcustom egaf-monitor-default-font 'system
+  "Default CJK x Latin typography preset for `egaf-monitor'."
+  :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
+                 (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
+                 symbol
+                 plist)
   :group 'egaf-monitor)
 
 (defcustom egaf-monitor-sidebar-width 36
@@ -114,7 +129,8 @@
          (th (if (memq egaf-monitor-default-theme '(dark light emacs))
                  egaf-monitor-default-theme
                'emacs)))
-    (list :tracker tr :snapshot snap :theme th :font-preset 'system
+    (list :tracker tr :snapshot snap :theme th
+          :font-preset egaf-monitor-default-font
           :tab 'cpu :paused nil
           :inspector-open nil :query "" :proc-view 'all
           :selected-pid (emacs-pid) :disk-sel "/" :net-sel "en0"
@@ -235,6 +251,12 @@
   :width 1200 :height 760
   :palette :theme
   :typography :font-preset
+  :persist (list :keys '(:theme :font-preset)
+                 :file (lambda ()
+                         (unless (or noninteractive
+                                     (and (boundp 'egfx-default-backend)
+                                          (eq egfx-default-backend 'mock)))
+                           (locate-user-emacs-file "egaf-monitor/ui-prefs.el"))))
   :aesthetic 'modern
   :keymap egaf-monitor-map
   :state #'egaf-monitor--initial-state
@@ -345,6 +367,7 @@
   :side-width egaf-monitor-sidebar-width
   :toggle t
   :palette :theme
+  :typography :font-preset
   :state #'egaf-monitor--initial-state
   :render #'egaf-monitor--render-sidebar
   :on-unmount #'egaf-monitor--cleanup

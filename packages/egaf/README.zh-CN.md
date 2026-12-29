@@ -22,7 +22,7 @@ EGAF 致力于在现代桌面级二维图形排版与 Emacs 纯文本缓冲区�
 
 - **L0 硬件绘制与矢量底座**：纯色、线性渐变与径向渐变填充，四角独立圆角与四边独立边框，多层阴影、GPU 矩阵变换、`egaf-vector` 矢量图标与 `:draw` 过程绘制。
 - **L1 二维网格排版与弹性虚拟化**：代数尺寸单位（`px` / `:pct` / `:vw` / `:vh` / `fill` / `auto` / `:calc`）、Flexbox 与二维 CSS Track Grid（`:fr` / `:minmax` / `:col-span`）、布局期弹性虚拟列表滚动（`:virtual-items`）、多段富文本换行与子树布局记忆化。
-- **L2 ECSS 样式层叠与 OKLCH 宿主主题合成**：支持 `egaf-stylesheet` 选择器优先级层叠、设计变量、伪状态（`:hover` / `:active` / `:focus` / `:selected`）、容器宽度查询与按需物理过渡（`egaf-spring`）；默认启用 `:theme 'emacs`，从当前激活主题自动派生符合 WCAG AA 对比度的配色令牌。
+- **L2 ECSS 样式层叠与 OKLCH 原生主题合成**：支持 `egaf-stylesheet` 选择器优先级层叠、设计变量、伪状态（`:hover` / `:active` / `:focus` / `:selected`）、容器宽度查询与按需物理过渡（`egaf-spring`）；默认启用 `:theme 'emacs`（原生主题），从当前激活主题自动派生符合 WCAG AA 对比度的配色令牌。
 - **L3 细粒度响应式状态与并发运行时**：`egaf-ref` / `egaf-computed` / `egaf-watch` / `egaf-store-create`、非阻塞异步子进程 `egaf-process-run`、组件作用域 `egaf-defcomponent`、双向 `:bind`、`egaf-defapp` 与带系统原生输入法的画布编辑器（`egaf-editable`）。
 - **L4 自适应桌面组件与 Emacs 双向同构层**：包含自适应工具栏、树形虚拟数据表、波形图表等标准桌面组件，并通过 `egaf-dom` 与 `egaf-emacs` 将整棵 GPU 视图树锚定回 Emacs 内核。
 

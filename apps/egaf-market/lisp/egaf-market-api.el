@@ -380,7 +380,12 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                 (list :version 1
                       :theme (symbol-name (or (egaf-untracked (egaf-get app :theme)) 'emacs))
                       :color_scheme (symbol-name (or (egaf-untracked (egaf-get app :color-scheme)) 'cn))
-                      :font_preset (symbol-name (or (egaf-untracked (egaf-get app :font-preset)) 'quant))
+                      :font_preset (let ((fp (or (egaf-untracked (egaf-get app :font-preset)) 'quant)))
+                                     (cond
+                                      ((and (consp fp) (plist-get fp :latin) (plist-get fp :cjk))
+                                       (format "pair:%s|%s" (plist-get fp :latin) (plist-get fp :cjk)))
+                                      ((symbolp fp) (symbol-name fp))
+                                      (t "quant")))
                       :ui_scale (let ((sc (egaf-untracked (egaf-get app :ui-scale-spec))))
                                   (cond
                                    ((and (consp sc) (memq (car sc) '(:fixed fixed))

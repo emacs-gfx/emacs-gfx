@@ -105,7 +105,10 @@ Every public variable, function, and `egaf-defapp` command must be listed in the
 ;; below are supported for external consumers.
 ;;
 ;; Variable: egaf-notes-default-theme
-;; Default appearance (`dark', `light', or `emacs').
+;; Default appearance (`emacs', `dark', or `light').
+;;
+;; Variable: egaf-notes-default-font
+;; Default CJK x Latin typography preset (`wenkai', `source-sans', `system', etc.).
 ;;
 ;; Function: egaf-notes ()
 ;; Open the graphical notes workspace.
@@ -133,13 +136,19 @@ Every public variable, function, and `egaf-defapp` command must be listed in the
   :prefix "egaf-notes-")
 
 (defcustom egaf-notes-default-theme 'emacs
-  "Default appearance for `egaf-notes' (`dark', `light', or `emacs')."
-  :type '(choice (const dark) (const light) (const emacs))
+  "Default appearance for `egaf-notes' (`emacs', `dark', or `light')."
+  :type '(choice (const emacs) (const dark) (const light))
+  :group 'egaf-notes)
+
+(defcustom egaf-notes-default-font 'wenkai
+  "Default CJK x Latin typography preset for `egaf-notes'."
+  :type 'symbol
   :group 'egaf-notes)
 
 (defun egaf-notes--initial-state ()
   "Return initial reactive state plist for `egaf-notes'."
   (list :theme egaf-notes-default-theme
+        :font-preset egaf-notes-default-font
         :tab 'all
         :query ""
         :selected-id 1
@@ -158,9 +167,18 @@ Every public variable, function, and `egaf-defapp` command must be listed in the
                           :on-click (lambda (_e) (egaf-update app :inspector-open #'not)))
        :center (egaf-ui-segmented '((all "All") (core "Core") (ui "UI"))
                                :bind :tab :id 'notes-tabs :item-width 72.0)
-       :right (list (egaf-ui-button (capitalize (symbol-name (egaf-get app :theme 'emacs)))
-                                 :id 'notes-btn-theme :variant 'ghost :size 'xs
-                                 :on-click (lambda (_e) (egaf-cycle-palette app)))
+       :right (list (egaf-ui-appearance-button
+                     :app app :id 'notes-btn-appearance
+                     :compact (< vw 680.0)
+                     :on-open-settings (lambda () (egaf-ui-preferences-open app)))
+                    (let ((th (egaf-get app :theme 'emacs)))
+                      (egaf-ui-button (egaf-theme-label th)
+                                      :id 'notes-btn-theme :variant 'ghost :size 'xs
+                                      :icon (egaf-theme-icon th st)
+                                      :on-click (lambda (_e) (egaf-cycle-palette app))))
+                    (egaf-ui-icon-button 'settings :id 'notes-btn-prefs :size 26.0
+                                         :variant 'ghost :tooltip "偏好设置 (,)"
+                                         :on-click (lambda (_e) (egaf-ui-preferences-open app)))
                     (egaf-ui-search-bar :bind :query :id 'notes-search
                                      :input-id 'notes-search-input
                                      :width (if (< vw 560.0) 128.0 172.0))))
@@ -189,6 +207,7 @@ Every public variable, function, and `egaf-defapp` command must be listed in the
   :doc "Open the graphical notes workspace."
   :buffer "*egaf-notes*"
   :palette :theme
+  :typography :font-preset
   :state #'egaf-notes--initial-state
   :render #'egaf-notes--render
   :shortcuts
@@ -197,13 +216,16 @@ Every public variable, function, and `egaf-defapp` command must be listed in the
         (cons "3" (lambda (a) (egaf-set a :tab 'ui)))
         (cons "i" (lambda (a) (egaf-update a :inspector-open #'not)))
         (cons "/" (lambda (a) (egaf-focus a 'notes-search-input)))
-        (cons "t" #'egaf-cycle-palette)))
+        (cons "t" #'egaf-cycle-palette)
+        (cons "F" #'egaf-cycle-typography)
+        (cons "," #'egaf-ui-preferences-open)))
 
 (egaf-defapp egaf-notes-sidebar
   :doc "Toggle the docked side-window notes strip."
   :buffer "*egaf-notes-sidebar*"
   :side 'right :side-width 36 :toggle t
   :palette :theme
+  :typography :font-preset
   :state #'egaf-notes--initial-state
   :render #'egaf-notes--render)
 
@@ -466,7 +488,23 @@ Available hooks inside `egaf-defcomponent`:
   - Borders: `:border`, `:border-chrome`, `:border-subtle`, `:border-strong`, `:border-focus`.
   - Text: `:text`, `:text-secondary`, `:text-muted`, `:text-subtle`, `:text-inverse`.
   - Accents & status: `:accent`, `:accent-soft`, `:accent-border`, `:accent-text`, `:cta-bg`, `:cta-hover`, `:cta-active`, `:cta-text`, `:success`, `:warning`, `:danger`.
-  - Typography & metrics: `:font-sans`, `:font-mono`, `:radius-control`, `:radius-card`.
+  - Typography & metrics: `:font-sans`, `:font-num`, `:font-mono`, `:radius-control`, `:radius-card`.
+
+### Unified Appearance, CJK × Latin Typography & Two-Tier Preferences (Mandatory)
+
+Every EGAF application shares one cohesive appearance, typography, and preferences standard (enforced mechanically by `scripts/check-egaf-docs.el`):
+
+1. **Orthogonal `:palette` & `:typography` axes**: Wire both `:palette :theme` (default `'emacs`) and `:typography :font-preset` on every `egaf-defapp` (including `-sidebar` companions) and persist `:theme` and `:font-preset` via `:persist`. Switching themes (`t` / `egaf-cycle-palette`) must never reset the user's chosen typography (`F` / `egaf-cycle-typography`).
+2. **Terminology & state-reflective vector icons**:
+   - Label `'emacs` theme `"原生"` (short) / `"原生（跟随 Emacs）"` (long) via `egaf-theme-label` — never `"宿主"`.
+   - Render theme state via `egaf-theme-icon` (`'contrast` half-lit circle for `'emacs`, `'sun` for light palettes, `'moon` for dark palettes) — never use the 3-dot `'palette` painter icon or raw Unicode glyphs for theme switchers.
+   - Render typography controls with `:icon 'typography` (`Aa` geometric vector icon) — never prepend Chinese text prefixes such as `"字 "`.
+3. **Curated screen-grade CJK × Latin typography (`egaf-typography-presets`) & optical `@scale`**:
+   - Delegate directly to `egaf-typography-presets` (`wenkai` `PragmataPro × 霞鹜文楷@1.05`, `source-sans` `Inter × 思源黑体`, `source-serif` `Charter × 思源宋体@1.02`, `sarasa` `JetBrains Mono × 更纱黑体`, `emacs` live GUI frame font sync, and `system` `SF Pro × 苹方`) and `egaf-typography-pair` (independent `egaf-latin-font-catalog` × `egaf-cjk-font-catalog` pairing with `egaf-cjk-optical-scale` face-size compensation and `egaf-available-font-choices` local font filtering).
+   - Never include legacy print or bitmap fallback fonts (`SimSun`, `SimHei`, `KaiTi`, `STKaiti`, `Hiragino Maru Gothic ProN`) in any preset or fallback stack.
+4. **Two-tier Preferences UX**:
+   - **Tier 1 (Toolbar Quick Popover)**: Place `egaf-ui-appearance-button` (`[Aa 外观]`, auto-compacting to `'typography` icon on narrow viewports) in the toolbar for 1-click access to the 3-state theme bar, 6 live-font-rendered specimen rows, UI zoom (`egaf-zoom-in` / `egaf-zoom-out` / `egaf-zoom-reset`), and `"更多偏好设置…"`.
+   - **Tier 2 (Full Preferences)**: Multi-view workspaces (e.g. `egaf-podcast`, `egaf-ncm`, `egaf-market`) provide a dedicated `'settings` view embedding `egaf-ui-appearance-settings-section` (with `设为全局默认` via `egaf-save-global-appearance` / `egaf-load-global-appearance` and independent `西文 × 中文` combinator) above domain `egaf-ui-settings-section` cards; single-view utility apps (e.g. `egaf-monitor`, `egaf-mesh`, `reel`) open `egaf-ui-preferences-open` on `,` (or `C-,` when `,` is reserved for frame/chart stepping).
 
 ### Visual Quality Rules (Avoiding "AI Dashboard" Aesthetics)
 

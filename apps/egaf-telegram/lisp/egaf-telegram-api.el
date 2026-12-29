@@ -450,9 +450,14 @@ Optional REJECT-FN filters out unusable matches (such as 0-byte Windows Store
       (make-directory dir t)
       (puthash "theme" (symbol-name (or (egaf-untracked (egaf-get app :theme)) 'emacs)) ht)
       (puthash "font_preset"
-               (symbol-name (or (egaf-untracked (egaf-get app :font-preset))
-                                (bound-and-true-p egaf-telegram-default-font)
-                                'wenkai))
+               (let ((fp (or (egaf-untracked (egaf-get app :font-preset))
+                             (bound-and-true-p egaf-telegram-default-font)
+                             'wenkai)))
+                 (cond
+                  ((and (consp fp) (plist-get fp :latin) (plist-get fp :cjk))
+                   (format "pair:%s|%s" (plist-get fp :latin) (plist-get fp :cjk)))
+                  ((symbolp fp) (symbol-name fp))
+                  (t "wenkai")))
                ht)
       (puthash "ret_behavior" (symbol-name (or (egaf-untracked (egaf-get app :ret-behavior)) 'send)) ht)
       (puthash "auto_read" (if (egaf-untracked (egaf-get app :auto-read)) t :false) ht)

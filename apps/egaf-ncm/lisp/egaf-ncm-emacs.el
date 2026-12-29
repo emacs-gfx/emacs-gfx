@@ -24,6 +24,8 @@
 
 (declare-function egaf-ncm "egaf-ncm" ())
 (declare-function egaf-ncm-sidebar "egaf-ncm" ())
+(declare-function egaf-ncm-ui-apply-style "egaf-ncm-ui" (app &optional theme font-preset))
+(declare-function egaf-ncm-ui-toggle-settings "egaf-ncm-ui" (app))
 (declare-function egaf-ncm-ui--open-playlist "egaf-ncm-ui" (app pl))
 (declare-function egaf-ncm-ui--select-nav "egaf-ncm-ui" (app target))
 (declare-function egaf-ncm-ui--open-comments "egaf-ncm-ui" (app song))
@@ -362,6 +364,32 @@ Automatically starts a zero-window headless `egaf-ncm' session if needed."
          (str (downcase (string-remove-prefix ":" (format "%s" level)))))
     (egaf-ncm-api-set-quality cl app str)))
 
+(defun egaf-ncm-set-font (preset)
+  "Switch `egaf-ncm' typography to font combination PRESET."
+  (interactive
+   (let* ((entries (or (and (boundp 'egaf-ncm-font-presets) egaf-ncm-font-presets)
+                       egaf-typography-presets))
+          (items (mapcar (lambda (e)
+                           (let ((pl (cdr e)))
+                             (cons (format "%s — %s"
+                                           (or (plist-get pl :label) (car e))
+                                           (or (plist-get pl :hint) ""))
+                                   (car e))))
+                         entries))
+          (choice (completing-read "排版字体组合: " items nil t)))
+     (list (or (cdr (assoc choice items)) 'wenkai))))
+  (let* ((app (egaf-ncm-app t))
+         (norm (if (and (consp preset) (keywordp (car preset)))
+                   preset
+                 (egaf-normalize-typography-id preset)))
+         (meta (egaf-typography-preset norm)))
+    (when app
+      (egaf-ncm-ui-apply-style app nil norm)
+      (egaf-ncm-api-notify
+       app (format "排版字体：%s" (or (plist-get meta :label) norm))
+       'info 1.8))
+    norm))
+
 (defun egaf-ncm-set-repeat (mode)
   "Set repeat/shuffle MODE (`list', `single', `shuffle', or `off')."
   (interactive
@@ -468,13 +496,14 @@ Automatically starts a zero-window headless `egaf-ncm' session if needed."
 (defun egaf-ncm-goto (view)
   "Open or focus `egaf-ncm' GUI at VIEW.
 Supported VIEWs: `home', `featured', `podcast', `fm', `daily', `liked',
-`collections', `rank', `recent', `downloads', `lyrics', `comments', `queue'."
+`collections', `rank', `recent', `downloads', `settings', `lyrics',
+`comments', `queue'."
   (interactive
    (list (intern
           (completing-read
            "跳转视图: "
            '("home" "featured" "podcast" "fm" "daily" "liked"
-             "collections" "rank" "recent" "downloads"
+             "collections" "rank" "recent" "downloads" "settings"
              "lyrics" "comments" "queue")
            nil t))))
   (let* ((app (egaf-ncm-app 'gui))
@@ -496,6 +525,11 @@ Supported VIEWs: `home', `featured', `podcast', `fm', `daily', `liked',
          (egaf-set app :queue-open nil))
        (egaf-ncm-ui--select-nav app v)))
     v))
+
+(defun egaf-ncm-settings ()
+  "Open the `egaf-ncm' graphical preferences view."
+  (interactive)
+  (egaf-ncm-goto 'settings))
 
 ;;;; 5. Native Emacs Lyrics Buffer, Copy Lyric, Org Links & Bookmarks
 
@@ -867,6 +901,16 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
             (egaf-ncm--client a) a
             (downcase (string-remove-prefix ":" (format "%s" level)))))
          :doc "切换音质档位 (`standard'/`exhigh'/`lossless'/`hires')")
+   (list :set-font
+         (lambda (a preset)
+           (egaf-ncm-ui-apply-style
+            a nil (if (and (consp preset) (keywordp (car preset)))
+                      preset
+                    (egaf-normalize-typography-id preset))))
+         :doc "切换中英文排版字体组合 (`wenkai'/`source-sans'/`source-serif'/`sarasa'/`emacs'/`system')")
+   (list :settings
+         (lambda (a) (egaf-ncm-ui-toggle-settings a))
+         :doc "打开或关闭偏好设置页" :keys ",")
    (list :set-repeat
          (lambda (a mode)
            (egaf-ncm-api-set-repeat (egaf-ncm--client a) a
@@ -1019,6 +1063,8 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
     ("1" "推荐首页"         :action :goto :args (home))
     ("2" "精选广场 / 排行"  :action :goto :args (featured))
     ("3" "播客电台"         :action :goto :args (podcast))
+    ("F" "切换中英排版字体" #'egaf-ncm-set-font :transient t)
+    ("," "外观与偏好设置"   #'egaf-ncm-settings)
     ("x" "退出客户端 (停音乐)" #'egaf-ncm-quit))
    ("Emacs 生态"
     ("E" "原位可视化编辑 (C-x C-q)" #'egaf-dom-toggle-edit)

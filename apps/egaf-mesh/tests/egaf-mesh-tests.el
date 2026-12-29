@@ -195,6 +195,17 @@
                           (click-id 'mesh-btn-theme)
                           (should (eq (egaf-get app :theme) expected)))
 
+                        ;; 2b. Quick Appearance Popover (`mesh-btn-appearance') switches
+                        ;;     typography live, and `mesh-btn-prefs' opens Preferences modal!
+                        (click-id 'mesh-btn-appearance)
+                        (should (egaf-layout-rect app 'egaf-appearance-popover))
+                        (click-id 'egaf-app-typo-opt-wenkai)
+                        (should (eq (egaf-get app :font-preset) 'wenkai))
+                        (should (egaf-dismiss-or-escape app))
+                        (click-id 'mesh-btn-prefs)
+                        (should (egaf-layout-rect app 'egaf-preferences-modal))
+                        (should (egaf-dismiss-or-escape app))
+
                         ;; 3. Resize down to ULTRA-NARROW 248px Sidebar width with 10 machines:
                         ;;    Verify ZERO horizontal overflow (`x + w <= 248.0') on every control!
                         (egfx-configure (egaf-canvas-of app) :width 248 :height 760)

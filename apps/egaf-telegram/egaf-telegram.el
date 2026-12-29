@@ -181,11 +181,11 @@
 
 (defcustom egaf-telegram-default-theme 'emacs
   "Default visual palette for `egaf-telegram'.
-Defaults to `emacs' (OKLCH single-hue host theme); also supports official
-Telegram Desktop `tg-night' and `tg-day' palettes."
-  :type '(choice (const :tag "Follow Emacs Host Theme" emacs)
-                 (const :tag "Telegram Night Blue" tg-night)
-                 (const :tag "Telegram Classic Day" tg-day))
+Defaults to `emacs' (OKLCH single-hue native Emacs theme); also supports
+official Telegram Desktop `tg-night' and `tg-day' palettes."
+  :type '(choice (const :tag "原生（跟随 Emacs 主题）" emacs)
+                 (const :tag "暗夜（Telegram 夜间）" tg-night)
+                 (const :tag "浅色（Telegram 亮色）" tg-day))
   :group 'egaf-telegram)
 
 (defcustom egaf-telegram-font-presets
@@ -195,30 +195,34 @@ Telegram Desktop `tg-night' and `tg-day' palettes."
      :sans "PragmataPro, Avenir Next, Segoe UI, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
      :num "PragmataPro, JetBrains Mono, Consolas, LXGW WenKai Mono@1.04, 霞鹜文楷等宽@1.04, PingFang SC"
      :mono "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, JetBrains Mono, Menlo, Consolas, DejaVu Sans Mono")
+    (source-sans
+     :label "思源黑体"
+     :desc "Inter × 思源黑体"
+     :sans "Inter, SF Pro Text, Segoe UI Variable, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "Inter, SF Pro Text, Source Han Sans SC VF, PingFang SC"
+     :mono "JetBrains Mono, PragmataPro, SF Mono, Menlo, Consolas")
+    (source-serif
+     :label "思源宋体"
+     :desc "Charter × 思源宋体"
+     :sans "Charter, Bookerly, Source Serif 4, Georgia, Source Han Serif SC@1.02, Noto Serif CJK SC@1.02, PingFang SC"
+     :num "Charter, Bookerly, JetBrains Mono, Source Han Serif SC@1.02, PingFang SC"
+     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas")
+    (sarasa
+     :label "更纱黑体"
+     :desc "JetBrains Mono × 更纱黑体"
+     :sans "JetBrains Mono, PragmataPro, Consolas, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :num "JetBrains Mono, PragmataPro, Consolas, Sarasa Mono SC, PingFang SC"
+     :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas, DejaVu Sans Mono")
     (modern-kai
      :label "几何文楷"
      :desc "Avenir Next × 霞鹜文楷"
      :sans "Avenir Next, Segoe UI, Inter, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
      :num "Avenir Next, Segoe UI, Inter, LXGW WenKai@1.04, PingFang SC"
      :mono "PragmataPro, LXGW WenKai Mono, JetBrains Mono, Menlo, Consolas")
-    (sarasa-geek
-     :label "极客更纱"
-     :desc "JetBrains Mono × 更纱黑体"
-     :sans "JetBrains Mono, PragmataPro, Consolas, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "JetBrains Mono, PragmataPro, Consolas, Sarasa Mono SC, PingFang SC"
-     :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas, DejaVu Sans Mono")
-    (editorial
-     :label "思源宋体"
-     :desc "Charter × 思源宋体"
-     :sans "Charter, Bookerly, Source Serif 4, Georgia, Source Han Serif SC@1.02, Noto Serif CJK SC@1.02, PingFang SC"
-     :num "Charter, Bookerly, JetBrains Mono, Source Han Serif SC@1.02, PingFang SC"
-     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas")
-    (modern-round
-     :label "思源黑体"
-     :desc "Inter × 思源黑体"
-     :sans "Inter, SF Pro Text, Segoe UI Variable, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "Inter, SF Pro Text, Source Han Sans SC VF, PingFang SC"
-     :mono "JetBrains Mono, PragmataPro, SF Mono, Menlo, Consolas")
+    (emacs
+     :label "跟随 Emacs"
+     :desc "同步当前 Frame 字体"
+     :dynamic emacs)
     (system
      :label "系统原生"
      :desc "SF Pro × 苹方"
@@ -232,12 +236,14 @@ Telegram Desktop `tg-night' and `tg-day' palettes."
 (defcustom egaf-telegram-default-font 'wenkai
   "Default typography preset symbol from `egaf-telegram-font-presets'."
   :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
                  (const :tag "几何文楷 (Avenir Next × 霞鹜文楷)" modern-kai)
-                 (const :tag "极客更纱 (JetBrains Mono × 更纱黑体)" sarasa-geek)
-                 (const :tag "人文宋体 (Charter × 思源宋体)" editorial)
-                 (const :tag "几何黑体 (Avenir Next × 思源黑体)" modern-round)
+                 (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
                  (const :tag "系统原生 (SF Pro × 苹方)" system)
-                 symbol)
+                 symbol
+                 plist)
   :group 'egaf-telegram)
 
 (defcustom egaf-telegram-ret-behavior 'send
@@ -312,14 +318,27 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
                egaf-telegram-default-theme)))
     (egaf-telegram-ui-palette th)))
 
+(defun egaf-telegram--parse-saved-font (raw)
+  "Resolve persisted RAW font string (`\"pair:L|C\"' or symbol) into preset spec."
+  (cond
+   ((and (stringp raw) (string-prefix-p "pair:" raw))
+    (let ((parts (split-string (substring raw 5) "|")))
+      (egaf-typography-pair (or (nth 0 parts) "PragmataPro")
+                            (or (nth 1 parts) "LXGW WenKai"))))
+   ((stringp raw)
+    (let* ((sym (intern raw))
+           (norm (if (assq sym egaf-telegram-font-presets)
+                     sym
+                   (egaf-normalize-typography-id sym))))
+      (if (assq norm egaf-telegram-font-presets)
+          norm
+        egaf-telegram-default-font)))
+   (t egaf-telegram-default-font)))
+
 (defun egaf-telegram--startup-typography ()
   "Resolve persisted or default typography before Frame 0 mounts."
   (let* ((saved (egaf-telegram-api-load-settings))
-         (s-fp (and (stringp (plist-get saved :font_preset))
-                    (intern (plist-get saved :font_preset))))
-         (fp (if (and s-fp (assq s-fp egaf-telegram-font-presets))
-                 s-fp
-               egaf-telegram-default-font)))
+         (fp (egaf-telegram--parse-saved-font (plist-get saved :font_preset))))
     (egaf-telegram-ui-typography-spec fp)))
 
 (defun egaf-telegram--initial-state ()
@@ -345,11 +364,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
          (th (if (memq s-th '(emacs tg-night tg-day))
                  s-th
                egaf-telegram-default-theme))
-         (s-fp (and (stringp (plist-get saved :font_preset))
-                    (intern (plist-get saved :font_preset))))
-         (fp (if (and s-fp (assq s-fp egaf-telegram-font-presets))
-                 s-fp
-               egaf-telegram-default-font))
+         (fp (egaf-telegram--parse-saved-font (plist-get saved :font_preset)))
          (s-ret (and (stringp (plist-get saved :ret_behavior))
                      (intern (plist-get saved :ret_behavior))))
          (ret-b (if (memq s-ret '(send newline)) s-ret egaf-telegram-ret-behavior))
@@ -720,6 +735,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
   "Return non-conflicting keyboard shortcuts alist for `egaf-telegram'."
   (list
    (cons "/" (lambda (a) (egaf-focus a 'tg-chat-search)))
+   (cons "," (lambda (a) (egaf-update a :settings-modal-open #'not)))
    (cons "1" (lambda (a)
                (egaf-set a :tab 'chats)
                (egaf-telegram-api-load-chats (egaf-untracked (egaf-get a :client)) a "main")))

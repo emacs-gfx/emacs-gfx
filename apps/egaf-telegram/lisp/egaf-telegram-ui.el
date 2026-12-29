@@ -99,6 +99,12 @@
   (clrhash egaf-telegram-ui--chat-row-cache)
   (clrhash egaf-telegram-ui--height-cache))
 
+(defconst egaf-telegram-ui--themes
+  '((emacs    "原生" :long "原生（跟随 Emacs）" :desc "自动同步 Emacs 主题色相与明暗")
+    (tg-day   "浅色" :long "浅色"               :desc "清爽明亮桌面配色")
+    (tg-night "暗夜" :long "暗夜"               :desc "经典 Telegram 夜间深蓝配色"))
+  "Three-state appearance metadata for `egaf-telegram'.")
+
 (defun egaf-telegram-ui-palette (theme)
   "Resolve THEME symbol (`emacs', `tg-night', `tg-day') to EGAF palette."
   (pcase theme
@@ -107,19 +113,25 @@
     (_         'emacs)))
 
 (defun egaf-telegram-ui-typography-spec (font-preset)
-  "Resolve FONT-PRESET symbol into an EGAF `:typography' plist specification."
+  "Resolve FONT-PRESET (symbol or custom pair plist) into EGAF `:typography'."
   (let* ((fp (or font-preset
                  (bound-and-true-p egaf-telegram-default-font)
-                 'wenkai))
-         (fmeta (alist-get fp egaf-telegram-font-presets)))
-    (if fmeta
-        (list :typography fp
-              :label (plist-get fmeta :label)
-              :hint (plist-get fmeta :desc)
-              :font-sans (plist-get fmeta :sans)
-              :font-num (plist-get fmeta :num)
-              :font-mono (plist-get fmeta :mono))
-      fp)))
+                 'wenkai)))
+    (cond
+     ((and (consp fp) (keywordp (car fp)))
+      (egaf-typography-preset fp))
+     ((eq fp 'emacs)
+      (egaf-typography-preset 'emacs))
+     (t
+      (let ((fmeta (alist-get fp egaf-telegram-font-presets)))
+        (if (and fmeta (not (eq (plist-get fmeta :dynamic) 'emacs)))
+            (list :typography fp
+                  :label (plist-get fmeta :label)
+                  :hint (plist-get fmeta :desc)
+                  :font-sans (or (plist-get fmeta :font-sans) (plist-get fmeta :sans))
+                  :font-num (or (plist-get fmeta :font-num) (plist-get fmeta :num))
+                  :font-mono (or (plist-get fmeta :font-mono) (plist-get fmeta :mono)))
+          (egaf-typography-preset fp)))))))
 
 (defun egaf-telegram-ui-apply-style (app &optional theme font-preset)
   "Apply THEME and/or FONT-PRESET onto APP and update reactive style tokens."
@@ -823,10 +835,11 @@
          (egaf-telegram-ui--icon-bookmark 16.5 (egaf-telegram-ui--rail-fg app st nil)))
        (egaf-box :id 'tg-rail-theme :width 42.0 :height 34.0 :radius 8.0
                  :align 'center :justify 'center :cursor 'hand
-                 :tooltip "Switch Theme: Emacs / Night / Day (t)"
+                 :tooltip "切换主题：原生 / 暗夜 / 浅色 (t)"
                  :hover (list :bg (egaf-color-alpha "#FFFFFF" 0.08))
                  :on-click (lambda (_e) (egaf-telegram-ui-cycle-theme app))
-         (egaf-icon 'sliders :size 15.0 :color (egaf-telegram-ui--rail-fg app st nil)))))))
+         (egaf-icon (egaf-theme-icon (egaf-get app :theme 'emacs) st)
+                    :size 15.0 :color (egaf-telegram-ui--rail-fg app st nil)))))))
 
 ;;;; Isolated Virtualized `68px` Chat List Sidebar Component
 
@@ -3158,16 +3171,24 @@
          (unless narrow-p
            (egaf-telegram-ui--voice-pill-comp :key 'tg-voice-pill :st st))
          (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
-           (egaf-ui-typography-button
+           (egaf-ui-appearance-button
             :app app :id 'tg-btn-font
-            :presets egaf-telegram-font-presets
             :compact narrow-p :radius 8.0
-            :tooltip "切换中英文字体组合 (F)"
-            :on-select (lambda (pid lbl)
-                         (egaf-telegram-ui-apply-style app nil pid)
-                         (egaf-telegram-api-save-settings app)
-                         (egaf-telegram-api-notify
-                          app (format "已切换字体：%s" lbl) 'info 1.6)))
+            :themes egaf-telegram-ui--themes
+            :current-theme (egaf-get app :theme 'emacs)
+            :apply-theme (lambda (th)
+                           (egaf-telegram-ui-apply-style app th nil)
+                           (egaf-telegram-api-save-settings app))
+            :presets egaf-telegram-font-presets
+            :current-typography (egaf-get app :font-preset 'wenkai)
+            :apply-typography (lambda (pid)
+                                (egaf-telegram-ui-apply-style app nil pid)
+                                (egaf-telegram-api-save-settings app))
+            :on-font-select (lambda (_pid lbl)
+                              (egaf-telegram-api-notify
+                               app (format "已切换字体：%s" lbl) 'info 1.6))
+            :on-open-settings (lambda ()
+                                (egaf-set app :settings-modal-open t)))
            (egaf-box
             :id 'tg-btn-chat-search :width 36.0 :height 36.0 :radius 8.0
             :align 'center :justify 'center :cursor 'hand
@@ -5701,11 +5722,31 @@ updating unread badges touches zero message bubbles."
                (let* ((cur-fp (or (egaf-get app :font-preset)
                                   egaf-telegram-default-font
                                   'wenkai))
-                      (cur-fmeta (alist-get cur-fp egaf-telegram-font-presets))
-                      (cur-fdesc (or (plist-get cur-fmeta :desc) "")))
-                 (egaf-vstack :id 'tg-set-font :width 'fill :gap 7.0
+                      (cur-pl (if (and (consp cur-fp) (keywordp (car cur-fp)))
+                                  (egaf-typography-preset cur-fp)
+                                (or (alist-get cur-fp egaf-telegram-font-presets)
+                                    (egaf-typography-preset cur-fp))))
+                      (cur-fdesc (or (plist-get cur-pl :desc)
+                                     (plist-get cur-pl :hint)
+                                     ""))
+                      (ty-res (egaf-typography-preset cur-fp))
+                      (cur-lat (or (plist-get ty-res :latin) "PragmataPro"))
+                      (cur-cjk (or (plist-get ty-res :cjk) "LXGW WenKai"))
+                      (lat-choices (or (cl-remove-if-not
+                                        (lambda (e) (plist-get (cdr e) :installed))
+                                        (egaf-available-font-choices 'latin))
+                                       (egaf-available-font-choices 'latin)))
+                      (cjk-choices (or (cl-remove-if-not
+                                        (lambda (e) (plist-get (cdr e) :installed))
+                                        (egaf-available-font-choices 'cjk))
+                                       (egaf-available-font-choices 'cjk)))
+                      (cur-lat-lbl (or (plist-get (cdr (assoc cur-lat egaf-latin-font-catalog)) :label)
+                                       cur-lat))
+                      (cur-cjk-lbl (or (plist-get (cdr (assoc cur-cjk egaf-cjk-font-catalog)) :label)
+                                       cur-cjk)))
+                 (egaf-vstack :id 'tg-set-font :width 'fill :gap 8.0
                    (egaf-hstack :width 'fill :justify 'between :align 'center :gap 8.0
-                     (egaf-text "UI Font (Latin × CJK)" :size 12.8 :weight 'medium :color fg)
+                     (egaf-text "排版字体组合" :size 12.8 :weight 'medium :color fg)
                      (unless (string-empty-p cur-fdesc)
                        (egaf-text cur-fdesc :size 11.5 :color muted :ellipsis t)))
                    (egaf-hstack :width 'fill :gap 6.0 :wrap t :align 'center
@@ -5726,7 +5767,51 @@ updating unread badges touches zero message bubbles."
                            :on-click (lambda (_e)
                                        (egaf-telegram-ui-apply-style app nil fp-id)
                                        (egaf-telegram-api-save-settings app)))))
-                      egaf-telegram-font-presets))))
+                      egaf-telegram-font-presets))
+                   (egaf-hstack :width 'fill :justify 'between :align 'center :gap 6.0 :wrap t
+                     (egaf-text "中英自由搭配" :size 12.2 :color muted)
+                     (egaf-hstack :gap 5.0 :align 'center :wrap t
+                       (egaf-ui-button
+                        (format "西文：%s" cur-lat-lbl)
+                        :id 'tg-set-latin-btn :variant 'secondary :size 'xs
+                        :icon-right 'chevron-down
+                        :on-click
+                        (lambda (ev)
+                          (egaf-ui-popup-menu
+                           app ev
+                           (mapcar
+                            (lambda (ent)
+                              (let* ((fam (car ent))
+                                     (pl (cdr ent))
+                                     (lbl (or (plist-get pl :label) fam)))
+                                (list lbl
+                                      (lambda ()
+                                        (let ((pair (egaf-typography-pair fam cur-cjk)))
+                                          (egaf-telegram-ui-apply-style app nil pair)
+                                          (egaf-telegram-api-save-settings app)))
+                                      :icon (when (equal fam cur-lat) 'check))))
+                            lat-choices))))
+                       (egaf-text "×" :size 11.5 :color muted)
+                       (egaf-ui-button
+                        (format "中文：%s" cur-cjk-lbl)
+                        :id 'tg-set-cjk-btn :variant 'secondary :size 'xs
+                        :icon-right 'chevron-down
+                        :on-click
+                        (lambda (ev)
+                          (egaf-ui-popup-menu
+                           app ev
+                           (mapcar
+                            (lambda (ent)
+                              (let* ((fam (car ent))
+                                     (pl (cdr ent))
+                                     (lbl (or (plist-get pl :label) fam)))
+                                (list lbl
+                                      (lambda ()
+                                        (let ((pair (egaf-typography-pair cur-lat fam)))
+                                          (egaf-telegram-ui-apply-style app nil pair)
+                                          (egaf-telegram-api-save-settings app)))
+                                      :icon (when (equal fam cur-cjk) 'check))))
+                            cjk-choices))))))))
                (egaf-hstack :width 'fill :justify 'between :align 'center
                  (egaf-text "Show Chat Folders Rail" :size 12.8 :weight 'medium :color fg)
                  (egaf-ui-toggle

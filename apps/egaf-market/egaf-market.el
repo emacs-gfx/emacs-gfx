@@ -282,9 +282,16 @@ runtime (`M-x egaf-nodejs-install')."
                    ((memq egaf-market-default-theme '(emacs dark light))
                     egaf-market-default-theme)
                    (t 'emacs)))
-         (s-fp (and (stringp (plist-get saved :font_preset))
-                    (intern (plist-get saved :font_preset))))
-         (fp (cond ((and s-fp (assq s-fp egaf-market-ui-font-presets)) s-fp)
+         (raw-fp (plist-get saved :font_preset))
+         (s-fp (cond
+                ((and (stringp raw-fp) (string-prefix-p "pair:" raw-fp))
+                 (let ((parts (split-string (substring raw-fp 5) "|")))
+                   (egaf-typography-pair (or (nth 0 parts) "PragmataPro")
+                                         (or (nth 1 parts) "LXGW WenKai"))))
+                ((stringp raw-fp) (intern raw-fp))
+                (t nil)))
+         (fp (cond ((and (consp s-fp) (keywordp (car s-fp))) s-fp)
+                   ((and s-fp (assq s-fp egaf-market-ui-font-presets)) s-fp)
                    ((assq egaf-market-font-preset egaf-market-ui-font-presets)
                     egaf-market-font-preset)
                    (t 'quant)))
@@ -1016,6 +1023,7 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
   :buffer "*egaf-market*"
   :width 1280 :height 800
   :palette :theme
+  :typography :font-preset
   :aesthetic 'modern
   :keymap egaf-market-map
   :state #'egaf-market--initial-state
@@ -1219,6 +1227,7 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
         (cons "5" (lambda (a) (egaf-market-ui-switch-tab a 'options)))
         (cons "6" (lambda (a) (egaf-market-ui-switch-tab a 'review)))
         (cons "7" (lambda (a) (egaf-market-ui-switch-tab a 'paper)))
+        (cons "C-," #'egaf-market-ui-toggle-settings)
         (cons "+" (lambda (a) (egaf-market-ui-chart-zoom a 0.80)))
         (cons "/" #'egaf-market-ui-open-search)))
 
@@ -1356,6 +1365,7 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
   :side-width egaf-market-sidebar-width
   :toggle t
   :palette :theme
+  :typography :font-preset
   :state #'egaf-market-sidebar--initial-state
   :render #'egaf-market--render-sidebar
   :on-mount #'egaf-market-sidebar--on-mount

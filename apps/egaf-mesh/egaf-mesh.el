@@ -32,6 +32,9 @@
 ;; Variable: egaf-mesh-default-theme
 ;; Default appearance (`emacs', `dark', or `light').
 ;;
+;; Variable: egaf-mesh-default-font
+;; Default CJK x Latin typography preset (`system', `wenkai', `source-sans', etc.).
+;;
 ;; Variable: egaf-mesh-sidebar-side
 ;; Dock side (`left' or `right') for `egaf-mesh-sidebar' (default `left').
 ;;
@@ -85,9 +88,21 @@
 
 (defcustom egaf-mesh-default-theme 'emacs
   "Default appearance for `egaf-mesh' (`emacs', `dark', or `light')."
-  :type '(choice (const :tag "Follow Emacs Theme" emacs)
-                 (const :tag "Graphite Dark" dark)
-                 (const :tag "Desktop Light" light))
+  :type '(choice (const :tag "原生（跟随 Emacs 主题）" emacs)
+                 (const :tag "深色（石墨暗夜）" dark)
+                 (const :tag "浅色（明亮桌面）" light))
+  :group 'egaf-mesh)
+
+(defcustom egaf-mesh-default-font 'system
+  "Default CJK x Latin typography preset for `egaf-mesh'."
+  :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
+                 (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
+                 symbol
+                 plist)
   :group 'egaf-mesh)
 
 (defcustom egaf-mesh-sidebar-side 'left
@@ -114,6 +129,7 @@
     (list :tracker tr
           :snapshot snap
           :theme th
+          :font-preset egaf-mesh-default-font
           :fleet-open nil
           :add-open nil
           :add-host ""
@@ -230,13 +246,24 @@
         (cons "c" #'egaf-mesh--toggle-add-form)
         (cons "g" (lambda (a) (egaf-mesh-refresh (egaf-app-buffer a))))
         (cons "SPC" (lambda (a) (egaf-update a :paused #'not)))
-        (cons "t" #'egaf-cycle-palette)))
+        (cons "t" #'egaf-cycle-palette)
+        (cons "F" #'egaf-cycle-typography)
+        (cons "," (lambda (a)
+                    (egaf-ui-preferences-open
+                     a :title "Mesh 工作台偏好设置")))))
 
 (egaf-defapp egaf-mesh
   :doc "Open the full-window multi-machine Mesh workspace."
   :buffer "*egaf-mesh*"
   :width 1180 :height 760
   :palette :theme
+  :typography :font-preset
+  :persist (list :keys '(:theme :font-preset)
+                 :file (lambda ()
+                         (unless (or noninteractive
+                                     (and (boundp 'egfx-default-backend)
+                                          (eq egfx-default-backend 'mock)))
+                           (locate-user-emacs-file "egaf-mesh/ui-prefs.el"))))
   :aesthetic 'modern
   :state #'egaf-mesh--initial-state
   :render #'egaf-mesh--render
@@ -265,6 +292,7 @@
   :side-width (max 30 (or egaf-mesh-sidebar-width 36))
   :toggle t
   :palette :theme
+  :typography :font-preset
   :aesthetic 'modern
   :state #'egaf-mesh--initial-state
   :render #'egaf-mesh--render-sidebar
@@ -287,6 +315,8 @@
                           (egaf-untracked (egaf-get old-app :selected-node))))
          (saved-theme (and old-app (egaf-live-p old-app)
                            (egaf-untracked (egaf-get old-app :theme))))
+         (saved-font (and old-app (egaf-live-p old-app)
+                          (egaf-untracked (egaf-get old-app :font-preset))))
          (saved-fleet (and old-app (egaf-live-p old-app)
                            (egaf-untracked (egaf-get old-app :fleet-open))))
          (saved-snap (and old-app (egaf-live-p old-app)
@@ -300,6 +330,7 @@
       (when (and new-app (egaf-live-p new-app))
         (egaf-batch
           (when saved-theme (egaf-set new-app :theme saved-theme))
+          (when saved-font (egaf-set new-app :font-preset saved-font))
           (when saved-node (egaf-set new-app :selected-node saved-node))
           (when saved-snap (egaf-set new-app :snapshot saved-snap))
           (egaf-set new-app :fleet-open saved-fleet)))

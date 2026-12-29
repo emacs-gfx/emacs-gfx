@@ -140,6 +140,24 @@
               (should (eq (egaf-get app :theme) 'netease-dark))
               (egaf-ncm-test--click app 'ncm-theme-btn)
               (should (eq (egaf-get app :theme) 'emacs))
+              ;; 10b. Quick Appearance Popover (`ncm-appearance-btn') switches
+              ;;      typography live without resetting theme, and `,` / `[⚙]'
+              ;;      opens the dedicated 4-section Preferences page!
+              (should (eq (egaf-get app :font-preset) 'wenkai))
+              (egaf-ncm-test--click app 'ncm-appearance-btn)
+              (should (egaf-layout-rect app 'egaf-appearance-popover))
+              (egaf-ncm-test--click app 'egaf-app-typo-opt-source-serif)
+              (should (eq (egaf-get app :font-preset) 'source-serif))
+              (should (string-search "Charter"
+                                     (or (egaf-style-get (egaf-style app) :font-sans) "")))
+              (should (egaf-dismiss-or-escape app))
+              (egaf-ncm-test--click app 'ncm-settings-btn)
+              (should (eq (egaf-get app :nav) 'settings))
+              (should (egaf-layout-rect app 'ncm-settings-view))
+              (should (egaf-layout-rect app 'ncm-sec-appearance))
+              (should (egaf-layout-rect app 'ncm-sec-audio))
+              (should (egaf-dismiss-or-escape app))
+              (should-not (eq (egaf-get app :nav) 'settings))
               ;; 11. Tablet 640px collapses sidebar to 60px rail; mobile 360px hides sidebar & shows bottom nav.
               (egaf-ncm-test--click app 'ncm-sidebar-home)
               (egfx-configure (egaf-canvas-of app) :width 640 :height 760)
@@ -200,8 +218,12 @@
                 (egaf-ncm-test--assert-no-overlap
                  app
                  (if (< vw 540)
-                     '(ncm-mobile-menu-btn ncm-search ncm-account-btn ncm-theme-btn)
-                   '(ncm-back-btn ncm-forward-btn ncm-search ncm-account-btn ncm-theme-btn))
+                     '(ncm-mobile-menu-btn ncm-search ncm-account-btn
+                                           ncm-appearance-btn ncm-theme-btn
+                                           ncm-settings-btn)
+                   '(ncm-back-btn ncm-forward-btn ncm-search ncm-account-btn
+                                  ncm-appearance-btn ncm-theme-btn
+                                  ncm-settings-btn))
                  vw)
                 (egaf-ncm-test--assert-no-overlap
                  app

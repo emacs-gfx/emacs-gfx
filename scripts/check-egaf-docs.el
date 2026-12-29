@@ -284,6 +284,60 @@
             (setq tail (cdr tail)))
           hit))))))
 
+(defconst egaf-doccheck--banned-appearance-regexps
+  '(("\\b\\(?:SimSun\\|SimHei\\|STKaiti\\|Kaiti SC\\|Hiragino Maru Gothic\\)\\b"
+     . "banned legacy print/bitmap font fallback (use curated screen fonts in `egaf-typography-presets')")
+    ("\"[^\"\n]*宿主[^\"\n]*\""
+     . "legacy `宿主' UI label (use `原生' / `原生（跟随 Emacs）' via `egaf-theme-label')")
+    (":prefix[ \t\n]+\"字[ \t]*\""
+     . "legacy text prefix `\"字\"' on typography button (use `:icon 'typography')"))
+  "Banned appearance & typography anti-patterns in EGAF framework/app sources.")
+
+(defun egaf-doccheck--check-app-appearance (root)
+  "Enforce `:palette' + `:typography' on all EGAF apps and ban legacy font/UI strings."
+  (let ((app-count 0)
+        (sources (append
+                  (file-expand-wildcards (expand-file-name "packages/egaf/*.el" root))
+                  (file-expand-wildcards (expand-file-name "packages/egaf/lisp/*.el" root))
+                  (cl-loop for dir in (egaf-doccheck--egaf-app-dirs root)
+                           append (append
+                                   (file-expand-wildcards (expand-file-name "*.el" dir))
+                                   (file-expand-wildcards (expand-file-name "lisp/*.el" dir)))))))
+    ;; 1. Every `egaf-defapp' in `apps/*' must wire both `:palette' and `:typography'.
+    (dolist (dir (egaf-doccheck--egaf-app-dirs root))
+      (dolist (file (file-expand-wildcards (expand-file-name "*.el" dir)))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (goto-char (point-min))
+          (condition-case nil
+              (while t
+                (let ((f (read (current-buffer))))
+                  (when (and (consp f) (eq (car f) 'egaf-defapp) (symbolp (cadr f)))
+                    (setq app-count (1+ app-count))
+                    (let ((props (cddr f)))
+                      (unless (plist-member props :palette)
+                        (error "%s: `egaf-defapp' `%s' must declare `:palette'"
+                               (file-name-nondirectory file) (cadr f)))
+                      (unless (plist-member props :typography)
+                        (error "%s: `egaf-defapp' `%s' must declare `:typography'"
+                               (file-name-nondirectory file) (cadr f)))))))
+            (end-of-file nil)))))
+    ;; 2. No framework or app `.el' file may use banned fonts, `"宿主"', or `:prefix "字"'.
+    (dolist (file sources)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (dolist (rule egaf-doccheck--banned-appearance-regexps)
+          (goto-char (point-min))
+          (while (re-search-forward (car rule) nil t)
+            (let ((p (match-beginning 0)))
+              (unless (nth 4 (syntax-ppss p)) ;; ignore comments
+                (error "%s:%d: %s: %s"
+                       (file-relative-name file root)
+                       (line-number-at-pos p)
+                       (cdr rule)
+                       (match-string 0))))))))
+    app-count))
+
 (defun egaf-doccheck--check-app-mode-lines (root)
   "Enforce that all EGAF applications preserve Emacs `mode-line-format'."
   (let ((sources (append
@@ -466,12 +520,13 @@
                                     (append (list guide-md egaf-md) app-mds)))
        (total-blocks 0))
   (let ((app-count (egaf-doccheck--check-app-shortcuts root))
+        (typo-apps (egaf-doccheck--check-app-appearance root))
         (ml-files (egaf-doccheck--check-app-mode-lines root)))
     (egaf-doccheck--check-shell-keyword-table guide-md)
     (dolist (f doc-files)
       (egaf-doccheck--check-inline-symbols f pub-tbl)
       (setq total-blocks (+ total-blocks (egaf-doccheck--check-code-blocks f pub-tbl))))
-    (princ (format "EGAF docs verified: %d files, %d elisp blocks, %d app shortcuts, %d files mode-line preserved, shell keywords 1:1\n"
-                   (length doc-files) total-blocks app-count ml-files))))
+    (princ (format "EGAF docs verified: %d files, %d elisp blocks, %d app shortcuts, %d apps typography/appearance clean, %d files mode-line preserved, shell keywords 1:1\n"
+                   (length doc-files) total-blocks app-count typo-apps ml-files))))
 
 ;;; check-egaf-docs.el ends here

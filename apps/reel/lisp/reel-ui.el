@@ -158,13 +158,23 @@
           :on-click (lambda (_e) (egaf-update app :inspector-open #'not))))
        (unless compact-p
          (list
-          (egaf-ui-typography-button :app app :id 'reel-btn-font :compact t)
+          (egaf-ui-appearance-button
+           :app app :id 'reel-btn-font :compact t
+           :on-open-settings
+           (lambda ()
+             (egaf-ui-preferences-open app :title "Reel 舞台与排版偏好设置")))
           (egaf-ui-button
            (egaf-theme-label theme)
            :id 'reel-btn-theme :variant 'ghost :size 'xs
            :icon (egaf-theme-icon theme st)
            :tooltip "切换原生 / 浅色 / 深色主题 (t)"
-           :on-click (lambda (_e) (egaf-cycle-palette app)))))
+           :on-click (lambda (_e) (egaf-cycle-palette app)))
+          (egaf-ui-icon-button
+           'settings :id 'reel-btn-prefs :size 26.0 :variant 'ghost
+           :tooltip "偏好设置 (C-,)"
+           :on-click
+           (lambda (_e)
+             (egaf-ui-preferences-open app :title "Reel 舞台与排版偏好设置")))))
        (egaf-ui-icon-button
         'info :id 'reel-btn-help :size 26.0 :variant 'ghost
         :tooltip "打开居中 GPU 命令与快捷键面板 (?)"

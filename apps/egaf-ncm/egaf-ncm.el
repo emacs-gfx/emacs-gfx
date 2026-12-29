@@ -19,6 +19,12 @@
 ;; Variable: egaf-ncm-theme
 ;; Default visual theme (`emacs' following Emacs theme, `netease-light', or `netease-dark').
 ;;
+;; Variable: egaf-ncm-font-presets
+;; Curated CJK x Latin typography presets available in `egaf-ncm'.
+;;
+;; Variable: egaf-ncm-default-font
+;; Default typography preset symbol from `egaf-ncm-font-presets'.
+;;
 ;; Variable: egaf-ncm-poll-interval
 ;; Polling interval in seconds for syncing live `mpv' playback status.
 ;;
@@ -147,6 +153,10 @@
 ;; Set preferred audio quality LEVEL (`standard', `exhigh', `lossless', `hires').
 ;;;###autoload (autoload 'egaf-ncm-set-quality "egaf-ncm" nil t)
 ;;
+;; Function: egaf-ncm-set-font (preset)
+;; Switch `egaf-ncm' typography to font combination PRESET.
+;;;###autoload (autoload 'egaf-ncm-set-font "egaf-ncm" nil t)
+;;
 ;; Function: egaf-ncm-set-repeat (mode)
 ;; Set repeat/shuffle MODE (`list', `single', `shuffle', or `off').
 ;;;###autoload (autoload 'egaf-ncm-set-repeat "egaf-ncm" nil t)
@@ -180,8 +190,12 @@
 ;;;###autoload (autoload 'egaf-ncm-play-fm "egaf-ncm" nil t)
 ;;
 ;; Function: egaf-ncm-goto (view)
-;; Open or focus `egaf-ncm' GUI at VIEW (`home', `liked', `lyrics', etc.).
+;; Open or focus `egaf-ncm' GUI at VIEW (`home', `liked', `settings', `lyrics', etc.).
 ;;;###autoload (autoload 'egaf-ncm-goto "egaf-ncm" nil t)
+;;
+;; Function: egaf-ncm-settings ()
+;; Open the `egaf-ncm' graphical preferences view.
+;;;###autoload (autoload 'egaf-ncm-settings "egaf-ncm" nil t)
 ;;
 ;; Function: egaf-ncm-goto-lyrics ()
 ;; Open `egaf-ncm' GUI directly on the full-screen black-vinyl lyrics view.
@@ -234,9 +248,28 @@
   "Initial visual theme for `egaf-ncm'.
 Defaults to `emacs' (follow active Emacs theme); also supports
 `netease-light' (1:1 macOS NetEase 3.1) and `netease-dark'."
-  :type '(choice (const :tag "Emacs Host Theme" emacs)
-                 (const :tag "NetEase Light (3.1)" netease-light)
-                 (const :tag "NetEase Dark Studio" netease-dark))
+  :type '(choice (const :tag "原生（跟随 Emacs 主题）" emacs)
+                 (const :tag "浅色（网易云亮色）" netease-light)
+                 (const :tag "深色（黑胶暗夜）" netease-dark))
+  :group 'egaf-ncm)
+
+(defcustom egaf-ncm-font-presets egaf-typography-presets
+  "Curated CJK x Latin typography presets available in `egaf-ncm'.
+Defaults to `egaf-typography-presets' so all EGAF applications share a unified
+high-aesthetic font matrix."
+  :type '(alist :key-type symbol :value-type plist)
+  :group 'egaf-ncm)
+
+(defcustom egaf-ncm-default-font 'wenkai
+  "Default typography preset symbol from `egaf-ncm-font-presets'."
+  :type '(choice (const :tag "霞鹜文楷 (PragmataPro × 霞鹜文楷)" wenkai)
+                 (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
+                 (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
+                 (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
+                 (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
+                 (const :tag "系统原生 (SF Pro × 苹方)" system)
+                 symbol
+                 plist)
   :group 'egaf-ncm)
 
 (defcustom egaf-ncm-poll-interval 2.0
@@ -270,6 +303,7 @@ runtime (`M-x egaf-nodejs-install')."
   "Construct initial reactive state plist for `egaf-ncm'."
   (list :client (egaf-ncm-client-create)
         :theme egaf-ncm-theme
+        :font-preset egaf-ncm-default-font
         :nav 'home
         :history nil
         :forward-history nil
@@ -383,12 +417,16 @@ runtime (`M-x egaf-nodejs-install')."
 
 (defun egaf-ncm--on-mount (app)
   "Hydrate live NetEase home data and playback status after APP mounts."
-  (egaf-set-style app :palette (egaf-ncm-ui-palette egaf-ncm-theme))
+  (egaf-ncm-ui-apply-style app nil nil)
   (egaf-ncm-api-load-home (egaf-untracked (egaf-get app :client)) app))
 
 (defun egaf-ncm--on-mount-sidebar (app)
   "Hydrate lightweight local queue and live playback status for sidebar APP."
-  (egaf-set-style app :palette (egaf-ncm-ui-palette egaf-ncm-theme))
+  (when-let* ((main (egaf-app-find 'egaf-ncm)))
+    (egaf-batch
+      (egaf-set app :theme (egaf-untracked (egaf-get main :theme)))
+      (egaf-set app :font-preset (egaf-untracked (egaf-get main :font-preset)))))
+  (egaf-ncm-ui-apply-style app nil nil)
   (egaf-ncm-api-hydrate-local (egaf-untracked (egaf-get app :client)) app))
 
 (defun egaf-ncm--on-unmount (app)
@@ -411,11 +449,33 @@ runtime (`M-x egaf-nodejs-install')."
                 ('netease-light 'netease-dark)
                 ('netease-dark  'emacs)
                 (_              'netease-light))))
-    (egaf-set app :theme next)
-    (egaf-set-style app :palette (egaf-ncm-ui-palette next))))
+    (egaf-ncm-ui-apply-style app next nil)))
+
+(defun egaf-ncm--cycle-font (app)
+  "Cycle typography across `egaf-ncm-font-presets'."
+  (let* ((entries (or egaf-ncm-font-presets egaf-typography-presets))
+         (keys (mapcar #'car entries))
+         (raw-cur (egaf-untracked (egaf-get app :font-preset)))
+         (cur (if (symbolp raw-cur)
+                  (egaf-normalize-typography-id raw-cur)
+                nil))
+         (pos (cl-position cur keys :test #'eq))
+         (next (if pos
+                   (nth (mod (1+ pos) (max 1 (length keys))) keys)
+                 (car keys)))
+         (meta (or (alist-get next entries)
+                   (egaf-typography-preset next)))
+         (hint (or (plist-get meta :hint) (plist-get meta :desc) "")))
+    (egaf-ncm-ui-apply-style app nil next)
+    (egaf-ncm-api-notify
+     app (if (string-empty-p hint)
+             (format "排版字体：%s" (or (plist-get meta :label) next))
+           (format "排版字体：%s（%s）"
+                   (or (plist-get meta :label) next) hint))
+     'info 1.8)))
 
 (defun egaf-ncm--on-escape (app)
-  "Dismiss topmost NetEase popover, drawer, lyrics overlay, or multi-select."
+  "Dismiss topmost NetEase popover, drawer, lyrics overlay, or preferences."
   (cond
    ((egaf-untracked (egaf-get app :search-popover-open))
     (egaf-set app :search-popover-open nil)
@@ -436,6 +496,13 @@ runtime (`M-x egaf-nodejs-install')."
     (egaf-batch
       (egaf-set app :multi-select-on nil)
       (egaf-set app :selected-song-ids nil))
+    t)
+   ((and (eq (egaf-untracked (egaf-get app :nav)) 'settings)
+         (consp (egaf-untracked (egaf-get app :history))))
+    (egaf-ncm-ui--go-back app)
+    t)
+   ((eq (egaf-untracked (egaf-get app :nav)) 'settings)
+    (egaf-set app :nav 'home)
     t)
    (t nil)))
 
@@ -478,6 +545,8 @@ runtime (`M-x egaf-nodejs-install')."
                    (egaf-set a :search-popover-open t))
                  (egaf-focus a 'ncm-search-input)))
    (cons "t"   #'egaf-ncm--cycle-theme)
+   (cons "F"   #'egaf-ncm--cycle-font)
+   (cons ","   #'egaf-ncm-ui-toggle-settings)
    (cons "g"   (lambda (a)
                  (let ((cl (egaf-untracked (egaf-get a :client))))
                    (egaf-ncm-api-clear-cache cl)
@@ -496,6 +565,14 @@ runtime (`M-x egaf-nodejs-install')."
   :buffer "*egaf-ncm*"
   :width 1280 :height 820
   :palette (egaf-ncm-ui-palette egaf-ncm-theme)
+  :typography :font-preset
+  :persist (list :keys '(:theme :font-preset :show-lyric-trans
+                         :show-lyric-roma :lyrics-mode)
+                 :file (lambda ()
+                         (unless (or noninteractive
+                                     (and (boundp 'egfx-default-backend)
+                                          (eq egfx-default-backend 'mock)))
+                           (expand-file-name "ui-prefs.el" egaf-ncm-state-dir))))
   :keymap egaf-ncm-map
   :actions (egaf-ncm--actions)
   :queries (egaf-ncm--queries)
@@ -522,13 +599,15 @@ runtime (`M-x egaf-nodejs-install')."
    (cons "+"   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a 5)))
    (cons "n"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a 1)))
    (cons "p"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a -1)))
-   (cons "t"   #'egaf-ncm--cycle-theme)))
+   (cons "t"   #'egaf-ncm--cycle-theme)
+   (cons "F"   #'egaf-ncm--cycle-font)))
 
 (egaf-defapp egaf-ncm-sidebar
   :doc "Toggle the compact docked NetEase Cloud Music mini-player sidebar."
   :buffer "*egaf-ncm-sidebar*"
   :side 'right :side-width 36 :toggle t
   :palette (egaf-ncm-ui-palette egaf-ncm-theme)
+  :typography :font-preset
   :keymap egaf-ncm-map
   :state #'egaf-ncm--initial-state
   :render #'egaf-ncm-ui-render-sidebar

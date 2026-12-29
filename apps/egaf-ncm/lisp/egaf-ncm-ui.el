@@ -81,12 +81,59 @@
   '("全部" "情感" "有声书" "脱口秀" "知识" "二次元" "生活" "音乐播客")
   "Podcast category filter pills.")
 
+(defconst egaf-ncm-ui--themes
+  '((emacs         "原生" :long "原生（跟随 Emacs）" :desc "自动同步 Emacs 主题色相与明暗")
+    (netease-light "浅色" :long "浅色（网易云亮色）" :desc "清爽明亮云音乐桌面配色")
+    (netease-dark  "深色" :long "深色（黑胶暗夜）"   :desc "沉静黑胶录音室深色配色"))
+  "Three-state appearance metadata for `egaf-ncm'.")
+
 (defun egaf-ncm-ui-palette (theme)
   "Resolve THEME symbol (`netease-light', `netease-dark', `emacs') to EGAF palette."
   (pcase theme
     ('netease-dark egaf-ncm-ui--dark-palette)
     ('emacs 'emacs)
     (_ egaf-ncm-ui--light-palette)))
+
+(defun egaf-ncm-ui--resolve-typography-spec (preset)
+  "Resolve typography PRESET (symbol or custom pair plist) to EGAF spec."
+  (let* ((eff (if (symbolp preset)
+                  (egaf-normalize-typography-id preset)
+                preset)))
+    (cond
+     ((and (consp eff) (keywordp (car eff)))
+      (egaf-typography-preset eff))
+     ((assq eff egaf-typography-presets)
+      eff)
+     (t
+      (let* ((entries (and (boundp 'egaf-ncm-font-presets) egaf-ncm-font-presets))
+             (entry (or (and (symbolp eff) (alist-get eff entries))
+                        (egaf-typography-preset eff)))
+             (sans (or (plist-get entry :font-sans) (plist-get entry :sans))))
+        (list :typography eff
+              :font-sans sans
+              :font-num (or (plist-get entry :font-num) sans "tabular")
+              :font-mono (plist-get entry :font-mono)))))))
+
+(defun egaf-ncm-ui-apply-style (app &optional theme font-preset)
+  "Apply THEME and FONT-PRESET onto APP (and sibling sidebar/main session)."
+  (let* ((eff-theme (or theme (egaf-untracked (egaf-get app :theme)) 'emacs))
+         (raw-font (or font-preset
+                       (egaf-untracked (egaf-get app :font-preset))
+                       (and (boundp 'egaf-ncm-default-font) egaf-ncm-default-font)
+                       'wenkai))
+         (eff-font (if (symbolp raw-font)
+                       (egaf-normalize-typography-id raw-font)
+                     raw-font))
+         (pal (egaf-ncm-ui-palette eff-theme))
+         (typo (egaf-ncm-ui--resolve-typography-spec eff-font)))
+    (dolist (target (delq nil (list app
+                                    (egaf-app-find 'egaf-ncm)
+                                    (egaf-app-find 'egaf-ncm-sidebar))))
+      (when (egaf-live-p target)
+        (egaf-batch
+          (egaf-set target :theme eff-theme)
+          (egaf-set target :font-preset eff-font))
+        (egaf-set-style target :palette pal :typography typo :overrides nil)))))
 
 (defun egaf-ncm-ui--accent (st)
   "Return primary brand or host-theme accent color for style ST."
@@ -201,6 +248,7 @@
     ('podcast 'ncm-pod-scroll)
     ('search 'ncm-srch-scroll)
     ('rank 'ncm-rank-scroll)
+    ('settings 'ncm-settings-scroll)
     ((or 'detail 'liked 'daily 'recent 'downloads) 'ncm-det-scroll)
     (_ nil)))
 
@@ -424,6 +472,17 @@
         (egaf-ncm-api-load-fm cl app)))
      (t
       (egaf-ncm-ui--push-view app target)))))
+
+(defun egaf-ncm-ui-toggle-settings (app)
+  "Toggle `egaf-ncm' between Preferences (`settings') and the previous view."
+  (if (eq (egaf-untracked (egaf-get app :nav)) 'settings)
+      (if (consp (egaf-untracked (egaf-get app :history)))
+          (egaf-ncm-ui--go-back app)
+        (egaf-set app :nav 'home))
+    (egaf-batch
+      (egaf-set app :lyrics-open nil)
+      (egaf-set app :queue-open nil))
+    (egaf-ncm-ui--push-view app 'settings)))
 
 (defconst egaf-ncm-ui--pod-fm-channels
   '("睡前夜话" "人间剧场" "真实故事")
@@ -649,7 +708,8 @@
                        '(rank "听歌排行" :icon flame)
                        '(recent "最近播放" :icon clock)
                        (list 'downloads "本地与下载" :icon 'download
-                             :badge (when (consp dls) (length dls)))))
+                             :badge (when (consp dls) (length dls)))
+                       '(settings "偏好设置" :icon settings)))
            (when (or (consp created-pls) (egaf-get app :account))
              (list :title (format "创建的歌单 %d" (length created-pls))
                    :right create-btn
@@ -711,7 +771,10 @@
          (hist (egaf-get app :history))
          (fwd (egaf-get app :forward-history))
          (acct (egaf-get app :account))
+         (nav (egaf-get app :nav))
+         (in-settings-p (eq nav 'settings))
          (theme (egaf-get app :theme))
+         (font-preset (egaf-get app :font-preset 'wenkai))
          (cl (egaf-ncm-ui--client app)))
     (egaf-hstack
      :key 'ncm-header :id 'ncm-header
@@ -811,6 +874,9 @@
                                  (list "听歌排行"
                                        (lambda () (egaf-ncm-ui--select-nav app 'rank))
                                        :icon 'flame)
+                                 (list "外观与偏好设置"
+                                       (lambda () (egaf-ncm-ui--select-nav app 'settings))
+                                       :icon 'settings :shortcut ",")
                                  (list "Mode-Line 状态与歌词"
                                        (lambda ()
                                          (egaf-ncm-mode-line-mode (if ml-on -1 1)))
@@ -858,30 +924,49 @@
               (egaf-text "SVIP" :size 9.5 :weight 'bold
                          :color (if em-p (egaf-style-get st :warning) "#F5D08A")
                          :ellipsis nil)))))
+       (egaf-ui-appearance-button
+        :app app :id 'ncm-appearance-btn
+        :compact compact :radius 8.0 :style st
+        :themes egaf-ncm-ui--themes
+        :current-theme theme
+        :apply-theme (lambda (th) (egaf-ncm-ui-apply-style app th nil))
+        :presets (or (and (boundp 'egaf-ncm-font-presets) egaf-ncm-font-presets)
+                     egaf-typography-presets)
+        :current-typography font-preset
+        :apply-typography (lambda (fp) (egaf-ncm-ui-apply-style app nil fp))
+        :on-font-select (lambda (_pid lbl)
+                          (egaf-ncm-api-notify
+                           app (format "已切换字体：%s" lbl) 'info 1.8))
+        :on-open-settings (lambda () (egaf-ncm-ui-toggle-settings app)))
        (let ((th-ico (egaf-theme-icon theme st))
              (th-lbl (egaf-theme-label theme)))
-         (if tight
+         (if compact
              (egaf-ui-icon-button
-              th-ico :id 'ncm-theme-btn :size 30.0 :variant 'ghost :style st
+              th-ico :id 'ncm-theme-btn :size 28.0 :variant 'ghost :style st
               :tooltip (format "切换主题：%s (t)" th-lbl)
               :on-click (lambda (_e)
-                          (let* ((next (pcase (egaf-untracked (egaf-get app :theme))
-                                         ('netease-light 'netease-dark)
-                                         ('netease-dark  'emacs)
-                                         (_              'netease-light))))
-                            (egaf-set app :theme next)
-                            (egaf-set-style app :palette (egaf-ncm-ui-palette next)))))
+                          (let ((next (pcase (egaf-untracked (egaf-get app :theme))
+                                        ('netease-light 'netease-dark)
+                                        ('netease-dark  'emacs)
+                                        (_              'netease-light))))
+                            (egaf-ncm-ui-apply-style app next nil))))
            (egaf-ui-button
             th-lbl
             :id 'ncm-theme-btn :icon th-ico :variant 'ghost :size 'xs :style st
             :tooltip "切换主题：原生 / 浅色 / 深色 (t)"
             :on-click (lambda (_e)
-                        (let* ((next (pcase (egaf-untracked (egaf-get app :theme))
+                        (let ((next (pcase (egaf-untracked (egaf-get app :theme))
                                        ('netease-light 'netease-dark)
                                        ('netease-dark  'emacs)
                                        (_              'netease-light))))
-                          (egaf-set app :theme next)
-                          (egaf-set-style app :palette (egaf-ncm-ui-palette next)))))))))))
+                          (egaf-ncm-ui-apply-style app next nil))))))
+       (egaf-ui-icon-button
+        'settings :id 'ncm-settings-btn
+        :size 28.0 :radius 8.0 :style st
+        :variant (if in-settings-p 'secondary 'ghost)
+        :active in-settings-p
+        :tooltip "偏好设置 (,)"
+        :on-click (lambda (_e) (egaf-ncm-ui-toggle-settings app)))))))
 
 (egaf-defcomponent egaf-ncm-ui--header (&key st cw mobile-p)
   "Isolated top bar avoiding re-render & layout on sibling content switches."
@@ -4625,6 +4710,187 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
          (egaf-ui-button "关闭" :variant 'secondary :size 'sm :style st
                       :on-click (lambda (_e) (funcall close-fn))))))))
 
+;;;; Unified Desktop Preferences View (`settings')
+
+(defun egaf-ncm-ui--render-settings (app st cw)
+  "Render structured NetEase Preferences page (`外观 · 音质 · 歌词 · Emacs')."
+  (let* ((cl (egaf-ncm-ui--client app))
+         (pad-x (if (< cw 600.0) 14.0 28.0))
+         (theme (egaf-get app :theme 'emacs))
+         (font-preset (egaf-get app :font-preset 'wenkai))
+         (qual (or (egaf-get app :audio-quality) "lossless"))
+         (cur-eq (or (egaf-get app :eq-preset) 'flat))
+         (spd (float (or (egaf-get app :playback-speed) 1.0)))
+         (lmode (or (egaf-get app :lyrics-mode) 'vinyl))
+         (show-trans (egaf-get app :show-lyric-trans t))
+         (show-roma (not (null (egaf-get app :show-lyric-roma))))
+         (ml-on (bound-and-true-p egaf-ncm-mode-line-mode))
+         (dl-dir (abbreviate-file-name (egaf-ncm-api-download-dir))))
+    (egaf-scroll :key 'ncm-settings-scroll :scroll-id 'ncm-settings-scroll
+                 :width 'fill :flex 1.0 :padding 0 :overflow-x 'hidden
+                 :show-scrollbar t
+      (egaf-vstack :id 'ncm-settings-view
+                   :width 'fill :max-width 760.0 :margin '(0 auto)
+                   :padding (list 14 pad-x 64 pad-x) :gap 18.0
+        (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0 :wrap t
+          (egaf-vstack :gap 3.0 :flex 1.0
+            (egaf-text "偏好设置" :size 18.0 :weight 'bold
+                       :color (egaf-style-get st :text))
+            (egaf-text "定制主题、精选排版字体、无损音质、均衡器与黑胶歌词显示，按 ESC 返回上一视图。"
+                       :size 11.5 :color (egaf-style-get st :text-muted) :wrap t))
+          (egaf-ui-button "完成返回"
+                          :id 'ncm-settings-done-btn
+                          :variant 'secondary :size 'xs :radius 8.0 :style st
+                          :on-click (lambda (_e)
+                                      (egaf-ncm-ui-toggle-settings app))))
+
+        ;; Section 1: Framework-Standard Appearance & CJK x Latin Typography
+        (egaf-ui-appearance-settings-section
+         :app app :id 'ncm-sec-appearance :style st
+         :themes egaf-ncm-ui--themes
+         :current-theme theme
+         :apply-theme (lambda (th) (egaf-ncm-ui-apply-style app th nil))
+         :presets (or (and (boundp 'egaf-ncm-font-presets) egaf-ncm-font-presets)
+                      egaf-typography-presets)
+         :current-typography font-preset
+         :apply-typography (lambda (fp) (egaf-ncm-ui-apply-style app nil fp)))
+
+        ;; Section 2: Audio Quality, Equalizer & Speed
+        (egaf-ui-settings-section
+         "音质与声学均衡器"
+         :id 'ncm-sec-audio :style st
+         :subtitle "配置在线串流与本地下载的无损音质档位、mpv 均衡器与播放倍速"
+         (egaf-ui-settings-row
+          "在线串流与下载音质"
+          (egaf-hstack :gap 6.0 :align 'center :wrap t
+            (cl-loop for pair in '(("standard" "标准 128k")
+                                   ("exhigh"   "极高 320k")
+                                   ("lossless" "无损 FLAC")
+                                   ("hires"    "Hi-Res 母带"))
+                     for lv = (car pair)
+                     for lbl = (cadr pair)
+                     for act = (equal qual lv)
+                     collect
+                     (let ((target-lv lv))
+                       (egaf-ui-button
+                        lbl
+                        :key (format "ncm-set-q-%s" lv)
+                        :id (intern (format "ncm-set-qual-%s" lv))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click (lambda (_e)
+                                    (egaf-ncm-api-set-quality cl app target-lv))))))
+          :description "会员曲目优先请求无损 FLAC / Hi-Res 母带音源"
+          :style st)
+         (egaf-ui-settings-row
+          "声学均衡器 (EQ)"
+          (egaf-hstack :gap 6.0 :align 'center :wrap t
+            (cl-loop for pair in '((flat "平直")
+                                   (pop "流行")
+                                   (rock "摇滚")
+                                   (vocal "人声增强")
+                                   (bass "重低音")
+                                   (classic "古典"))
+                     for eq-id = (car pair)
+                     for lbl = (cadr pair)
+                     for act = (eq cur-eq eq-id)
+                     collect
+                     (let ((target-eq eq-id))
+                       (egaf-ui-button
+                        lbl
+                        :key (format "ncm-set-eq-%s" eq-id)
+                        :id (intern (format "ncm-set-eq-%s" eq-id))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click (lambda (_e)
+                                    (egaf-ncm-api-set-eq cl app target-eq))))))
+          :description "由底层 mpv 音频滤镜实时渲染，无需中断当前曲目"
+          :style st)
+         (egaf-ui-settings-row
+          "播放倍速"
+          (egaf-hstack :gap 6.0 :align 'center :wrap t
+            (cl-loop for s in '(0.75 1.0 1.25 1.5 2.0)
+                     for act = (< (abs (- s spd)) 0.03)
+                     collect
+                     (let ((target-s s))
+                       (egaf-ui-button
+                        (format "%.3gx" s)
+                        :key (format "ncm-set-spd-%s" s)
+                        :id (intern (format "ncm-set-spd-%d" (round (* s 100))))
+                        :variant (if act 'secondary 'ghost)
+                        :active act :size 'xs :radius 6.0 :style st
+                        :on-click (lambda (_e)
+                                    (egaf-ncm-api-set-speed cl app target-s))))))
+          :description "适用于播客电台与有声书收听，保持人声音高不变"
+          :style st))
+
+        ;; Section 3: Vinyl Turntable & Bilingual Lyrics
+        (egaf-ui-settings-section
+         "黑胶唱盘与歌词显示"
+         :id 'ncm-sec-lyrics :style st
+         :subtitle "定制全屏歌词页默认版式与外语歌词对照层"
+         (egaf-ui-settings-row
+          "全屏歌词默认版式"
+          (egaf-hstack :gap 6.0 :align 'center
+            (egaf-ui-button "黑胶唱盘"
+                            :id 'ncm-set-lrc-vinyl
+                            :variant (if (eq lmode 'vinyl) 'secondary 'ghost)
+                            :active (eq lmode 'vinyl)
+                            :size 'xs :radius 6.0 :style st
+                            :on-click (lambda (_e) (egaf-set app :lyrics-mode 'vinyl)))
+            (egaf-ui-button "纯净大字"
+                            :id 'ncm-set-lrc-pure
+                            :variant (if (eq lmode 'pure) 'secondary 'ghost)
+                            :active (eq lmode 'pure)
+                            :size 'xs :radius 6.0 :style st
+                            :on-click (lambda (_e) (egaf-set app :lyrics-mode 'pure))))
+          :description "按 l 键或点击底栏黑胶唱片展开全屏同步歌词"
+          :style st)
+         (egaf-ui-settings-row
+          "显示中文双语翻译"
+          (egaf-ui-toggle
+           show-trans :id 'ncm-set-trans-toggle :style st
+           :on-change (lambda (v) (egaf-set app :show-lyric-trans v)))
+          :description "外语曲目存在官方或社区翻译时自动在原词下方并排显示"
+          :style st)
+         (egaf-ui-settings-row
+          "显示日语 / 韩语罗马音注音"
+          (egaf-ui-toggle
+           show-roma :id 'ncm-set-roma-toggle :style st
+           :on-change (lambda (v) (egaf-set app :show-lyric-roma v)))
+          :description "曲目包含逐行罗马音轨时同步显示发音辅助"
+          :style st))
+
+        ;; Section 4: Offline Downloads & Emacs Integration
+        (egaf-ui-settings-section
+         "本地下载与 Emacs 协同"
+         :id 'ncm-sec-emacs :style st
+         :subtitle "原生 mode-line 状态栏歌词同步与无损音频存储目录"
+         (egaf-ui-settings-row
+          "状态栏实时播放与同步歌词"
+          (egaf-ui-toggle
+           ml-on :id 'ncm-set-modeline-toggle :style st
+           :on-change (lambda (v)
+                        (egaf-ncm-mode-line-mode (if v 1 -1))
+                        (egaf-refresh app)))
+          :description "在全局 Emacs `mode-line' 实时显示当前播放曲目与动态歌词"
+          :style st)
+         (egaf-ui-settings-row
+          "无损离线音乐目录"
+          (egaf-hstack :gap 8.0 :align 'center :wrap t
+            (egaf-text dl-dir :size 11.5
+                       :font (egaf-style-get st :font-mono)
+                       :color (egaf-style-get st :text-secondary)
+                       :ellipsis t)
+            (egaf-ui-button "打开目录" :id 'ncm-set-open-dl
+                            :variant 'ghost :size 'xs :icon 'folder :radius 6.0 :style st
+                            :on-click (lambda (_e)
+                                        (let ((d (egaf-ncm-api-download-dir)))
+                                          (make-directory d t)
+                                          (dired-other-window d)))))
+          :description "通过 `egaf-ncm-download-dir' 自定义本地 FLAC 下载路径"
+          :style st))))))
+
 ;;;; Root & Compact Sidebar Renderers
 
 (defun egaf-ncm-ui-render (app st vw vh)
@@ -4668,6 +4934,7 @@ out the occluded main workspace underneath to cut DOM & GPU scene work by >50%."
                  ('collections (egaf-ncm-ui--render-collections app st cw))
                  ('rank        (egaf-ncm-ui--render-rank app st cw))
                  ('search      (egaf-ncm-ui--render-search app st cw))
+                 ('settings    (egaf-ncm-ui--render-settings app st cw))
                  ('downloads   (egaf-ncm-ui--render-collection
                                 app st cw "本地与下载" nil
                                 (format "本地已下载 %d 首无损 FLAC · %s"

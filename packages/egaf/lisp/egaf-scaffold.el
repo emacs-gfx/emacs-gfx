@@ -91,10 +91,10 @@
    "    (:id 2 :title \"Responsive Split Toolbar\" :category \"ui\"   :score 95 :status \"Ready\")\n"
    "    (:id 3 :title \"Elastic Virtual Table\"    :category \"ui\"   :score 92 :status \"Active\")\n"
    "    (:id 4 :title \"Async Subprocess Probe\"   :category \"core\" :score 89 :status \"Idle\")))\n\n"
-   (format "(defun %s--build-initial-state (theme)\n" slug)
-   "  \"Construct initial reactive state plist using default THEME.\"\n"
+   (format "(defun %s--build-initial-state (theme &optional font-preset)\n" slug)
+   "  \"Construct initial reactive state plist using THEME and FONT-PRESET.\"\n"
    "  (list :theme (if (memq theme '(dark light emacs)) theme 'emacs)\n"
-   "        :font-preset 'system\n"
+   "        :font-preset (or font-preset 'wenkai)\n"
    "        :tab 'all\n"
    "        :query \"\"\n"
    "        :selected-id 1\n"
@@ -171,7 +171,10 @@
    "       (egaf-ui-segmented '((all \"All\") (core \"Core\") (ui \"UI\"))\n"
    (format "                          :bind :tab :id '%s-tabs :item-width 72.0)\n" slug)
    "       :right\n"
-   "       (list (let ((th (egaf-get app :theme 'emacs)))\n"
+   (format "       (list (egaf-ui-appearance-button\n              :app app :id '%s-btn-appearance\n" slug)
+   "              :compact (< vw 680.0)\n"
+   "              :on-open-settings (lambda () (egaf-ui-preferences-open app)))\n"
+   "             (let ((th (egaf-get app :theme 'emacs)))\n"
    "               (egaf-ui-button (egaf-theme-label th)\n"
    (format "                               :id '%s-btn-theme :variant 'ghost :size 'xs\n" slug)
    "                               :icon (egaf-theme-icon th st)\n"
@@ -236,7 +239,10 @@
    ";; below are supported for external consumers.\n"
    ";;\n"
    (format ";; Variable: %s-default-theme\n" slug)
-   ";; Default appearance (`dark', `light', or `emacs').\n"
+   ";; Default appearance (`emacs', `dark', or `light').\n"
+   ";;\n"
+   (format ";; Variable: %s-default-font\n" slug)
+   ";; Default CJK x Latin typography preset (`wenkai', `source-sans', `system', etc.).\n"
    ";;\n"
    (format ";; Variable: %s-sidebar-width\n" slug)
    (format ";; Width in character columns for `%s-sidebar' (default 36).\n" slug)
@@ -271,10 +277,21 @@
    "  :group 'applications\n"
    (format "  :prefix \"%s-\")\n\n" slug)
    (format "(defcustom %s-default-theme 'emacs\n" slug)
-   (format "  \"Default appearance for `%s' (`dark', `light', or `emacs').\"\n" slug)
-   "  :type '(choice (const :tag \"Follow Emacs Theme\" emacs)\n"
-   "                 (const :tag \"Graphite Dark\" dark)\n"
-   "                 (const :tag \"Desktop Light\" light))\n"
+   (format "  \"Default appearance for `%s' (`emacs', `dark', or `light').\"\n" slug)
+   "  :type '(choice (const :tag \"原生（跟随 Emacs 主题）\" emacs)\n"
+   "                 (const :tag \"深色（石墨暗夜）\" dark)\n"
+   "                 (const :tag \"浅色（明亮桌面）\" light))\n"
+   (format "  :group '%s)\n\n" slug)
+   (format "(defcustom %s-default-font 'wenkai\n" slug)
+   (format "  \"Default CJK x Latin typography preset for `%s'.\"\n" slug)
+   "  :type '(choice (const :tag \"霞鹜文楷 (PragmataPro × 霞鹜文楷)\" wenkai)\n"
+   "                 (const :tag \"思源黑体 (Inter × 思源黑体)\" source-sans)\n"
+   "                 (const :tag \"思源宋体 (Charter × 思源宋体)\" source-serif)\n"
+   "                 (const :tag \"更纱黑体 (JetBrains Mono × 更纱黑体)\" sarasa)\n"
+   "                 (const :tag \"跟随 Emacs (同步当前 Frame 字体)\" emacs)\n"
+   "                 (const :tag \"系统原生 (SF Pro × 苹方)\" system)\n"
+   "                 symbol\n"
+   "                 plist)\n"
    (format "  :group '%s)\n\n" slug)
    (format "(defcustom %s-sidebar-width 36\n" slug)
    (format "  \"Side-window width in character columns for `%s-sidebar'.\"\n" slug)
@@ -285,7 +302,7 @@
    (format "  \"?\" #'%s-dispatch)\n\n" slug)
    (format "(defun %s--initial-state ()\n" slug)
    (format "  \"Construct initial reactive state plist for `%s'.\"\n" slug)
-   (format "  (%s--build-initial-state %s-default-theme))\n\n" slug slug)
+   (format "  (%s--build-initial-state %s-default-theme %s-default-font))\n\n" slug slug slug)
    (format "(egaf-defapp %s\n" slug)
    (format "  :doc \"Open the `%s' graphical application.\"\n" slug)
    (format "  :buffer \"*%s*\"\n" slug)
@@ -308,6 +325,8 @@
    "              :doc \"Set search filter query\")\n"
    "        (list :cycle-theme #'egaf-cycle-palette\n"
    "              :doc \"Cycle Native / Dark / Light theme\" :keys \"t\")\n"
+   "        (list :cycle-font #'egaf-cycle-typography\n"
+   "              :doc \"Cycle curated CJK x Latin typography\" :keys \"F\")\n"
    "        (list :preferences #'egaf-ui-preferences-open\n"
    "              :doc \"Open appearance & typography preferences\" :keys \",\"))\n"
    "  :queries\n"
@@ -330,7 +349,9 @@
    "    (\"3\" \"UI\"   :action :tab :args (ui)))\n"
    "   (\"View\"\n"
    "    (\"i\" \"Toggle Inspector\" :action :toggle-inspector)\n"
-   "    (\"t\" \"Cycle Theme\"      :action :cycle-theme :transient t))))\n\n"
+   "    (\"t\" \"Cycle Theme\"      :action :cycle-theme :transient t)\n"
+   "    (\"F\" \"Cycle Font\"       :action :cycle-font :transient t)\n"
+   "    (\",\" \"Preferences\"      :action :preferences))))\n\n"
    (format "(egaf-defapp %s-sidebar\n" slug)
    (format "  :doc \"Toggle the compact docked `%s' side-window strip.\"\n" slug)
    (format "  :buffer \"*%s-sidebar*\"\n" slug)
@@ -338,6 +359,7 @@
    (format "  :side-width %s-sidebar-width\n" slug)
    "  :toggle t\n"
    "  :palette :theme\n"
+   "  :typography :font-preset\n"
    (format "  :state #'%s--initial-state\n" slug)
    (format "  :render #'%s--render-sidebar)\n\n" slug)
    (format "(provide '%s)\n" slug)
@@ -407,6 +429,14 @@
    "                (should-not (egaf-get app :inspector-open))\n"
    "                (should (egaf-live-p app))\n"
    (format "                (click-id '%s-btn-theme)\n" slug)
+   (format "                (click-id '%s-btn-appearance)\n" slug)
+   "                (should (egaf-layout-rect app 'egaf-appearance-popover))\n"
+   "                (click-id 'egaf-app-typo-opt-source-serif)\n"
+   "                (should (eq (egaf-get app :font-preset) 'source-serif))\n"
+   "                (should (egaf-dismiss-or-escape app))\n"
+   (format "                (click-id '%s-btn-prefs)\n" slug)
+   "                (should (egaf-layout-rect app 'egaf-preferences-modal))\n"
+   "                (should (egaf-dismiss-or-escape app))\n"
    "                ;; 2. Native Emacs cursor motion (`<right>`/`<left>`), `j' row nav & `:bind :query'.\n"
    "                (should (egaf-dispatch-key app \"j\"))\n"
    "                (with-current-buffer buf\n"
@@ -458,7 +488,8 @@
    "- `TAB` / `S-TAB` / `C-v` / `M-v` / `C-l`: Jump interactive controls, scroll GPU pages, and recenter\n"
    "- `i`: Toggle detail inspector drawer (`q` / `ESC` closes drawer first, then `quit-window`)\n"
    "- `/`: Focus live in-canvas search bar\n"
-   "- `t`: Cycle `Dark`, `Light`, and `Emacs` host-theme appearance\n\n"
+   "- `t`: Cycle `原生` (Emacs), `深色`, and `浅色` appearance\n"
+   "- `F` / `,`: Cycle CJK × Latin typography or open Preferences\n\n"
    "## Verify\n\n"
    "```sh\n"
    "make check\n"

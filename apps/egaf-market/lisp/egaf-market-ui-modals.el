@@ -1562,7 +1562,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
            "界面外观主题"
            (egaf-hstack :gap 6.0 :align 'center :wrap t
              (egaf-market-ui--chip
-              "跟随 Emacs 主题" :id 'mkt-set-th-emacs :st st
+              "原生（跟随 Emacs）" :id 'mkt-set-th-emacs :st st
               :active (eq theme 'emacs) :filled-idle t
               :height 26.0 :pad-x 10.0 :radius 5.0 :font-size 11.0
               :on-click (lambda (_e) (egaf-market-ui-set-theme app 'emacs)))
@@ -1576,7 +1576,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
               :active (eq theme 'light) :filled-idle t
               :height 26.0 :pad-x 10.0 :radius 5.0 :font-size 11.0
               :on-click (lambda (_e) (egaf-market-ui-set-theme app 'light))))
-           :description "跟随模式下基于 OKLCH 自动提取当前 Emacs 背景色相生成多级表面层次 (快捷键 t)"
+           :description "原生模式下基于 OKLCH 自动提取当前 Emacs 背景色相生成多级表面层次 (快捷键 t)"
            :style st)
           (egaf-ui-settings-row
            "金融数字与中文字体"
@@ -1595,6 +1595,65 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
               egaf-market-ui-font-presets))
            :description "报价、盘口与财务表格全程启用等宽对齐数字，消除实时跳价时的水平抖动 (快捷键 F)"
            :style st)
+          (let* ((ty-res (egaf-typography-preset fpreset))
+                 (cur-lat (or (plist-get ty-res :latin) "JetBrains Mono"))
+                 (cur-cjk (or (plist-get ty-res :cjk) "Source Han Sans SC"))
+                 (lat-choices (or (cl-remove-if-not
+                                   (lambda (e) (plist-get (cdr e) :installed))
+                                   (egaf-available-font-choices 'latin))
+                                  (egaf-available-font-choices 'latin)))
+                 (cjk-choices (or (cl-remove-if-not
+                                   (lambda (e) (plist-get (cdr e) :installed))
+                                   (egaf-available-font-choices 'cjk))
+                                  (egaf-available-font-choices 'cjk)))
+                 (cur-lat-lbl (or (plist-get (cdr (assoc cur-lat egaf-latin-font-catalog)) :label)
+                                  cur-lat))
+                 (cur-cjk-lbl (or (plist-get (cdr (assoc cur-cjk egaf-cjk-font-catalog)) :label)
+                                  cur-cjk)))
+            (egaf-ui-settings-row
+             "中英文自由搭配"
+             (egaf-hstack :gap 6.0 :align 'center :wrap t
+               (egaf-ui-button
+                (format "西文：%s" cur-lat-lbl)
+                :id 'mkt-set-latin-btn :variant 'secondary :size 'xs :radius 5.0
+                :icon-right 'chevron-down
+                :on-click
+                (lambda (ev)
+                  (egaf-ui-popup-menu
+                   app ev
+                   (mapcar
+                    (lambda (ent)
+                      (let* ((fam (car ent))
+                             (pl (cdr ent))
+                             (lbl (or (plist-get pl :label) fam)))
+                        (list lbl
+                              (lambda ()
+                                (egaf-market-ui-apply-font-preset
+                                 app (egaf-typography-pair fam cur-cjk)))
+                              :icon (when (equal fam cur-lat) 'check))))
+                    lat-choices))))
+               (egaf-text "×" :size 12.0 :color (egaf-style-get st :text-muted))
+               (egaf-ui-button
+                (format "中文：%s" cur-cjk-lbl)
+                :id 'mkt-set-cjk-btn :variant 'secondary :size 'xs :radius 5.0
+                :icon-right 'chevron-down
+                :on-click
+                (lambda (ev)
+                  (egaf-ui-popup-menu
+                   app ev
+                   (mapcar
+                    (lambda (ent)
+                      (let* ((fam (car ent))
+                             (pl (cdr ent))
+                             (lbl (or (plist-get pl :label) fam)))
+                        (list lbl
+                              (lambda ()
+                                (egaf-market-ui-apply-font-preset
+                                 app (egaf-typography-pair cur-lat fam)))
+                              :icon (when (equal fam cur-cjk) 'check))))
+                    cjk-choices)))))
+             :description "自由组合本机已安装的精选西文数字与中文屏幕字体，自动匹配光学缩放"
+             :style st))
           (let* ((sc-spec (egaf-get app :ui-scale-spec 'auto))
                  (auto-p (or (null sc-spec) (eq sc-spec 'auto)))
                  (submit-custom-scale
