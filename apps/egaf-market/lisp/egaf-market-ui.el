@@ -72,11 +72,20 @@
           (_         (egaf-market-ui--render-terminal-tab app st vw))))
       (when (eq pulse-pos 'bottom)
         (egaf-market-pulse-tape :key 'pulse-tape-bot :vw vw :at-bottom t))
-      (egaf-ui-statusbar
-       :id 'mkt-statusbar
-       :left (egaf-text "1看盘 · 2选股 · 3F9 · 4板块 · 5期权 · 6复盘 · 7持仓 · A投研AI · F1明细 · F2分价 · d画线 · ?面板"
-                        :size 10.5 :color (egaf-style-get st :text-muted) :ellipsis t)
-       :right (egaf-market-statusbar-right :key 'sb-live-right :vw vw))
+      (let* ((has-pins (or (consp (egaf-get app :pinned-symbols))
+                           (consp (plist-get (egaf-get app :real-holdings) :items))))
+             (sb-hint (cond
+                       ((< vw 720.0)
+                        "1..7工作区 · /搜索 · ?面板")
+                       ((and has-pins (< vw 1220.0))
+                        "1看盘 · 2选股 · 3F9 · 4板块 · 5期权 · 6复盘 · 7持仓 · ?面板")
+                       (t
+                        "1看盘 · 2选股 · 3F9 · 4板块 · 5期权 · 6复盘 · 7持仓 · A投研AI · F1明细 · F2分价 · d画线 · ?面板"))))
+        (egaf-ui-statusbar
+         :id 'mkt-statusbar
+         :left (egaf-text sb-hint
+                          :size 10.5 :color (egaf-style-get st :text-muted) :ellipsis t)
+         :right (egaf-market-statusbar-right :key 'sb-live-right :vw vw)))
       ;; Context-aware right AI Copilot drawer across non-terminal tabs & narrow viewports
       (when ai-drawer-allowed
         (egaf-ui-drawer
@@ -164,10 +173,6 @@
          (:key :change_pct :title "涨跌" :width 58.0 :align right :mono t
           :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
           :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v)))))
-      (egaf-market-ui--render-watch-footer
-       app st :compact-p t
-       :target-app (or (egaf-app-find 'egaf-market) app)
-       :id-prefix "mkt-sbftr")
       (egaf-ui-statusbar
        :left (egaf-text (format "自选 %d" (length (egaf-get app :watchlist)))
                         :size 10.5 :color (egaf-style-get st :text-muted))

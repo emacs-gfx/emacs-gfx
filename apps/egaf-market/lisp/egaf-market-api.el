@@ -121,6 +121,7 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
   (rev-gen 0)
   (ovl-gen 0)
   (pk-gen 0)
+  (brief-gen 0)
   (dock-ticks-gen 0)
   ext-in-flight
   flash-timer
@@ -132,7 +133,11 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
   sub-timer
   prefetch-timer
   bg-pending
-  bg-reveal-fn)
+  bg-reveal-fn
+  bg-was-hidden
+  starting-proc
+  missing-node
+  (last-reveal-sync-ts 0.0))
 
 (declare-function egaf-market-ui-open-announcement-modal "egaf-market-ui-modals"
                   (app title date column url body &optional art-code))
@@ -260,8 +265,8 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                                              :array-type 'list
                                              :null-object nil
                                              :false-object nil))))
-              ;; Drop pre-v4 un-normalized `:kline' snapshot bars while keeping UI metadata.
-              (if (and (consp snap) (not (eql (plist-get snap :unit_schema) 4)))
+              ;; Drop pre-v5 truncated (`<= 180` bars) `:kline' snapshot bars while keeping UI metadata.
+              (if (and (consp snap) (not (eql (plist-get snap :unit_schema) 5)))
                   (plist-put snap :kline nil)
                 snap))
           (error nil))))))
@@ -301,12 +306,12 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
             (let* ((dir (egaf-market-api--state-dir))
                    (file (expand-file-name "snapshot.json" dir))
                    (tmp (format "%s.tmp.%d" file (emacs-pid)))
-                   (slim-kl (if (> (length bars) 180)
-                                (plist-put (copy-sequence kl) :bars (last bars 180))
+                   (slim-kl (if (> (length bars) 260)
+                                (plist-put (copy-sequence kl) :bars (last bars 260))
                               kl))
                    (payload
                     (egaf-market-api--to-jsonable
-                     (list :unit_schema 4
+                     (list :unit_schema 5
                            :selected_symbol (egaf-untracked (egaf-get app :selected-symbol))
                            :period (egaf-untracked (egaf-get app :period))
                            :benchmarks (egaf-untracked (egaf-get app :benchmarks))
@@ -441,7 +446,6 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                                       (cond ((eq sa t) "on")
                                             ((null sa) "off")
                                             (t "auto")))
-                      :watch_footer_open (if (egaf-untracked (egaf-get app :watch-footer-open t)) t :false)
                       :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))
                       :refresh_interval (float (or (egaf-untracked (egaf-get app :refresh-interval)) 5.0))
                       :paused (if (egaf-untracked (egaf-get app :paused nil)) t :false))))
@@ -613,27 +617,109 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
         :outer_vol 112400 :inner_vol 84200
         :vol_ratio 1.38 :turnover_pct 2.16 :amplitude_pct 3.24
         :limit_up (* base 1.10) :limit_down (* base 0.90)
+        :limit_rule "±10%" :lot_size 100 :cur_lots 128 :entity_pct 2.45
         :avg_price (- base 0.06)
         :total_cap 468892000000 :float_cap 382120000000
-        :pe_ttm 18.13 :pe_dyn 17.71 :pb 4.84 :roe 22.42
+        :total_shares 26260000000 :float_shares 21400000000 :holder_count 198420
+        :pe_ttm 18.13 :pe_dyn 17.71 :pe_static 21.40 :ps_ttm 3.42 :pb 4.84
+        :div_yield 2.15 :eps_ttm 0.985 :eps 0.742 :bps 3.69 :roe 22.42
+        :chg_3d 4.18 :chg_5d 6.42 :chg_10d 8.95 :chg_20d 12.60
+        :chg_60d 24.30 :chg_120d 31.80 :chg_1y 42.50 :chg_ytd 36.20
+        :high_52w (* base 1.18) :low_52w (* base 0.68)
+        :hist_high (* base 1.24) :hist_low (* base 0.22)
+        :hk_peer_code "hk02899"
         :revenue 45537000000 :rev_yoy 38.59 :profit_yoy 60.64
         :gross_margin 54.20 :net_margin 42.83 :debt_ratio 22.13
         :industry "有色金属" :industry_code "BK0478" :region "福建板块"
-        :main_inflow 248600000 :super_inflow 162000000 :large_inflow 86600000
-        :med_inflow -114200000 :small_inflow -134400000
+        :concepts '("黄金概念" "小金属概念" "锂电池" "沪股通" "融资融券" "基金重仓")
+        :main_in 812400000 :main_out 563800000 :main_inflow 248600000 :main_net_pct 7.14
+        :super_in 498000000 :super_out 336000000 :super_inflow 162000000
+        :large_in 314400000 :large_out 227800000 :large_inflow 86600000
+        :med_in 412000000 :med_out 526200000 :med_inflow -114200000
+        :small_in 386000000 :small_out 520400000 :small_inflow -134400000
+        :net_5d 642000000 :net_20d 1480000000
         :ticks (list (list :time "14:59:57" :price base :vol 48 :dir "B")
                      (list :time "14:59:51" :price (- base 0.01) :vol 16 :dir "S")
                      (list :time "14:59:44" :price base :vol 92 :dir "B")
                      (list :time "14:59:36" :price (+ base 0.01) :vol 135 :dir "B")
                      (list :time "14:59:28" :price base :vol 24 :dir "S"))))
 
+(defun egaf-market-api--mock-stock-brief (sym)
+  "Synthesize deterministic Eastmoney-style deep stock brief for SYM."
+  (let* ((base 17.86)
+         (ind-bds (list '(:code "BK0478" :name "有色金属" :kind "industry" :level 1 :level_label "一级行业" :change_pct 2.14 :leader "紫金矿业")
+                        '(:code "BK0732" :name "贵金属"   :kind "industry" :level 2 :level_label "二级行业" :change_pct 2.68 :leader "山东黄金")
+                        '(:code "BK1025" :name "黄金开采" :kind "industry" :level 3 :level_label "三级行业" :change_pct 2.95 :leader "赤峰黄金")))
+         (reg-bds (list '(:code "BK0156" :name "福建板块" :kind "region" :change_pct 0.85 :leader "宁德时代")))
+         (con-bds (list '(:code "BK0547" :name "黄金概念" :kind "concept" :tag "核心题材" :change_pct 2.42 :leader "中金黄金")
+                        '(:code "BK0536" :name "基金重仓" :kind "concept" :change_pct 1.08 :leader "贵州茅台")
+                        '(:code "BK0707" :name "沪股通"   :kind "concept" :change_pct 0.64 :leader "招商银行")
+                        '(:code "BK0816" :name "融资融券" :kind "concept" :change_pct 0.61 :leader "中信证券")))
+         (idx-bds (list '(:code "BK0500" :name "沪深300"  :kind "index" :change_pct 0.97 :leader "紫金矿业")
+                        '(:code "BK0611" :name "上证50"   :kind "index" :change_pct 0.42 :leader "贵州茅台")
+                        '(:code "BK0821" :name "MSCI中国" :kind "index" :change_pct 0.35 :leader "招商银行"))))
+    (list :schema 3
+          :symbol sym
+          :boards (append ind-bds reg-bds con-bds idx-bds)
+          :industry_boards ind-bds
+          :region_boards reg-bds
+          :concept_boards con-bds
+          :index_boards idx-bds
+          :live_peers (list '(:symbol "sh600547" :code "600547" :name "山东黄金" :last 28.40 :change_pct 2.35)
+                            '(:symbol "sh600489" :code "600489" :name "中金黄金" :last 14.82 :change_pct 1.92)
+                            '(:symbol "sh603993" :code "603993" :name "洛阳钼业" :last 12.15 :change_pct 1.48))
+          :net_5d 642000000
+          :net_20d 1480000000
+          :net_60d 3260000000
+          :strategic_shares 6200000000
+          :fundamentals '(:ps_ttm 3.42 :eps_ttm 0.985 :eps 0.742 :bps 3.69 :roe 22.42
+                          :gross_margin 54.20 :net_margin 42.83 :debt_ratio 22.13
+                          :revenue 45537000000 :rev_yoy 38.59 :profit_yoy 60.64)
+          :northbound '(:channel "沪股通" :date "2026-09-30" :ratio_pct 10.21
+                        :total_ratio_pct 8.32 :shares_wan 30972.2 :mcap_yi 55.32
+                        :change_wan 4815.8 :change_text "+4815.8万股")
+          :fund_holders (list '(:code "512400" :symbol "sh512400" :name "有色金属ETF南方"
+                                :on_exchange t :nav_ratio_pct 9.84 :shares_wan 4620.5
+                                :value_yi 8.25 :last 1.186 :change_pct 2.15)
+                              '(:code "159881" :symbol "sz159881" :name "有色60ETF国泰"
+                                :on_exchange t :nav_ratio_pct 8.62 :shares_wan 1850.0
+                                :value_yi 3.30 :last 1.092 :change_pct 1.96)
+                              '(:code "510300" :symbol "sh510300" :name "沪深300ETF华泰柏瑞"
+                                :on_exchange t :nav_ratio_pct 2.15 :shares_wan 19820.0
+                                :value_yi 35.40 :last 3.986 :change_pct 0.96))
+          :short_term
+          (list :threshold_wan 50 :big_buy_count 28 :big_sell_count 16
+                :big_buy_wan 18640 :big_sell_wan 11220 :big_net_wan 7420
+                :events (list '(:time "14:56:18" :tag "主力主买" :bull t :price 17.86 :vol 6820 :amt_wan 1218.0 :detail "6820手 · 1218万")
+                              '(:time "14:42:05" :tag "快速拉升" :bull t :price 17.82 :vol 4100 :amt_wan nil :detail "3分钟 +1.42%")
+                              '(:time "14:15:30" :tag "大笔卖出" :bull nil :price 17.65 :vol 1950 :amt_wan 344.2 :detail "1950手 · 344万"))
+                :key_levels (list '(:price 17.58 :vol 84200 :buy_vol 51200 :sell_vol 33000 :ratio_pct 22.4 :role "支撑")
+                                  '(:price 17.75 :vol 96400 :buy_vol 58400 :sell_vol 38000 :ratio_pct 25.8 :role "支撑")
+                                  '(:price 17.92 :vol 61800 :buy_vol 26400 :sell_vol 35400 :ratio_pct 16.5 :role "压力")))
+          :limit_radar
+          (list :limit_rule "±10%" :limit_up 19.05 :limit_down 15.59
+                :dist_up_pct 6.66 :dist_down_pct 12.71
+                :is_zt_now nil :seal_lots 0 :seal_wan 0
+                :zt_count_1y 4 :zb_count_1y 1 :seal_rate_pct 80.0
+                :max_streak_1y 2 :cur_streak 0 :last_zt_date "2026-10-14"
+                :avg_amp_20d 3.42 :max_gain_20d 7.85
+                :hot_boards (append ind-bds (seq-take con-bds 1)))
+          :intraday_flow
+          (cl-loop for i from 0 to 40
+                   for mins = (+ (* 9 60) 30 (* i 3))
+                   collect (list :time (format "%02d:%02d" (/ mins 60) (mod mins 60))
+                                 :main_wan (* 620.0 (- i (* 4.0 (sin (* i 0.25)))))
+                                 :price (+ base (* 0.22 (sin (* i 0.18))) (* 0.009 i)))))))
+
 (defun egaf-market-api--mock-f9 (sym)
   "Synthesize deterministic F9 deep fundamentals fixture for SYM."
   (let* ((d (egaf-market-api--mock-dashboard sym "1D"))
          (q (plist-get (plist-get d :kline) :quote))
          (nm (or (plist-get q :name) sym))
-         (base (or (plist-get q :last) 25.0)))
-    (list :symbol (plist-get q :symbol)
+         (base (or (plist-get q :last) 25.0))
+         (br (egaf-market-api--mock-stock-brief (plist-get q :symbol))))
+    (list :schema 3
+          :symbol (plist-get q :symbol)
           :quote q
           :f5 (egaf-market-api--mock-f5 (plist-get q :symbol) base)
           :overview (list :symbol (plist-get q :symbol) :name nm :org_name (concat nm "股份有限公司")
@@ -653,9 +739,23 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                                  collect (list :day (format "25-%02d" (1+ (mod i 12)))
                                                :pe (+ 14.0 (* 9.0 (abs (sin (* i 0.22)))))
                                                :pb (+ 3.2 (* 2.4 (abs (cos (* i 0.19))))))))
+          :news
+          (list '(:date "12-29 17:06" :title "有色金属板块主力资金尾盘净流入超18亿元，铜金龙头获北向增配"
+                  :summary "两市有色金属行业获机构与北向资金共振流入，核心矿产铜金产能持续释放。"
+                  :media "证券时报网" :column "证券时报网" :code "news:2026122901")
+                '(:date "12-28 20:15" :title "国际金价站稳高位区间，矿企三季度经营性现金流创历史新高"
+                  :summary "受益于金铜价格中枢上移与矿山扩产达产，龙头矿企盈利弹性显著提升。"
+                  :media "上海证券报" :column "上海证券报" :code "news:2026122802"))
+          :report_consensus
+          '(:total 24 :sample_count 14 :buy_count 11 :add_count 3 :neutral_count 0
+            :avg_eps_this 1.48 :avg_pe_this 12.1 :avg_eps_next 1.82 :avg_pe_next 9.8)
           :reports
-          (list '(:date "2026-11-03" :title "三季报点评：金铜量价齐升，矿山产能持续释放" :org "东吴证券" :rating "买入" :eps_next 2.81 :pe_next 9.8)
-                '(:date "2026-10-28" :title "核心铜金资产步入收获期，自由现金流创新高" :org "中信证券" :rating "买入" :eps_next 2.88 :pe_next 9.5))
+          (list '(:date "2026-11-03" :title "三季报点评：金铜量价齐升，矿山产能持续释放" :org "东吴证券" :rating "买入"
+                  :researcher "孟祥文" :eps_this 1.46 :pe_this 12.2 :eps_next 1.81 :pe_next 9.8
+                  :info_code "AP2026110301" :code "report:AP2026110301" :column "东吴证券 · 买入")
+                '(:date "2026-10-28" :title "核心铜金资产步入收获期，自由现金流创新高" :org "中信证券" :rating "买入"
+                  :researcher "敖翀" :eps_this 1.50 :pe_this 11.9 :eps_next 1.84 :pe_next 9.5
+                  :info_code "AP2026102802" :code "report:AP2026102802" :column "中信证券 · 买入"))
           :financials (list '(:report "2026三季报" :revenue_yi 455.37 :rev_yoy 38.59 :profit_yi 193.98 :profit_yoy 60.64 :roe 22.42 :gross_margin 54.20 :net_margin 42.83 :debt_ratio 22.13 :eps 6.66 :bps 31.91 :ocfps 5.84)
                             '(:report "2026中报"   :revenue_yi 283.40 :rev_yoy 29.10 :profit_yi 112.50 :profit_yoy 44.20 :roe 15.18 :gross_margin 52.80 :net_margin 39.70 :debt_ratio 23.05 :eps 3.86 :bps 29.40 :ocfps 3.62)
                             '(:report "2025年报"   :revenue_yi 418.60 :rev_yoy 12.40 :profit_yi 126.30 :profit_yoy 18.50 :roe 21.10 :gross_margin 49.60 :net_margin 30.18 :debt_ratio 24.80 :eps 4.32 :bps 27.15 :ocfps 4.95)
@@ -674,6 +774,15 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                                    '(:day "12-25" :main_wan 24860 :main_pct 9.6))
           :announcements (list '(:date "2026-12-20" :title "关于2026年前三季度利润分配实施公告" :code "AN20261220001" :column "分红公告")
                                '(:date "2026-12-12" :title "关于回购公司A股股份进展并注销完成的公告" :code "AN20261212002" :column "股份回购"))
+          :boards (plist-get br :boards)
+          :industry_boards (plist-get br :industry_boards)
+          :region_boards (plist-get br :region_boards)
+          :concept_boards (plist-get br :concept_boards)
+          :index_boards (plist-get br :index_boards)
+          :short_term (plist-get br :short_term)
+          :limit_radar (plist-get br :limit_radar)
+          :northbound (plist-get br :northbound)
+          :fund_holders (plist-get br :fund_holders)
           :peers (list (list :symbol (plist-get q :symbol) :code "601899" :name nm :rank 1 :mcap_yi 6611.7 :rev_yi 2834.5 :profit_yi 735.1 :pe_ttm 9.25 :pe_fwd 8.40 :pb 3.17 :peg 0.19 :roe 28.30 :is_self t :is_avg nil)
                        '(:symbol "sh600547" :code "600547" :name "山东黄金" :rank 2 :mcap_yi 1114.7 :rev_yi 670.2 :profit_yi 38.6 :pe_ttm 28.4 :pe_fwd 22.1 :pb 4.12 :peg 0.65 :roe 14.20 :is_self nil :is_avg nil)
                        '(:symbol "sh600489" :code "600489" :name "中金黄金" :rank 3 :mcap_yi 930.7 :rev_yi 512.8 :profit_yi 34.2 :pe_ttm 21.6 :pe_fwd 18.2 :pb 2.95 :peg 0.58 :roe 13.80 :is_self nil :is_avg nil)
@@ -1090,40 +1199,51 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
 
 (defun egaf-market-api--ensure-worker (client)
   "Ensure Keep-Alive `market-worker.mjs' process is running for CLIENT."
-  (if (process-live-p (egaf-market-client-proc client))
-      (egaf-market-client-proc client)
-    (let* ((ninfo (egaf-market-api-node-info))
-           (node (and (plist-get ninfo :ok) (plist-get ninfo :path)))
-           (script (egaf-market-api--worker-script)))
-      (unless node
-        (error "egaf-market: %s"
-               (or (plist-get ninfo :detail) "未检测到 Node.js 18+ 运行时")))
-      (unless (and (stringp script) (file-exists-p script))
-        (error "egaf-market: scripts/market-worker.mjs not found (%S)" script))
-      (let* ((buf (generate-new-buffer " *egaf-market-worker*"))
-             (db-mod (egaf-db-node-module))
-             (process-environment
-              (if (and (stringp db-mod) (file-exists-p db-mod))
-                  (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
-                process-environment))
-             (process-connection-type nil)
-             (proc (make-process
-                    :name "egaf-market-worker"
-                    :buffer nil
-                    :noquery t
-                    :coding 'utf-8-unix
-                    :command (list node script "--state-dir" (egaf-market-api--state-dir))
-                    :filter (lambda (_p out)
-                              (egaf-market-api--handle-output client out))
-                    :sentinel (lambda (_p _ev)
-                                (maphash (lambda (_k cb)
-                                           (ignore-errors
-                                             (funcall cb '(:ok nil :error "Worker exited"))))
-                                         (egaf-market-client-pending client))
-                                (clrhash (egaf-market-client-pending client))))))
-        (setf (egaf-market-client-buf client) buf
-              (egaf-market-client-proc client) proc)
-        proc))))
+  (cond
+   ((process-live-p (egaf-market-client-proc client))
+    (egaf-market-client-proc client))
+   ((egaf-market-client-starting-proc client)
+    (error "egaf-market: worker startup already in progress"))
+   (t
+    (setf (egaf-market-client-starting-proc client) t)
+    (unwind-protect
+        (let* ((ninfo (egaf-market-api-node-info))
+               (node (and (plist-get ninfo :ok) (plist-get ninfo :path)))
+               (script (egaf-market-api--worker-script)))
+          (unless node
+            (error "egaf-market: %s"
+                   (or (plist-get ninfo :detail) "未检测到 Node.js 18+ 运行时")))
+          (unless (and (stringp script) (file-exists-p script))
+            (error "egaf-market: scripts/market-worker.mjs not found (%S)" script))
+          (when-let* ((old-b (egaf-market-client-buf client)))
+            (when (buffer-live-p old-b)
+              (ignore-errors (kill-buffer old-b)))
+            (setf (egaf-market-client-buf client) nil))
+          (let* ((buf (generate-new-buffer " *egaf-market-worker*"))
+                 (db-mod (egaf-db-node-module))
+                 (process-environment
+                  (if (and (stringp db-mod) (file-exists-p db-mod))
+                      (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                    process-environment))
+                 (process-connection-type nil)
+                 (proc (make-process
+                        :name "egaf-market-worker"
+                        :buffer nil
+                        :noquery t
+                        :coding 'utf-8-unix
+                        :command (list node script "--state-dir" (egaf-market-api--state-dir))
+                        :filter (lambda (_p out)
+                                  (egaf-market-api--handle-output client out))
+                        :sentinel (lambda (_p _ev)
+                                    (maphash (lambda (_k cb)
+                                               (ignore-errors
+                                                 (funcall cb '(:ok nil :error "Worker exited"))))
+                                             (egaf-market-client-pending client))
+                                    (clrhash (egaf-market-client-pending client))))))
+            (setf (egaf-market-client-buf client) buf
+                  (egaf-market-client-proc client) proc)
+            proc))
+      (setf (egaf-market-client-starting-proc client) nil)))))
 
 (defun egaf-market-api-call (client op params callback)
   "Send async RPC OP with PARAMS to CLIENT; invoke CALLBACK `(OK DATA ERR)'."
@@ -1732,6 +1852,10 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
          (funcall callback t
                   (egaf-market-api--mock-f9 (or (plist-get params :symbol) "sh601899"))
                   nil))
+        ("stock_brief"
+         (funcall callback t
+                  (egaf-market-api--mock-stock-brief (or (plist-get params :symbol) "sh601899"))
+                  nil))
         ("screener"
          (let* ((d (egaf-market-api--mock-dashboard))
                 (preset (or (plist-get params :preset) "cn_inflow"))
@@ -1942,19 +2066,50 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
 
 ;;;; High-Level App State Commit & O(1) Real-Time Stream Synchronizer
 
+(defun egaf-market-api--merge-f5 (base-f5 patch-f5)
+  "Merge non-nil keys from PATCH-F5 onto same-symbol BASE-F5 plist.
+Prevents lightweight 50ms `stream_tick' order-book patches from wiping
+extended valuation, share-capital, stage-return, and 4-tier capital flow."
+  (cond
+   ((null patch-f5) base-f5)
+   ((or (null base-f5)
+        (and (plist-get base-f5 :symbol)
+             (plist-get patch-f5 :symbol)
+             (not (equal (plist-get base-f5 :symbol)
+                         (plist-get patch-f5 :symbol)))))
+    patch-f5)
+   (t
+    (let ((merged (copy-sequence base-f5))
+          (cur patch-f5))
+      (while (and (consp cur) (consp (cdr cur)))
+        (let ((k (car cur))
+              (v (cadr cur)))
+          (when (not (null v))
+            (setq merged (plist-put merged k v))))
+        (setq cur (cddr cur)))
+      merged))))
+
 (defun egaf-market-api-sync-live-kline (app kl &optional bars-override)
   "Commit isolated KL copy plus `:live-quote', `:live-f5', and `:kline-bars'."
   (when (and (egaf-live-p app) (consp kl))
     (let* ((kl-copy (copy-sequence kl))
+           (kl-sym (plist-get kl-copy :symbol))
            (bars (or bars-override (plist-get kl-copy :bars)))
            (q (plist-get kl-copy :quote))
-           (f5 (plist-get kl-copy :f5)))
+           (f5 (plist-get kl-copy :f5))
+           (cur-lf5 (egaf-untracked (egaf-get app :live-f5)))
+           (merged-f5 (and f5 (egaf-market-api--merge-f5 cur-lf5 f5))))
       (setq kl-copy (plist-put kl-copy :bars bars))
+      (when merged-f5
+        (setq kl-copy (plist-put kl-copy :f5 merged-f5)))
       (egaf-batch
         (egaf-set app :kline kl-copy)
         (egaf-set app :kline-bars bars)
         (when q (egaf-set app :live-quote q))
-        (when f5 (egaf-set app :live-f5 f5))))))
+        (cond
+         (merged-f5 (egaf-set app :live-f5 merged-f5))
+         ((and cur-lf5 kl-sym (not (equal (plist-get cur-lf5 :symbol) kl-sym)))
+          (egaf-set app :live-f5 nil)))))))
 
 (defun egaf-market-api--alert-rule-label (al)
   "Return human-readable Chinese condition label for alert plist AL."
@@ -2071,7 +2226,11 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
       (when (and (equal sym cur-sym)
                  (equal per cur-per))
         (let* ((q (plist-get data :quote))
-               (f5 (plist-get data :f5))
+               (raw-f5 (plist-get data :f5))
+               (f5 (and raw-f5
+                        (egaf-market-api--merge-f5
+                         (egaf-untracked (egaf-get app :live-f5))
+                         raw-f5)))
                (stream-prev (plist-get data :prev_close))
                (replace-bars (plist-get data :replace_bars))
                (tail-bar (plist-get data :tail_bar))
@@ -2498,6 +2657,8 @@ workspace lists without overwriting active symbol, period, or K-line."
               (egaf-market-api--bg-stash client :portfolio pf))
             (when (plist-member data :real_holdings)
               (egaf-market-api--bg-stash client :real-holdings (plist-get data :real_holdings)))
+            (when (plist-member data :pinned_quotes)
+              (egaf-market-api--bg-stash client :pinned-quotes (plist-get data :pinned_quotes)))
             (when (and kl (not dragging-p) kl-bars)
               (egaf-market-api--bg-stash
                client :kline kl :kline-bars kl-bars)
@@ -2506,7 +2667,8 @@ workspace lists without overwriting active symbol, period, or K-line."
               (when-let* ((f5 (plist-get kl :f5)))
                 (egaf-market-api--bg-stash client :live-f5 f5)))
             (when (and (not stream-healthy-p) (plist-get data :updated_at))
-              (egaf-market-api--bg-stash client :updated-at (plist-get data :updated_at))))
+              (egaf-market-api--bg-stash client :updated-at (plist-get data :updated_at)))
+            (egaf-market-api--bg-stash client :is-snapshot nil :loading nil))
         (egaf-batch
           (when-let* ((bm (plist-get data :benchmarks)))
             (egaf-set app :benchmarks bm))
@@ -2551,6 +2713,8 @@ workspace lists without overwriting active symbol, period, or K-line."
             (egaf-set app :portfolio pf))
           (when (plist-member data :real_holdings)
             (egaf-set app :real-holdings (plist-get data :real_holdings)))
+          (when (plist-member data :pinned_quotes)
+            (egaf-set app :pinned-quotes (plist-get data :pinned_quotes)))
           (when-let* ((sync-st (plist-get data :sync_status)))
             (egaf-set app :data-sync-status sync-st)
             (when-let* ((dbs (plist-get sync-st :db_stats)))
@@ -2738,6 +2902,36 @@ workspace lists without overwriting active symbol, period, or K-line."
       (and (file-readable-p db-path)
            (ignore-errors (egaf-db-open db-path :readonly t))))))
 
+(defun egaf-market-api--latest-cn-trade-date (&optional now-time)
+  "Return `YYYY-MM-DD' of the active or most recent CN trading day in CST."
+  (let* ((tm (or now-time (current-time)))
+         (cst (decode-time tm (* 8 3600)))
+         (dow (nth 6 cst))
+         (hhmm (+ (* 100 (nth 2 cst)) (nth 1 cst)))
+         (back-days (cond ((= dow 6) 1)
+                          ((= dow 0) 2)
+                          ((< hhmm 915) (if (= dow 1) 3 1))
+                          (t 0)))
+         (target-cst (if (zerop back-days)
+                         cst
+                       (decode-time (time-subtract tm (seconds-to-time (* back-days 86400)))
+                                    (* 8 3600)))))
+    (format "%04d-%02d-%02d"
+            (nth 5 target-cst) (nth 4 target-cst) (nth 3 target-cst))))
+
+(defun egaf-market-api--latest-cn-settled-p (trade-date updated-ms)
+  "Return non-nil when single-slot intraday cache matches latest settled CN day."
+  (let* ((now-cst (decode-time (current-time) (* 8 3600)))
+         (dow (nth 6 now-cst))
+         (hhmm (+ (* 100 (nth 2 now-cst)) (nth 1 now-cst)))
+         (closed-p (or (= dow 0) (= dow 6) (< hhmm 915) (>= hhmm 1508)))
+         (expected-td (egaf-market-api--latest-cn-trade-date))
+         (td (and (stringp trade-date) (>= (length trade-date) 10)
+                  (substring trade-date 0 10))))
+    (and closed-p
+         (equal td expected-td)
+         (egaf-market-api--cn-post-close-p td updated-ms))))
+
 (defun egaf-market-api--cn-post-close-p (&optional trade-date updated-ms)
   "Return non-nil when CN session is closed and TRADE-DATE/UPDATED-MS settled."
   (let* ((now-cst (decode-time (current-time) (* 8 3600)))
@@ -2808,6 +3002,9 @@ seconds, `'cn-settled', or nil."
                     (cond
                      (imm-p t)
                      ((numberp fresh-spec) (< age-s (float fresh-spec)))
+                     ((eq fresh-spec 'latest-cn-settled)
+                      (or (< age-s 8.0)
+                          (egaf-market-api--latest-cn-settled-p td upd-ms)))
                      ((eq fresh-spec 'cn-settled)
                       (or (< age-s 8.0)
                           (egaf-market-api--cn-post-close-p td upd-ms)))
@@ -2880,26 +3077,70 @@ seconds, `'cn-settled', or nil."
             (append (nreverse fresh) b)
           b))))))
 
-(defun egaf-market-api--read-local-dock-ticks (symbol)
-  "Read newest-first full-day ticks for SYMBOL from `market.sqlite', or nil."
+(defun egaf-market-api-lookup-symbol-name (symbol)
+  "Return cached display name for SYMBOL from catalog or `symbol_meta', or nil."
   (when (and (stringp symbol) (not (string-empty-p symbol)))
-    (or (when-let* ((ds (egaf-market-api--read-local-dataset
-                         (format "f1:%s" symbol) 'cn-settled))
-                    (tks (plist-get (cdr ds) :ticks)))
-          (cons (car ds) (egaf-market-api--normalize-newest-ticks tks)))
+    (or (cadr (assoc symbol egaf-market-api-benchmark-catalog))
         (when-let* ((db (egaf-market-api--open-local-db)))
           (condition-case nil
-              (when-let* ((row (car (egaf-db-query
-                                     db
-                                     "SELECT trade_date, updated_at, ticks_json
-                                      FROM ticks_cache WHERE symbol = ?
-                                      ORDER BY trade_date DESC LIMIT 1"
-                                     (list symbol))))
-                          (tks (and (stringp (nth 2 row))
-                                    (egaf-market-api--json-to-lisp (nth 2 row)))))
-                (cons (egaf-market-api--cn-post-close-p (nth 0 row) (nth 1 row))
-                      (egaf-market-api--normalize-newest-ticks tks)))
+              (let ((nm (caar (egaf-db-query
+                               db "SELECT name FROM symbol_meta WHERE symbol = ?"
+                               (list symbol)))))
+                (and (stringp nm) (not (string-empty-p nm))
+                     (not (equal nm symbol))
+                     nm))
             (error nil))))))
+
+(defun egaf-market-api--read-local-dock-ticks (symbol)
+  "Read newest-first full-day ticks for SYMBOL from `market.sqlite', or nil.
+Rejects stale previous-session CN tick caches (`trade_date < latestCnTradeDate')
+and marks mid-day partial caches (`< 14:58:00') unsettled after market close."
+  (when (and (stringp symbol) (not (string-empty-p symbol)))
+    (let ((cn-p (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" symbol))
+          (expected-td (egaf-market-api--latest-cn-trade-date))
+          (cover-close-p
+           (lambda (tks)
+             (and (consp tks)
+                  (let ((t0 (or (plist-get (car tks) :time) ""))
+                        (t1 (or (plist-get (car (last tks)) :time) "")))
+                    (or (not (string< t0 "14:58:00"))
+                        (not (string< t1 "14:58:00"))))))))
+      (or (when-let* ((ds (egaf-market-api--read-local-dataset
+                           (format "f1:%s" symbol) 'latest-cn-settled))
+                      (pl (cdr ds))
+                      (td (or (plist-get pl :trade_date) ""))
+                      (same-day-p (or (not cn-p)
+                                      (string-empty-p td)
+                                      (equal (substring td 0 (min 10 (length td))) expected-td)))
+                      (tks (and same-day-p (plist-get pl :ticks)))
+                      (norm (egaf-market-api--normalize-newest-ticks tks)))
+            (cons (and (car ds) (or (not cn-p) (funcall cover-close-p norm)))
+                  norm))
+          (when-let* ((db (egaf-market-api--open-local-db)))
+            (condition-case nil
+                (when-let* ((row (car (egaf-db-query
+                                       db
+                                       "SELECT trade_date, updated_at, ticks_json
+                                        FROM ticks_cache WHERE symbol = ?
+                                        ORDER BY trade_date DESC LIMIT 1"
+                                       (list symbol))))
+                            (td (or (nth 0 row) ""))
+                            (same-day-p (or (not cn-p)
+                                            (string-empty-p td)
+                                            (equal (substring td 0 (min 10 (length td))) expected-td)))
+                            (tks (and same-day-p
+                                      (stringp (nth 2 row))
+                                      (egaf-market-api--json-to-lisp (nth 2 row))))
+                            (norm (egaf-market-api--normalize-newest-ticks tks))
+                            (upd-ms (or (nth 1 row) 0))
+                            (age-s (if (> upd-ms 0)
+                                       (- (float-time) (/ (float upd-ms) 1000.0))
+                                     1e9)))
+                  (cons (or (< age-s 8.0)
+                            (and (egaf-market-api--latest-cn-settled-p td upd-ms)
+                                 (or (not cn-p) (funcall cover-close-p norm))))
+                        norm))
+              (error nil)))))))
 
 (defun egaf-market-api-ensure-dock-ticks (app &optional symbol)
   "Hydrate and refresh full-day scrollable `:dock-ticks' for SYMBOL on APP."
@@ -3095,16 +3336,57 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                         ((or (string-prefix-p "nf_" symbol)
                                              (string-prefix-p "hf_" symbol)) "FUT")
                                         (t "CN")))
-                         (q (or seed-quote
-                                (list :symbol symbol
-                                      :name cname
-                                      :market (or (nth 1 meta-row) def-mkt)
-                                      :decimals (nth 2 meta-row)
-                                      :last (plist-get tail-b :close)
-                                      :prev_close wm-prev)))
+                         (raw-q (or (and seed-quote (copy-sequence seed-quote))
+                                    (list :symbol symbol
+                                          :name cname
+                                          :market (or (nth 1 meta-row) def-mkt)
+                                          :decimals (nth 2 meta-row)
+                                          :last (plist-get tail-b :close)
+                                          :prev_close wm-prev)))
                          (prev-c (if (equal eff-per "5d")
                                      (or wm-prev (plist-get (car enriched) :open))
-                                   (or (plist-get q :prev_close) wm-prev)))
+                                   (or (plist-get raw-q :prev_close) wm-prev)))
+                         (q (let ((qq (copy-sequence raw-q))
+                                  (lst (or (plist-get raw-q :last) (plist-get tail-b :close))))
+                              (when (and (stringp cname) (not (equal cname symbol))
+                                         (or (null (plist-get qq :name))
+                                             (equal (plist-get qq :name) symbol)))
+                                (setq qq (plist-put qq :name cname)))
+                              (when (and lst (null (plist-get qq :last)))
+                                (setq qq (plist-put qq :last lst)))
+                              (when (and prev-c (null (plist-get qq :prev_close)))
+                                (setq qq (plist-put qq :prev_close prev-c)))
+                              (when (and (numberp lst) (numberp prev-c) (> prev-c 0)
+                                         (null (plist-get qq :change)))
+                                (setq qq (plist-put qq :change (- (float lst) (float prev-c)))
+                                      qq (plist-put qq :change_pct
+                                                    (* 100.0 (/ (- (float lst) (float prev-c))
+                                                                (float prev-c))))))
+                              (when (and (member eff-per '("1d" "1D"))
+                                         (null (plist-get qq :open)))
+                                (if (equal eff-per "1D")
+                                    (setq qq (plist-put qq :open (plist-get tail-b :open))
+                                          qq (plist-put qq :high (plist-get tail-b :high))
+                                          qq (plist-put qq :low (plist-get tail-b :low))
+                                          qq (plist-put qq :volume (plist-get tail-b :volume))
+                                          qq (plist-put qq :amount (plist-get tail-b :amount)))
+                                  (let ((d-hi -1e18) (d-lo 1e18) (d-vol 0.0) (d-amt 0.0))
+                                    (dolist (b enriched)
+                                      (let ((bh (plist-get b :high))
+                                            (bl (plist-get b :low))
+                                            (bc (plist-get b :close)))
+                                        (when (numberp (or bh bc))
+                                          (setq d-hi (max d-hi (float (or bh bc)))))
+                                        (when (numberp (or bl bc))
+                                          (setq d-lo (min d-lo (float (or bl bc)))))
+                                        (setq d-vol (+ d-vol (float (or (plist-get b :volume) 0.0)))
+                                              d-amt (+ d-amt (float (or (plist-get b :amount) 0.0))))))
+                                    (setq qq (plist-put qq :open (plist-get (car enriched) :open)))
+                                    (when (> d-hi -1e17) (setq qq (plist-put qq :high d-hi)))
+                                    (when (< d-lo 1e17) (setq qq (plist-put qq :low d-lo)))
+                                    (when (> d-vol 0) (setq qq (plist-put qq :volume d-vol)))
+                                    (when (> d-amt 0) (setq qq (plist-put qq :amount d-amt))))))
+                              qq))
                          (updated-ms (or (plist-get wm :updated-at) 0))
                          (age-s (- (float-time) (/ (float updated-ms) 1000.0)))
                          (max-ymd (substring (or (plist-get wm :max-cursor) "")
@@ -3120,12 +3402,17 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                        (plist-get (car enriched) :day) ""))
                          (first-hm (and (>= (length first-ts) 5)
                                         (substring first-ts (- (length first-ts) 5))))
+                         (last-ts (or (plist-get tail-b :full_time)
+                                      (plist-get tail-b :day) ""))
+                         (last-hm (and (>= (length last-ts) 5)
+                                       (substring last-ts (- (length last-ts) 5))))
+                         (ls-sym (downcase symbol))
+                         (cn-1d-sym-p (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls-sym))
+                         (hk-1d-sym-p (string-prefix-p "hk" ls-sym))
+                         (us-1d-sym-p (and (string-prefix-p "yh_" ls-sym)
+                                           (not (string-match-p "\\(=x\\|=f\\|dx-y\\.nyb\\|\\^tnx\\|-usd\\)\\'" ls-sym))))
                          (reg-1d-p (and (equal eff-per "1d")
-                                        (let ((ls (downcase symbol)))
-                                          (or (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls)
-                                              (string-prefix-p "hk" ls)
-                                              (and (string-prefix-p "yh_" ls)
-                                                   (not (string-match-p "\\(=x\\|=f\\|dx-y\\.nyb\\|\\^tnx\\|-usd\\)\\'" ls)))))))
+                                        (or cn-1d-sym-p hk-1d-sym-p us-1d-sym-p)))
                          (want-auc (egaf-market-api-want-auction-p app symbol eff-per))
                          (has-1d-head-p (or (not reg-1d-p)
                                             (if want-auc
@@ -3135,10 +3422,29 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                               (and first-hm
                                                    (not (string< first-hm "09:30"))
                                                    (not (string< "09:31" first-hm))))))
+                         ;; On a closed session, `1d' is ONLY settled if its tail bar
+                         ;; reached market close (`14:58+' CN, `15:58+' HK/US); mid-day
+                         ;; partial snapshots (`14:00' / 181 bars) must immediately heal!
+                         (has-1d-tail-p (or (not reg-1d-p)
+                                            (cond
+                                             (cn-1d-sym-p
+                                              (and last-hm (not (string< last-hm "14:58"))
+                                                   (>= bar-cnt 235)))
+                                             (hk-1d-sym-p
+                                              (and last-hm
+                                                   (or (and (not (string< last-hm "15:58")) (>= bar-cnt 320))
+                                                       (and (not (string< last-hm "11:58"))
+                                                            (not (string< "12:05" last-hm))
+                                                            (>= bar-cnt 145)))))
+                                             (us-1d-sym-p
+                                              (and last-hm (not (string< last-hm "15:58"))
+                                                   (>= bar-cnt 380)))
+                                             (t t))))
                          (exh-p (and raw-exh-p (>= bar-cnt (min min-bars 4))))
                          (settled-p (and (or daily-p (member eff-per '("1d" "5d" "1m" "5m" "15m" "30m" "60m")))
                                          cn-closed-p
                                          has-1d-head-p
+                                         has-1d-tail-p
                                          (not (string-prefix-p "yh_" symbol))
                                          (not (string-prefix-p "hf_" symbol))
                                          (not (string-empty-p max-ymd))
@@ -3154,7 +3460,7 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                                      (not (string-prefix-p "yh_" symbol))
                                                      (not (string-prefix-p "hf_" symbol))
                                                      (equal eff-per "1d")
-                                                     (< bar-cnt 180)))
+                                                     (not has-1d-tail-p)))
                                            (numberp (plist-get q :last))))))
                     (ignore app)
                     (cons fresh-p
@@ -3182,6 +3488,21 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
        ((and (numberp lst) (> lst 0.0) (numberp chg) (> (- lst chg) 0.0))
         (float (- lst chg)))
        (t nil)))))
+
+(defun egaf-market-api--full-f5-p (symbol f5-pl)
+  "Return non-nil when F5-PL carries complete extended valuation & flow fields."
+  (and (consp f5-pl)
+       (let ((cn-eq-p (and (stringp symbol)
+                           (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" symbol)
+                           (not (string-match-p "\\`\\(sh000\\|sz399\\|bj899\\|sh5[168]\\|sz1[56]\\)" symbol)))))
+         (if cn-eq-p
+             (and (or (plist-get f5-pl :total_shares)
+                      (plist-get f5-pl :pe_dyn))
+                  (numberp (plist-get f5-pl :main_inflow)))
+           (or (plist-get f5-pl :_full_f5)
+               (consp (plist-get f5-pl :asks))
+               (plist-get f5-pl :pe_ttm)
+               (plist-get f5-pl :chg_3d))))))
 
 (defun egaf-market-api-select-symbol (app symbol &optional period adj force-reload)
   "Switch active chart view on APP to SYMBOL with optional PERIOD and ADJ."
@@ -3229,8 +3550,19 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                    (raw-lq (egaf-untracked (egaf-get app :live-quote)))
                    (raw-lf5 (egaf-untracked (egaf-get app :live-f5)))
                    (cur-live-q (and same-sym-p (equal (plist-get raw-lq :symbol) symbol) raw-lq))
-                   (cur-live-f5 (or (and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
-                                    (cdr (egaf-market-api--read-local-dataset (format "f5:%s" symbol)))))
+                   (sql-f5-pair (unless (and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
+                                  (egaf-market-api--read-local-dataset
+                                   (format "f5:%s" symbol) 'latest-cn-settled)))
+                   (cur-live-f5 (cond
+                                 ((and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
+                                  raw-lf5)
+                                 ((cdr sql-f5-pair) (cdr sql-f5-pair))
+                                 (t nil)))
+                   (f5-fresh-p (or (and same-sym-p
+                                        (equal (plist-get raw-lf5 :symbol) symbol)
+                                        (egaf-market-api--full-f5-p symbol raw-lf5))
+                                   (and (car sql-f5-pair)
+                                        (egaf-market-api--full-f5-p symbol (cdr sql-f5-pair)))))
                    (wl-q (cl-find symbol
                                   (append (egaf-untracked (egaf-get app :watchlist))
                                           (egaf-untracked (egaf-get app :benchmarks)))
@@ -3254,9 +3586,14 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                               (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit)))))
                    (fresh-ttl (egaf-market-api--period-cache-ttl eff-period))
                    (bars-fresh-p (and hit (< (- (float-time) (car hit)) fresh-ttl)))
+                   (hit-f5-fresh-p (or f5-fresh-p
+                                       (and mem-hit
+                                            (egaf-market-api--full-f5-p
+                                             symbol (plist-get (cdr mem-hit) :f5))
+                                            (< (- (float-time) (car mem-hit)) 6.0))))
                    (need-f5-only-p (and bars-fresh-p
                                         (not same-sym-p)
-                                        (null (plist-get (cdr hit) :f5))
+                                        (not hit-f5-fresh-p)
                                         (not (egaf-market-client-mock-p client))))
                    (fresh-hit-p bars-fresh-p)
                    (gen (cl-incf (egaf-market-client-kline-gen client))))
@@ -3287,7 +3624,9 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                 (egaf-set app :ticket-symbol symbol)
                 (when (not same-sym-p)
                   (egaf-set app :ticket-price "")
-                  (egaf-set app :f5-tick-offset 0))
+                  (egaf-set app :f5-tick-offset 0)
+                  (egaf-set app :dock-ticks-sym symbol)
+                  (egaf-set app :dock-ticks nil))
                 (when view-changed
                   (egaf-set app :chart-offset 0)
                   (egaf-set app :chart-offset-float 0.0)
@@ -3300,8 +3639,10 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                         (setq kl-data (plist-put kl-data :quote cur-live-q)))
                       (when (and (equal eff-period "1d") ref-prev)
                         (setq kl-data (plist-put kl-data :prev_close ref-prev)))
-                      (when cur-live-f5
-                        (setq kl-data (plist-put kl-data :f5 cur-live-f5)))
+                      (if cur-live-f5
+                          (setq kl-data (plist-put kl-data :f5 cur-live-f5))
+                        (unless hit-f5-fresh-p
+                          (setq kl-data (plist-put kl-data :f5 nil))))
                       (egaf-market-api-sync-live-kline app kl-data)
                       (when (not same-sym-p)
                         (when-let* ((q (plist-get kl-data :quote))
@@ -3329,8 +3670,17 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                     (when (and (not same-sym-p) (numberp (plist-get seed-q :last)))
                       (egaf-set app :ticket-price (format "%g" (plist-get seed-q :last)))))))
               (when (not same-sym-p)
+                (egaf-set app :concepts-expanded nil)
                 (egaf-market-api-ensure-dock-ticks app symbol)
-                (egaf-market-api-ai-on-symbol-switch app symbol))
+                (egaf-market-api-ai-on-symbol-switch app symbol)
+                (let ((local-br (cdr (egaf-market-api--read-local-dataset
+                                      (format "brief:%s" symbol) 120.0))))
+                  (egaf-set app :stock-brief local-br)
+                  (egaf-market-api-load-stock-brief app symbol))
+                (when (or (eq (egaf-untracked (egaf-get app :tab)) 'f9)
+                          (memq (egaf-untracked (egaf-get app :f5-sub))
+                                '(news ann reports finance profile)))
+                  (egaf-market-api-load-f9 app symbol)))
               (when hit
                 (egaf-market-api-stream-subscribe app symbol eff-period eff-adj)
                 (run-hook-with-args 'egaf-market-data-hook app)
@@ -3423,6 +3773,33 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                            (egaf-ui-notify app (format "行情暂未就绪: %s" err)
                                         :variant 'warning :placement 'top-center)))))))))))))))
 
+(defun egaf-market-api-load-stock-brief (app &optional symbol)
+  "Hydrate and refresh Eastmoney-style deep stock brief & intraday flow on APP."
+  (when (egaf-live-p app)
+    (let* ((client (egaf-untracked (egaf-get app :client)))
+           (sym (or symbol (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (mem-hit (egaf-market-api--cache-get client (format "brief:%s" sym)))
+           (sql-hit (unless mem-hit
+                      (egaf-market-api--read-local-dataset (format "brief:%s" sym) 30.0)))
+           (cached-pl (or (cdr mem-hit) (cdr sql-hit)))
+           (v2-p (>= (or (plist-get cached-pl :schema) 0) 3))
+           (fresh-p (and v2-p
+                         (or (and mem-hit (< (- (float-time) (car mem-hit)) 20.0))
+                             (car sql-hit))))
+           (gen (and (egaf-market-client-p client)
+                     (cl-incf (egaf-market-client-brief-gen client)))))
+      (when (and cached-pl (equal (plist-get cached-pl :symbol) sym))
+        (egaf-set app :stock-brief cached-pl))
+      (unless (and fresh-p (not (egaf-market-client-mock-p client)))
+        (egaf-market-api-call
+         client "stock_brief" (list :symbol sym)
+         (lambda (ok data _err)
+           (when (and ok data (egaf-live-p app)
+                      (or (null gen) (= gen (egaf-market-client-brief-gen client)))
+                      (equal (egaf-untracked (egaf-get app :selected-symbol)) sym))
+             (egaf-market-api--cache-put client (format "brief:%s" sym) data)
+             (egaf-set app :stock-brief data))))))))
+
 (defun egaf-market-api-load-f9 (app &optional symbol)
   "Fetch deep F9 company fundamentals, financials, and shareholders onto APP."
   (when (egaf-live-p app)
@@ -3434,7 +3811,11 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
            (hit (or mem-hit
                     (when sql-hit
                       (egaf-market-api--cache-put client ckey (cdr sql-hit))
-                      (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit)))))
+                      (cons (if (and (car sql-hit)
+                                     (>= (or (plist-get (cdr sql-hit) :schema) 0) 3))
+                                (float-time)
+                              0.0)
+                            (cdr sql-hit)))))
            (cur-f9 (egaf-untracked (egaf-get app :f9-data)))
            (gen (cl-incf (egaf-market-client-f9-gen client))))
       (egaf-batch
@@ -5322,13 +5703,13 @@ Optional PLAN-OVERRIDE overrides APP's active `:trade_plan' plist."
       next)))
 
 (defun egaf-market-api-toggle-pin-symbol (app symbol)
-  "Toggle SYMBOL in APP's `:pinned-symbols' quick-watch footer list."
+  "Toggle SYMBOL in APP's `:pinned-symbols' bottom statusbar ticker list."
   (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
     (let* ((cur (copy-sequence (or (egaf-untracked (egaf-get app :pinned-symbols)) nil)))
            (in-p (member symbol cur))
            (next (if in-p
                      (delete symbol cur)
-                   (seq-take (cons symbol (delete symbol cur)) 6))))
+                   (seq-take (append cur (list symbol)) 12))))
       (egaf-set app :pinned-symbols next)
       (egaf-market-api-save-settings-async app)
       (not in-p))))

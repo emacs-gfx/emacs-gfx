@@ -5792,7 +5792,9 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
         ;; Because `buf' is already pre-masked to solid `:bg' above, `(redisplay t)'
         ;; never paints raw DOM characters while collapsing the minibuffer.
         (when (and (not headless) (not use-mock) (not noninteractive)
-                   (window-live-p win))
+                   (window-live-p win)
+                   (null (frame-parent (window-frame win)))
+                   (window-system (window-frame win)))
           (message nil)
           (redisplay t))
         (cond

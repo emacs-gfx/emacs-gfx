@@ -349,7 +349,17 @@ function isLocalSeriesUpToDate(localHit, sym, pcode, reqLim) {
       }
       if (!hasOneMinStep) return false;
     }
-    return (!openNow && maxYmd >= expYmd && localHit.bars.length >= 180) || ageMs < 8000;
+    const lastBar = localHit.bars[localHit.bars.length - 1];
+    const lastHm = String(lastBar?.day || lastBar?.full_time || '').slice(-5);
+    const hasSessionTail =
+      !isRegSession ||
+      (/^(sh|sz|bj)\d{6}$/i.test(sym)
+        ? lastHm >= '14:58' && localHit.bars.length >= 235
+        : /^hk/i.test(sym)
+          ? (lastHm >= '15:58' && localHit.bars.length >= 320) ||
+            (lastHm >= '11:58' && lastHm <= '12:05' && localHit.bars.length >= 145)
+          : lastHm >= '15:58' && localHit.bars.length >= 380);
+    return (!openNow && maxYmd >= expYmd && hasSessionTail) || ageMs < 8000;
   }
   if (pcode === '5d') {
     if (localHit.mode !== 'intraday' || localHit.watermark?.meta?.mode === 'candle') {

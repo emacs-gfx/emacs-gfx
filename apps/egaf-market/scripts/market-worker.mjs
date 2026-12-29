@@ -31,7 +31,8 @@ import {
 import { fetchOptionChainDispatch, fetchOptionContractKline } from './lib/options.mjs';
 import { readBrokerCredentials } from './lib/broker-adapter.mjs';
 import {
-  fetchBreadthSnapshot, fetchSectorsAndBreadth, fetchScreener, fetchAnnouncementDetail, fetchF9Profile,
+  fetchBreadthSnapshot, fetchSectorsAndBreadth, fetchScreener, fetchAnnouncementDetail,
+  fetchStockDeepBrief, fetchF9Profile,
   fetchReviewDispatch, fetchMarketRadar, fetchMultiStockPk, probeSourceHealth,
 } from './lib/research.mjs';
 import {
@@ -75,6 +76,9 @@ async function fetchDashboard(stateDir, params = {}) {
   const period = normalizePeriodCode(params.period ?? params.scale ?? '1D');
   const adj = params.adj || 'qfq';
 
+  const pinnedSyms = Array.isArray(params.pinned_symbols)
+    ? params.pinned_symbols.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
   const watchGroups = loadWatchlistGroups(stateDir);
   const currentAlerts = loadAlerts(stateDir);
   const alertSyms = currentAlerts
@@ -91,8 +95,12 @@ async function fetchDashboard(stateDir, params = {}) {
     liveStream.bars.length > 0 &&
     Date.now() - liveStream.lastEventAt < 60000;
 
+  const forceQuotes = Boolean(params.force_quotes);
   const [quotesMap, klineData, secBreadth, portfolio, realHoldings] = await Promise.all([
-    fetchQuotesMap([...new Set([...bmList, ...watchSymbols, activeSym, ...alertSyms])]),
+    fetchQuotesMap(
+      [...new Set([...bmList, ...watchSymbols, ...pinnedSyms, activeSym, ...alertSyms])],
+      { force: forceQuotes }
+    ),
     streamHealthy
       ? Promise.resolve(null)
       : fetchKline(activeSym, {
@@ -126,20 +134,32 @@ async function fetchDashboard(stateDir, params = {}) {
     (s) => quotesMap[s] || { symbol: s, name: s, market: marketTagOf(s), last: null, change_pct: 0 }
   );
 
-  updateQuotesPulseTargets(watchSymbols, bmList);
-  // Only `bootstrap` (or when no live stream is active yet) attaches `subscribeLiveStream` here;
+  const pinnedQuotes = pinnedSyms
+    .map((s) => quotesMap[s] || quotesMap[normalizeSync(s)])
+    .filter(Boolean);
+
+  updateQuotesPulseTargets([...new Set([...watchSymbols, ...pinnedSyms])], bmList);
+  const streamStaleOnReveal =
+    Boolean(params.ensure_stream) &&
+    (!liveStream.active ||
+      liveStream.symbol !== activeSym ||
+      liveStream.period !== period ||
+      (liveStream.adj || 'qfq') !== adj ||
+      Date.now() - liveStream.lastEventAt > 15000);
+  // Only `bootstrap`, explicit `ensure_stream` reveal recovery, or an inactive stream attaches here;
   // periodic 5s `poll` must NEVER overwrite `liveStream.symbol`/`period` while the user clicks tabs!
   if (
-    params.attach_stream !== false &&
+    (params.attach_stream !== false || streamStaleOnReveal) &&
     params.stream !== false &&
     !params.paused &&
     !liveStream.simulating &&
-    (params._op === 'bootstrap' || !liveStream.active)
+    (params._op === 'bootstrap' || !liveStream.active || streamStaleOnReveal)
   ) {
     subscribeLiveStream(stateDir, {
       symbol: activeSym,
       period,
       adj,
+      include_auction: Boolean(params.include_auction),
       seed_kline: klineData || undefined,
       watch_symbols: watchSymbols,
       benchmark_symbols: bmList,
@@ -149,6 +169,7 @@ async function fetchDashboard(stateDir, params = {}) {
   return {
     benchmarks,
     watchlist,
+    pinned_quotes: pinnedQuotes,
     watchlist_groups: watchGroups,
     alerts: alertEval.alerts,
     newly_triggered_alerts: alertEval.newly_triggered,
@@ -190,7 +211,7 @@ async function dispatchRpc(msg) {
       const syms = Array.isArray(p.symbols)
         ? p.symbols.map((s) => String(s || '').trim()).filter(Boolean)
         : [];
-      const qm = await fetchQuotesMap(syms);
+      const qm = await fetchQuotesMap(syms, { force: Boolean(p.force) });
       return {
         items: syms.map((s) => qm[s] || qm[normalizeSync(s)]).filter(Boolean),
       };
@@ -205,6 +226,8 @@ async function dispatchRpc(msg) {
       return await fetchFullDayTicks(stateDir, p.symbol, { force: Boolean(p.force) });
     case 'f9':
       return await fetchF9Profile(p.symbol, stateDir);
+    case 'stock_brief':
+      return await fetchStockDeepBrief(p.symbol, stateDir);
     case 'ann_detail':
       return await fetchAnnouncementDetail(p.art_code, stateDir);
     case 'review':

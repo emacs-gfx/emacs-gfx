@@ -586,6 +586,31 @@ export function cnSessionInfo(nowMs = Date.now()) {
   return { ymd, hhmm, dow, isWeekend, isPostClose };
 }
 
+export function latestCnTradeDateYmd(nowMs = Date.now()) {
+  const info = cnSessionInfo(nowMs);
+  let backDays = 0;
+  if (info.dow === 6) backDays = 1;
+  else if (info.dow === 0) backDays = 2;
+  else if (info.hhmm < 915) backDays = info.dow === 1 ? 3 : 1;
+  if (backDays === 0) return info.ymd;
+  const base = new Date(`${info.ymd}T12:00:00+08:00`);
+  base.setUTCDate(base.getUTCDate() - backDays);
+  return cnSessionInfo(base.getTime()).ymd;
+}
+
+export function isLatestCnSessionSettled(tradeDate = '', updatedAtMs = 0, nowMs = Date.now()) {
+  const nowInfo = cnSessionInfo(nowMs);
+  if (!nowInfo.isPostClose) return false;
+  const expectedTd = latestCnTradeDateYmd(nowMs);
+  const td = String(tradeDate || '').slice(0, 10);
+  if (!td || td !== expectedTd) return false;
+  if (updatedAtMs > 0) {
+    const updInfo = cnSessionInfo(updatedAtMs);
+    return updInfo.ymd > td || (updInfo.ymd === td && updInfo.hhmm >= 1502);
+  }
+  return true;
+}
+
 export function isCnPostCloseSettled(tradeDate = '', updatedAtMs = 0) {
   const nowInfo = cnSessionInfo();
   if (!nowInfo.isPostClose) return false;

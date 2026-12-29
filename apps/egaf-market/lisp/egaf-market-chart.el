@@ -170,13 +170,17 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                              (egaf-market-ui--fmt-pct bpct)
                              (egaf-market-ui--fmt-price (or bavg bc) dec)
                              (egaf-market-ui--fmt-compact bv))
-                   (format "开 %s  高 %s  低 %s  收 %s (%s)  量 %s"
+                   (format "开 %s  高 %s  低 %s  收 %s (%s)  量 %s%s"
                            (egaf-market-ui--fmt-price bo dec)
                            (egaf-market-ui--fmt-price bh dec)
                            (egaf-market-ui--fmt-price bl dec)
                            (egaf-market-ui--fmt-price bc dec)
                            (egaf-market-ui--fmt-pct bpct)
-                           (egaf-market-ui--fmt-compact bv))))
+                           (egaf-market-ui--fmt-compact bv)
+                           (let ((bamt (plist-get bar :amount)))
+                             (if (and (numberp bamt) (> bamt 0))
+                                 (format "  额 %s" (egaf-market-ui--fmt-compact bamt))
+                               "")))))
          (ind-s
           (if intra-p
               " "
@@ -274,17 +278,13 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
       (egaf-market-api-save-settings-async app))))
 
 (egaf-defcomponent egaf-market-chart-telemetry (&key app bar-vec hover-idx-ref
-                                                     mode prev-close main-ind sub-inds
-                                                     chart-w
+                                                     mode prev-close main-ind
                                                      up-color down-color decimals key)
-  "Zero-jump fixed-height OHLCV telemetry strip, indicator selectors & zoom."
+  "Full-width unobstructed OHLCV telemetry strip + compact right pan/zoom."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
-         (cw (float (or chart-w (and app (egaf-app-width app)) 900.0)))
-         (narrow-p (< cw 680.0))
          (total (length bar-vec))
          (intra-p (equal mode "intraday"))
-         (eff-subs (or (and (consp sub-inds) sub-inds) '(vol)))
          (raw-off (if app (egaf-get app :chart-offset 0) 0))
          (raw-cnt (if app (egaf-get app :chart-count 90) 90))
          (win (egaf-market-ui--chart-window total intra-p raw-off raw-cnt))
@@ -302,7 +302,7 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                active-bar prev-bar intra-p prev-close main-ind up-color down-color st decimals))
          (ctrl-btn
           (lambda (bid lbl tip disabled on-fn &optional active-accent)
-            (egaf-box :id bid :width 20.0 :height 19.0 :radius 3.5
+            (egaf-box :id bid :width 19.0 :height 18.0 :radius 3.5
                       :align 'center :justify 'center :flex-shrink 0.0
                       :cursor (if disabled 'default 'hand)
                       :opacity (if disabled 0.35 1.0)
@@ -320,90 +320,97 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                          :ellipsis nil)))))
     (egaf-hstack
      :key (or key 'kline-tel) :id 'mkt-kline-telemetry
-     :width 'fill :height (unless narrow-p 26.0) :min-height 26.0 :padding '(3 10)
-     :gap 10.0 :row-gap 3.0 :wrap narrow-p :align 'center
-     :overflow (unless narrow-p 'hidden)
+     :width 'fill :height 25.0 :padding '(0 10)
+     :gap 8.0 :align 'center :overflow 'hidden
      :bg (egaf-style-get st :bg)
      :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
      :dom-ignore t
-     (egaf-hstack :gap 6.0 :align 'center :flex 1.0 :overflow 'hidden
+     (egaf-hstack :gap 7.0 :align 'center :flex 1.0 :overflow 'hidden
        (egaf-text (nth 0 tel) :id 'mkt-tel-day
                   :size 10.5 :font nfont :weight 'medium
-                  :color (egaf-style-get st :text-secondary) :flex-shrink 0.0)
+                  :color (egaf-style-get st :text-secondary) :flex-shrink 0.0 :ellipsis nil)
        (egaf-text (nth 1 tel) :id 'mkt-tel-ohlc
                   :size 10.5 :font nfont :weight 'medium
                   :color (nth 2 tel) :ellipsis t))
      (when (and app (not intra-p))
-       (egaf-hstack :gap 9.0 :row-gap 3.0 :wrap narrow-p :align 'center :flex-shrink 0.0
-         ;; In-Chart Main Overlay Switcher (Read-only prefix subordinated + 8dp breathing gap)
-         (egaf-market-ui--control-group
-          "主图"
-          (mapcar
-           (lambda (mi)
-             (let ((k (nth 0 mi))
-                   (lbl (nth 1 mi))
-                   (tip (nth 2 mi)))
-               (egaf-market-ui--chip
-                lbl :id (intern (format "mkt-mind-%s" k))
-                :st st :active (eq main-ind k)
-                :height 19.0 :pad-x 6.0 :radius 3.5 :font-size 10.0
-                :tooltip tip
-                :on-click (lambda (_e)
-                            (egaf-set app :main-ind k)
-                            (egaf-market-api-save-settings-async app)))))
-           (append
-            '((ma   "均线" "均线 (MA)：5/10/20/60周期平均持仓成本线，股价站上均线且向上发散代表多头趋势")
-              (boll "布林" "布林带 (BOLL)：中轨为趋势均值，上下轨构成波动压力与支撑通道")
-              (ema  "EMA"  "指数均线 (EMA)：对近期价格赋予更高权重，趋势拐点反应比普通均线更灵敏")
-              (vwap "均价" "量价均线 (VWAP)：按成交量加权的真实资金换手均价，机构常用多空分界"))
-            (mapcar (lambda (e)
-                      (list (car e)
-                            (or (plist-get (cdr e) :label) (symbol-name (car e)))
-                            "用户注册自定义主图叠加指标"))
-                    egaf-market--custom-indicators)))
-          :id 'mkt-mind-group :st st :label-size 9.5 :label-gap 8.0 :item-gap 2.5)
-         (egaf-market-ui--meta-sep st 10.0)
-         ;; In-Chart Multi-Select Stacked Sub-Indicators (`副图并列')
-         (egaf-market-ui--control-group
-          "副图"
-          (mapcar
-           (lambda (si)
-             (let* ((k (nth 0 si))
-                    (lbl (nth 1 si))
-                    (tip (nth 2 si))
-                    (on-p (not (null (memq k eff-subs)))))
-               (egaf-market-ui--chip
-                lbl :id (intern (format "mkt-sind-%s" k))
-                :st st :active on-p
-                :height 19.0 :pad-x 6.0 :radius 3.5 :font-size 10.0
-                :tooltip tip
-                :on-click (lambda (_e) (egaf-market-ui-toggle-sub-ind app k)))))
-           '((vol  "成交量" "成交量 (VOL)：红绿成交量柱与5/10均量线，放量突破更可靠 · 点击可多选上下并列显示")
-             (macd "MACD"   "趋势指标 (MACD)：DIF上穿DEA(金叉)且红柱放大代表中期趋势走强 · 点击可多选上下并列显示")
-             (kdj  "KDJ"    "波段超买超卖 (KDJ)：20以下金叉常有超跌反弹，80以上注意短线过热 · 点击可多选上下并列显示")
-             (rsi  "RSI"    "强弱指标 (RSI)：50以上偏多头强势，70以上超买，30以下超卖 · 点击可多选上下并列显示")))
-          :id 'mkt-sind-group :st st :label-size 9.5 :label-gap 8.0 :item-gap 2.5)
-         (egaf-market-ui--meta-sep st 10.0)
-         ;; Fixed-Width Viewport Pan & Zoom Controls (constant 5-button width -> 0px layout shift on pan!)
-         (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
-           (funcall ctrl-btn 'mkt-chart-left "‹" "向左滑动看更早历史 K 线 (, / 按住拖拽 / 双指横滑)"
-                    (>= eff-off max-off)
-                    (lambda () (egaf-market-ui-chart-pan app nil)))
-           (funcall ctrl-btn 'mkt-chart-right "›" "向右滑动看后续 K 线 (.)"
-                    (<= eff-off 0)
-                    (lambda ()
-                      (let ((cnt (or (egaf-untracked (egaf-get app :chart-count)) 90)))
-                        (egaf-market-ui-chart-pan app (- (max 5 (round (* cnt 0.22))))))))
-           (funcall ctrl-btn 'mkt-chart-latest "▸|" "回到最新实时 K 线与默认缩放 (快捷键 0 / 双击图表)"
-                    (not panned-p)
-                    (lambda () (egaf-market-ui-chart-reset app))
-                    panned-p)
-           (funcall ctrl-btn 'mkt-chart-zoom-out "−" "缩小看更多 K 线 (- / 滚轮向下)"
-                    nil
-                    (lambda () (egaf-market-ui-chart-zoom app 1.24)))
-           (funcall ctrl-btn 'mkt-chart-zoom-in "+" "放大看细节 K 线 (= / 滚轮向上)"
-                    nil
-                    (lambda () (egaf-market-ui-chart-zoom app 0.80)))))))))
+       ;; Fixed-Width Viewport Pan & Zoom Controls (constant 5-button width -> 0px layout shift!)
+       (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
+         (funcall ctrl-btn 'mkt-chart-left "‹" "向左滑动看更早历史 K 线 (, / 按住拖拽 / 双指横滑)"
+                  (>= eff-off max-off)
+                  (lambda () (egaf-market-ui-chart-pan app nil)))
+         (funcall ctrl-btn 'mkt-chart-right "›" "向右滑动看后续 K 线 (.)"
+                  (<= eff-off 0)
+                  (lambda ()
+                    (let ((cnt (or (egaf-untracked (egaf-get app :chart-count)) 90)))
+                      (egaf-market-ui-chart-pan app (- (max 5 (round (* cnt 0.22))))))))
+         (funcall ctrl-btn 'mkt-chart-latest "▸|" "回到最新实时 K 线与默认缩放 (快捷键 0 / 双击图表)"
+                  (not panned-p)
+                  (lambda () (egaf-market-ui-chart-reset app))
+                  panned-p)
+         (funcall ctrl-btn 'mkt-chart-zoom-out "−" "缩小看更多 K 线 (- / 滚轮向下)"
+                  nil
+                  (lambda () (egaf-market-ui-chart-zoom app 1.24)))
+         (funcall ctrl-btn 'mkt-chart-zoom-in "+" "放大看细节 K 线 (= / 滚轮向上)"
+                  nil
+                  (lambda () (egaf-market-ui-chart-zoom app 0.80))))))))
+
+(egaf-defcomponent egaf-market-chart-indicator-bar (&key app main-ind sub-inds key)
+  "Dedicated bottom indicator switcher (`主图' + `副图') — never crowds OHLCV readout."
+  (let* ((st (egaf-use-style))
+         (eff-subs (or (and (consp sub-inds) sub-inds) '(vol))))
+    (egaf-hstack
+     :key (or key 'kline-ind-bar) :id 'mkt-kline-ind-bar
+     :width 'fill :min-height 26.0 :padding '(3 10)
+     :gap 10.0 :row-gap 3.0 :wrap t :align 'center
+     :bg (egaf-style-get st :surface)
+     :border-top (list 1.0 (egaf-style-get st :border-subtle))
+     :dom-ignore t
+     (egaf-market-ui--control-group
+      "主图"
+      (mapcar
+       (lambda (mi)
+         (let ((k (nth 0 mi))
+               (lbl (nth 1 mi))
+               (tip (nth 2 mi)))
+           (egaf-market-ui--chip
+            lbl :id (intern (format "mkt-mind-%s" k))
+            :st st :active (eq main-ind k)
+            :height 19.0 :pad-x 6.5 :radius 3.5 :font-size 10.0
+            :tooltip tip
+            :on-click (lambda (_e)
+                        (egaf-set app :main-ind k)
+                        (egaf-market-api-save-settings-async app)))))
+       (append
+        '((ma   "均线" "均线 (MA)：5/10/20/60周期平均持仓成本线，股价站上均线且向上发散代表多头趋势")
+          (boll "布林" "布林带 (BOLL)：中轨为趋势均值，上下轨构成波动压力与支撑通道")
+          (ema  "EMA"  "指数均线 (EMA)：对近期价格赋予更高权重，趋势拐点反应比普通均线更灵敏")
+          (vwap "均价" "量价均线 (VWAP)：按成交量加权的真实资金换手均价，机构常用多空分界"))
+        (mapcar (lambda (e)
+                  (list (car e)
+                        (or (plist-get (cdr e) :label) (symbol-name (car e)))
+                        "用户注册自定义主图叠加指标"))
+                egaf-market--custom-indicators)))
+      :id 'mkt-mind-group :st st :label-size 9.5 :label-gap 7.0 :item-gap 3.0)
+     (egaf-market-ui--meta-sep st 10.0)
+     (egaf-market-ui--control-group
+      "副图"
+      (mapcar
+       (lambda (si)
+         (let* ((k (nth 0 si))
+                (lbl (nth 1 si))
+                (tip (nth 2 si))
+                (on-p (not (null (memq k eff-subs)))))
+           (egaf-market-ui--chip
+            lbl :id (intern (format "mkt-sind-%s" k))
+            :st st :active on-p
+            :height 19.0 :pad-x 6.5 :radius 3.5 :font-size 10.0
+            :tooltip tip
+            :on-click (lambda (_e) (egaf-market-ui-toggle-sub-ind app k)))))
+       '((vol  "成交量" "成交量 (VOL)：红绿成交量柱与5/10均量线，放量突破更可靠 · 点击可多选上下并列显示")
+         (macd "MACD"   "趋势指标 (MACD)：DIF上穿DEA(金叉)且红柱放大代表中期趋势走强 · 点击可多选上下并列显示")
+         (kdj  "KDJ"    "波段超买超卖 (KDJ)：20以下金叉常有超跌反弹，80以上注意短线过热 · 点击可多选上下并列显示")
+         (rsi  "RSI"    "强弱指标 (RSI)：50以上偏多头强势，70以上超买，30以下超卖 · 点击可多选上下并列显示")))
+      :id 'mkt-sind-group :st st :label-size 9.5 :label-gap 7.0 :item-gap 3.0))))
 
 (defun egaf-market-ui--collect-symbol-price-lines (app sym up-color down-color st)
   "Collect active position, plan, alert, and user horizontal price lines for SYM."
@@ -548,6 +555,57 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                     markers)))))
       (nreverse markers))))
 
+(defun egaf-market-ui--intraday-1d-slot (bar session-kind fallback-idx)
+  "Map `1d' intraday BAR timestamp (`HH:MM') to true X-axis slot for SESSION-KIND.
+Guarantees every timestamp (`09:30', `11:30/13:00', `14:00', `15:00', `16:00')
+always lands on its exact fixed X-axis tick even if bars have sparse minutes
+or missing segments."
+  (if (null session-kind)
+      fallback-idx
+    (let* ((ts (or (plist-get bar :day) (plist-get bar :full_time) ""))
+           (hm (and (>= (length ts) 5)
+                    (string-match "\\([0-9]\\{2\\}\\):\\([0-9]\\{2\\}\\)\\'" ts)
+                    (cons (string-to-number (match-string 1 ts))
+                          (string-to-number (match-string 2 ts)))))
+           (mins (and hm (+ (* 60 (car hm)) (cdr hm)))))
+      (if (null mins)
+          fallback-idx
+        (pcase session-kind
+          ('cn-auc
+           (cond
+            ((< mins 570) (max 0 (min 14 (- mins 555))))
+            ((<= mins 690) (+ 15 (- mins 570)))
+            ((< mins 780) 135)
+            (t (min 255 (+ 135 (max 1 (- mins 780)))))))
+          ('cn-1d
+           (cond
+            ((<= mins 690) (max 0 (min 120 (- mins 570))))
+            ((< mins 780) 120)
+            (t (min 240 (+ 120 (max 1 (- mins 780)))))))
+          ('hk-1d
+           (cond
+            ((<= mins 720) (max 0 (min 150 (- mins 570))))
+            ((< mins 780) 150)
+            (t (min 330 (+ 150 (max 1 (- mins 780)))))))
+          ('us-1d
+           (max 0 (min 390 (- mins 570))))
+          (_ fallback-idx))))))
+
+(defun egaf-market-ui--nearest-1d-bar-index (bar-vec start-idx cnt target-slot session-kind)
+  "Find relative index `0..CNT-1' in BAR-VEC closest to TARGET-SLOT."
+  (if (or (null session-kind) (<= cnt 1))
+      (min (max 0 target-slot) (max 0 (1- cnt)))
+    (let ((best-rel 0)
+          (best-dist 1000000))
+      (dotimes (i cnt)
+        (let* ((b (aref bar-vec (+ start-idx i)))
+               (sl (egaf-market-ui--intraday-1d-slot b session-kind i))
+               (dist (abs (- sl target-slot))))
+          (when (<= dist best-dist)
+            (setq best-dist dist
+                  best-rel i))))
+      best-rel)))
+
 (egaf-defcomponent egaf-market-chart-base (&key app bar-vec-ref hist-rev live-split-p geom-ref
                                                 symbol period mode prev-close
                                                 main-ind sub-ind sub-inds show-cyq
@@ -663,6 +721,11 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                                 (hk-1d-p (max vis-n 331))
                                 (us-1d-p (max vis-n 391))
                                 (t vis-n)))
+                  (intra-1d-kind (cond (cn-auc-p 'cn-auc)
+                                       (cn-1d-p  'cn-1d)
+                                       (hk-1d-p  'hk-1d)
+                                       (us-1d-p  'us-1d)
+                                       (t nil)))
                   (p-min 1e18)
                   (p-max -1e18)
                   (v-max 1.0)
@@ -738,6 +801,7 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                                   :p-min-data p-min-data :p-max-data p-max-data
                                   :raw-lo raw-lo :raw-hi raw-hi :hi-i hi-i :lo-i lo-i
                                   :v-max v-max :step step :body-w body-w :slot-n slot-n
+                                  :intra-1d-kind intra-1d-kind
                                   :intra-up-p intra-up-p :dec dec
                                   :sub-panes sub-panes
                                   :start start-idx :end end-idx :count vis-n
@@ -849,7 +913,8 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                                             (setq lead-b (- (float raw-av) calc-av))
                                             (float raw-av))
                                         (+ calc-av lead-b)))
-                                  (cx (+ (* i step) (* 0.5 step))))
+                                  (slot-i (egaf-market-ui--intraday-1d-slot b intra-1d-kind i))
+                                  (cx (+ (* slot-i step) (* 0.5 step))))
                              (push (list cx (funcall price-to-y c)) p-pts)
                              (push (list cx (funcall price-to-y av)) avg-pts)
                              (when (and (null fixed-1d-ticks)
@@ -895,7 +960,12 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                            (push (list :line :x1 0.0 :y1 (cadr tip) :x2 plot-w :y2 (cadr tip)
                                        :stroke (egaf-color-alpha lcol 0.34) :line-width 1.0)
                                  cmds)
-                           (when (< vis-n slot-n)
+                           (when (or (< vis-n slot-n)
+                                     (and intra-1d-kind
+                                          (< (egaf-market-ui--intraday-1d-slot
+                                              (aref bar-vec (1- end-idx))
+                                              intra-1d-kind (1- draw-n))
+                                             (1- slot-n))))
                              (push (list :circle :cx tx :cy (cadr tip) :r 6.4
                                          :fill (egaf-color-alpha lcol 0.22))
                                    cmds)
@@ -1168,15 +1238,20 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                    ;; 3e. Horizontal Price Lines (`持仓成本 / 止损 / 目标 / 条件单 / 预警 / 画线')
                    (dolist (pl price-lines)
                      (let ((lpx (plist-get pl :price))
-                           (llbl (or (plist-get pl :label) ""))
+                           (llbl (string-trim (or (plist-get pl :label) "")))
                            (lcol (or (plist-get pl :color) "#38bdf8")))
                        (when (and (numberp lpx) (>= lpx y-lo) (<= lpx y-hi))
-                         (let ((ly (funcall price-to-y lpx)))
+                         (let* ((ly (funcall price-to-y lpx))
+                                (px-s (egaf-market-ui--fmt-price lpx dec))
+                                (disp-lbl (if (or (string-empty-p llbl)
+                                                  (string-match-p "[0-9]\\.[0-9]" llbl))
+                                              (if (string-empty-p llbl) px-s llbl)
+                                            (format "%s %s" llbl px-s))))
                            (push (list :line :x1 0.0 :y1 ly :x2 plot-w :y2 ly
                                        :stroke (egaf-color-alpha lcol 0.62) :line-width 1.0)
                                  cmds)
                            (push (list :text :x 6.0 :y (max (+ top-pad 8.0) (- ly 6.0))
-                                       :text (format "%s %s" llbl (egaf-market-ui--fmt-price lpx dec))
+                                       :text disp-lbl
                                        :size 9.0 :font nfont :weight 'bold :color lcol)
                                  cmds)))))
                    ;; 3e-2. Two-Point Trendline Rays & Fibonacci Retracement Bands (`drawings.json')
@@ -1507,7 +1582,10 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                                                           ref-px)))
                                                (>= c ref))
                                            (>= c o)))
-                                   (cx (+ (* i step) (* 0.5 step)))
+                                   (slot-i (if intra-p
+                                               (egaf-market-ui--intraday-1d-slot b intra-1d-kind i)
+                                             i))
+                                   (cx (+ (* slot-i step) (* 0.5 step)))
                                    (vh-px (* p-h (/ vol v-max)))
                                    (keep-pt (or (= pl-stride 1)
                                                 (= i 0)
@@ -1570,12 +1648,19 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                   (step (float (or (plist-get g :step) 6.0)))
                   (body-w (float (or (plist-get g :body-w) 4.0)))
                   (slot-n (or (plist-get g :slot-n) 1))
+                  (intra-1d-kind (plist-get g :intra-1d-kind))
                   (vis-n (or (plist-get g :count) total))
                   (end-idx (min total (or (plist-get g :end) total)))
                   (last-i (1- vis-n))
                   (prev-i (- vis-n 2))
                   (lb (or tail-bar (aref bar-vec (1- end-idx))))
                   (pb (aref bar-vec (- end-idx 2)))
+                  (last-slot (if intra-p
+                                 (egaf-market-ui--intraday-1d-slot lb intra-1d-kind last-i)
+                               last-i))
+                  (prev-slot (if intra-p
+                                 (egaf-market-ui--intraday-1d-slot pb intra-1d-kind prev-i)
+                               prev-i))
                   (price-to-y (lambda (p)
                                 (+ top-pad (* price-h (- 1.0 (/ (- (float p) y-lo) y-span))))))
                   (ref-px (if (and (numberp prev-close) (> prev-close 0))
@@ -1592,8 +1677,8 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                   (lc (nth 3 l-ohlc))
                   (pc (nth 3 (egaf-market-ui--bar-ohlc pb)))
                   (lvol (float (or (plist-get lb :volume) 0.0)))
-                  (lx (+ (* last-i step) (* 0.5 step)))
-                  (px-prev (+ (* prev-i step) (* 0.5 step)))
+                  (lx (+ (* last-slot step) (* 0.5 step)))
+                  (px-prev (+ (* prev-slot step) (* 0.5 step)))
                   (ly (funcall price-to-y lc))
                   (py-prev (funcall price-to-y pc))
                   (lcol (if intra-p
@@ -1626,7 +1711,7 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                    (push (list :line :x1 px-prev :y1 py-prev :x2 lx :y2 ly
                                :stroke lcol :line-width 1.65)
                          cmds)
-                   (when (< vis-n slot-n)
+                   (when (< last-slot (1- slot-n))
                      (push (list :circle :cx lx :cy ly :r 6.4
                                  :fill (egaf-color-alpha lcol 0.22))
                            cmds)
@@ -1843,7 +1928,12 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                   (dec (or (plist-get g :dec) decimals))
                   (s-idx (or (plist-get g :start) 0))
                   (cnt (max 1 (or (plist-get g :count) total)))
-                  (rel (min (1- cnt) (max 0 (floor (/ (max 0.0 lx) step)))))
+                  (intra-1d-kind (plist-get g :intra-1d-kind))
+                  (raw-slot (max 0 (floor (/ (max 0.0 lx) step))))
+                  (rel (if (and intra-p intra-1d-kind)
+                           (egaf-market-ui--nearest-1d-bar-index
+                            bar-vec s-idx cnt raw-slot intra-1d-kind)
+                         (min (1- cnt) raw-slot)))
                   (abs-idx (min (1- total) (max 0 (+ s-idx rel))))
                   (qy (float (round ly)))
                   (cur-key (cons abs-idx qy)))
@@ -1852,7 +1942,10 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                       (idx-changed (not (eql abs-idx (car-safe prev-h))))
                       (hb (aref bar-vec abs-idx))
                       (hc (float (or (plist-get hb :close) 0.0)))
-                      (hcx (+ (* rel step) (* 0.5 step)))
+                      (h-slot (if (and intra-p intra-1d-kind)
+                                  (egaf-market-ui--intraday-1d-slot hb intra-1d-kind rel)
+                                rel))
+                      (hcx (+ (* h-slot step) (* 0.5 step)))
                       (close-y (+ top-pad (* price-h (- 1.0 (/ (- hc y-lo) y-span)))))
                       (in-py (and (>= qy top-pad) (<= qy sep-y)))
                       (hy (if (and (>= qy top-pad) (<= qy (- h bot-axis-h))) qy close-y))
@@ -2358,6 +2451,7 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                (or prev-close (plist-get tail-bar :close))
                decimals))
          (bg-col (egaf-style-get st :bg)))
+    (ignore chart-w)
     (egaf-untracked (egaf-set-value bar-vec-ref bar-vec))
     (if (= nbars 0)
         (let ((node-missing (and (not (eq egfx-default-backend 'mock))
@@ -2392,8 +2486,8 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
          (unless compact
            (egaf-market-chart-telemetry
             :key (format "%s-tel" (or key "kline")) :app app :bar-vec bar-vec
-            :hover-idx-ref hover-idx-ref :chart-w chart-w
-            :mode mode :prev-close prev-close :main-ind m-ind :sub-inds s-inds
+            :hover-idx-ref hover-idx-ref
+            :mode mode :prev-close prev-close :main-ind m-ind
             :up-color up-color :down-color down-color :decimals dec))
          (egaf-zstack
           :key (format "%s-stage" (or key "kline")) :width 'fill :height 'fill :flex 1.0
@@ -2426,7 +2520,11 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
              :hover-idx-ref hover-idx-ref
              :mode mode :prev-close prev-close :main-ind m-ind :sub-ind s-ind
              :sub-inds s-inds
-             :up-color up-color :down-color down-color :decimals dec))))))))
+             :up-color up-color :down-color down-color :decimals dec)))
+         (when (and (not compact) app (not intra-p))
+           (egaf-market-chart-indicator-bar
+            :key (format "%s-indbar" (or key "kline"))
+            :app app :main-ind m-ind :sub-inds s-inds)))))))
 
 
 (provide 'egaf-market-chart)

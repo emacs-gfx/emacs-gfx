@@ -3,6 +3,7 @@
 // Excel/CSV exports, and clipboard text/code lists.
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { ensureDir } from './http.mjs';
@@ -60,9 +61,27 @@ function decodeSingleBuffer(buf) {
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
     return { text: new TextDecoder('utf-16be').decode(buf.subarray(2)), binary: false };
   }
+  // BOMless UTF-16LE / UTF-16BE (common in Windows Notepad / PowerShell `.ebk` saves)
+  const sampleLen = Math.min(buf.length, 4096);
+  if (sampleLen >= 8 && sampleLen % 2 === 0) {
+    let oddZeroAscii = 0;
+    let evenZeroAscii = 0;
+    const pairs = sampleLen >> 1;
+    for (let i = 0; i < pairs; i++) {
+      const b0 = buf[i * 2];
+      const b1 = buf[i * 2 + 1];
+      if (b0 >= 0x09 && b0 <= 0x7e && b1 === 0) oddZeroAscii += 1;
+      if (b1 >= 0x09 && b1 <= 0x7e && b0 === 0) evenZeroAscii += 1;
+    }
+    if (oddZeroAscii >= Math.max(4, Math.floor(pairs * 0.45))) {
+      return { text: new TextDecoder('utf-16le').decode(buf), binary: false };
+    }
+    if (evenZeroAscii >= Math.max(4, Math.floor(pairs * 0.45))) {
+      return { text: new TextDecoder('utf-16be').decode(buf), binary: false };
+    }
+  }
   // Check null-byte density for binary `.dat` / `.sel` structs
   let nulCount = 0;
-  const sampleLen = Math.min(buf.length, 4096);
   for (let i = 0; i < sampleLen; i++) {
     if (buf[i] === 0) nulCount += 1;
   }
@@ -92,21 +111,66 @@ function decodeSingleBuffer(buf) {
   };
 }
 
-function map7DigitBrokerCode(token) {
-  if (!/^[012]\d{6}$/.test(token)) return '';
+const KNOWN_SH_000_INDICES = new Set([
+  '000001', '000010', '000016', '000036', '000300',
+  '000510', '000688', '000852', '000903', '000905', '000906', '000922', '000985',
+]);
+
+// Detect whether a 7-digit `.ebk`/`.blk` payload uses Tongdaxin `.blk` polarity
+// (`1` = SH, `0` = SZ) or Eastmoney/DZH `.ebk` polarity (`0` = SH, `1` = SZ).
+function detect7DigitPolarity(text) {
+  const matches = String(text || '').match(/\b[012]\d{6}\b/g) || [];
+  let tdxScore = 0; // `1` + unambiguous SH, or `0` + unambiguous SZ
+  let emScore = 0;  // `0` + unambiguous SH, or `1` + unambiguous SZ
+  for (const tok of matches) {
+    const mkt = tok[0];
+    const code = tok.slice(1);
+    const isUnambigSh = /^(60[0135]|68[89]|5[012368]\d|11[0138]|900)/.test(code);
+    const isUnambigSz = /^(00[123]|30[01]|159|16\d|12[378]|399|200)/.test(code);
+    if (mkt === '1' && isUnambigSh) tdxScore += 1;
+    else if (mkt === '0' && isUnambigSz) tdxScore += 1;
+    else if (mkt === '0' && isUnambigSh) emScore += 1;
+    else if (mkt === '1' && isUnambigSz) emScore += 1;
+  }
+  if (emScore > tdxScore) return 'em';
+  if (tdxScore > emScore) return 'tdx';
+  return 'auto';
+}
+
+function map7DigitBrokerCode(token, polarity = 'auto') {
+  if (!/^[0123]\d{6}$/.test(token)) return '';
   const mkt = token[0];
   const code = token.slice(1);
-  if (mkt === '1') {
-    // Market 1 in Tongdaxin `.blk` & `.ebk`: Shanghai (indices `000xxx`, stocks `60xxxx`/`688xxx`, ETFs `51xxxx`/`56xxxx`/`58xxxx`, bonds `11xxxx`)
-    if (/^(000|60[0135]|68[89]|5[012368]\d|11[0138]|900)/.test(code)) return `sh${code}`;
-  } else if (mkt === '0') {
-    // Market 0 in Tongdaxin `.blk` & `.ebk`: Shenzhen (`000..003`, `300/301`, `159/16x`, `12x`, `399`, `200`)
-    if (/^(00[0123]|30[01]|159|16\d|12[378]|399|200)/.test(code)) return `sz${code}`;
-    if (/^(920|8[378]\d|43\d|899)/.test(code)) return `bj${code}`;
-  } else if (mkt === '2') {
-    // Market 2 in Tongdaxin `.blk`: Beijing Stock Exchange
-    if (/^(920|8[378]\d|43\d|899)/.test(code)) return `bj${code}`;
+  // 1. Unambiguous 6-digit exchange ranges (disjoint across SH / SZ / BJ regardless of broker market prefix!)
+  if (/^(60[0135]|68[89]|5[012368]\d|11[0138]|900)/.test(code)) return `sh${code}`;
+  if (/^(00[123]|30[01]|159|16\d|12[378]|399|200)/.test(code)) return `sz${code}`;
+  if (/^(920|8[378]\d|43\d|899)/.test(code)) return `bj${code}`;
+  // 2. `000xxx` overlap (`sh000xxx` SSE indices vs `sz000xxx` SZSE main-board equities)
+  if (/^000\d{3}$/.test(code)) {
+    if (polarity === 'em') {
+      // `0` = SH (`0000001` SSE Index), `1` = SZ (`1000001` Ping An Bank, `1000858` Wuliangye)
+      return mkt === '0' && KNOWN_SH_000_INDICES.has(code) ? `sh${code}` : `sz${code}`;
+    }
+    if (polarity === 'tdx') {
+      // `1` = SH (`1000001` SSE Index), `0` = SZ (`0000001` Ping An Bank)
+      return mkt === '1' ? `sh${code}` : `sz${code}`;
+    }
+    if (mkt === '1') {
+      return KNOWN_SH_000_INDICES.has(code) ? `sh${code}` : `sz${code}`;
+    }
+    return `sz${code}`;
   }
+  return '';
+}
+
+function mapExtendedBrokerCode(token, polarity = 'auto') {
+  // 8-digit 2-char market prefix in Tongdaxin (`01600519`, `00000001`, `00300750`, `02920000`)
+  if (/^0[0123]\d{6}$/.test(token)) {
+    return map7DigitBrokerCode(token.slice(1), polarity);
+  }
+  // 7-digit Tongdaxin HK market 31/33 (`3100700` -> `hk00700`)
+  const hkM = token.match(/^(?:31|33)(\d{5})$/);
+  if (hkM) return `hk${hkM[1]}`;
   return '';
 }
 
@@ -116,9 +180,10 @@ function isPlausible6DigitCnCode(code) {
   );
 }
 
-function parseTokenToSymbol(rawTok, { strictBinary = false } = {}) {
+function parseTokenToSymbol(rawTok, { strictBinary = false, polarity = 'auto' } = {}) {
   const tok = String(rawTok || '')
     .trim()
+    .replace(/^\uFEFF/, '')
     .replace(/^=?"|'$/g, '')
     .replace(/^['"]+|['"]+$/g, '');
   if (!tok) return '';
@@ -143,17 +208,21 @@ function parseTokenToSymbol(rawTok, { strictBinary = false } = {}) {
   if (m) {
     const mkt = Number(m[1]);
     const body = m[2];
-    if (mkt === 31 && /^\d{4,5}$/.test(body)) return `hk${body.padStart(5, '0')}`;
+    if ([31, 33].includes(mkt) && /^\d{4,5}$/.test(body)) return `hk${body.padStart(5, '0')}`;
     if ([74, 75, 76].includes(mkt) && /^[A-Za-z.]{1,7}$/.test(body)) return `yh_${body.toUpperCase()}`;
-    if (mkt === 1 && /^\d{6}$/.test(body)) return `sh${body}`;
-    if (mkt === 0 && /^\d{6}$/.test(body)) return `sz${body}`;
+    if (mkt === 2 && /^\d{6}$/.test(body)) return `bj${body}`;
+    if ((mkt === 1 || mkt === 0) && /^\d{6}$/.test(body)) {
+      return map7DigitBrokerCode(`${mkt}${body}`, polarity) || (mkt === 1 ? `sh${body}` : `sz${body}`);
+    }
   }
 
-  // 3. Tongdaxin `.blk` / `.ebk` 7-digit market-prefixed code (`1600519`, `0000001`, `0159915`, `2899050`)
-  if (/^[012]\d{6}$/.test(tok)) {
-    const s7 = map7DigitBrokerCode(tok);
+  // 3. Tongdaxin / Eastmoney `.blk` / `.ebk` 7-digit or 8-digit market-prefixed code
+  if (/^[0123]\d{6}$/.test(tok)) {
+    const s7 = map7DigitBrokerCode(tok, polarity);
     if (s7) return s7;
   }
+  const sExt = mapExtendedBrokerCode(tok, polarity);
+  if (sExt) return sExt;
 
   // 4. Explicit market prefix/suffix (`sh600519`, `600519.SH`, `00700.HK`, `hk00700`, `NVDA.US`, `yh_NVDA`)
   if (
@@ -246,6 +315,7 @@ function extractCandidatesFromText(text, { ext = '', binary = false } = {}) {
   const jsonHit = !binary ? tryExtractFromStructuredJson(text) : null;
   if (jsonHit) return { ...jsonHit, unresolved_names: [] };
 
+  const polarity = detect7DigitPolarity(text);
   const symbols = [];
   const unresolvedNames = [];
   const groups = [];
@@ -286,14 +356,14 @@ function extractCandidatesFromText(text, { ext = '', binary = false } = {}) {
       if (!ln) continue;
       const cols = ln.split(tableDelim);
       if (cols.length <= codeColIdx) continue;
-      const s = parseTokenToSymbol(cols[codeColIdx]);
+      const s = parseTokenToSymbol(cols[codeColIdx], { polarity });
       if (s) pushSym(s);
     }
     return { format: 'csv-table', symbols, groups, unresolved_names: [] };
   }
 
   for (const rawLine of lines) {
-    const ln = rawLine.trim();
+    const ln = rawLine.trim().replace(/^\uFEFF/, '');
     if (!ln || ln.startsWith('#') || ln.startsWith('//') || ln.startsWith(';')) continue;
 
     // INI section group header `[半导体]` / `[核心持仓]`
@@ -309,7 +379,7 @@ function extractCandidatesFromText(text, { ext = '', binary = false } = {}) {
 
     // Single-token line (`.blk` / `.ebk` / 1-code-per-line `.txt`)
     if (/^[A-Za-z0-9._^$#-]{4,14}$/.test(ln)) {
-      const s = parseTokenToSymbol(ln, { strictBinary: binary });
+      const s = parseTokenToSymbol(ln, { strictBinary: binary, polarity });
       if (s) {
         pushSym(s);
         continue;
@@ -320,8 +390,8 @@ function extractCandidatesFromText(text, { ext = '', binary = false } = {}) {
     // check first 2 columns first so price/volume columns aren't mistaken for stock codes!
     const cols = ln.split(/[\t,;]+|\s{2,}/).map((c) => c.trim()).filter(Boolean);
     if (!binary && cols.length >= 3) {
-      const s0 = parseTokenToSymbol(cols[0]);
-      const s1 = !s0 ? parseTokenToSymbol(cols[1]) : '';
+      const s0 = parseTokenToSymbol(cols[0], { polarity });
+      const s1 = !s0 ? parseTokenToSymbol(cols[1], { polarity }) : '';
       if (s0 || s1) {
         pushSym(s0 || s1);
         continue;
@@ -330,11 +400,11 @@ function extractCandidatesFromText(text, { ext = '', binary = false } = {}) {
 
     // Token scan across line (clipboard lists, Eastmoney `.dat` blocks, mixed text)
     const tokens = ln.match(
-      /(?:0|1|116|105|106|107)[.$][A-Za-z0-9._^]{4,8}|\d{1,3}#[A-Za-z0-9._]{2,8}|(?:sh|sz|bj)\d{6}|\d{6}\.(?:SH|SS|SZ|BJ)|\d{1,5}\.HK|hk\d{4,5}|[A-Za-z]{1,6}\.US|yh_[A-Za-z0-9.^=-]{1,10}|[012]\d{6}|\d{6}|[\u4e00-\u9fa5]{2,8}(?:ETF[\u4e00-\u9fa5]{0,4}|-[A-Z]+)?|[A-Z]{2,5}/gi
+      /(?:0|1|116|105|106|107)[.$][A-Za-z0-9._^]{4,8}|\d{1,3}#[A-Za-z0-9._]{2,8}|(?:sh|sz|bj)\d{6}|\d{6}\.(?:SH|SS|SZ|BJ)|\d{1,5}\.HK|hk\d{4,5}|[A-Za-z]{1,6}\.US|yh_[A-Za-z0-9.^=-]{1,10}|0[0123]\d{6}|(?:31|33)\d{5}|[0123]\d{6}|\d{6}|[\u4e00-\u9fa5]{2,8}(?:ETF[\u4e00-\u9fa5]{0,4}|-[A-Z]+)?|[A-Z]{2,5}/gi
     );
     if (tokens) {
       for (const tok of tokens) {
-        const s = parseTokenToSymbol(tok, { strictBinary: binary });
+        const s = parseTokenToSymbol(tok, { strictBinary: binary, polarity });
         if (s) {
           pushSym(s);
         } else if (!binary && /^[\u4e00-\u9fa5]{2,10}/.test(tok) && unresolvedNames.length < 24) {
@@ -381,6 +451,21 @@ export function parseWatchlistBuffer(rawBuf, ext = '') {
   return { format: fmt, symbols: allSyms, groups: allGroups };
 }
 
+function normalizeUserFilePath(rawPath) {
+  let p = String(rawPath || '').trim();
+  if (
+    p.length >= 2 &&
+    ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'")))
+  ) {
+    p = p.slice(1, -1).trim();
+  }
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/') || p.startsWith('~\\')) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
+
 export async function previewWatchlistImport(
   stateDir,
   { file_path = '', raw_text = '', text = '', resolve_quotes = true } = {}
@@ -390,7 +475,7 @@ export async function previewWatchlistImport(
   let sourceLabel = '粘贴文本';
   let suggestedGroup = '';
 
-  const fp = String(file_path || '').trim();
+  const fp = normalizeUserFilePath(file_path);
   const effText = String(raw_text || text || '');
   if (fp) {
     const resolved = path.resolve(fp);

@@ -212,16 +212,52 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 ;; Toggling off `macd' leaves `(vol kdj rsi)' stacked cleanly
                 (click-id 'mkt-sind-macd)
                 (should (equal (egaf-get app :sub-inds) '(vol kdj rsi)))
+                ;; Top OHLCV strip and bottom K-line indicator bar never overlap!
+                (let ((r-ohlc (egaf-layout-rect app 'mkt-tel-ohlc))
+                      (r-ibar (egaf-layout-rect app 'mkt-kline-ind-bar)))
+                  (should r-ohlc)
+                  (should r-ibar)
+                  (should (>= (nth 1 r-ibar) (+ (nth 1 r-ohlc) (nth 3 r-ohlc)))))
 
-                ;; F5 right dock 4 sub-tabs (`五档' -> `简况' -> `资金' -> `异动').
+                ;; F5 right dock 8-domain switcher (`五档｜盘口(必读·短线·资金·雷达)｜资讯｜公告｜研报｜财务｜资料｜AI').
                 (click-id 'mkt-f5-tabs-brief)
                 (should (eq (egaf-get app :f5-sub) 'brief))
-                (click-id 'mkt-f5-tabs-flow)
-                (should (eq (egaf-get app :f5-sub) 'flow))
-                (click-id 'mkt-f5-tabs-radar)
-                (should (eq (egaf-get app :f5-sub) 'radar))
+                (should (egaf-layout-rect app 'mkt-pankou-subbar))
+                (should (egaf-layout-rect app 'mkt-f5-brief-root))
+                (click-id 'mkt-pankou-shortterm)
+                (should (eq (egaf-get app :pankou-sub) 'shortterm))
                 (should (egaf-layout-rect app 'mkt-f5-radar-scroll))
                 (should (consp (egaf-get app :radar-items)))
+                (click-id 'mkt-pankou-capital)
+                (should (eq (egaf-get app :pankou-sub) 'capital))
+                (should (egaf-layout-rect app 'mkt-f5-flow-root))
+                (click-id 'mkt-pankou-limitradar)
+                (should (eq (egaf-get app :pankou-sub) 'limitradar))
+                (should (egaf-layout-rect app 'mkt-f5-limitradar-root))
+                (click-id 'mkt-pankou-mustread)
+                (should (eq (egaf-get app :pankou-sub) 'mustread))
+                (click-id 'mkt-f5-tabs-news)
+                (should (eq (egaf-get app :f5-sub) 'news))
+                (should (egaf-layout-rect app 'mkt-f5-news-root))
+                (click-id 'mkt-f5-tabs-ann)
+                (should (eq (egaf-get app :f5-sub) 'ann))
+                (should (egaf-layout-rect app 'mkt-f5-ann-root))
+                (click-id 'mkt-f5-tabs-reports)
+                (should (eq (egaf-get app :f5-sub) 'reports))
+                (should (egaf-layout-rect app 'mkt-f5-reports-root))
+                (click-id 'mkt-f5-tabs-finance)
+                (should (eq (egaf-get app :f5-sub) 'finance))
+                (should (egaf-layout-rect app 'mkt-f5-finance-root))
+                (click-id 'mkt-f5-tabs-profile)
+                (should (eq (egaf-get app :f5-sub) 'profile))
+                (should (egaf-layout-rect app 'mkt-f5-profile-root))
+                ;; Right dock 1-click width toggle (`324dp <-> 436dp')
+                (let ((w0 (nth 2 (egaf-layout-rect app 'mkt-f5-dock))))
+                  (click-id 'mkt-f5-wide-toggle)
+                  (should (egaf-get app :f5-dock-wide))
+                  (should (> (nth 2 (egaf-layout-rect app 'mkt-f5-dock)) (+ w0 90.0)))
+                  (click-id 'mkt-f5-wide-toggle)
+                  (should-not (egaf-get app :f5-dock-wide)))
                 (click-id 'mkt-f5-tabs-orderbook)
                 (should (eq (egaf-get app :f5-sub) 'orderbook))
 
@@ -250,15 +286,27 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 (click-id 'mkt-f-mc-large)
                 (should (equal (egaf-get app :scr-mcap) "large"))
 
-                ;; 4. Workspace 3 (`F9资料' Deep Company Research + Centered GPU Announcement Modal + Multi-Stock PK).
+                ;; 4. Workspace 3 (`F9资料' Deep Company Research + 7-Domain Sub-Nav + Centered GPU Modal + PK).
                 (click-id 'mkt-tabs-f9)
                 (should (eq (egaf-get app :tab) 'f9))
+                (should (egaf-layout-rect app 'mkt-f9-subbar))
                 (should (egaf-layout-rect app 'mkt-f9-scroll))
                 (should (egaf-layout-rect app 'mkt-f9-val-band))
                 (should (egaf-layout-rect app 'mkt-f9-peers))
                 (should (consp (plist-get (egaf-get app :f9-data) :peers)))
                 (should (consp (plist-get (egaf-get app :f9-data) :financials)))
                 (should (consp (plist-get (egaf-get app :f9-data) :reports)))
+                (click-id 'mkt-f9-sub-pankou)
+                (should (eq (egaf-get app :f9-sub) 'pankou))
+                (should (egaf-layout-rect app 'mkt-f9-pk-mustread))
+                (should (egaf-layout-rect app 'mkt-f9-pk-capital))
+                (should (egaf-layout-rect app 'mkt-f9-pk-shortterm))
+                (should (egaf-layout-rect app 'mkt-f9-pk-limitradar))
+                (click-id 'mkt-f9-sub-reports)
+                (should (eq (egaf-get app :f9-sub) 'reports))
+                (should (egaf-layout-rect app 'mkt-f9-reports-card))
+                (click-id 'mkt-f9-sub-overview)
+                (should (eq (egaf-get app :f9-sub) 'overview))
                 ;; Announcement opens as a centered EGAF GPU Modal (NO raw plain-text buffer split!).
                 (egaf-market-api-open-announcement
                  app (car (plist-get (egaf-get app :f9-data) :announcements)))
@@ -3370,18 +3418,35 @@ process.stdout.write(JSON.stringify({
                       (let ((sw-cmd (lookup-key wl-sub [wl-1])))
                         (should (commandp sw-cmd))))
 
-                    ;; 4. Collapsible Bottom Watchlist Holdings / Pinned Footer.
-                    (should (egaf-layout-rect app 'mkt-wftr-box))
-                    (egaf-market-api-toggle-pin-symbol app "hk00700")
+                    ;; 4. Bottom Statusbar Independent Pinned / Holdings Ticker Strip
+                    ;;    (never placed in floating window or watchlist sidebar, and never
+                    ;;     falling back to duplicating the currently selected stock!).
+                    (should-not (egaf-layout-rect app 'mkt-wftr-box))
+                    ;; Clear real-holdings first: with 0 pinned & 0 real holdings, statusbar
+                    ;; must NOT show any redundant active-stock ticker strip!
+                    (egaf-set app :real-holdings nil)
+                    (egaf-set app :pinned-symbols nil)
                     (egaf-refresh app)
-                    (should (equal (egaf-get app :pinned-symbols) '("hk00700")))
-                    (click-id 'mkt-wftr-row-0)
+                    (should (egaf-layout-rect app 'mkt-sb-pin-btn))
+                    (should-not (egaf-layout-rect app 'mkt-sb-pin-strip))
+                    ;; With real holdings and 0 explicit pins, shows holdings on bottom statusbar.
+                    (egaf-set app :real-holdings
+                              '(:total_value_cny 120000.0 :total_pnl_cny 8600.0
+                                :items ((:symbol "sh600519" :name "贵州茅台" :qty 100 :cost 1500.0 :last 1586.0 :today_pct 1.25))))
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'mkt-sb-pin-strip))
+                    (should (egaf-layout-rect app 'mkt-sb-pin-0))
+                    ;; Explicit multi-stock pinning overrides and switches symbol on real click.
+                    (egaf-market-api-toggle-pin-symbol app "hk00700")
+                    (egaf-market-api-toggle-pin-symbol app "yh_NVDA")
+                    (egaf-refresh app)
+                    (should (equal (egaf-get app :pinned-symbols) '("hk00700" "yh_NVDA")))
+                    (should (egaf-layout-rect app 'mkt-sb-pin-0))
+                    (should (egaf-layout-rect app 'mkt-sb-pin-1))
+                    (click-id 'mkt-sb-pin-0)
                     (should (equal (egaf-get app :selected-symbol) "hk00700"))
-                    (click-id 'mkt-wftr-toggle)
-                    (should-not (egaf-get app :watch-footer-open))
-                    (should (eq (plist-get (egaf-market-api-load-settings) :watch_footer_open) :false))
-                    (click-id 'mkt-wftr-toggle)
-                    (should (egaf-get app :watch-footer-open))
+                    (click-id 'mkt-sb-pin-1)
+                    (should (equal (egaf-get app :selected-symbol) "yh_NVDA"))
 
                     ;; 5. Org Timeframe Deep-Links (`[[market:sym::period]]') & Inline Vector SVG Chart.
                     (egaf-market-org-open-link "sh601899::1D")
@@ -3406,18 +3471,26 @@ process.stdout.write(JSON.stringify({
                             (should (string-match-p "\\[\\[file:market-charts/.*\\.svg\\]\\]" org-txt))))
                         (set-buffer-modified-p nil)))
 
-                    ;; 6. Structural `1d'/`5d' Intraday Invariant & Migration v10 Self-Heal:
-                    ;;    Poisoned `1d' series (`mode:"candle"' + `MM-DD HH:MM' 5m bars) is rejected
-                    ;;    by C SQLite reader and purged by Worker v10 while keeping `1D' intact.
+                    ;; 6. Structural `1d'/`5d' Intraday Invariant, True `HH:MM' Slot Mapping,
+                    ;;    F5 Stream Merge Preservation, Stale `ticks_cache' Guard & `.ebk' Dual-Polarity Import:
+                    (should (= 0 (egaf-market-ui--intraday-1d-slot '(:day "09:30") 'cn-1d 99)))
+                    (should (= 120 (egaf-market-ui--intraday-1d-slot '(:day "11:30") 'cn-1d 99)))
+                    (should (= 180 (egaf-market-ui--intraday-1d-slot '(:day "14:00") 'cn-1d 99)))
+                    (should (= 240 (egaf-market-ui--intraday-1d-slot '(:day "15:00") 'cn-1d 0)))
+                    (let ((merged-f5 (egaf-market-api--merge-f5
+                                      '(:symbol "sz300347" :pe_dyn -97.58 :main_inflow -35242210 :vol_ratio 0.82)
+                                      '(:symbol "sz300347" :avg_price 41.54 :vol_ratio nil))))
+                      (should (equal (plist-get merged-f5 :pe_dyn) -97.58))
+                      (should (equal (plist-get merged-f5 :main_inflow) -35242210))
+                      (should (equal (plist-get merged-f5 :vol_ratio) 0.82))
+                      (should (equal (plist-get merged-f5 :avg_price) 41.54)))
                     (when (and (egaf-db-available-p) (executable-find "node"))
                       (let* ((heal-dir (expand-file-name "v10-heal" tmp-dir))
                              (_ (make-directory heal-dir t))
                              (db-file (expand-file-name "market.sqlite" heal-dir))
-                             (storage-url (concat "file://"
-                                                  (expand-file-name
-                                                   "scripts/lib/storage.mjs"
-                                                   (file-name-directory
-                                                    (locate-library "egaf-market"))))))
+                             (pkg-root (file-name-directory (locate-library "egaf-market")))
+                             (storage-path (expand-file-name "scripts/lib/storage.mjs" pkg-root))
+                             (wlio-path (expand-file-name "scripts/lib/watchlist-io.mjs" pkg-root)))
                         (let ((db (sqlite-open db-file)))
                           (unwind-protect
                               (progn
@@ -3425,25 +3498,83 @@ process.stdout.write(JSON.stringify({
                                 (sqlite-execute db "INSERT INTO _egaf_meta VALUES ('schema_version', '9', 1798500000000);")
                                 (sqlite-execute db "CREATE TABLE _egaf_watermarks (scope TEXT NOT NULL, series_key TEXT NOT NULL, min_cursor TEXT DEFAULT '', max_cursor TEXT DEFAULT '', item_count INTEGER DEFAULT 0, exhausted_head INTEGER DEFAULT 0, meta_json TEXT DEFAULT '{}', updated_at INTEGER NOT NULL, PRIMARY KEY (scope, series_key));")
                                 (sqlite-execute db "CREATE TABLE symbol_meta (symbol TEXT PRIMARY KEY, name TEXT NOT NULL, market TEXT DEFAULT '', type_label TEXT DEFAULT '', decimals INTEGER, updated_at INTEGER NOT NULL);")
+                                (sqlite-execute db "CREATE TABLE ticks_cache (symbol TEXT NOT NULL, trade_date TEXT NOT NULL, prev_close REAL, ticks_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (symbol, trade_date));")
+                                (sqlite-execute db "INSERT INTO ticks_cache VALUES ('sh603259', '2020-01-02', 150.0, '[{\"time\":\"15:00:00\",\"price\":151.0,\"vol\":88,\"dir\":\"B\"}]', 1577952600000);")
                                 (sqlite-execute db "CREATE TABLE ohlcv_bars (symbol TEXT NOT NULL, period TEXT NOT NULL, adj TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL, open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL DEFAULT 0, amount REAL DEFAULT 0, avg REAL, turnover REAL, amplitude REAL, change_pct REAL, change_amt REAL, PRIMARY KEY (symbol, period, adj, ts)) WITHOUT ROWID;")
                                 (sqlite-execute db "INSERT INTO ohlcv_bars (symbol, period, adj, ts, day, open, high, low, close, volume) VALUES ('sz300347', '1d', 'qfq', '2026-12-29 09:35', '12-29 09:35', 41.48, 42.18, 41.42, 41.79, 7066);")
                                 (sqlite-execute db "INSERT INTO _egaf_watermarks VALUES ('ohlcv', 'sz300347:1d:qfq', '2026-12-29 09:35', '2026-12-29 09:35', 1, 0, '{\"mode\":\"candle\",\"prev_close\":41.67}', 1798500000000);")
                                 (sqlite-execute db "INSERT INTO ohlcv_bars (symbol, period, adj, ts, day, open, high, low, close, volume) VALUES ('sz300347', '1D', 'qfq', '2026-12-29', '2026-12-29', 41.48, 42.32, 40.85, 41.19, 175000);")
                                 (sqlite-execute db "INSERT INTO _egaf_watermarks VALUES ('ohlcv', 'sz300347:1D:qfq', '2026-12-29', '2026-12-29', 1, 0, '{\"mode\":\"candle\",\"prev_close\":41.67}', 1798500000000);"))
                             (sqlite-close db)))
-                        ;; C SQLite direct reader rejects poisoned `1d' rows even before v10 runs.
+                        ;; C SQLite direct reader rejects poisoned `1d' rows AND stale previous-day `ticks_cache' rows!
                         (let ((egaf-market-state-dir heal-dir)
                               (egfx-default-backend 'native))
-                          (should-not (egaf-market-api--read-local-kline app "sz300347" "1d" "qfq" nil)))
-                        ;; Opening DB via `storage.mjs' runs Migration v10: purges poisoned `1d', preserves `1D'.
-                        (should (= 0 (call-process
-                                      "node" nil nil nil "--input-type=module" "-e"
-                                      (format "import { queryOhlcvBars, closeAllDbs } from %S;
+                          (should-not (egaf-market-api--read-local-kline app "sz300347" "1d" "qfq" nil))
+                          (should-not (egaf-market-api--read-local-dock-ticks "sh603259")))
+                        ;; Opening DB via `storage.mjs' runs Migration v10 + verifies `.ebk' dual-polarity & quoted paths.
+                        (let ((ebk-em (expand-file-name "自选股.EBK" heal-dir))
+                              (ebk-u16 (expand-file-name "utf16.ebk" heal-dir))
+                              (verify-mjs (expand-file-name "verify-v10.mjs" heal-dir)))
+                          (let ((coding-system-for-write 'utf-8-unix))
+                            (with-temp-file ebk-em
+                              (insert "\r\n0600519\r\n1000858\r\n1300750\r\n1159915\r\n3100700\r\n")))
+                          (let ((coding-system-for-write 'utf-16le))
+                            (with-temp-file ebk-u16
+                              (insert "1600519\r\n0000001\r\n0300750\r\n02920000\r\n")))
+                          (let ((coding-system-for-write 'utf-8-unix))
+                            (with-temp-file verify-mjs
+                              (insert
+                               (format "import { pathToFileURL } from 'node:url';
+const { queryOhlcvBars, closeAllDbs } = await import(pathToFileURL(%S).href);
+const { previewWatchlistImport } = await import(pathToFileURL(%S).href);
 const r1d = queryOhlcvBars(%S, 'sz300347', '1d', 'qfq');
 const r1D = queryOhlcvBars(%S, 'sz300347', '1D', 'qfq');
+const p1 = await previewWatchlistImport(%S, { file_path: '\"' + %S + '\"', resolve_quotes: false });
+const p2 = await previewWatchlistImport(%S, { file_path: %S, resolve_quotes: false });
 closeAllDbs();
-if (r1d.bars.length !== 0 || r1d.mode !== 'intraday' || r1D.bars.length !== 1 || r1D.mode !== 'candle') process.exit(1);"
-                                              storage-url heal-dir heal-dir)))))))
+const want1 = 'sh600519,sz000858,sz300750,sz159915,hk00700';
+const want2 = 'sh600519,sz000001,sz300750,bj920000';
+if (r1d.bars.length !== 0 || r1d.mode !== 'intraday' || r1D.bars.length !== 1 || r1D.mode !== 'candle') process.exit(1);
+if (p1.symbols.join(',') !== want1) { console.error('p1 mismatch:', p1.symbols); process.exit(2); }
+if (p2.symbols.join(',') !== want2) { console.error('p2 mismatch:', p2.symbols); process.exit(3); }\n"
+                                       storage-path wlio-path heal-dir heal-dir
+                                       heal-dir ebk-em heal-dir ebk-u16))))
+                          (let* ((db-mod (egaf-db-node-module))
+                                 (process-environment
+                                  (if (and (stringp db-mod) (file-exists-p db-mod))
+                                      (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                                    process-environment)))
+                            (should (= 0 (call-process "node" nil nil nil verify-mjs)))))))
+                    ;; 7. Eastmoney-Grade 6-Domain Right Dock (`盘口` 4 modules + 资讯/公告/研报/财务/资料)
+                    ;;    & 1-click isomorphic wide F9 jump + `< 520dp' High/Low.
+                    (click-id 'mkt-f5-tabs-brief)
+                    (should (egaf-layout-rect app 'mkt-f5-brief-root))
+                    (should (consp (plist-get (egaf-get app :stock-brief) :boards)))
+                    (should (consp (plist-get (egaf-get app :stock-brief) :industry_boards)))
+                    (should (consp (plist-get (egaf-get app :stock-brief) :fund_holders)))
+                    (click-id 'mkt-pankou-capital)
+                    (should (egaf-layout-rect app 'mkt-f5-flow-root))
+                    (should (egaf-layout-rect app 'mkt-f5-flow-bars))
+                    (should (egaf-layout-rect app 'mkt-f5-intraday-flow))
+                    (click-id 'mkt-f5-expand-f9)
+                    (should (eq (egaf-get app :tab) 'f9))
+                    (should (eq (egaf-get app :f9-sub) 'pankou))
+                    (should (egaf-layout-rect app 'mkt-f9-pk-mustread))
+                    (click-id 'mkt-f9-back)
+                    (should (eq (egaf-get app :tab) 'terminal))
+                    (click-id 'mkt-f5-tabs-orderbook)
+                    (let ((cv (egaf-canvas-of app)))
+                      (when cv (egfx-configure cv :width 500 :height 720)))
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'mkt-hero-px))
+                    ;; 8. Worker startup re-entrancy guard & zero `buffer-list-update-hook' registration.
+                    (let ((client (egaf-get app :client)))
+                      (should-not (memq (egaf-market-client-bg-reveal-fn client)
+                                        buffer-list-update-hook))
+                      (setf (egaf-market-client-starting-proc client) t)
+                      (unwind-protect
+                          (should-error (egaf-market-api--ensure-worker client))
+                        (setf (egaf-market-client-starting-proc client) nil))))
                 (when (egaf-live-p app) (egaf-unmount app))
                 (when (buffer-live-p buf) (kill-buffer buf))))))
       (egaf-db-close-all)

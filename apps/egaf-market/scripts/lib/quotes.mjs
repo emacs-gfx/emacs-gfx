@@ -4,7 +4,9 @@ import {
   cacheGet, cacheSet, lastGoodGet, toNum, roundN, fetchText, fetchEmJsonWithMirror,
 } from './http.mjs';
 import {
-  getCachedTicks, putCachedTicks, getCachedDataset, putCachedDataset, isCnPostCloseSettled,
+  getCachedTicks, putCachedTicks, getCachedDataset, putCachedDataset,
+  isCnPostCloseSettled, latestCnTradeDateYmd, isLatestCnSessionSettled,
+  queryOhlcvBars,
 } from './storage.mjs';
 import { liveStream } from './live-state.mjs';
 import {
@@ -474,7 +476,63 @@ async function fetchSinaFxQuote(sym) {
   };
 }
 
-async function fetchQuotesMap(rawSymbols) {
+async function fetchTencentCnBatch(symbols) {
+  const cnSyms = (symbols || []).filter((s) => /^(sh|sz|bj)\d{6}$/.test(s));
+  if (!cnSyms.length) return {};
+  const url = `https://qt.gtimg.cn/q=${cnSyms.join(',')}`;
+  const txt = await fetchText(url, { encoding: 'gb18030', timeoutMs: 3200 });
+  const out = {};
+  for (const rawLine of txt.split(';')) {
+    const line = rawLine.trim();
+    if (!line.startsWith('v_')) continue;
+    const eq = line.indexOf('=');
+    if (eq < 0) continue;
+    const sym = line.slice(2, eq).trim();
+    if (!/^(sh|sz|bj)\d{6}$/.test(sym)) continue;
+    const body = line.slice(eq + 1).trim().replace(/^"|"$/g, '');
+    const f = body.split('~');
+    if (f.length < 35) continue;
+    const prev = posNum(f[4]);
+    const bid1 = posNum(f[9]);
+    const ask1 = posNum(f[19]);
+    const auctionMatch =
+      !posNum(f[3]) && bid1 && ask1 && Math.abs(bid1 - ask1) < 1e-4 ? bid1 : null;
+    const last = posNum(f[3]) ?? auctionMatch ?? prev;
+    if (last === null) continue;
+    const fundP = isCnFundSym(sym);
+    if (fundP && f[1]) rememberCanonicalName(sym, f[1]);
+    const vol = normalizeProviderVolume(sym, f[6], 'tencent-quote');
+    const amt = normalizeProviderAmount(sym, f[37], 'tencent-quote');
+    const valid = last !== null && prev !== null && prev > 0;
+    const ts = String(f[30] || '').trim();
+    const hms =
+      ts.length >= 14
+        ? `${ts.slice(8, 10)}:${ts.slice(10, 12)}:${ts.slice(12, 14)}`
+        : normalizeTimeHms(ts);
+    out[sym] = {
+      symbol: sym,
+      name: (fundP && getCanonicalName(sym)) || f[1] || sym,
+      market: marketTagOf(sym),
+      decimals: fundP ? 3 : null,
+      last,
+      prev_close: prev,
+      open: posNum(f[5]),
+      high: posNum(f[33]),
+      low: posNum(f[34]),
+      change: toNum(f[31]) ?? (valid ? roundN(last - prev, 4) : 0),
+      change_pct: toNum(f[32]) ?? (valid ? roundN(((last - prev) / prev) * 100, 2) : 0),
+      volume: vol,
+      amount: amt,
+      avg_price: canonicalVwapFromVolAmt(sym, vol, amt),
+      bid: bid1,
+      ask: ask1,
+      time: hms,
+    };
+  }
+  return out;
+}
+
+async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
   const normList = [];
   for (const s of rawSymbols || []) {
     try {
@@ -490,6 +548,7 @@ async function fetchQuotesMap(rawSymbols) {
   const needUs = [];
   for (const sym of normList) {
     if (
+      !force &&
       liveStream.active &&
       liveStream.symbol === sym &&
       liveStream.quote &&
@@ -498,7 +557,7 @@ async function fetchQuotesMap(rawSymbols) {
       out[sym] = liveStream.quote;
       continue;
     }
-    const hit = cacheGet(`q:${sym}`, 650);
+    const hit = !force ? cacheGet(`q:${sym}`, 650) : null;
     if (hit) {
       out[sym] = hit;
       continue;
@@ -516,7 +575,16 @@ async function fetchQuotesMap(rawSymbols) {
         for (const [k, v] of Object.entries(map)) {
           out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
         }
-      } catch { /* ignore partial failure */ }
+      } catch { /* failover to Tencent batch below */ }
+      const remCn = needSina.filter((s) => !out[s] && /^(sh|sz|bj)\d{6}$/.test(s));
+      if (remCn.length) {
+        try {
+          const tcMap = await fetchTencentCnBatch(remCn);
+          for (const [k, v] of Object.entries(tcMap)) {
+            out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
+          }
+        } catch { /* ignore partial failure */ }
+      }
     })(),
     (async () => {
       if (!needHk.length) return;
@@ -566,7 +634,7 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
   if (
     liveStream.active &&
     liveStream.symbol === sym &&
-    liveStream.f5 &&
+    liveStream.f5?._full_f5 === true &&
     Date.now() - liveStream.lastEventAt < 5000 &&
     (!isCnEquityLotHands(sym) ||
       liveStream.f5.asks?.length > 0 ||
@@ -608,11 +676,53 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
     debt_ratio: null,
     industry: '',
     region: '',
+    concepts: [],
+    pe_static: null,
+    ps_ttm: null,
+    div_yield: null,
+    eps_ttm: null,
+    eps: null,
+    bps: null,
+    total_shares: null,
+    float_shares: null,
+    lot_size: null,
+    holder_count: null,
+    hk_peer_code: '',
+    limit_rule: '',
+    cur_lots: null,
+    entity_pct: null,
+    after_vol: null,
+    after_amt: null,
+    chg_3d: null,
+    chg_5d: null,
+    chg_10d: null,
+    chg_20d: null,
+    chg_60d: null,
+    chg_120d: null,
+    chg_1y: null,
+    chg_ytd: null,
+    high_52w: null,
+    low_52w: null,
+    hist_high: null,
+    hist_low: null,
+    main_in: null,
+    main_out: null,
     main_inflow: null,
+    main_net_pct: null,
+    super_in: null,
+    super_out: null,
     super_inflow: null,
+    large_in: null,
+    large_out: null,
     large_inflow: null,
+    med_in: null,
+    med_out: null,
     med_inflow: null,
+    small_in: null,
+    small_out: null,
     small_inflow: null,
+    net_5d: null,
+    net_20d: null,
     ticks: [],
   };
 
@@ -671,6 +781,35 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
             if (f[45]) out.total_cap = roundN(toNum(f[45], 0) * 1e8, 0);
             out.pb = toNum(f[46]) ?? out.pb;
           }
+          if (f.length > 53) {
+            out.avg_price = posNum(f[51]) ?? out.avg_price;
+            out.pe_dyn = toNum(f[52]) ?? out.pe_dyn;
+            out.pe_static = toNum(f[53]) ?? out.pe_static;
+          }
+          if (f.length > 73) {
+            if (posNum(f[58])) out.after_amt = roundN(posNum(f[58]) * 1e4, 0);
+            out.after_vol = posNum(f[59]) ?? out.after_vol;
+            out.chg_ytd = toNum(f[62]) ?? out.chg_ytd;
+            out.chg_5d = toNum(f[63]) ?? out.chg_5d;
+            out.div_yield = posNum(f[64]) ?? out.div_yield;
+            out.high_52w = posNum(f[67]) ?? out.high_52w;
+            out.low_52w = posNum(f[68]) ?? out.low_52w;
+            out.chg_10d = toNum(f[69]) ?? out.chg_10d;
+            out.chg_20d = toNum(f[70]) ?? out.chg_20d;
+            out.chg_60d = toNum(f[71]) ?? out.chg_60d;
+            out.float_shares = posNum(f[72]) ?? out.float_shares;
+            out.total_shares = posNum(f[73]) ?? out.total_shares;
+          }
+          const tLast = posNum(f[3]);
+          const tPrev = posNum(f[4]);
+          const tOpen = posNum(f[5]);
+          if (tLast && tPrev && tOpen) {
+            out.entity_pct = roundN(((tLast - tOpen) / tPrev) * 100, 2);
+          }
+          if (out.eps_ttm === null && tLast && out.pe_ttm && Math.abs(out.pe_ttm) > 0.01) {
+            out.eps_ttm = roundN(tLast / out.pe_ttm, 3);
+            if (out.eps === null) out.eps = out.eps_ttm;
+          }
           if (/^(sh|sz|bj)\d{6}$/.test(sym)) {
             out.limit_up = posNum(f[47]);
             out.limit_down = posNum(f[48]);
@@ -682,51 +821,168 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
     (async () => {
       if (!secid) return;
       try {
+        // Use `/api/qt/ulist.np/get` (~11ms, immune to `/api/qt/stock/get` WAF drops)
         const fields =
-          'f43,f44,f45,f46,f47,f48,f49,f50,f51,f52,f57,f58,f60,f71,f84,f85,f92,f116,f117,f127,f128,f137,f140,f143,f146,f149,f161,f162,f163,f164,f167,f168,f169,f170,f171,f173,f183,f184,f185,f186,f187,f188,f191,f192';
+          'f2,f3,f4,f5,f6,f7,f8,f9,f10,f12,f14,f15,f16,f17,f18,f20,f21,f23,f24,f25,f30,f33,f34,f35,f37,f38,f39,f40,f41,f45,f46,f48,f49,f57,f62,f64,f65,f66,f69,f70,f71,f72,f75,f76,f77,f78,f81,f82,f83,f84,f87,f100,f102,f103,f109,f110,f112,f113,f114,f115,f129,f130,f160,f164,f173,f184,f265,f267';
         const d = (
           await fetchEmJsonWithMirror(
-            `https://push2.eastmoney.com/api/qt/stock/get?fltt=2&invt=2&secid=${secid}&fields=${fields}`,
-            { timeoutMs: 1400 }
+            `https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=${secid}&fields=${fields}`,
+            { timeoutMs: 1800 }
           )
-        )?.data;
+        )?.data?.diff?.[0];
         if (d) {
           const v = (x) => (x === '-' || x === undefined || x === null ? null : toNum(x));
           const vp = (x) => {
             const n = v(x);
             return n !== null && n > 0 ? n : null;
           };
-          out.avg_price = vp(d.f71) ?? out.avg_price;
-          out.vol_ratio = vp(d.f50) ?? out.vol_ratio;
-          out.limit_up = vp(d.f51) ?? out.limit_up;
-          out.limit_down = vp(d.f52) ?? out.limit_down;
-          out.outer_vol = v(d.f49) ?? out.outer_vol;
-          out.inner_vol = v(d.f161) ?? out.inner_vol;
-          out.total_cap = v(d.f116) ?? out.total_cap;
-          out.float_cap = v(d.f117) ?? out.float_cap;
-          out.pe_dyn = v(d.f162) ?? out.pe_dyn;
-          out.pe_ttm = v(d.f164) ?? v(d.f162) ?? out.pe_ttm;
-          out.pb = v(d.f167) ?? out.pb;
-          out.turnover_pct = v(d.f168) ?? out.turnover_pct;
-          out.amplitude_pct = v(d.f171) ?? out.amplitude_pct;
-          out.roe = v(d.f173) ?? out.roe;
-          out.revenue = v(d.f183) ?? out.revenue;
-          out.rev_yoy = v(d.f184) ?? out.rev_yoy;
-          out.profit_yoy = v(d.f185) ?? out.profit_yoy;
-          out.gross_margin = v(d.f186) ?? out.gross_margin;
-          out.net_margin = v(d.f187) ?? out.net_margin;
-          out.debt_ratio = v(d.f188) ?? out.debt_ratio;
-          if (out.weibi === null) out.weibi = v(d.f191);
-          if (out.weicha === null) out.weicha = v(d.f192);
-          if (d.f127 && d.f127 !== '-') out.industry = String(d.f127);
-          if (d.f128 && d.f128 !== '-') out.region = String(d.f128);
-          out.main_inflow = v(d.f137);
-          out.super_inflow = v(d.f140);
-          out.large_inflow = v(d.f143);
-          out.med_inflow = v(d.f146);
-          out.small_inflow = v(d.f149);
+          out.vol_ratio = vp(d.f10) ?? out.vol_ratio;
+          out.outer_vol = vp(d.f34) ?? out.outer_vol;
+          out.inner_vol = vp(d.f35) ?? out.inner_vol;
+          out.cur_lots = vp(d.f30) ?? out.cur_lots;
+          out.total_shares = vp(d.f38) ?? out.total_shares;
+          out.float_shares = vp(d.f39) ?? out.float_shares;
+          out.total_cap = vp(d.f20) ?? out.total_cap;
+          out.float_cap = vp(d.f21) ?? out.float_cap;
+          out.pe_dyn = v(d.f9) ?? out.pe_dyn;
+          out.pe_static = v(d.f114) ?? out.pe_static;
+          out.pe_ttm = v(d.f115) ?? v(d.f9) ?? out.pe_ttm;
+          out.pb = v(d.f23) ?? out.pb;
+          out.ps_ttm = v(d.f130) !== null ? roundN(v(d.f130), 2) : out.ps_ttm;
+          out.eps = v(d.f112) !== null ? roundN(v(d.f112), 3) : out.eps;
+          out.eps_ttm = v(d.f112) !== null ? roundN(v(d.f112), 3) : out.eps_ttm;
+          out.bps = v(d.f113) !== null ? roundN(v(d.f113), 2) : out.bps;
+          out.roe = v(d.f37) !== null ? roundN(v(d.f37), 2) : (v(d.f173) ?? out.roe);
+          out.turnover_pct = v(d.f8) ?? out.turnover_pct;
+          out.amplitude_pct = v(d.f7) ?? out.amplitude_pct;
+          out.chg_5d = v(d.f109) ?? out.chg_5d;
+          out.chg_10d = v(d.f160) ?? out.chg_10d;
+          out.chg_20d = v(d.f110) ?? out.chg_20d;
+          out.chg_60d = v(d.f24) ?? out.chg_60d;
+          out.chg_ytd = v(d.f25) ?? out.chg_ytd;
+          const openPx = vp(d.f17);
+          const lastPx = vp(d.f2);
+          const prevPx = vp(d.f18);
+          if (openPx && lastPx && prevPx) {
+            out.entity_pct = roundN(((lastPx - openPx) / prevPx) * 100, 2);
+          }
+          if (!out.avg_price && vp(d.f6) && vp(d.f5)) {
+            const mult = isCnEquityLotHands(sym) ? cnLotMultiplier(sym) : 1;
+            const av = d.f6 / (d.f5 * mult);
+            if (lastPx && av > lastPx * 0.5 && av < lastPx * 1.5) {
+              out.avg_price = roundN(av, isCnFundSym(sym) ? 3 : 2);
+            }
+          }
+          out.revenue = v(d.f40) ?? out.revenue;
+          out.rev_yoy = v(d.f41) !== null ? roundN(v(d.f41), 2) : out.rev_yoy;
+          out.profit_yoy = v(d.f46) !== null ? roundN(v(d.f46), 2) : out.profit_yoy;
+          out.gross_margin = v(d.f49) !== null ? roundN(v(d.f49), 2) : out.gross_margin;
+          out.net_margin = v(d.f129) !== null ? roundN(v(d.f129), 2) : out.net_margin;
+          out.debt_ratio = v(d.f57) !== null ? roundN(v(d.f57), 2) : out.debt_ratio;
+          if (out.weibi === null && v(d.f33) !== null) out.weibi = roundN(v(d.f33), 2);
+          if (d.f100 && d.f100 !== '-') out.industry = String(d.f100);
+          if (d.f265 && d.f265 !== '-') out.industry_code = String(d.f265);
+          if (d.f102 && d.f102 !== '-') out.region = String(d.f102);
+          if (d.f103 && d.f103 !== '-') {
+            out.concepts = String(d.f103)
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 12);
+          }
+          out.super_in = v(d.f64);
+          out.super_out = v(d.f65);
+          out.super_inflow = v(d.f66);
+          out.large_in = v(d.f70);
+          out.large_out = v(d.f71);
+          out.large_inflow = v(d.f72);
+          if (out.super_in !== null && out.large_in !== null) {
+            out.main_in = roundN(out.super_in + out.large_in, 0);
+          }
+          if (out.super_out !== null && out.large_out !== null) {
+            out.main_out = roundN(out.super_out + out.large_out, 0);
+          }
+          out.main_inflow = v(d.f62);
+          out.main_net_pct = v(d.f184);
+          out.med_in = v(d.f76);
+          out.med_out = v(d.f77);
+          out.med_inflow = v(d.f78);
+          out.small_in = v(d.f82);
+          out.small_out = v(d.f83);
+          out.small_inflow = v(d.f84);
+          out.net_5d = v(d.f164);
         }
       } catch { /* optional */ }
+      // WAF-proof Sina real-time 4-tier capital flow fallback when `push2.eastmoney.com` resets sockets
+      if (
+        out.main_inflow === null &&
+        /^(sh|sz|bj)\d{6}$/.test(sym) &&
+        !/^(sh000|sz399|bj899|sh51|sh56|sh58|sz15|sz16)/.test(sym)
+      ) {
+        await Promise.all([
+          (async () => {
+            try {
+              const rt = JSON.parse(
+                await fetchText(
+                  `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssi_ssfx_flzjtj?daima=${sym}`,
+                  { headers: SINA_HEADERS, timeoutMs: 2200, retries: 1 }
+                )
+              );
+              const r0In = toNum(rt?.r0_in);
+              const r0Out = toNum(rt?.r0_out);
+              const r1In = toNum(rt?.r1_in);
+              const r1Out = toNum(rt?.r1_out);
+              const r2In = toNum(rt?.r2_in);
+              const r2Out = toNum(rt?.r2_out);
+              const r3In = toNum(rt?.r3_in);
+              const r3Out = toNum(rt?.r3_out);
+              if (r0In !== null && r0Out !== null && r1In !== null && r1Out !== null) {
+                out.super_in = roundN(r0In, 0);
+                out.super_out = roundN(r0Out, 0);
+                out.super_inflow = roundN(r0In - r0Out, 0);
+                out.large_in = roundN(r1In, 0);
+                out.large_out = roundN(r1Out, 0);
+                out.large_inflow = roundN(r1In - r1Out, 0);
+                out.main_in = roundN(r0In + r1In, 0);
+                out.main_out = roundN(r0Out + r1Out, 0);
+                out.main_inflow = roundN(out.main_in - out.main_out, 0);
+                if (r2In !== null && r2Out !== null) {
+                  out.med_in = roundN(r2In, 0);
+                  out.med_out = roundN(r2Out, 0);
+                  out.med_inflow = roundN(r2In - r2Out, 0);
+                }
+                if (r3In !== null && r3Out !== null) {
+                  out.small_in = roundN(r3In, 0);
+                  out.small_out = roundN(r3Out, 0);
+                  out.small_inflow = roundN(r3In - r3Out, 0);
+                }
+                const totTurn = (r0In || 0) + (r1In || 0) + (r2In || 0) + (r3In || 0);
+                if (out.main_net_pct === null && totTurn > 0) {
+                  out.main_net_pct = roundN((out.main_inflow / totTurn) * 100, 2);
+                }
+              }
+            } catch { /* optional */ }
+          })(),
+          (async () => {
+            if (out.net_5d !== null) return;
+            try {
+              const mf5 = JSON.parse(
+                await fetchText(
+                  `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb?page=1&num=5&sort=opendate&asc=0&daima=${sym}`,
+                  { headers: SINA_HEADERS, timeoutMs: 2200, retries: 1 }
+                )
+              );
+              if (Array.isArray(mf5) && mf5.length) {
+                let sum5 = 0;
+                for (const it of mf5.slice(0, 5)) {
+                  sum5 += toNum(it?.r0_net, 0) + toNum(it?.r1_net, 0);
+                }
+                out.net_5d = roundN(sum5, 0);
+              }
+            } catch { /* optional */ }
+          })(),
+        ]);
+      }
     })(),
     (async () => {
       if (!secid) return;
@@ -780,7 +1036,65 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
     })(),
   ]);
 
-  if (out.industry) {
+  if (/^(sh|sz|bj)\d{6}$/.test(sym) && !/^(sh000|sz399|bj899)/.test(sym)) {
+    const nm = getCanonicalName(sym, stateDir) || baseQuote?.name || '';
+    out.limit_rule = /^bj/.test(sym)
+      ? '±30%'
+      : /^(sh68[89]|sz30[01])/.test(sym)
+        ? '±20%'
+        : /ST/i.test(nm)
+          ? '±5%'
+          : '±10%';
+    if (!out.lot_size) out.lot_size = 100;
+  } else if (sym.startsWith('hk') || sym.startsWith('yh_')) {
+    out.limit_rule = '无涨跌幅限制';
+  }
+
+  // Sub-millisecond SQLite `1D` qfq bar enrichment for 3D / 120D (6M) / All-Time High-Low
+  // (and fallback stage returns for HK/US where Eastmoney `f119..f510` may be absent).
+  try {
+    const kl1d = stateDir ? queryOhlcvBars(stateDir, sym, '1D', 'qfq', { limit: 1500 }) : null;
+    const dbars = kl1d?.bars;
+    if (Array.isArray(dbars) && dbars.length >= 4) {
+      const n = dbars.length;
+      const curClose = toNum(baseQuote?.last) ?? toNum(dbars[n - 1]?.close);
+      const retAt = (back) => {
+        if (!curClose || n - 1 - back < 0) return null;
+        const ref = toNum(dbars[n - 1 - back]?.close);
+        return ref && ref > 0 ? roundN(((curClose - ref) / ref) * 100, 2) : null;
+      };
+      if (out.chg_3d === null) out.chg_3d = retAt(3);
+      if (out.chg_5d === null) out.chg_5d = retAt(5);
+      if (out.chg_10d === null) out.chg_10d = retAt(10);
+      if (out.chg_20d === null) out.chg_20d = retAt(20);
+      if (out.chg_60d === null) out.chg_60d = retAt(60);
+      if (out.chg_120d === null) out.chg_120d = retAt(120);
+      if (out.chg_1y === null) out.chg_1y = retAt(Math.min(n - 1, 250));
+      let hAll = -Infinity;
+      let lAll = Infinity;
+      let h52 = -Infinity;
+      let l52 = Infinity;
+      const start52 = Math.max(0, n - 252);
+      for (let i = 0; i < n; i++) {
+        const hi = toNum(dbars[i]?.high);
+        const lo = toNum(dbars[i]?.low);
+        if (hi !== null && hi > 0) {
+          if (hi > hAll) hAll = hi;
+          if (i >= start52 && hi > h52) h52 = hi;
+        }
+        if (lo !== null && lo > 0) {
+          if (lo < lAll) lAll = lo;
+          if (i >= start52 && lo < l52) l52 = lo;
+        }
+      }
+      if (Number.isFinite(hAll)) out.hist_high = roundN(hAll, 3);
+      if (Number.isFinite(lAll)) out.hist_low = roundN(lAll, 3);
+      if (out.high_52w === null && Number.isFinite(h52)) out.high_52w = roundN(h52, 3);
+      if (out.low_52w === null && Number.isFinite(l52)) out.low_52w = roundN(l52, 3);
+    }
+  } catch { /* optional local bar enrichment */ }
+
+  if (!out.industry_code && out.industry) {
     out.industry_code = industryBoardCodeMap.get(out.industry) || '';
   }
   const prevF5 = lastGoodGet(ckey) || getCachedDataset(stateDir, ckey)?.payload || null;
@@ -797,6 +1111,18 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
   }
   if (!out.asks.length && baseQuote?.ask) out.asks.push({ level: 1, price: baseQuote.ask, vol: 0 });
   if (!out.bids.length && baseQuote?.bid) out.bids.push({ level: 1, price: baseQuote.bid, vol: 0 });
+  out._full_f5 = true;
+  if (liveStream.active && liveStream.symbol === sym) {
+    const curBook = liveStream.f5 || {};
+    liveStream.f5 = {
+      ...out,
+      asks: curBook.asks?.length ? curBook.asks : out.asks,
+      bids: curBook.bids?.length ? curBook.bids : out.bids,
+      weibi: curBook.weibi ?? out.weibi,
+      weicha: curBook.weicha ?? out.weicha,
+      _full_f5: true,
+    };
+  }
   if (out.asks.length || out.bids.length || out.ticks.length) {
     putCachedDataset(stateDir, ckey, out, { scope: 'f5' });
   }
@@ -926,25 +1252,41 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
   const ckey = `f1_full:${sym}`;
   const dsKey = `f1:${sym}`;
   const isCnSym = /^(sh|sz|bj)\d{6}$/.test(sym);
+  const expectedCnTd = isCnSym ? latestCnTradeDateYmd() : '';
+  const ticksCoverCnClose = (arr) => {
+    if (!Array.isArray(arr) || !arr.length) return false;
+    const t0 = String(arr[0]?.time || '');
+    const t1 = String(arr[arr.length - 1]?.time || '');
+    return t0 >= '14:58:00' || t1 >= '14:58:00';
+  };
   if (!force) {
     const hit = cacheGet(ckey, 2600);
     if (hit) return hit;
     const dsHit = getCachedDataset(effStateDir, dsKey);
     if (
       dsHit?.payload?.ticks?.length >= 10 &&
+      (!isCnSym || !dsHit.trade_date || dsHit.trade_date === expectedCnTd) &&
       (Date.now() - dsHit.updated_at < 3500 ||
-        (isCnSym && isCnPostCloseSettled(dsHit.trade_date, dsHit.updated_at)))
+        (isCnSym &&
+          isLatestCnSessionSettled(dsHit.trade_date, dsHit.updated_at) &&
+          ticksCoverCnClose(dsHit.payload.ticks)))
     ) {
       return cacheSet(ckey, dsHit.payload);
     }
   }
 
-  const cachedTicksRow = !force ? getCachedTicks(effStateDir, sym) : null;
+  const rawCachedTicksRow = !force ? getCachedTicks(effStateDir, sym) : null;
+  const cachedTicksRow =
+    rawCachedTicksRow &&
+    (!isCnSym || !rawCachedTicksRow.trade_date || rawCachedTicksRow.trade_date === expectedCnTd)
+      ? rawCachedTicksRow
+      : null;
   const settledTicksHit =
     !force &&
     isCnSym &&
     cachedTicksRow?.ticks?.length >= 20 &&
-    isCnPostCloseSettled(cachedTicksRow.trade_date, cachedTicksRow.updated_at);
+    isLatestCnSessionSettled(cachedTicksRow.trade_date, cachedTicksRow.updated_at) &&
+    ticksCoverCnClose(cachedTicksRow.ticks);
 
   const [qmap, secid] = await Promise.all([
     fetchQuotesMap([sym]).catch(() => ({})),
@@ -958,12 +1300,14 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
   let ticks = settledTicksHit ? cachedTicksRow.ticks : [];
   let tradeDate = settledTicksHit && cachedTicksRow.trade_date
     ? cachedTicksRow.trade_date
-    : new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Shanghai',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).format(new Date());
+    : isCnSym && expectedCnTd
+      ? expectedCnTd
+      : new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Shanghai',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date());
 
   // 1. Primary: Eastmoney `details/get?pos=0` returns entire session from 09:15 auction to 15:00 close (~150ms)
   if (!ticks.length && secid) {
@@ -1031,14 +1375,19 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
     } catch { /* fall back to SQLite */ }
   }
 
-  // 3. Persist to SQLite `ticks_cache`, or load cached full-day tape when offline/post-close
+  // 3. Persist to SQLite `ticks_cache`, or load same-session cached tape / live F5 fallback
   if (ticks.length && !settledTicksHit) {
     putCachedTicks(effStateDir, sym, tradeDate, prevClose, ticks);
   } else if (!ticks.length) {
-    const dbHit = cachedTicksRow || getCachedTicks(effStateDir, sym);
-    if (dbHit?.ticks?.length) {
-      ticks = dbHit.ticks;
-      tradeDate = dbHit.trade_date || tradeDate;
+    const rawDbHit = cachedTicksRow || getCachedTicks(effStateDir, sym);
+    const sameSessionDbHit =
+      rawDbHit &&
+      (!isCnSym || !rawDbHit.trade_date || rawDbHit.trade_date === expectedCnTd)
+        ? rawDbHit
+        : null;
+    if (sameSessionDbHit?.ticks?.length) {
+      ticks = sameSessionDbHit.ticks;
+      tradeDate = sameSessionDbHit.trade_date || tradeDate;
     } else {
       const f5 = await fetchF5Snapshot(sym, q, effStateDir).catch(() => null);
       if (Array.isArray(f5?.ticks) && f5.ticks.length) {

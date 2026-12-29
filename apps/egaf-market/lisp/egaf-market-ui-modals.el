@@ -2841,7 +2841,7 @@ INITIAL-MODE selects `import' (default) or `export'."
                      (egaf-hstack :gap 6.0 :wrap t :align 'center
                        (cl-loop
                         for pair in '(("blk" . ("通达信板块 (.blk)" . ".blk"))
-                                      ("ebk" . ("东方财富 (.ebk)"   . ".ebk"))
+                                      ("ebk" . ("通达信/东财 (.ebk)" . ".ebk"))
                                       ("csv" . ("标准表格 (.csv)"   . ".csv"))
                                       ("txt" . ("纯代码清单 (.txt)" . ".txt")))
                         collect
@@ -2914,17 +2914,24 @@ INITIAL-MODE selects `import' (default) or `export'."
                    (egaf-hstack :width 'fill :gap 8.0 :align 'center
                      (egaf-ui-input :bind :file-path :id 'mkt-wlio-file-input
                                     :flex 1.0 :height 26.0 :radius 5.0 :font-size 11.0
-                                    :placeholder "东财 User*.dat/.ebk · 通达信 T0002/blocknew/*.blk · CSV/TXT 文件路径…")
+                                    :placeholder "通达信 .ebk/.blk · 东财 User*.dat · CSV/TXT 文件路径 (支持带引号路径)…")
                      (unless noninteractive
                        (egaf-ui-button
                         "选文件…" :id 'mkt-wlio-browse :variant 'secondary :size 'xs
                         :on-click
                         (lambda (_e)
-                          (let ((f (read-file-name "选择东财(.dat/.ebk) / 通达信(.blk) / CSV 自选文件: "
-                                                   nil nil t)))
-                            (when (and (stringp f) (not (string-empty-p f)))
-                              (egaf-set papp :file-path f)
-                              (funcall run-preview))))))
+                          (run-at-time
+                           0 nil
+                           (lambda ()
+                             (let ((f (ignore-errors
+                                        (read-file-name
+                                         "选择通达信(.ebk/.blk) / 东财(.dat) / CSV 自选文件: "
+                                         nil nil t))))
+                               (when (and (stringp f)
+                                          (not (string-empty-p (string-trim f)))
+                                          (egaf-live-p papp))
+                                 (egaf-set papp :file-path (expand-file-name (string-trim f)))
+                                 (funcall run-preview))))))))
                      (egaf-ui-button
                       "读剪贴板" :id 'mkt-wlio-paste-clip :variant 'secondary :size 'xs
                       :on-click
@@ -3179,8 +3186,6 @@ INITIAL-MODE selects `import' (default) or `export'."
             (egaf-set fapp :watchlist-groups (egaf-untracked (egaf-get main :watchlist-groups)))
             (egaf-set fapp :real-holdings (egaf-untracked (egaf-get main :real-holdings)))
             (egaf-set fapp :portfolio (egaf-untracked (egaf-get main :portfolio)))
-            (egaf-set fapp :pinned-symbols (egaf-untracked (egaf-get main :pinned-symbols)))
-            (egaf-set fapp :watch-footer-open (egaf-untracked (egaf-get main :watch-footer-open t)))
             (egaf-set fapp :watch-flashes next-fl)
             (egaf-set fapp :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
             (egaf-set fapp :kline (egaf-untracked (egaf-get main :kline)))
@@ -3265,8 +3270,6 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             :watchlist-groups (egaf-untracked (egaf-get app :watchlist-groups))
                             :real-holdings (egaf-untracked (egaf-get app :real-holdings))
                             :portfolio (egaf-untracked (egaf-get app :portfolio))
-                            :pinned-symbols (egaf-untracked (egaf-get app :pinned-symbols))
-                            :watch-footer-open (egaf-untracked (egaf-get app :watch-footer-open t))
                             :watch-flashes (egaf-untracked (egaf-get app :watch-flashes))
                             :selected-symbol (egaf-untracked (egaf-get app :selected-symbol))
                             :kline (egaf-untracked (egaf-get app :kline))
@@ -3619,10 +3622,6 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             (egaf-text (egaf-market-ui--fmt-pct v)
                                        :size 11.0 :font nfont :weight 'bold
                                        :color (egaf-market-ui--delta-color fapp st v)))))))
-                   ;; 4b. Collapsible Bottom Holdings / Pinned Quick-Watch Strip
-                   (unless (eq eff-flt 'holdings)
-                     (egaf-market-ui--render-watch-footer
-                      fapp st :compact-p t :target-app app :id-prefix "mkt-flftr"))
                    ;; 5. Clean 7dp bottom card breathing margin (covers last row divider cleanly)
                    (egaf-box :id 'mkt-float-bottom-pad
                              :width 'fill :height 7.0 :margin-top -1.0 :flex-shrink 0.0

@@ -16,6 +16,7 @@
 (require 'egaf-market-ui-core)
 (require 'egaf-market-ui-ai)
 (require 'egaf-market-ui-modals)
+(require 'egaf-market-ui-terminal)
 
 ;;;; Component 2: F9 GPU Financial Growth Bar+Line Chart & 15-Day Capital Flow Chart
 
@@ -179,18 +180,38 @@
 ;;;; Component 2b: F9 3-Year Historical Valuation Percentile Band GPU Chart
 
 (egaf-defcomponent egaf-market-f9-val-band-chart (&key band (height 152.0) key)
-  "Render 3-Year PE(TTM) Historical Valuation Percentile Channel (`P20/Med/P80')."
+  "Render 3-Year PE/PB Historical Valuation Percentile Band (`P20/Med/P80')."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
          (pe-pl (plist-get band :pe))
          (pb-pl (plist-get band :pb))
-         (zone (or (plist-get band :zone) "估值适中"))
          (series (plist-get band :series))
-         (cur-pe (plist-get pe-pl :current))
-         (pct-pe (plist-get pe-pl :percentile))
-         (p20 (plist-get pe-pl :p20))
-         (med (plist-get pe-pl :median))
-         (p80 (plist-get pe-pl :p80))
+         (pe-valid-p
+          (and (numberp (plist-get pe-pl :current))
+               (> (plist-get pe-pl :current) 0)
+               (>= (cl-count-if (lambda (pt)
+                                  (let ((v (plist-get pt :pe)))
+                                    (and (numberp v) (> v 0))))
+                                series)
+                   2)))
+         (use-pb-p (and (not pe-valid-p)
+                        (or (numberp (plist-get pb-pl :current))
+                            (cl-some (lambda (pt) (numberp (plist-get pt :pb))) series))))
+         (act-pl (if use-pb-p pb-pl pe-pl))
+         (val-key (if use-pb-p :pb :pe))
+         (metric-lbl (if use-pb-p "PB(市净率)" "PE(TTM)"))
+         (short-lbl (if use-pb-p "PB" "PE"))
+         (cur-v (plist-get act-pl :current))
+         (pct-v (plist-get act-pl :percentile))
+         (p20 (plist-get act-pl :p20))
+         (med (plist-get act-pl :median))
+         (p80 (plist-get act-pl :p80))
+         (zone (cond ((and use-pb-p (numberp pct-v))
+                      (cond ((<= pct-v 25.0) "低估区")
+                            ((<= pct-v 50.0) "合理偏低")
+                            ((>= pct-v 80.0) "偏高估区")
+                            (t "估值适中")))
+                     (t (or (plist-get band :zone) "估值适中"))))
          (zvariant (cond ((member zone '("低估区" "合理偏低")) 'success)
                          ((equal zone "偏高估区") 'warning)
                          (t 'accent)))
@@ -203,16 +224,16 @@
      :border (list 1.0 (egaf-style-get st :border))
      (egaf-hstack :width 'fill :min-height 20.0 :gap 8.0 :wrap t :justify 'between :align 'center
        (egaf-hstack :gap 8.0 :wrap t :align 'center
-         (egaf-text "近三年 PE(TTM) 历史估值分位带" :size 12.0 :weight 'bold
+         (egaf-text (format "近三年 %s 历史估值分位带" metric-lbl) :size 12.0 :weight 'bold
                     :color (egaf-style-get st :text))
          (egaf-market-ui--meta-sep st 10.5)
-         (egaf-market-ui--meta-label (format "%s · 分位 %.1f%%" zone (or pct-pe 50.0))
+         (egaf-market-ui--meta-label (format "%s · 分位 %.1f%%" zone (or pct-v 50.0))
                                      :variant zvariant :size 10.5 :font nfont :weight 'bold :style st))
-       (egaf-text (format "当前 PE %.2f  ·  低估线(P20) %.1f  ·  中位数 %.1f  ·  高估线(P80) %.1f%s"
-                          (or cur-pe 0.0) (or p20 0.0) (or med 0.0) (or p80 0.0)
-                          (if (plist-get pb-pl :percentile)
+       (egaf-text (format "当前 %s %.2f  ·  低估线(P20) %.2f  ·  中位数 %.2f  ·  高估线(P80) %.2f%s"
+                          short-lbl (or cur-v 0.0) (or p20 0.0) (or med 0.0) (or p80 0.0)
+                          (if (and (not use-pb-p) (plist-get pb-pl :percentile))
                               (format "  ·  PB分位 %.0f%%" (plist-get pb-pl :percentile))
-                            ""))
+                            (if use-pb-p "  ·  (当期亏损自动切PB口径)" "")))
                   :size 10.0 :font nfont :color (egaf-style-get st :text-secondary) :ellipsis t))
      (egaf-vector
       :key 'f9-val-vec :width 'fill :flex 1.0 :view-box 'pixel
@@ -232,7 +253,7 @@
         (let* ((n (length series))
                (cmds nil)
                (pad-l 8.0)
-               (pad-r 52.0)
+               (pad-r 54.0)
                (pad-t 8.0)
                (pad-b 16.0)
                (pw (max 40.0 (- w pad-l pad-r)))
@@ -245,78 +266,81 @@
             (let ((vmin 1e9)
                   (vmax -1e9))
               (dolist (pt series)
-                (when-let* ((v (plist-get pt :pe)))
-                  (setq vmin (min vmin (float v))
-                        vmax (max vmax (float v)))))
-              (dolist (lv (list p20 med p80 cur-pe))
-                (when (numberp lv)
+                (when-let* ((v (plist-get pt val-key)))
+                  (when (> v 0)
+                    (setq vmin (min vmin (float v))
+                          vmax (max vmax (float v))))))
+              (dolist (lv (list p20 med p80 cur-v))
+                (when (and (numberp lv) (> lv 0))
                   (setq vmin (min vmin (float lv))
                         vmax (max vmax (float lv)))))
-              (let* ((span (max 1.0 (- vmax vmin)))
-                     (ylo (max 0.0 (- vmin (* span 0.10))))
-                     (yhi (+ vmax (* span 0.10)))
-                     (yspan (max 1.0 (- yhi ylo)))
-                     (val-y (lambda (v)
-                              (+ pad-t (* ph (- 1.0 (/ (- (float v) ylo) yspan))))))
-                     (pts nil))
-                (when (and (numberp p20) (numberp p80))
-                  (let ((y80 (funcall val-y p80))
-                        (y20 (funcall val-y p20)))
-                    (push (list :rect :x pad-l :y (min y80 y20)
-                                :w pw :h (max 2.0 (abs (- y20 y80)))
-                                :fill (egaf-color-alpha acc 0.08))
-                          cmds)))
-                (dolist (band-ln (list (list p80 (format "P80 %.1f" (or p80 0.0)) wn-c)
-                                       (list med (format "Med %.1f" (or med 0.0)) muted)
-                                       (list p20 (format "P20 %.1f" (or p20 0.0)) ok-c)))
-                  (when (numberp (car band-ln))
-                    (let ((ly (funcall val-y (car band-ln))))
-                      (push (list :line :x1 pad-l :y1 ly :x2 (+ pad-l pw) :y2 ly
-                                  :stroke (egaf-color-alpha (nth 2 band-ln) 0.55)
-                                  :line-width 1.0)
-                            cmds)
-                      (push (list :text :x (- w 4.0) :y ly :text (nth 1 band-ln)
-                                  :size 9.0 :font nfont :color (nth 2 band-ln)
-                                  :align 'right :valign 'middle)
-                            cmds))))
-                (cl-loop
-                 for pt in series for i from 0
-                 for v = (plist-get pt :pe)
-                 for x = (+ pad-l (* pw (/ (float i) (float (1- n))))) do
-                 (when (numberp v)
-                   (push (list x (funcall val-y v)) pts))
-                 (when (or (= i 0) (= i (1- n)) (= (mod i (max 1 (/ n 4))) 0))
-                   (push (list :text :x (min (- (+ pad-l pw) 20.0) (max (+ pad-l 20.0) x))
-                               :y (- h 5.0) :text (or (plist-get pt :day) "")
-                               :size 9.0 :font nfont :color muted :align 'center)
-                         cmds)))
-                (setq pts (nreverse pts))
-                (when (>= (length pts) 2)
-                  (push (list :polyline :points pts :stroke acc :line-width 1.65) cmds)
-                  (let ((last-pt (car (last pts))))
-                    (push (list :circle :cx (car last-pt) :cy (cadr last-pt)
-                                :r 3.5 :fill acc)
-                          cmds)))
-                (when hv
-                  (let* ((frac (min 1.0 (max 0.0 (/ (- (car hv) pad-l) (max 1.0 pw)))))
-                         (idx (min (1- n) (max 0 (round (* frac (1- n))))))
-                         (pt (nth idx series))
-                         (hx (+ pad-l (* pw (/ (float idx) (float (1- n))))))
-                         (v (plist-get pt :pe))
-                         (diff-med (and (numberp v) (numberp med) (> med 0)
-                                        (* 100.0 (/ (- v med) med)))))
-                    (when (numberp v)
-                      (push (list :circle :cx hx :cy (funcall val-y v) :r 3.5 :fill acc) cmds))
-                    (dolist (c (egaf-market-ui--hover-tooltip-cmds
-                                st hx (cdr hv) w h
-                                (delq nil
-                                      (list (list (or (plist-get pt :day) "") (egaf-style-get st :text) 'bold)
-                                            (list (format "PE(TTM): %s" (if (numberp v) (format "%.2f" v) "—")) acc 'bold)
-                                            (when (numberp diff-med)
+              (when (< vmin vmax)
+                (let* ((span (max (if use-pb-p 0.12 1.0) (- vmax vmin)))
+                       (ylo (max 0.0 (- vmin (* span 0.10))))
+                       (yhi (+ vmax (* span 0.10)))
+                       (yspan (max 0.08 (- yhi ylo)))
+                       (val-y (lambda (v)
+                                (+ pad-t (* ph (- 1.0 (/ (- (float v) ylo) yspan))))))
+                       (fmt-b (if use-pb-p "%.2f" "%.1f"))
+                       (pts nil))
+                  (when (and (numberp p20) (numberp p80))
+                    (let ((y80 (funcall val-y p80))
+                          (y20 (funcall val-y p20)))
+                      (push (list :rect :x pad-l :y (min y80 y20)
+                                  :w pw :h (max 2.0 (abs (- y20 y80)))
+                                  :fill (egaf-color-alpha acc 0.08))
+                            cmds)))
+                  (dolist (band-ln (list (list p80 (format (concat "P80 " fmt-b) (or p80 0.0)) wn-c)
+                                         (list med (format (concat "Med " fmt-b) (or med 0.0)) muted)
+                                         (list p20 (format (concat "P20 " fmt-b) (or p20 0.0)) ok-c)))
+                    (when (numberp (car band-ln))
+                      (let ((ly (funcall val-y (car band-ln))))
+                        (push (list :line :x1 pad-l :y1 ly :x2 (+ pad-l pw) :y2 ly
+                                    :stroke (egaf-color-alpha (nth 2 band-ln) 0.55)
+                                    :line-width 1.0)
+                              cmds)
+                        (push (list :text :x (- w 4.0) :y ly :text (nth 1 band-ln)
+                                    :size 9.0 :font nfont :color (nth 2 band-ln)
+                                    :align 'right :valign 'middle)
+                              cmds))))
+                  (cl-loop
+                   for pt in series for i from 0
+                   for v = (plist-get pt val-key)
+                   for x = (+ pad-l (* pw (/ (float i) (float (1- n))))) do
+                   (when (and (numberp v) (> v 0))
+                     (push (list x (funcall val-y v)) pts))
+                   (when (or (= i 0) (= i (1- n)) (= (mod i (max 1 (/ n 4))) 0))
+                     (push (list :text :x (min (- (+ pad-l pw) 20.0) (max (+ pad-l 20.0) x))
+                                 :y (- h 5.0) :text (or (plist-get pt :day) "")
+                                 :size 9.0 :font nfont :color muted :align 'center)
+                           cmds)))
+                  (setq pts (nreverse pts))
+                  (when (>= (length pts) 2)
+                    (push (list :polyline :points pts :stroke acc :line-width 1.65) cmds)
+                    (let ((last-pt (car (last pts))))
+                      (push (list :circle :cx (car last-pt) :cy (cadr last-pt)
+                                  :r 3.5 :fill acc)
+                            cmds)))
+                  (when hv
+                    (let* ((frac (min 1.0 (max 0.0 (/ (- (car hv) pad-l) (max 1.0 pw)))))
+                           (idx (min (1- n) (max 0 (round (* frac (1- n))))))
+                           (pt (nth idx series))
+                           (hx (+ pad-l (* pw (/ (float idx) (float (1- n))))))
+                           (v (plist-get pt val-key))
+                           (diff-med (and (numberp v) (numberp med) (> med 0)
+                                          (* 100.0 (/ (- v med) med)))))
+                      (when (and (numberp v) (> v 0))
+                        (push (list :circle :cx hx :cy (funcall val-y v) :r 3.5 :fill acc) cmds))
+                      (dolist (c (egaf-market-ui--hover-tooltip-cmds
+                                  st hx (cdr hv) w h
+                                  (delq nil
+                                        (list (list (or (plist-get pt :day) "") (egaf-style-get st :text) 'bold)
+                                              (list (format "%s: %s" metric-lbl (if (numberp v) (format "%.2f" v) "—")) acc 'bold)
+                                              (when (numberp diff-med)
                                               (list (format "较中位数: %s" (egaf-market-ui--fmt-pct diff-med))
                                                     (if (< diff-med 0) ok-c wn-c) 'normal))))
                                 hx pad-t (+ pad-t ph)))
-                      (push c cmds)))))))
+                      (push c cmds))))))))
           (nreverse cmds)))))))
 
 
@@ -1090,11 +1114,18 @@ unreadable skinny slivers."
   "Render deep F9 Company Fundamentals and 2-to-4 Stock Side-by-Side PK."
   (let* ((sym (or (egaf-get app :selected-symbol) "sh601899"))
          (f9-mode (egaf-get app :f9-mode 'single))
+         (f9-sub (egaf-get app :f9-sub 'overview))
          (raw-f9 (egaf-get app :f9-data))
          (f9 (and (consp raw-f9)
                   (or (null (plist-get raw-f9 :symbol))
                       (equal (plist-get raw-f9 :symbol) sym))
                   raw-f9))
+         (raw-br (egaf-get app :stock-brief))
+         (br (or (and (consp raw-br) (equal (plist-get raw-br :symbol) sym) raw-br)
+                 f9))
+         (live-f5 (egaf-get app :live-f5))
+         (f5 (or (and (consp live-f5) (equal (plist-get live-f5 :symbol) sym) live-f5)
+                 (plist-get f9 :f5)))
          (loading (egaf-get app :f9-loading nil))
          (nfont (egaf-market-ui--num-font st))
          (ov (plist-get f9 :overview))
@@ -1170,463 +1201,679 @@ unreadable skinny slivers."
           (egaf-ui-button "‹ 返回看盘"
                        :id 'mkt-f9-back :variant 'secondary :size 'xs
                        :on-click (lambda (_e) (egaf-set app :tab 'terminal)))))
+      ;; Isomorphic 7-Domain Single-Stock Sub-Navigation Bar (Synced with Right Dock!)
+      (when (eq f9-mode 'single)
+        (egaf-hstack :id 'mkt-f9-subbar
+                     :width 'fill :min-height 34.0 :padding '(5 14)
+                     :gap 6.0 :row-gap 4.0 :wrap t :align 'center
+                     :bg (egaf-style-get st :bg-subtle)
+                     :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+          (mapcar
+           (lambda (it)
+             (let ((sk (car it))
+                   (slbl (cdr it)))
+               (egaf-market-ui--chip
+                slbl
+                :id (intern (format "mkt-f9-sub-%s" sk))
+                :st st :active (eq f9-sub sk)
+                :height 23.0 :pad-x 9.5 :radius 4.0 :font-size 10.6
+                :on-click
+                (lambda (_e)
+                  (egaf-set app :f9-sub sk)
+                  (egaf-market-api-load-f9 app sym)
+                  (when (memq sk '(overview pankou profile))
+                    (egaf-market-api-load-stock-brief app sym))
+                  (when (and (eq sk 'pankou)
+                             (null (egaf-untracked (egaf-get app :radar-items))))
+                    (egaf-market-api-load-radar app))))))
+           '((overview . "全景总览")
+             (pankou   . "盘口深度")
+             (news     . "个股资讯")
+             (ann      . "公司公告")
+             (reports  . "券商研报")
+             (finance  . "财务报表")
+             (profile  . "公司资料")))
+          (egaf-spacer)
+          (when (>= vw 920.0)
+            (egaf-text
+             (pcase f9-sub
+               ('pankou  "同屏四象限：盘口必读 · 主力资金 · 短线盯盘 · 涨停雷达")
+               ('news    "单股财经资讯与深度报道 · 点击卡片原生浮层阅读全文")
+               ('ann     "交易所权威披露公告 · 分类筛选与 PDF 原文直达")
+               ('reports "卖方机构评级覆盖、盈利一致预期与研报正文精读")
+               ('finance "三年估值分位带、营收净利趋势与 12 列完整多期财报")
+               ('profile "工商管理层资料、主营业务毛利构成、十大流通股东与同业 PK")
+               (_        "一屏统筹估值、板块层级、多期财报、股东同业与最新研报公告"))
+             :size 10.0 :color (egaf-style-get st :text-muted) :ellipsis t))))
       ;; Switch between Single-Stock F9 Body & Multi-Stock Side-by-Side PK Body
       (if (eq f9-mode 'pk)
           (egaf-market-ui--render-f9-pk-body app st vw)
-        (if (and loading (null f9))
+        (if (and loading (null f9) (not (eq f9-sub 'pankou)))
             (egaf-box :width 'fill :flex 1.0 :align 'center :justify 'center
               (egaf-text (format "正在拉取 %s F9 深度财务、主营构成与股东研报数据…" sym)
                          :size 12.5 :color (egaf-style-get st :text-muted)))
           (egaf-scroll :key 'f9-scroll :id 'mkt-f9-scroll :scroll-id 'mkt-f9-scroll
                        :width 'fill :flex 1.0 :padding '(12 14)
-          (egaf-vstack :width 'fill :gap 12.0
-            ;; 1. 8-Card Core Valuation & Profitability Matrix
-            (egaf-grid
-             :cols (cond ((< vw 600.0) '((:fr 1) (:fr 1)))
-                         ((< vw 960.0) '((:fr 1) (:fr 1) (:fr 1) (:fr 1)))
-                         (t '((:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1))))
-             :gap 8.0 :width 'fill
-             (mapcar
-              (lambda (m)
-                (egaf-vstack :padding '(8 10) :gap 3.0 :radius 4.0
-                             :bg (egaf-style-get st :surface)
-                             :border (list 1.0 (egaf-style-get st :border))
-                  (egaf-text (car m) :size 10.0 :color (egaf-style-get st :text-muted))
-                  (egaf-text (cdr m) :size 13.5 :font nfont :weight 'bold
-                             :color (egaf-style-get st :text))))
-              `(("总市值"   . ,(if (plist-get ov :total_cap_yi) (format "%.1f亿" (plist-get ov :total_cap_yi)) "—"))
-                ("流通市值" . ,(if (plist-get ov :float_cap_yi) (format "%.1f亿" (plist-get ov :float_cap_yi)) "—"))
-                ("PE(TTM)"  . ,(if (plist-get ov :pe_ttm) (format "%.2f" (plist-get ov :pe_ttm)) "—"))
-                ("市净率PB" . ,(if (plist-get ov :pb) (format "%.2f" (plist-get ov :pb)) "—"))
-                ("加权ROE"  . ,(if (plist-get ov :roe) (format "%.2f%%" (plist-get ov :roe)) "—"))
-                ("销售毛利" . ,(if (plist-get ov :gross_margin) (format "%.2f%%" (plist-get ov :gross_margin)) "—"))
-                ("销售净利" . ,(if (plist-get ov :net_margin) (format "%.2f%%" (plist-get ov :net_margin)) "—"))
-                ("资产负债" . ,(if (plist-get ov :debt_ratio) (format "%.2f%%" (plist-get ov :debt_ratio)) "—")))))
-            ;; 1b. 3-Year Historical PE(TTM) Valuation Percentile Band Chart
-            (when (consp (plist-get (plist-get f9 :valuation_band) :series))
-              (egaf-market-f9-val-band-chart
-               :key 'f9-val-band :band (plist-get f9 :valuation_band)))
-            ;; 2. Dual GPU Revenue & Net Profit Growth Charts + 15-Day Capital Flow
-            (when (or fins ffdays)
-              (let ((charts
-                     (delq nil
+            (pcase f9-sub
+              ;; Domain 1: Wide 2x2 Four-Quadrant `盘口深度` (盘口必读 + 主力资金 + 短线盯盘 + 涨停雷达)
+              ('pankou
+               (let ((pk-card
+                      (lambda (cid title sub-hint child)
+                        (egaf-vstack :id cid :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                     :bg (egaf-style-get st :surface)
+                                     :border (list 1.0 (egaf-style-get st :border))
+                          (egaf-hstack :width 'fill :padding '(0 2 6 2)
+                                       :justify 'between :align 'center
+                                       :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                            (egaf-text title :size 12.5 :weight 'bold
+                                       :color (egaf-style-get st :text))
+                            (egaf-text sub-hint :size 10.0
+                                       :color (egaf-style-get st :text-muted) :ellipsis t))
+                          child))))
+                 (egaf-grid :cols (if (< vw 900.0) '((:fr 1)) '((:fr 1.06) (:fr 1.0)))
+                            :gap 12.0 :row-gap 12.0 :width 'fill
+                   (list
+                    (funcall pk-card 'mkt-f9-pk-mustread "盘口必读"
+                             "行业一二三级 · 地域 · 概念 · 阶段极值 · 深度估值"
+                             (egaf-market-ui--render-f5-brief-sub app st sym q f5))
+                    (funcall pk-card 'mkt-f9-pk-capital "主力资金"
+                             "四档流入流出 · 净额柱图 · 分时主力博弈 · 多日趋势"
+                             (egaf-market-ui--render-f5-flow-sub app st sym q f5))
+                    (funcall pk-card 'mkt-f9-pk-shortterm "短线盯盘"
+                             "主动内外盘 · 大单博弈 · 分价筹码支撑压力 · 异动流水"
+                             (egaf-market-ui--render-f5-shortterm-sub app st sym q f5))
+                    (funcall pk-card 'mkt-f9-pk-limitradar "涨停雷达"
+                             "涨跌停空间 · 封板强度 · 近一年封板基因 · 助攻题材"
+                             (egaf-market-ui--render-f5-limitradar-sub app st sym q f5))))))
+              ;; Domain 2: Wide 2-Column Single-Stock `个股资讯`
+              ('news
+               (egaf-vstack :id 'mkt-f9-news-card :width 'fill :padding '(12 14) :radius 4.0
+                            :bg (egaf-style-get st :surface)
+                            :border (list 1.0 (egaf-style-get st :border))
+                 (egaf-market-ui-render-stock-news-panel app st sym (>= vw 860.0))))
+              ;; Domain 3: Wide Categorized Exchange Filings `公司公告`
+              ('ann
+               (egaf-vstack :id 'mkt-f9-ann-card :width 'fill :padding '(12 14) :radius 4.0
+                            :bg (egaf-style-get st :surface)
+                            :border (list 1.0 (egaf-style-get st :border))
+                 (egaf-market-ui-render-stock-ann-panel app st sym t)))
+              ;; Domain 4: Wide Institutional Consensus & Sell-Side Analyst `券商研报`
+              ('reports
+               (egaf-vstack :id 'mkt-f9-reports-card :width 'fill :padding '(12 14) :radius 4.0
+                            :bg (egaf-style-get st :surface)
+                            :border (list 1.0 (egaf-style-get st :border))
+                 (egaf-market-ui-render-stock-reports-panel app st sym (>= vw 860.0))))
+              ;; Domains 0 / 5 / 6: `全景总览`, `财务报表`, `公司资料`
+              (_
+               (let ((show-fin (memq f9-sub '(overview finance)))
+                     (show-prof (memq f9-sub '(overview profile)))
+                     (ov-only (eq f9-sub 'overview)))
+                 (egaf-vstack :width 'fill :gap 12.0
+                   ;; Profile-first Full Company Survey Card when in `公司资料`
+                   (when (eq f9-sub 'profile)
+                     (egaf-vstack :id 'mkt-f9-profile-card :width 'fill :padding '(12 14) :gap 8.0 :radius 4.0
+                                  :bg (egaf-style-get st :surface)
+                                  :border (list 1.0 (egaf-style-get st :border))
+                       (egaf-hstack :width 'fill :justify 'between :align 'center :wrap t :gap 8.0
+                         (egaf-text (or (plist-get ov :org_name) (plist-get ov :name) sym)
+                                    :size 13.0 :weight 'bold :color (egaf-style-get st :text))
+                         (egaf-text (format "市场: %s  ·  上市日期: %s  ·  员工规模: %s人"
+                                            (or (plist-get ov :market) "—")
+                                            (if (string-empty-p (or (plist-get ov :list_date) "")) "—" (plist-get ov :list_date))
+                                            (if (plist-get ov :employees) (number-to-string (plist-get ov :employees)) "—"))
+                                    :size 10.5 :color (egaf-style-get st :text-muted)))
+                       (egaf-grid :cols (if (>= vw 860.0) '((:fr 1) (:fr 1) (:fr 1) (:fr 1)) '((:fr 1) (:fr 1)))
+                                  :gap 10.0 :row-gap 6.0 :width 'fill
+                         (mapcar
+                          (lambda (kv)
+                            (egaf-hstack :justify 'between :gap 6.0 :padding '(5 8) :radius 3.5
+                                         :bg (egaf-style-get st :bg-subtle)
+                              (egaf-text (car kv) :size 10.0 :color (egaf-style-get st :text-muted) :flex-shrink 0.0)
+                              (egaf-text (cdr kv) :size 10.5 :weight 'medium :color (egaf-style-get st :text) :ellipsis t)))
+                          `(("所属行业" . ,(let ((s (or (plist-get ov :industry) ""))) (if (string-empty-p s) "—" s)))
+                            ("所属地区" . ,(let ((s (or (plist-get ov :region) ""))) (if (string-empty-p s) "—" s)))
+                            ("董事长"   . ,(let ((s (or (plist-get ov :chairman) ""))) (if (string-empty-p s) "—" s)))
+                            ("总经理"   . ,(let ((s (or (plist-get ov :president) ""))) (if (string-empty-p s) "—" s))))))
+                       (when (not (string-empty-p (or (plist-get ov :website) "")))
+                         (egaf-text (format "官方网站: %s" (plist-get ov :website))
+                                    :size 10.2 :font nfont :color (egaf-style-get st :text-secondary)))
+                       (egaf-text (if (string-empty-p (or (plist-get ov :profile) ""))
+                                      "暂无公司主营简介披露。"
+                                    (plist-get ov :profile))
+                                  :size 11.0 :max-lines 8 :color (egaf-style-get st :text-secondary) :wrap t)))
+                   ;; 1. 8-Card Core Valuation & Profitability Matrix
+                   (when show-fin
+                     (egaf-grid
+                      :cols (cond ((< vw 600.0) '((:fr 1) (:fr 1)))
+                                  ((< vw 960.0) '((:fr 1) (:fr 1) (:fr 1) (:fr 1)))
+                                  (t '((:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1) (:fr 1))))
+                      :gap 8.0 :width 'fill
+                      (mapcar
+                       (lambda (m)
+                         (egaf-vstack :padding '(8 10) :gap 3.0 :radius 4.0
+                                      :bg (egaf-style-get st :surface)
+                                      :border (list 1.0 (egaf-style-get st :border))
+                           (egaf-text (car m) :size 10.0 :color (egaf-style-get st :text-muted))
+                           (egaf-text (cdr m) :size 13.5 :font nfont :weight 'bold
+                                      :color (egaf-style-get st :text))))
+                       `(("总市值"   . ,(if (plist-get ov :total_cap_yi) (format "%.1f亿" (plist-get ov :total_cap_yi)) "—"))
+                         ("流通市值" . ,(if (plist-get ov :float_cap_yi) (format "%.1f亿" (plist-get ov :float_cap_yi)) "—"))
+                         ("PE(TTM)"  . ,(if (plist-get ov :pe_ttm) (format "%.2f" (plist-get ov :pe_ttm)) "—"))
+                         ("市净率PB" . ,(if (plist-get ov :pb) (format "%.2f" (plist-get ov :pb)) "—"))
+                         ("加权ROE"  . ,(if (plist-get ov :roe) (format "%.2f%%" (plist-get ov :roe)) "—"))
+                         ("销售毛利" . ,(if (plist-get ov :gross_margin) (format "%.2f%%" (plist-get ov :gross_margin)) "—"))
+                         ("销售净利" . ,(if (plist-get ov :net_margin) (format "%.2f%%" (plist-get ov :net_margin)) "—"))
+                         ("资产负债" . ,(if (plist-get ov :debt_ratio) (format "%.2f%%" (plist-get ov :debt_ratio)) "—"))))))
+                   ;; 1b. Categorized & Flush-Aligned Board Hierarchy + Northbound & Heavyweight ETF/Fund Holdings
+                   (when show-prof
+                     (let* ((has-bds (or (consp (plist-get br :industry_boards))
+                                         (consp (plist-get br :region_boards))
+                                         (consp (plist-get br :concept_boards))
+                                         (consp (plist-get br :index_boards))
+                                         (consp (plist-get br :boards))
+                                         (and (stringp (plist-get f5 :industry))
+                                              (not (string-empty-p (plist-get f5 :industry))))))
+                            (f9-north (or (plist-get f9 :northbound) (plist-get br :northbound)))
+                            (f9-funds (or (plist-get f9 :fund_holders) (plist-get br :fund_holders))))
+                       (when (or has-bds f9-north (consp f9-funds))
+                         (egaf-grid
+                          :cols (if (and has-bds (or f9-north (consp f9-funds)) (>= vw 900.0))
+                                    '((:fr 1.25) (:fr 1.0))
+                                  '((:fr 1)))
+                          :gap 10.0 :width 'fill
+                          (delq
+                           nil
                            (list
-                            (when fins
-                              (egaf-market-f9-bar-chart
-                               :key 'f9-rev-chart :title "营业总收入 & 同比趋势 (亿)"
-                               :items fins :val-key :revenue_yi :yoy-key :rev_yoy
-                               :bar-color (egaf-style-get st :accent)
-                               :line-color (egaf-color-legible "#eab308" (egaf-style-get st :bg) 3.8)
-                               :up-color up-col :down-color dn-col))
-                            (when fins
-                              (egaf-market-f9-bar-chart
-                               :key 'f9-np-chart :title "归母净利润 & 同比趋势 (亿)"
-                               :items fins :val-key :profit_yi :yoy-key :profit_yoy
-                               :bar-color up-col
-                               :line-color (egaf-color-legible "#38bdf8" (egaf-style-get st :bg) 3.8)
-                               :up-color up-col :down-color dn-col))
-                            (when ffdays
-                              (egaf-market-f9-bar-chart
-                               :key 'f9-ff-chart :title "近 15 日主力净流入 (万元)"
-                               :items (reverse ffdays) :val-key :main_wan :signed-p t
-                               :bar-color up-col :up-color up-col :down-color dn-col))))))
-                (egaf-grid
-                 :cols (if (< vw 860.0)
-                           '((:fr 1))
-                         (make-list (max 1 (length charts)) '(:fr 1)))
-                 :gap 10.0 :width 'fill
-                 charts)))
-            ;; 3. Multi-Period Financial Report Table (Full-Width Proportional Grid)
-            (when fins
-              (let* ((all-fcols
-                      (list
-                       (list :title "报告期" :min 86.0 :fr 1.15 :align 'left :min-vw 0
-                             :fmt (lambda (r) (or (plist-get r :report) "—"))
-                             :weight 'medium :mono nil)
-                       (list :title "营业收入(亿)" :min 80.0 :fr 1.02 :align 'right :min-vw 0
-                             :fmt (lambda (r) (if (plist-get r :revenue_yi) (format "%.2f" (plist-get r :revenue_yi)) "—"))
-                             :mono t)
-                       (list :title "营收同比" :min 72.0 :fr 0.90 :align 'right :min-vw 500
-                             :fmt (lambda (r) (egaf-market-ui--fmt-pct (plist-get r :rev_yoy)))
-                             :col (lambda (r) (egaf-market-ui--delta-color app st (plist-get r :rev_yoy)))
-                             :mono t)
-                       (list :title "归母净利(亿)" :min 80.0 :fr 1.02 :align 'right :min-vw 0
-                             :fmt (lambda (r) (if (plist-get r :profit_yi) (format "%.2f" (plist-get r :profit_yi)) "—"))
-                             :mono t)
-                       (list :title "净利同比" :min 72.0 :fr 0.90 :align 'right :min-vw 500
-                             :fmt (lambda (r) (egaf-market-ui--fmt-pct (plist-get r :profit_yoy)))
-                             :col (lambda (r) (egaf-market-ui--delta-color app st (plist-get r :profit_yoy)))
-                             :mono t)
-                       (list :title "加权ROE" :min 66.0 :fr 0.84 :align 'right :min-vw 680
-                             :fmt (lambda (r) (if (plist-get r :roe) (format "%.2f%%" (plist-get r :roe)) "—"))
-                             :mono t)
-                       (list :title "销售毛利率" :min 72.0 :fr 0.90 :align 'right :min-vw 760
-                             :fmt (lambda (r) (if (plist-get r :gross_margin) (format "%.2f%%" (plist-get r :gross_margin)) "—"))
-                             :mono t)
-                       (list :title "销售净利率" :min 72.0 :fr 0.90 :align 'right :min-vw 920
-                             :fmt (lambda (r) (if (plist-get r :net_margin) (format "%.2f%%" (plist-get r :net_margin)) "—"))
-                             :mono t)
-                       (list :title "资产负债率" :min 72.0 :fr 0.90 :align 'right :min-vw 1040
-                             :fmt (lambda (r) (if (plist-get r :debt_ratio) (format "%.2f%%" (plist-get r :debt_ratio)) "—"))
-                             :mono t)
-                       (list :title "基本EPS" :min 62.0 :fr 0.78 :align 'right :min-vw 840
-                             :fmt (lambda (r) (if (plist-get r :eps) (format "%.2f" (plist-get r :eps)) "—"))
-                             :mono t)
-                       (list :title "每股净资产" :min 72.0 :fr 0.90 :align 'right :min-vw 1120
-                             :fmt (lambda (r) (if (plist-get r :bps) (format "%.2f" (plist-get r :bps)) "—"))
-                             :mono t)
-                       (list :title "每股现金流" :min 74.0 :fr 0.92 :align 'right :min-vw 1220
-                             :fmt (lambda (r) (if (plist-get r :ocfps) (format "%.2f" (plist-get r :ocfps)) "—"))
-                             :mono t)))
-                     (vis-fcols (cl-remove-if (lambda (c) (< vw (plist-get c :min-vw))) all-fcols))
-                     (ftracks (mapcar (lambda (c)
-                                        (list :minmax (plist-get c :min)
-                                              (list :fr (plist-get c :fr))))
-                                      vis-fcols))
-                     (zebra-bg (egaf-color-alpha (egaf-style-get st :text)
-                                                 (if (egaf-style-get st :dark) 0.024 0.018))))
-                (egaf-vstack :width 'fill :padding '(10 12) :gap 0.0 :radius 4.0
-                             :bg (egaf-style-get st :surface)
-                             :border (list 1.0 (egaf-style-get st :border))
-                  (egaf-hstack :width 'fill :padding '(0 0 8 0) :justify 'between :align 'center
-                    (egaf-text "核心财务指标历史明细 (按报告期)" :size 12.0 :weight 'bold
-                               :color (egaf-style-get st :text))
-                    (egaf-text (cond ((equal (plist-get ov :market) "US") "单位: 亿美元 / 每股美元")
-                                     ((equal (plist-get ov :market) "HK") "单位: 亿港元 / 每股港元")
-                                     (t "单位: 亿元 / 每股元"))
-                               :size 10.0 :color (egaf-style-get st :text-muted)))
-                  (egaf-grid :cols ftracks :gap 8.0 :width 'fill :height 26.0 :padding '(0 6)
-                             :bg (egaf-style-get st :bg-subtle)
-                             :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                    (mapcar
-                     (lambda (c)
-                       (egaf-text (plist-get c :title)
-                                  :width 'fill :height 26.0
-                                  :align (plist-get c :align) :valign 'middle
-                                  :size 10.5 :weight 'medium
-                                  :color (egaf-style-get st :text-muted) :ellipsis t))
-                     vis-fcols))
-                  (cl-loop
-                   for r in fins
-                   for ri from 0
-                   collect
-                   (egaf-grid :cols ftracks :gap 8.0 :width 'fill :height 28.0 :padding '(0 6)
-                              :bg (when (= (mod ri 2) 1) zebra-bg)
-                              :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                     (mapcar
-                      (lambda (c)
-                        (let ((col-fn (plist-get c :col))
-                              (fmt-fn (plist-get c :fmt)))
-                          (egaf-text (funcall fmt-fn r)
-                                     :width 'fill :height 28.0
-                                     :align (plist-get c :align) :valign 'middle
-                                     :size 11.0
-                                     :font (when (plist-get c :mono) nfont)
-                                     :weight (or (plist-get c :weight) 'normal)
-                                     :color (or (and col-fn (funcall col-fn r))
-                                                (egaf-style-get st :text))
-                                     :ellipsis t)))
-                      vis-fcols))))))
-            ;; 4. Business Revenue Breakdown & Top-10 Tradable Shareholders
-            (when (or segs shs)
-              (let ((cards
-                     (delq nil
-                           (list
-                            (when segs
-                              ;; Left: Business Segments (`主营构成' or ETF `前十大重仓成分股')
-                              (egaf-vstack :width 'fill :padding '(10 12) :gap 7.0 :radius 4.0
+                            (when has-bds
+                              (egaf-vstack :padding '(10 12) :gap 8.0 :radius 4.0
                                            :bg (egaf-style-get st :surface)
                                            :border (list 1.0 (egaf-style-get st :border))
-                                (egaf-text (if (equal (plist-get (car segs) :kind) "重仓")
-                                               "ETF 前十大重仓成分股与净值占比"
-                                             "主营业务收入与毛利率构成")
-                                           :size 12.0 :weight 'bold
-                                           :color (egaf-style-get st :text))
-                                (mapcar
-                                 (lambda (sg)
-                                   (let ((rp (float (or (plist-get sg :ratio_pct) 0.0)))
-                                         (rev (plist-get sg :revenue_yi))
-                                         (gm (plist-get sg :gross_margin)))
-                                     (egaf-vstack :width 'fill :gap 3.0
-                                       (egaf-hstack :width 'fill :justify 'between
-                                         (egaf-text (format "[%s] %s" (or (plist-get sg :kind) "业务") (or (plist-get sg :name) ""))
-                                                    :size 11.0 :color (egaf-style-get st :text) :ellipsis t)
-                                         (egaf-text (if (numberp rev)
-                                                        (format "%.1f亿 (%.1f%%)%s"
-                                                                rev rp
-                                                                (if (numberp gm) (format " · 毛利 %.1f%%" gm) ""))
-                                                      (format "占比 %.2f%%" rp))
-                                                    :size 10.5 :font nfont :color (egaf-style-get st :text-secondary) :flex-shrink 0.0))
-                                       (egaf-hstack :width 'fill :height 5.0 :radius 2.0 :overflow 'hidden
-                                                    :bg (egaf-style-get st :track)
-                                         (egaf-box :flex (max 0.02 (/ rp 100.0)) :height 'fill :bg (egaf-style-get st :accent))
-                                         (egaf-box :flex (max 0.01 (- 1.0 (/ rp 100.0))) :height 'fill)))))
-                                 (seq-take segs 10))))
-                            (when shs
-                              ;; Right: Top-10 Shareholders (`十大流通股东')
-                              (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                (egaf-market-ui-render-board-hierarchy
+                                 app st br f5 (if (>= vw 1320.0) 3 2))))
+                            (when (or f9-north (consp f9-funds))
+                              (egaf-vstack :padding '(10 12) :gap 7.0 :radius 4.0
                                            :bg (egaf-style-get st :surface)
                                            :border (list 1.0 (egaf-style-get st :border))
                                 (egaf-hstack :width 'fill :justify 'between :align 'center
-                                  (egaf-text "十大流通股东与筹码集中度" :size 12.0 :weight 'bold
-                                             :color (egaf-style-get st :text))
-                                  (when hcnt
-                                    (egaf-text (format "股东户数 %s (%s)"
-                                                       (egaf-market-ui--fmt-compact (plist-get hcnt :holders))
-                                                       (egaf-market-ui--fmt-pct (plist-get hcnt :change_pct)))
-                                               :size 10.0 :font nfont :color (egaf-style-get st :text-muted))))
-                                (let ((sh-tracks (if (>= vw 1100.0)
-                                                     '(22.0 (:minmax 110.0 (:fr 1.6)) (:minmax 62.0 (:fr 0.75))
-                                                       (:minmax 68.0 (:fr 0.85)) (:minmax 54.0 (:fr 0.70))
-                                                       (:minmax 68.0 (:fr 0.85)))
-                                                   '(22.0 (:minmax 100.0 (:fr 1.6)) (:minmax 54.0 (:fr 0.72))
-                                                     (:minmax 68.0 (:fr 0.88))))))
-                                  (egaf-vstack :width 'fill :gap 0.0
-                                    (egaf-grid :cols sh-tracks :gap 6.0 :width 'fill :height 22.0
-                                               :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                                      (append
-                                       (list (egaf-text "#" :size 10.0 :color (egaf-style-get st :text-muted) :valign 'middle)
-                                             (egaf-text "股东名称" :size 10.0 :color (egaf-style-get st :text-muted) :valign 'middle))
-                                       (when (>= vw 1100.0)
-                                         (list (egaf-text "性质" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle)
-                                               (egaf-text "持股(万)" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle)))
-                                       (list (egaf-text "占比" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle)
-                                             (egaf-text "本期变动" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle))))
+                                  (egaf-text "沪深港通北向持股与重仓场内 ETF / 基金"
+                                             :size 12.0 :weight 'bold :color (egaf-style-get st :text))
+                                  (when f9-north
+                                    (egaf-text (format "%s %s · 变化 %s"
+                                                       (or (plist-get f9-north :channel) "北向")
+                                                       (if (plist-get f9-north :ratio_pct)
+                                                           (format "%.2f%%" (plist-get f9-north :ratio_pct))
+                                                         "—")
+                                                       (or (plist-get f9-north :change_text) "—"))
+                                               :size 10.5 :font nfont :weight 'medium
+                                               :color (egaf-style-get st :accent) :ellipsis t)))
+                                (when (consp f9-funds)
+                                  (egaf-grid :cols (if (>= vw 620.0) '((:fr 1) (:fr 1)) '((:fr 1)))
+                                             :gap 6.0 :row-gap 5.0 :width 'fill
                                     (mapcar
-                                     (lambda (s)
-                                       (let* ((chg-s (egaf-market-ui--fmt-share-change (plist-get s :change)))
-                                              (chg-col (cond ((string-prefix-p "+" chg-s) up-col)
-                                                             ((string-prefix-p "-" chg-s) dn-col)
-                                                             ((equal chg-s "新进") (egaf-style-get st :accent))
-                                                             (t (egaf-style-get st :text-muted)))))
-                                         (egaf-grid :cols sh-tracks :gap 6.0 :width 'fill :height 24.0
-                                                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                                           (append
-                                            (list
-                                             (egaf-text (format "%d." (or (plist-get s :rank) 0))
-                                                        :size 10.5 :font nfont :color (egaf-style-get st :text-muted) :valign 'middle)
-                                             (egaf-text (or (plist-get s :name) "") :size 11.0
-                                                        :color (egaf-style-get st :text) :valign 'middle :ellipsis t))
-                                            (when (>= vw 1100.0)
-                                              (list
-                                               (egaf-text (let ((tp (or (plist-get s :type) "")))
-                                                            (if (string-empty-p tp) "流通股" tp))
-                                                          :size 10.0 :align 'right :color (egaf-style-get st :text-muted)
-                                                          :valign 'middle :ellipsis t)
-                                               (egaf-text (if (plist-get s :shares_wan)
-                                                              (format "%.1f" (plist-get s :shares_wan))
-                                                            "—")
-                                                          :size 10.5 :font nfont :align 'right
-                                                          :color (egaf-style-get st :text-secondary) :valign 'middle)))
-                                            (list
-                                             (egaf-text (if (plist-get s :ratio_pct) (format "%.2f%%" (plist-get s :ratio_pct)) "—")
-                                                        :align 'right :size 10.5 :font nfont :weight 'bold
-                                                        :color (egaf-style-get st :text) :valign 'middle)
-                                             (egaf-text chg-s
-                                                        :align 'right :size 10.5 :font nfont :color chg-col
-                                                        :valign 'middle :ellipsis t))))))
-                                     (seq-take shs 8))))))))))
-                (egaf-grid :cols (if (or (< vw 860.0) (= (length cards) 1))
-                                     '((:fr 1))
-                                   '((:fr 1) (:fr 1)))
-                           :gap 10.0 :width 'fill
-                           cards)))
-            ;; 4b. Industry Peer Valuation & Profitability PK Table (`同业对比 PK')
-            (when-let* ((peers (plist-get f9 :peers)))
-              (let* ((pcols
-                      (list
-                       (list :title "同业公司 (点击切换)" :min 94.0 :fr 1.25 :align 'left :min-vw 0
-                             :fmt (lambda (p)
-                                    (format "%s%s"
-                                            (if (plist-get p :rank) (format "#%d " (plist-get p :rank)) "")
-                                            (or (plist-get p :name) "—")))
-                             :mono nil)
-                       (list :title "总市值(亿)" :min 78.0 :fr 1.0 :align 'right :min-vw 0
-                             :fmt (lambda (p) (if (plist-get p :mcap_yi) (format "%.1f" (plist-get p :mcap_yi)) "—"))
-                             :mono t)
-                       (list :title "PE(TTM)" :min 68.0 :fr 0.88 :align 'right :min-vw 0
-                             :fmt (lambda (p) (if (plist-get p :pe_ttm) (format "%.2f" (plist-get p :pe_ttm)) "—"))
-                             :mono t)
-                       (list :title "预测PE" :min 68.0 :fr 0.86 :align 'right :min-vw 720
-                             :fmt (lambda (p) (if (plist-get p :pe_fwd) (format "%.2f" (plist-get p :pe_fwd)) "—"))
-                             :mono t)
-                       (list :title "市净率PB" :min 66.0 :fr 0.84 :align 'right :min-vw 520
-                             :fmt (lambda (p) (if (plist-get p :pb) (format "%.2f" (plist-get p :pb)) "—"))
-                             :mono t)
-                       (list :title "PEG" :min 58.0 :fr 0.74 :align 'right :min-vw 880
-                             :fmt (lambda (p) (if (plist-get p :peg) (format "%.2f" (plist-get p :peg)) "—"))
-                             :mono t)
-                       (list :title "ROE%" :min 66.0 :fr 0.84 :align 'right :min-vw 600
-                             :fmt (lambda (p) (if (plist-get p :roe) (format "%.2f%%" (plist-get p :roe)) "—"))
-                             :mono t)
-                       (list :title "营业收入(亿)" :min 80.0 :fr 1.0 :align 'right :min-vw 980
-                             :fmt (lambda (p) (if (plist-get p :rev_yi) (format "%.2f" (plist-get p :rev_yi)) "—"))
-                             :mono t)
-                       (list :title "净利润(亿)" :min 78.0 :fr 0.96 :align 'right :min-vw 1100
-                             :fmt (lambda (p) (if (plist-get p :profit_yi) (format "%.2f" (plist-get p :profit_yi)) "—"))
-                             :mono t)))
-                     (vis-pcols (cl-remove-if (lambda (c) (< vw (plist-get c :min-vw))) pcols))
-                     (ptracks (mapcar (lambda (c)
-                                        (list :minmax (plist-get c :min) (list :fr (plist-get c :fr))))
-                                      vis-pcols)))
-                (egaf-vstack :id 'mkt-f9-peers :width 'fill :padding '(10 12) :gap 0.0 :radius 4.0
-                             :bg (egaf-style-get st :surface)
-                             :border (list 1.0 (egaf-style-get st :border))
-                  (egaf-hstack :width 'fill :padding '(0 0 8 0) :justify 'between :align 'center :wrap t :gap 6.0
-                    (egaf-text "同行业核心公司估值与盈利横向对比 (同业 PK)" :size 12.0 :weight 'bold
-                               :color (egaf-style-get st :text))
-                    (egaf-hstack :gap 8.0 :align 'center
-                      (when (>= vw 680.0)
-                        (egaf-text "含行业均值基准 · 点击任意同行切换"
-                                   :size 10.0 :color (egaf-style-get st :text-muted)))
-                      (egaf-market-ui--chip
-                       "同业多股曲线 PK ›" :id 'mkt-f9-launch-pk :st st :filled-idle t
-                       :height 21.0 :pad-x 8.0 :font-size 10.0
-                       :on-click
-                       (lambda (_e)
-                         (let ((ps (seq-take
-                                    (delq nil (mapcar (lambda (p)
-                                                        (and (not (plist-get p :is_avg))
-                                                             (not (string-empty-p (or (plist-get p :symbol) "")))
-                                                             (plist-get p :symbol)))
-                                                      peers))
-                                    4)))
-                           (egaf-set app :f9-mode 'pk)
-                           (egaf-market-api-load-pk app ps))))))
-                  (egaf-grid :cols ptracks :gap 8.0 :width 'fill :height 25.0 :padding '(0 6)
-                             :bg (egaf-style-get st :bg-subtle)
-                             :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                    (mapcar
-                     (lambda (c)
-                       (egaf-text (plist-get c :title) :width 'fill :height 25.0
-                                  :align (plist-get c :align) :valign 'middle
-                                  :size 10.5 :weight 'medium
-                                  :color (egaf-style-get st :text-muted) :ellipsis t))
-                     vis-pcols))
-                  (mapcar
-                   (lambda (p)
-                     (let* ((psym (plist-get p :symbol))
-                            (self-p (plist-get p :is_self))
-                            (avg-p (plist-get p :is_avg))
-                            (clickable (and (stringp psym) (not (string-empty-p psym)) (not self-p))))
-                       (egaf-grid :cols ptracks :gap 8.0 :width 'fill :height 27.0 :padding '(0 6)
-                                  :cursor (if clickable 'hand 'default)
-                                  :bg (cond (self-p (egaf-style-get st :accent-soft))
-                                            (avg-p (egaf-style-get st :bg-subtle))
-                                            (t nil))
-                                  :hover (when clickable (list :bg (egaf-style-get st :surface-hover)))
-                                  :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                                  :on-click (when clickable
-                                              (lambda (_e)
-                                                (egaf-market-api-select-symbol app psym)
-                                                (egaf-market-api-load-f9 app psym)))
+                                     (lambda (fd)
+                                       (let* ((fsym (or (plist-get fd :symbol) ""))
+                                              (fnm (or (plist-get fd :name) ""))
+                                              (fpct (plist-get fd :change_pct))
+                                              (nav-r (plist-get fd :nav_ratio_pct))
+                                              (tradable (not (string-empty-p fsym))))
+                                         (egaf-hstack :key (format "f9-fd-%s" (or (plist-get fd :code) fnm))
+                                                      :height 24.0 :padding '(0 7) :gap 5.0 :radius 3.5
+                                                      :justify 'between :align 'center
+                                                      :cursor (when tradable 'hand)
+                                                      :bg (egaf-style-get st :bg-subtle)
+                                                      :hover (when tradable (list :bg (egaf-style-get st :surface-hover)))
+                                                      :on-click (when tradable
+                                                                  (lambda (_e)
+                                                                    (egaf-set app :tab 'terminal)
+                                                                    (egaf-market-api-select-symbol app fsym)))
+                                           (egaf-text fnm :size 10.0 :color (egaf-style-get st :text) :flex 1.0 :ellipsis t)
+                                           (when (numberp nav-r)
+                                             (egaf-text (format "%.2f%%" nav-r)
+                                                        :size 9.5 :font nfont :color (egaf-style-get st :text-muted)))
+                                           (when (numberp fpct)
+                                             (egaf-text (egaf-market-ui--fmt-pct fpct)
+                                                        :size 9.8 :font nfont :weight 'bold
+                                                        :color (egaf-market-ui--delta-color app st fpct))))))
+                                     (seq-take f9-funds 8))))))))))))
+                   ;; 1c. 3-Year Historical PE(TTM) Valuation Percentile Band Chart
+                   (when (and show-fin (consp (plist-get (plist-get f9 :valuation_band) :series)))
+                     (egaf-market-f9-val-band-chart
+                      :key 'f9-val-band :band (plist-get f9 :valuation_band)))
+                   ;; 2. Dual GPU Revenue & Net Profit Growth Charts + 15-Day Capital Flow
+                   (when (and show-fin (or fins ffdays))
+                     (let ((charts
+                            (delq nil
+                                  (list
+                                   (when fins
+                                     (egaf-market-f9-bar-chart
+                                      :key 'f9-rev-chart :title "营业总收入 & 同比趋势 (亿)"
+                                      :items fins :val-key :revenue_yi :yoy-key :rev_yoy
+                                      :bar-color (egaf-style-get st :accent)
+                                      :line-color (egaf-color-legible "#eab308" (egaf-style-get st :bg) 3.8)
+                                      :up-color up-col :down-color dn-col))
+                                   (when fins
+                                     (egaf-market-f9-bar-chart
+                                      :key 'f9-np-chart :title "归母净利润 & 同比趋势 (亿)"
+                                      :items fins :val-key :profit_yi :yoy-key :profit_yoy
+                                      :bar-color up-col
+                                      :line-color (egaf-color-legible "#38bdf8" (egaf-style-get st :bg) 3.8)
+                                      :up-color up-col :down-color dn-col))
+                                   (when ffdays
+                                     (egaf-market-f9-bar-chart
+                                      :key 'f9-ff-chart :title "近 15 日主力净流入 (万元)"
+                                      :items (reverse ffdays) :val-key :main_wan :signed-p t
+                                      :bar-color up-col :up-color up-col :down-color dn-col))))))
+                       (egaf-grid
+                        :cols (if (< vw 860.0)
+                                  '((:fr 1))
+                                (make-list (max 1 (length charts)) '(:fr 1)))
+                        :gap 10.0 :width 'fill
+                        charts)))
+                   ;; 3. Multi-Period Financial Report Table (Full-Width Proportional Grid)
+                   (when (and show-fin fins)
+                     (let* ((all-fcols
+                             (list
+                              (list :title "报告期" :min 86.0 :fr 1.15 :align 'left :min-vw 0
+                                    :fmt (lambda (r) (or (plist-get r :report) "—"))
+                                    :weight 'medium :mono nil)
+                              (list :title "营业收入(亿)" :min 80.0 :fr 1.02 :align 'right :min-vw 0
+                                    :fmt (lambda (r) (if (plist-get r :revenue_yi) (format "%.2f" (plist-get r :revenue_yi)) "—"))
+                                    :mono t)
+                              (list :title "营收同比" :min 72.0 :fr 0.90 :align 'right :min-vw 500
+                                    :fmt (lambda (r) (egaf-market-ui--fmt-pct (plist-get r :rev_yoy)))
+                                    :col (lambda (r) (egaf-market-ui--delta-color app st (plist-get r :rev_yoy)))
+                                    :mono t)
+                              (list :title "归母净利(亿)" :min 80.0 :fr 1.02 :align 'right :min-vw 0
+                                    :fmt (lambda (r) (if (plist-get r :profit_yi) (format "%.2f" (plist-get r :profit_yi)) "—"))
+                                    :mono t)
+                              (list :title "净利同比" :min 72.0 :fr 0.90 :align 'right :min-vw 500
+                                    :fmt (lambda (r) (egaf-market-ui--fmt-pct (plist-get r :profit_yoy)))
+                                    :col (lambda (r) (egaf-market-ui--delta-color app st (plist-get r :profit_yoy)))
+                                    :mono t)
+                              (list :title "加权ROE" :min 66.0 :fr 0.84 :align 'right :min-vw 680
+                                    :fmt (lambda (r) (if (plist-get r :roe) (format "%.2f%%" (plist-get r :roe)) "—"))
+                                    :mono t)
+                              (list :title "销售毛利率" :min 72.0 :fr 0.90 :align 'right :min-vw 760
+                                    :fmt (lambda (r) (if (plist-get r :gross_margin) (format "%.2f%%" (plist-get r :gross_margin)) "—"))
+                                    :mono t)
+                              (list :title "销售净利率" :min 72.0 :fr 0.90 :align 'right :min-vw 920
+                                    :fmt (lambda (r) (if (plist-get r :net_margin) (format "%.2f%%" (plist-get r :net_margin)) "—"))
+                                    :mono t)
+                              (list :title "资产负债率" :min 72.0 :fr 0.90 :align 'right :min-vw 1040
+                                    :fmt (lambda (r) (if (plist-get r :debt_ratio) (format "%.2f%%" (plist-get r :debt_ratio)) "—"))
+                                    :mono t)
+                              (list :title "基本EPS" :min 62.0 :fr 0.78 :align 'right :min-vw 840
+                                    :fmt (lambda (r) (if (plist-get r :eps) (format "%.2f" (plist-get r :eps)) "—"))
+                                    :mono t)
+                              (list :title "每股净资产" :min 72.0 :fr 0.90 :align 'right :min-vw 1120
+                                    :fmt (lambda (r) (if (plist-get r :bps) (format "%.2f" (plist-get r :bps)) "—"))
+                                    :mono t)
+                              (list :title "每股现金流" :min 74.0 :fr 0.92 :align 'right :min-vw 1220
+                                    :fmt (lambda (r) (if (plist-get r :ocfps) (format "%.2f" (plist-get r :ocfps)) "—"))
+                                    :mono t)))
+                            (vis-fcols (cl-remove-if (lambda (c) (< vw (plist-get c :min-vw))) all-fcols))
+                            (ftracks (mapcar (lambda (c)
+                                               (list :minmax (plist-get c :min)
+                                                     (list :fr (plist-get c :fr))))
+                                             vis-fcols))
+                            (zebra-bg (egaf-color-alpha (egaf-style-get st :text)
+                                                        (if (egaf-style-get st :dark) 0.024 0.018))))
+                       (egaf-vstack :width 'fill :padding '(10 12) :gap 0.0 :radius 4.0
+                                    :bg (egaf-style-get st :surface)
+                                    :border (list 1.0 (egaf-style-get st :border))
+                         (egaf-hstack :width 'fill :padding '(0 0 8 0) :justify 'between :align 'center
+                           (egaf-text "核心财务指标历史明细 (按报告期)" :size 12.0 :weight 'bold
+                                      :color (egaf-style-get st :text))
+                           (egaf-text (cond ((equal (plist-get ov :market) "US") "单位: 亿美元 / 每股美元")
+                                            ((equal (plist-get ov :market) "HK") "单位: 亿港元 / 每股港元")
+                                            (t "单位: 亿元 / 每股元"))
+                                      :size 10.0 :color (egaf-style-get st :text-muted)))
+                         (egaf-grid :cols ftracks :gap 8.0 :width 'fill :height 26.0 :padding '(0 6)
+                                    :bg (egaf-style-get st :bg-subtle)
+                                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                           (mapcar
+                            (lambda (c)
+                              (egaf-text (plist-get c :title)
+                                         :width 'fill :height 26.0
+                                         :align (plist-get c :align) :valign 'middle
+                                         :size 10.5 :weight 'medium
+                                         :color (egaf-style-get st :text-muted) :ellipsis t))
+                            vis-fcols))
+                         (cl-loop
+                          for r in fins
+                          for ri from 0
+                          collect
+                          (egaf-grid :cols ftracks :gap 8.0 :width 'fill :height 28.0 :padding '(0 6)
+                                     :bg (when (= (mod ri 2) 1) zebra-bg)
+                                     :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                            (mapcar
+                             (lambda (c)
+                               (let ((col-fn (plist-get c :col))
+                                     (fmt-fn (plist-get c :fmt)))
+                                 (egaf-text (funcall fmt-fn r)
+                                            :width 'fill :height 28.0
+                                            :align (plist-get c :align) :valign 'middle
+                                            :size 11.0
+                                            :font (when (plist-get c :mono) nfont)
+                                            :weight (or (plist-get c :weight) 'normal)
+                                            :color (or (and col-fn (funcall col-fn r))
+                                                       (egaf-style-get st :text))
+                                            :ellipsis t)))
+                             vis-fcols))))))
+                   ;; 4. Business Revenue Breakdown & Top-10 Tradable Shareholders
+                   (when (and show-prof (or segs shs))
+                     (let ((cards
+                            (delq nil
+                                  (list
+                                   (when segs
+                                     ;; Left: Business Segments (`主营构成' or ETF `前十大重仓成分股')
+                                     (egaf-vstack :width 'fill :padding '(10 12) :gap 7.0 :radius 4.0
+                                                  :bg (egaf-style-get st :surface)
+                                                  :border (list 1.0 (egaf-style-get st :border))
+                                       (egaf-text (if (equal (plist-get (car segs) :kind) "重仓")
+                                                      "ETF 前十大重仓成分股与净值占比"
+                                                    "主营业务收入与毛利率构成")
+                                                  :size 12.0 :weight 'bold
+                                                  :color (egaf-style-get st :text))
+                                       (mapcar
+                                        (lambda (sg)
+                                          (let ((rp (float (or (plist-get sg :ratio_pct) 0.0)))
+                                                (rev (plist-get sg :revenue_yi))
+                                                (gm (plist-get sg :gross_margin)))
+                                            (egaf-vstack :width 'fill :gap 3.0
+                                              (egaf-hstack :width 'fill :justify 'between
+                                                (egaf-text (format "[%s] %s" (or (plist-get sg :kind) "业务") (or (plist-get sg :name) ""))
+                                                           :size 11.0 :color (egaf-style-get st :text) :ellipsis t)
+                                                (egaf-text (if (numberp rev)
+                                                               (format "%.1f亿 (%.1f%%)%s"
+                                                                       rev rp
+                                                                       (if (numberp gm) (format " · 毛利 %.1f%%" gm) ""))
+                                                             (format "占比 %.2f%%" rp))
+                                                           :size 10.5 :font nfont :color (egaf-style-get st :text-secondary) :flex-shrink 0.0))
+                                              (egaf-hstack :width 'fill :height 5.0 :radius 2.0 :overflow 'hidden
+                                                           :bg (egaf-style-get st :track)
+                                                (egaf-box :flex (max 0.02 (/ rp 100.0)) :height 'fill :bg (egaf-style-get st :accent))
+                                                (egaf-box :flex (max 0.01 (- 1.0 (/ rp 100.0))) :height 'fill)))))
+                                        (seq-take segs 10))))
+                                   (when shs
+                                     ;; Right: Top-10 Shareholders (`十大流通股东')
+                                     (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                                  :bg (egaf-style-get st :surface)
+                                                  :border (list 1.0 (egaf-style-get st :border))
+                                       (egaf-hstack :width 'fill :justify 'between :align 'center
+                                         (egaf-text "十大流通股东与筹码集中度" :size 12.0 :weight 'bold
+                                                    :color (egaf-style-get st :text))
+                                         (when hcnt
+                                           (egaf-text (format "股东户数 %s (%s)"
+                                                              (egaf-market-ui--fmt-compact (plist-get hcnt :holders))
+                                                              (egaf-market-ui--fmt-pct (plist-get hcnt :change_pct)))
+                                                      :size 10.0 :font nfont :color (egaf-style-get st :text-muted))))
+                                       (let ((sh-tracks (if (>= vw 1100.0)
+                                                            '(22.0 (:minmax 110.0 (:fr 1.6)) (:minmax 62.0 (:fr 0.75))
+                                                              (:minmax 68.0 (:fr 0.85)) (:minmax 54.0 (:fr 0.70))
+                                                              (:minmax 68.0 (:fr 0.85)))
+                                                          '(22.0 (:minmax 100.0 (:fr 1.6)) (:minmax 54.0 (:fr 0.72))
+                                                            (:minmax 68.0 (:fr 0.88))))))
+                                         (egaf-vstack :width 'fill :gap 0.0
+                                           (egaf-grid :cols sh-tracks :gap 6.0 :width 'fill :height 22.0
+                                                      :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                                             (append
+                                              (list (egaf-text "#" :size 10.0 :color (egaf-style-get st :text-muted) :valign 'middle)
+                                                    (egaf-text "股东名称" :size 10.0 :color (egaf-style-get st :text-muted) :valign 'middle))
+                                              (when (>= vw 1100.0)
+                                                (list (egaf-text "性质" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle)
+                                                      (egaf-text "持股(万)" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle)))
+                                              (list (egaf-text "占比" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle)
+                                                    (egaf-text "本期变动" :size 10.0 :align 'right :color (egaf-style-get st :text-muted) :valign 'middle))))
+                                           (mapcar
+                                            (lambda (s)
+                                              (let* ((chg-s (egaf-market-ui--fmt-share-change (plist-get s :change)))
+                                                     (chg-col (cond ((string-prefix-p "+" chg-s) up-col)
+                                                                    ((string-prefix-p "-" chg-s) dn-col)
+                                                                    ((equal chg-s "新进") (egaf-style-get st :accent))
+                                                                    (t (egaf-style-get st :text-muted)))))
+                                                (egaf-grid :cols sh-tracks :gap 6.0 :width 'fill :height 24.0
+                                                           :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                                                  (append
+                                                   (list
+                                                    (egaf-text (format "%d." (or (plist-get s :rank) 0))
+                                                               :size 10.5 :font nfont :color (egaf-style-get st :text-muted) :valign 'middle)
+                                                    (egaf-text (or (plist-get s :name) "") :size 11.0
+                                                               :color (egaf-style-get st :text) :valign 'middle :ellipsis t))
+                                                   (when (>= vw 1100.0)
+                                                     (list
+                                                      (egaf-text (let ((tp (or (plist-get s :type) "")))
+                                                                   (if (string-empty-p tp) "流通股" tp))
+                                                                 :size 10.0 :align 'right :color (egaf-style-get st :text-muted)
+                                                                 :valign 'middle :ellipsis t)
+                                                      (egaf-text (if (plist-get s :shares_wan)
+                                                                     (format "%.1f" (plist-get s :shares_wan))
+                                                                   "—")
+                                                                 :size 10.5 :font nfont :align 'right
+                                                                 :color (egaf-style-get st :text-secondary) :valign 'middle)))
+                                                   (list
+                                                    (egaf-text (if (plist-get s :ratio_pct) (format "%.2f%%" (plist-get s :ratio_pct)) "—")
+                                                               :align 'right :size 10.5 :font nfont :weight 'bold
+                                                               :color (egaf-style-get st :text) :valign 'middle)
+                                                    (egaf-text chg-s
+                                                               :align 'right :size 10.5 :font nfont :color chg-col
+                                                               :valign 'middle :ellipsis t))))))
+                                            (seq-take shs 8))))))))))
+                       (egaf-grid :cols (if (or (< vw 860.0) (= (length cards) 1))
+                                            '((:fr 1))
+                                          '((:fr 1) (:fr 1)))
+                                  :gap 10.0 :width 'fill
+                                  cards)))
+                   ;; 4b. Industry Peer Valuation & Profitability PK Table (`同业对比 PK')
+                   (when (and show-prof (plist-get f9 :peers))
+                     (let* ((peers (plist-get f9 :peers))
+                            (pcols
+                             (list
+                              (list :title "同业公司 (点击切换)" :min 94.0 :fr 1.25 :align 'left :min-vw 0
+                                    :fmt (lambda (p)
+                                           (format "%s%s"
+                                                   (if (plist-get p :rank) (format "#%d " (plist-get p :rank)) "")
+                                                   (or (plist-get p :name) "—")))
+                                    :mono nil)
+                              (list :title "总市值(亿)" :min 78.0 :fr 1.0 :align 'right :min-vw 0
+                                    :fmt (lambda (p) (if (plist-get p :mcap_yi) (format "%.1f" (plist-get p :mcap_yi)) "—"))
+                                    :mono t)
+                              (list :title "PE(TTM)" :min 68.0 :fr 0.88 :align 'right :min-vw 0
+                                    :fmt (lambda (p) (if (plist-get p :pe_ttm) (format "%.2f" (plist-get p :pe_ttm)) "—"))
+                                    :mono t)
+                              (list :title "预测PE" :min 68.0 :fr 0.86 :align 'right :min-vw 720
+                                    :fmt (lambda (p) (if (plist-get p :pe_fwd) (format "%.2f" (plist-get p :pe_fwd)) "—"))
+                                    :mono t)
+                              (list :title "市净率PB" :min 66.0 :fr 0.84 :align 'right :min-vw 520
+                                    :fmt (lambda (p) (if (plist-get p :pb) (format "%.2f" (plist-get p :pb)) "—"))
+                                    :mono t)
+                              (list :title "PEG" :min 58.0 :fr 0.74 :align 'right :min-vw 880
+                                    :fmt (lambda (p) (if (plist-get p :peg) (format "%.2f" (plist-get p :peg)) "—"))
+                                    :mono t)
+                              (list :title "ROE%" :min 66.0 :fr 0.84 :align 'right :min-vw 600
+                                    :fmt (lambda (p) (if (plist-get p :roe) (format "%.2f%%" (plist-get p :roe)) "—"))
+                                    :mono t)
+                              (list :title "营业收入(亿)" :min 80.0 :fr 1.0 :align 'right :min-vw 980
+                                    :fmt (lambda (p) (if (plist-get p :rev_yi) (format "%.2f" (plist-get p :rev_yi)) "—"))
+                                    :mono t)
+                              (list :title "净利润(亿)" :min 78.0 :fr 0.96 :align 'right :min-vw 1100
+                                    :fmt (lambda (p) (if (plist-get p :profit_yi) (format "%.2f" (plist-get p :profit_yi)) "—"))
+                                    :mono t)))
+                            (vis-pcols (cl-remove-if (lambda (c) (< vw (plist-get c :min-vw))) pcols))
+                            (ptracks (mapcar (lambda (c)
+                                               (list :minmax (plist-get c :min) (list :fr (plist-get c :fr))))
+                                             vis-pcols)))
+                       (egaf-vstack :id 'mkt-f9-peers :width 'fill :padding '(10 12) :gap 0.0 :radius 4.0
+                                    :bg (egaf-style-get st :surface)
+                                    :border (list 1.0 (egaf-style-get st :border))
+                         (egaf-hstack :width 'fill :padding '(0 0 8 0) :justify 'between :align 'center :wrap t :gap 6.0
+                           (egaf-text "同行业核心公司估值与盈利横向对比 (同业 PK)" :size 12.0 :weight 'bold
+                                      :color (egaf-style-get st :text))
+                           (egaf-hstack :gap 8.0 :align 'center
+                             (when (>= vw 680.0)
+                               (egaf-text "含行业均值基准 · 点击任意同行切换"
+                                          :size 10.0 :color (egaf-style-get st :text-muted)))
+                             (egaf-market-ui--chip
+                              "同业多股曲线 PK ›" :id 'mkt-f9-launch-pk :st st :filled-idle t
+                              :height 21.0 :pad-x 8.0 :font-size 10.0
+                              :on-click
+                              (lambda (_e)
+                                (let ((ps (seq-take
+                                           (delq nil (mapcar (lambda (p)
+                                                               (and (not (plist-get p :is_avg))
+                                                                    (not (string-empty-p (or (plist-get p :symbol) "")))
+                                                                    (plist-get p :symbol)))
+                                                             peers))
+                                           4)))
+                                  (egaf-set app :f9-mode 'pk)
+                                  (egaf-market-api-load-pk app ps))))))
+                         (egaf-grid :cols ptracks :gap 8.0 :width 'fill :height 25.0 :padding '(0 6)
+                                    :bg (egaf-style-get st :bg-subtle)
+                                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                           (mapcar
+                            (lambda (c)
+                              (egaf-text (plist-get c :title) :width 'fill :height 25.0
+                                         :align (plist-get c :align) :valign 'middle
+                                         :size 10.5 :weight 'medium
+                                         :color (egaf-style-get st :text-muted) :ellipsis t))
+                            vis-pcols))
                          (mapcar
-                          (lambda (c)
-                            (egaf-text (funcall (plist-get c :fmt) p)
-                                       :width 'fill :height 27.0
-                                       :align (plist-get c :align) :valign 'middle
-                                       :size 11.0
-                                       :font (when (plist-get c :mono) nfont)
-                                       :weight (if (or self-p avg-p) 'bold 'normal)
-                                       :color (cond (self-p (egaf-style-get st :accent))
-                                                    (avg-p (egaf-style-get st :warning))
-                                                    (t (egaf-style-get st :text)))
-                                       :ellipsis t))
-                          vis-pcols))))
-                   peers))))
-            ;; 5. Sell-Side Research Reports, Full-Text Announcements & Company Profile
-            (let ((reps (plist-get f9 :reports)))
-              (egaf-vstack :width 'fill :gap 10.0
-                (egaf-grid :cols (if (< vw 860.0) '((:fr 1)) '((:fr 1) (:fr 1)))
-                           :gap 10.0 :width 'fill
-                  ;; Left: Full-Text Company Announcements / HKEX / US News
-                  (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
-                               :bg (egaf-style-get st :surface)
-                               :border (list 1.0 (egaf-style-get st :border))
-                    (egaf-hstack :width 'fill :justify 'between :align 'center
-                      (egaf-text "最新公司公告与动态 (点击阅读全文)" :size 12.0 :weight 'bold
-                                 :color (egaf-style-get st :text))
-                      (egaf-text "原生浮层阅读 · 原文PDF直达" :size 9.5 :color (egaf-style-get st :text-muted)))
-                    (if (null anns)
-                        (egaf-text "近期暂无最新公告或市场资讯" :size 11.0 :color (egaf-style-get st :text-muted))
-                      (mapcar
-                       (lambda (a)
-                         (let ((atitle (or (plist-get a :title) ""))
-                               (adate (or (plist-get a :date) "")))
-                           (egaf-hstack :width 'fill :height 24.0 :align 'center :gap 8.0 :radius 3.0
-                                        :padding '(0 4) :cursor 'hand
-                                        :hover (list :bg (egaf-style-get st :surface-hover))
-                                        :on-click (lambda (_e)
-                                                    (egaf-market-api-open-announcement app a))
-                             (egaf-text adate :width 78.0 :size 10.0 :font nfont
-                                        :color (egaf-style-get st :text-muted) :flex-shrink 0.0)
-                             (egaf-text atitle :flex 1.0 :size 11.0
-                                        :color (egaf-style-get st :text) :ellipsis t))))
-                       anns)))
-                  ;; Right: Sell-Side Research Reports (`机构研报评级') OR Company Profile
-                  (if reps
-                      (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
-                                   :bg (egaf-style-get st :surface)
-                                   :border (list 1.0 (egaf-style-get st :border))
-                        (egaf-hstack :width 'fill :justify 'between :align 'center
-                          (egaf-text "机构研报评级与一致盈利预测" :size 12.0 :weight 'bold
-                                     :color (egaf-style-get st :text))
-                          (egaf-text "券商卖方覆盖" :size 9.5 :color (egaf-style-get st :text-muted)))
-                        (mapcar
-                         (lambda (rp)
-                           (let ((rdate (or (plist-get rp :date) ""))
-                                 (rorg (or (plist-get rp :org) ""))
-                                 (rrat (or (plist-get rp :rating) "评级"))
-                                 (rtit (or (plist-get rp :title) ""))
-                                 (reps-n (plist-get rp :eps_next)))
-                             (egaf-hstack :width 'fill :height 24.0 :align 'center :gap 6.0
-                                          :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                               (egaf-text rdate :width 74.0 :size 10.0 :font nfont
-                                          :color (egaf-style-get st :text-muted) :flex-shrink 0.0)
-                               (egaf-text (format "%s·%s" rorg rrat) :size 10.0 :weight 'medium
-                                          :color (egaf-style-get st :accent)
-                                          :flex-shrink 0.0 :ellipsis nil)
-                               (egaf-text rtit :flex 1.0 :size 11.0
-                                          :color (egaf-style-get st :text) :ellipsis t)
-                               (when (numberp reps-n)
-                                 (egaf-text (format "EPS %.2f" reps-n) :size 9.5 :font nfont
-                                            :color (egaf-style-get st :text-secondary) :flex-shrink 0.0)))))
-                         (seq-take reps 8)))
-                    (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
-                                 :bg (egaf-style-get st :surface)
-                                 :border (list 1.0 (egaf-style-get st :border))
-                      (egaf-text "公司基本资料与主营概况" :size 12.0 :weight 'bold
-                                 :color (egaf-style-get st :text))
-                      (egaf-ui-kv-list
-                       `(("董事长 / 总经理" . ,(format "%s / %s"
-                                                       (or (plist-get ov :chairman) "—")
-                                                       (or (plist-get ov :president) "—")))
-                         ("上市日期 / 员工" . ,(format "%s  ·  %s人"
-                                                       (if (string-empty-p (or (plist-get ov :list_date) "")) "—" (plist-get ov :list_date))
-                                                       (if (plist-get ov :employees) (number-to-string (plist-get ov :employees)) "—")))
-                         ("官方网站"        . ,(if (string-empty-p (or (plist-get ov :website) "")) "—" (plist-get ov :website))))
-                       :row-height 21.0 :font-size 11.0)
-                      (egaf-text (if (string-empty-p (or (plist-get ov :profile) ""))
-                                     "暂无公司简介披露。"
-                                   (plist-get ov :profile))
-                                 :size 11.0 :max-lines 5 :color (egaf-style-get st :text-secondary) :wrap t))))
-                (when reps
-                  (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
-                               :bg (egaf-style-get st :surface)
-                               :border (list 1.0 (egaf-style-get st :border))
-                    (egaf-hstack :width 'fill :gap 12.0 :wrap t :justify 'between :align 'center
-                      (egaf-text "公司基本资料与主营概况" :size 12.0 :weight 'bold
-                                 :color (egaf-style-get st :text))
-                      (egaf-text (format "董事长: %s  ·  总经理: %s  ·  上市: %s  ·  员工: %s人"
-                                         (or (plist-get ov :chairman) "—")
-                                         (or (plist-get ov :president) "—")
-                                         (if (string-empty-p (or (plist-get ov :list_date) "")) "—" (plist-get ov :list_date))
-                                         (if (plist-get ov :employees) (number-to-string (plist-get ov :employees)) "—"))
-                                 :size 10.5 :color (egaf-style-get st :text-muted) :ellipsis t))
-                    (egaf-text (if (string-empty-p (or (plist-get ov :profile) ""))
-                                   "暂无公司简介披露。"
-                                 (plist-get ov :profile))
-                               :size 11.0 :max-lines 3 :color (egaf-style-get st :text-secondary) :wrap t))))))))))))
+                          (lambda (p)
+                            (let* ((psym (plist-get p :symbol))
+                                   (self-p (plist-get p :is_self))
+                                   (avg-p (plist-get p :is_avg))
+                                   (clickable (and (stringp psym) (not (string-empty-p psym)) (not self-p))))
+                              (egaf-grid :cols ptracks :gap 8.0 :width 'fill :height 27.0 :padding '(0 6)
+                                         :cursor (if clickable 'hand 'default)
+                                         :bg (cond (self-p (egaf-style-get st :accent-soft))
+                                                   (avg-p (egaf-style-get st :bg-subtle))
+                                                   (t nil))
+                                         :hover (when clickable (list :bg (egaf-style-get st :surface-hover)))
+                                         :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                                         :on-click (when clickable
+                                                     (lambda (_e)
+                                                       (egaf-market-api-select-symbol app psym)
+                                                       (egaf-market-api-load-f9 app psym)))
+                                (mapcar
+                                 (lambda (c)
+                                   (egaf-text (funcall (plist-get c :fmt) p)
+                                              :width 'fill :height 27.0
+                                              :align (plist-get c :align) :valign 'middle
+                                              :size 11.0
+                                              :font (when (plist-get c :mono) nfont)
+                                              :weight (if (or self-p avg-p) 'bold 'normal)
+                                              :color (cond (self-p (egaf-style-get st :accent))
+                                                           (avg-p (egaf-style-get st :warning))
+                                                           (t (egaf-style-get st :text)))
+                                              :ellipsis t))
+                                 vis-pcols))))
+                          peers))))
+                   ;; 5. Overview Digest: Announcements, Sell-Side Research Reports & Company Profile
+                   (when ov-only
+                     (let ((reps (plist-get f9 :reports)))
+                       (egaf-vstack :width 'fill :gap 10.0
+                         (egaf-grid :cols (if (< vw 860.0) '((:fr 1)) '((:fr 1) (:fr 1)))
+                                    :gap 10.0 :width 'fill
+                           ;; Left: Full-Text Company Announcements
+                           (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                        :bg (egaf-style-get st :surface)
+                                        :border (list 1.0 (egaf-style-get st :border))
+                             (egaf-hstack :width 'fill :justify 'between :align 'center
+                               (egaf-text "最新公司公告与动态 (点击阅读全文)" :size 12.0 :weight 'bold
+                                          :color (egaf-style-get st :text))
+                               (egaf-box :height 20.0 :padding '(0 5) :radius 3.0 :cursor 'hand
+                                         :align 'center :justify 'center
+                                         :hover (list :bg (egaf-style-get st :surface-hover))
+                                         :on-click (lambda (_e) (egaf-set app :f9-sub 'ann))
+                                 (egaf-text "全部公告 ›" :size 10.0 :color (egaf-style-get st :accent))))
+                             (if (null anns)
+                                 (egaf-text "近期暂无最新公告或市场资讯" :size 11.0 :color (egaf-style-get st :text-muted))
+                               (mapcar
+                                (lambda (a)
+                                  (let ((atitle (or (plist-get a :title) ""))
+                                        (adate (or (plist-get a :date) "")))
+                                    (egaf-hstack :width 'fill :height 24.0 :align 'center :gap 8.0 :radius 3.0
+                                                 :padding '(0 4) :cursor 'hand
+                                                 :hover (list :bg (egaf-style-get st :surface-hover))
+                                                 :on-click (lambda (_e)
+                                                             (egaf-market-api-open-announcement app a))
+                                      (egaf-text adate :width 78.0 :size 10.0 :font nfont
+                                                 :color (egaf-style-get st :text-muted) :flex-shrink 0.0)
+                                      (egaf-text atitle :flex 1.0 :size 11.0
+                                                 :color (egaf-style-get st :text) :ellipsis t))))
+                                (seq-take anns 8))))
+                           ;; Right: Sell-Side Research Reports (`机构研报评级', clickable!) OR Company Profile
+                           (if reps
+                               (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                            :bg (egaf-style-get st :surface)
+                                            :border (list 1.0 (egaf-style-get st :border))
+                                 (egaf-hstack :width 'fill :justify 'between :align 'center
+                                   (egaf-text "机构研报评级与一致盈利预测 (点击精读)" :size 12.0 :weight 'bold
+                                              :color (egaf-style-get st :text))
+                                   (egaf-box :height 20.0 :padding '(0 5) :radius 3.0 :cursor 'hand
+                                             :align 'center :justify 'center
+                                             :hover (list :bg (egaf-style-get st :surface-hover))
+                                             :on-click (lambda (_e) (egaf-set app :f9-sub 'reports))
+                                     (egaf-text "全部研报 ›" :size 10.0 :color (egaf-style-get st :accent))))
+                                 (mapcar
+                                  (lambda (rp)
+                                    (let ((rdate (or (plist-get rp :date) ""))
+                                          (rorg (or (plist-get rp :org) ""))
+                                          (rrat (or (plist-get rp :rating) "评级"))
+                                          (rtit (or (plist-get rp :title) ""))
+                                          (reps-n (plist-get rp :eps_next)))
+                                      (egaf-hstack :width 'fill :height 24.0 :align 'center :gap 6.0 :radius 3.0
+                                                   :padding '(0 4) :cursor 'hand
+                                                   :hover (list :bg (egaf-style-get st :surface-hover))
+                                                   :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                                                   :on-click (lambda (_e)
+                                                               (egaf-market-api-open-announcement app rp))
+                                        (egaf-text rdate :width 74.0 :size 10.0 :font nfont
+                                                   :color (egaf-style-get st :text-muted) :flex-shrink 0.0)
+                                        (egaf-text (format "%s·%s" rorg rrat) :size 10.0 :weight 'medium
+                                                   :color (egaf-style-get st :accent)
+                                                   :flex-shrink 0.0 :ellipsis nil)
+                                        (egaf-text rtit :flex 1.0 :size 11.0
+                                                   :color (egaf-style-get st :text) :ellipsis t)
+                                        (when (numberp reps-n)
+                                          (egaf-text (format "EPS %.2f" reps-n) :size 9.5 :font nfont
+                                                     :color (egaf-style-get st :text-secondary) :flex-shrink 0.0)))))
+                                  (seq-take reps 8)))
+                             (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                          :bg (egaf-style-get st :surface)
+                                          :border (list 1.0 (egaf-style-get st :border))
+                               (egaf-text "公司基本资料与主营概况" :size 12.0 :weight 'bold
+                                          :color (egaf-style-get st :text))
+                               (egaf-ui-kv-list
+                                `(("董事长 / 总经理" . ,(format "%s / %s"
+                                                                (or (plist-get ov :chairman) "—")
+                                                                (or (plist-get ov :president) "—")))
+                                  ("上市日期 / 员工" . ,(format "%s  ·  %s人"
+                                                                (if (string-empty-p (or (plist-get ov :list_date) "")) "—" (plist-get ov :list_date))
+                                                                (if (plist-get ov :employees) (number-to-string (plist-get ov :employees)) "—")))
+                                  ("官方网站"        . ,(if (string-empty-p (or (plist-get ov :website) "")) "—" (plist-get ov :website))))
+                                :row-height 21.0 :font-size 11.0)
+                               (egaf-text (if (string-empty-p (or (plist-get ov :profile) ""))
+                                              "暂无公司简介披露。"
+                                            (plist-get ov :profile))
+                                          :size 11.0 :max-lines 5 :color (egaf-style-get st :text-secondary) :wrap t))))
+                         (when reps
+                           (egaf-vstack :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                        :bg (egaf-style-get st :surface)
+                                        :border (list 1.0 (egaf-style-get st :border))
+                             (egaf-hstack :width 'fill :gap 12.0 :wrap t :justify 'between :align 'center
+                               (egaf-text "公司基本资料与主营概况" :size 12.0 :weight 'bold
+                                          :color (egaf-style-get st :text))
+                               (egaf-text (format "董事长: %s  ·  总经理: %s  ·  上市: %s  ·  员工: %s人"
+                                                  (or (plist-get ov :chairman) "—")
+                                                  (or (plist-get ov :president) "—")
+                                                  (if (string-empty-p (or (plist-get ov :list_date) "")) "—" (plist-get ov :list_date))
+                                                  (if (plist-get ov :employees) (number-to-string (plist-get ov :employees)) "—"))
+                                          :size 10.5 :color (egaf-style-get st :text-muted) :ellipsis t))
+                             (egaf-text (if (string-empty-p (or (plist-get ov :profile) ""))
+                                            "暂无公司简介披露。"
+                                          (plist-get ov :profile))
+                                        :size 11.0 :max-lines 3 :color (egaf-style-get st :text-secondary) :wrap t))))))))))))))))
 
 
 (defun egaf-market-ui--render-boards-tab (app st vw)
