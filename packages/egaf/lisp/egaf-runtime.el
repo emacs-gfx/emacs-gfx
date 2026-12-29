@@ -55,10 +55,13 @@
 (declare-function egaf-dom-copy "egaf-dom" (&optional beg end))
 (declare-function egaf-dom-yank "egaf-dom" (&optional collection))
 (declare-function egaf-dom-toggle-edit "egaf-dom" ())
+(declare-function egaf-dom-toggle-view "egaf-dom" (&optional app-or-name))
+(declare-function egaf-dom-view-mode "egaf-dom" (&optional arg))
 (declare-function egaf-dom-goto-collection "egaf-dom" (collection &optional app-or-name))
 (declare-function egaf-dom-object-at "egaf-dom" (&optional pos buffer))
 (declare-function egaf-dom-collection-at "egaf-dom" (&optional pos buffer))
 (declare-function egaf-popup-dismiss-outside "egaf-popup" (&optional target-app event))
+(defvar egaf-dom-view-mode)
 
 (defvar egaf-state-sync-function nil
   "Optional hook `(ACTION APP KEY &optional VALUE)' syncing `:sync-keys'.")
@@ -226,6 +229,52 @@
 
 (defvar-local egaf--buffer-app nil
   "Active `egaf-app' mounted in the current buffer.")
+
+(defvar-local egaf--buffer-app-name nil
+  "Registered `egaf-defapp' symbol owning the current `egaf-mode' buffer.")
+
+(defvar-local egaf--face-mask-entries nil
+  "Buffer-local `face-remapping-alist' stealth entries keeping DOM text hidden.")
+
+(defvar egaf--cached-body-face-total -1
+  "Cached `(length (face-list))' for `egaf--stealth-body-faces'.")
+
+(defvar egaf--cached-body-faces nil
+  "Cached non-chrome face list masked inside GUI `egaf-mode' buffers.")
+
+(defconst egaf--extra-lazy-overlay-faces
+  '(swiper-line-face
+    swiper-match-face-1 swiper-match-face-2
+    swiper-match-face-3 swiper-match-face-4
+    swiper-background-match-face-1 swiper-background-match-face-2
+    swiper-background-match-face-3 swiper-background-match-face-4
+    ivy-current-match
+    avy-lead-face avy-lead-face-0 avy-lead-face-1 avy-lead-face-2
+    avy-background-face
+    consult-preview-line consult-preview-match consult-highlight-match
+    orderless-match-face-0 orderless-match-face-1
+    orderless-match-face-2 orderless-match-face-3
+    pulse-highlight-face pulse-highlight-start-face
+    hl-line symbol-overlay-default-face iedit-occurrence)
+  "Lazy-loaded search/jump overlay faces pre-masked before package autoload.")
+
+(defvar egaf--retired-canvases nil
+  "Native GPU canvases held at their frozen rect until Emacs redisplays.")
+
+(defvar egaf--retired-buffers nil
+  "Unmounted `egaf-mode' buffers checked on next tick for stranded windows.")
+
+(defvar egaf--retire-timer nil
+  "Zero-delay fallback timer draining `egaf--retired-canvases'.")
+
+(defvar egaf--remounting-buffer nil
+  "Target buffer currently replacing its `egaf-app' in place.")
+
+(defvar egaf--opening-buffer nil
+  "Target buffer currently being opened inside `egaf-app-open'.")
+
+(defvar egaf--in-unmount nil
+  "Non-nil while `egaf-unmount' is tearing down an app instance.")
 
 (defvar-local egaf--inline-apps nil
   "Inline `:in \\='point' / overlay `egaf-app' widgets mounted in the buffer.")
@@ -398,30 +447,111 @@ Automatically subscribes only the reading component (or root) to KEY."
   "Return the resolved style plist active on APP."
   (egaf-app-style app))
 
+(defun egaf--chrome-face-p (face)
+  "Return non-nil when FACE belongs to Emacs window chrome (`mode-line', etc.)."
+  (let ((s (symbol-name face)))
+    (or (memq face '(vertical-border fringe scroll-bar tool-bar menu
+                     border internal-border child-frame-border
+                     cursor mouse))
+        (string-match-p
+         "\\`\\(?:mode-line\\|header-line\\|tab-line\\|tab-bar\\|window-divider\\|minibuffer\\|tty-menu\\|doom-modeline\\|powerline\\|spaceline\\|moody\\|telephone-line\\|sml/\\|winum\\|anzu\\|eyebrowse\\|centaur-tabs\\|awesome-tab\\)"
+         s))))
+
+(defun egaf--stealth-body-faces ()
+  "Return cached list of all non-chrome faces masked behind GPU canvases."
+  (let* ((all (face-list))
+         (n (length all)))
+    (unless (and (= n egaf--cached-body-face-total) egaf--cached-body-faces)
+      (let ((seen (make-hash-table :test #'eq :size (+ n 48)))
+            (out nil))
+        (dolist (f all)
+          (unless (or (gethash f seen) (egaf--chrome-face-p f))
+            (puthash f t seen)
+            (push f out)))
+        (dolist (f egaf--extra-lazy-overlay-faces)
+          (unless (or (gethash f seen) (egaf--chrome-face-p f))
+            (puthash f t seen)
+            (push f out)))
+        (setq egaf--cached-body-face-total n
+              egaf--cached-body-faces (nreverse out))))
+    egaf--cached-body-faces))
+
+(defun egaf--clear-face-mask-entries ()
+  "Remove EGAF stealth face entries from current buffer's `face-remapping-alist'."
+  (when egaf--face-mask-entries
+    (let ((drop (make-hash-table :test #'eq :size (length egaf--face-mask-entries))))
+      (dolist (cell egaf--face-mask-entries)
+        (puthash cell t drop))
+      (setq-local face-remapping-alist
+                  (cl-remove-if (lambda (e) (gethash e drop))
+                                face-remapping-alist)))
+    (setq-local egaf--face-mask-entries nil)))
+
+(defun egaf--apply-stealth-mask-in-buffer (bg)
+  "Mask all non-chrome body faces in current buffer to solid BG."
+  (when (stringp bg)
+    (egaf--clear-face-mask-entries)
+    (let* ((spec (list :foreground bg
+                       :background bg
+                       :distant-foreground bg
+                       :underline nil
+                       :overline nil
+                       :strike-through nil
+                       :box nil
+                       :inverse-video nil
+                       :extend t))
+           (entries (mapcar (lambda (f) (list f spec))
+                            (egaf--stealth-body-faces))))
+      (setq-local egaf--face-mask-entries entries
+                  face-remapping-alist (append entries face-remapping-alist)
+                  cursor-type nil
+                  cursor-in-non-selected-windows nil))))
+
 (defun egaf--sync-buffer-bg (app bg)
-  "Match APP buffer's local `default' face background (and GUI mask fg) to BG.
-Masking GUI foreground to BG keeps Text-DOM shadow text invisible behind the
-Metal view so fast window-divider drags never leak raw text characters, while
-preserving readable text whenever APP falls back to a software/text backend.
+  "Synchronize APP buffer background and stealth DOM text mask to BG.
+Unless `egaf-dom-view-mode' is explicitly active or APP degraded to a non-GPU
+text backend, masks all non-chrome body faces (including `egaf-dom-*-face',
+search, and selection faces) to BG so Emacs never paints raw DOM glyphs behind
+the GPU layer during close, popup holes, window splits, or buffer transitions.
 Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
   (let ((buf (egaf-app-buffer app)))
     (when (and (not (egaf-app-inline app)) (stringp bg) buf (buffer-live-p buf))
       (with-current-buffer buf
         (when-let* ((old (egaf-app-face-cookie app)))
-          (ignore-errors (face-remap-remove-relative old)))
+          (ignore-errors (face-remap-remove-relative old))
+          (setf (egaf-app-face-cookie app) nil))
+        (egaf--clear-face-mask-entries)
         (let* ((cv (egaf-app-canvas app))
+               (req-be (plist-get (egaf-app-host-options app) :backend))
+               (dom-view-p (bound-and-true-p egaf-dom-view-mode))
                (gpu-overlay-p
-                (if (and cv (egfx-live-p cv))
-                    (memq (plist-get (egfx-canvas-info cv) :backend)
-                          '(native-gpu native-container))
-                  (egfx-available-p 'native-gpu)))
+                (cond
+                 ((and cv (egfx-live-p cv))
+                  (memq (plist-get (egfx-canvas-info cv) :backend)
+                        '(native-gpu native-container)))
+                 ((or (eq req-be 'mock) (eq egfx-default-backend 'mock))
+                  nil)
+                 (t
+                  (egfx-available-p 'native-gpu))))
                (mask-fg (and (display-graphic-p)
-                             (not (egaf-headless-p app))
+                             (not dom-view-p)
                              gpu-overlay-p)))
-          (setf (egaf-app-face-cookie app)
-                (if mask-fg
-                    (face-remap-add-relative 'default :background bg :foreground bg)
-                  (face-remap-add-relative 'default :background bg))))))))
+          (cond
+           (mask-fg
+            (egaf--apply-stealth-mask-in-buffer bg))
+           (dom-view-p
+            (let ((fg (or (plist-get (egaf-app-style app) :text)
+                          (face-attribute 'default :foreground nil t))))
+              (setq-local cursor-type (or (default-value 'cursor-type) '(bar . 2))
+                          cursor-in-non-selected-windows t)
+              (setf (egaf-app-face-cookie app)
+                    (if (and (stringp fg)
+                             (not (member fg '("unspecified" "unspecified-fg"))))
+                        (face-remap-add-relative 'default :background bg :foreground fg)
+                      (face-remap-add-relative 'default :background bg)))))
+           (t
+            (setf (egaf-app-face-cookie app)
+                  (face-remap-add-relative 'default :background bg)))))))))
 
 (defun egaf--apply-style (app)
   "Recompute resolved style from APP's palette/aesthetic/typography/overrides."
@@ -3685,93 +3815,215 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
       (funcall on-submit val))
     val))
 
+(defun egaf--fallback-non-egaf-buffer (&optional exclude-buf)
+  "Return a live non-internal buffer (or `*scratch*') replacing EXCLUDE-BUF."
+  (or (cl-find-if
+       (lambda (b)
+         (and (buffer-live-p b)
+              (not (eq b exclude-buf))
+              (let ((nm (buffer-name b)))
+                (and (not (string-prefix-p " " nm))
+                     (not (string= nm "egfx-events"))))
+              (with-current-buffer b
+                (not (and (derived-mode-p 'egaf-mode)
+                          (or (null egaf--buffer-app)
+                              (egaf-headless-p egaf--buffer-app)))))))
+       (buffer-list))
+      (get-buffer-create "*scratch*")))
+
+(defun egaf--yield-dead-buffer-windows (buf)
+  "Yield any windows stranded on unmounted `egaf-mode' buffer BUF."
+  (when (buffer-live-p buf)
+    (dolist (w (get-buffer-window-list buf nil t))
+      (when (window-live-p w)
+        (if (and (window-parameter w 'window-side)
+                 (not (one-window-p t (window-frame w))))
+            (ignore-errors (delete-window w))
+          (ignore-errors (switch-to-prev-buffer w 'bury))
+          (when (eq (window-buffer w) buf)
+            (set-window-buffer w (egaf--fallback-non-egaf-buffer buf))))))
+    (ignore-errors (bury-buffer buf))))
+
+(defun egaf--drain-retired-canvases (&rest _)
+  "Close retired native GPU canvases inside the replacement redisplay turn."
+  (remove-hook 'pre-redisplay-functions #'egaf--drain-retired-canvases)
+  (when (and (null egaf--retired-buffers) (timerp egaf--retire-timer))
+    (ignore-errors (cancel-timer egaf--retire-timer))
+    (setq egaf--retire-timer nil))
+  (let ((cvs (nreverse egaf--retired-canvases)))
+    (setq egaf--retired-canvases nil)
+    (dolist (cv cvs)
+      (when (and cv (egfx-live-p cv))
+        (ignore-errors (egfx-close cv))))))
+
+(defun egaf--on-retire-timer ()
+  "Yield windows stranded on dead unmounted buffers and drain retired canvases."
+  (setq egaf--retire-timer nil)
+  (let ((bufs (nreverse egaf--retired-buffers))
+        (yielded nil))
+    (setq egaf--retired-buffers nil)
+    (dolist (b bufs)
+      (when (and (buffer-live-p b)
+                 (with-current-buffer b
+                   (and (derived-mode-p 'egaf-mode)
+                        (null egaf--buffer-app)))
+                 (get-buffer-window-list b nil t))
+        (setq yielded t)
+        (egaf--yield-dead-buffer-windows b)))
+    (when (and yielded (not noninteractive))
+      (ignore-errors (redisplay))))
+  (egaf--drain-retired-canvases))
+
+(defun egaf--retire-canvas (cv &optional buf)
+  "Close CV cleanly without exposing BUF before Emacs paints its replacement."
+  (when (and cv (egfx-live-p cv))
+    (ignore-errors (egfx-set-ime-cursor-rect cv nil))
+    (let* ((surf (egfx-canvas-surface cv))
+           (be (and surf (egfx-surface-backend surf)))
+           (last-g (and surf (egfx-surface-last-geometry surf))))
+      (if (and (not noninteractive)
+               (display-graphic-p)
+               (memq be '(native-gpu native-container))
+               last-g
+               (plist-get last-g :visible))
+          (let ((frozen (copy-sequence last-g)))
+            (ignore-errors
+              (egfx-configure cv
+                              :in (list :rect-fn (lambda () frozen))
+                              :on-click nil
+                              :on-double-click nil
+                              :on-pointer-down nil
+                              :on-pointer-up nil
+                              :on-hover nil
+                              :on-drag nil
+                              :on-wheel nil
+                              :on-resize nil
+                              :on-key nil
+                              :on-gamepad nil
+                              :on-native-event nil))
+            (cl-pushnew cv egaf--retired-canvases :test #'eq)
+            (when (and (bufferp buf)
+                       (not (eq buf egaf--remounting-buffer)))
+              (cl-pushnew buf egaf--retired-buffers :test #'eq))
+            (add-hook 'pre-redisplay-functions #'egaf--drain-retired-canvases -90)
+            (unless (timerp egaf--retire-timer)
+              (setq egaf--retire-timer
+                    (run-at-time 0 nil #'egaf--on-retire-timer))))
+        (ignore-errors (egfx-close cv))))))
+
 (defun egaf-unmount (app)
   "Cleanly unmount APP, disposing timers, scopes, component instances, and canvas."
   (when (egaf-app-p app)
-    (when (egaf-live-p app)
-      (ignore-errors (run-hook-with-args 'egaf-app-unmount-hook app)))
-    (when-let* ((nm (egaf-app-name app)))
-      (when (eq (gethash nm egaf--live-apps) app)
-        (remhash nm egaf--live-apps)))
-    (setq egaf--pending-apps (delq app egaf--pending-apps))
-    (dolist (entry (egaf-app-overlays app))
-      (when-let* ((tm (plist-get (cdr entry) :timer)))
-        (when (timerp tm) (ignore-errors (cancel-timer tm)))))
-    (setf (egaf-app-overlays app) nil)
-    (when (timerp (egaf-app-tooltip-timer app))
-      (ignore-errors (cancel-timer (egaf-app-tooltip-timer app)))
-      (setf (egaf-app-tooltip-timer app) nil))
-    (egaf--cancel-recommit-timer app)
-    (egaf--cancel-flush-timer app)
-    (when (timerp (egaf-app-persist-timer app))
-      (ignore-errors (cancel-timer (egaf-app-persist-timer app)))
-      (setf (egaf-app-persist-timer app) nil)
-      (egaf--persist-save-now app))
-    (when (fboundp 'egaf--dom-cleanup)
-      (egaf--dom-cleanup app))
-    (setf (egaf-app-dirty-scroll-coords app) nil)
-    (when (timerp (egaf-app-poll-timer app))
-      (ignore-errors (cancel-timer (egaf-app-poll-timer app)))
-      (setf (egaf-app-poll-timer app) nil))
-    (when-let* ((sc (egaf-app-scene app))
-                (sb-tms (egaf--scene-scrollbar-timers sc)))
-      (maphash (lambda (_k tm)
-                 (when (timerp tm) (ignore-errors (cancel-timer tm))))
-               sb-tms)
-      (clrhash sb-tms))
-    (when-let* ((buf (egaf-app-buffer app))
-                (cookie (egaf-app-face-cookie app)))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (ignore-errors (face-remap-remove-relative cookie))))
-      (setf (egaf-app-face-cookie app) nil))
-    (when-let* ((reff (egaf-app-root-effect app)))
-      (ignore-errors (egaf-reactive-effect-stop reff t))
-      (setf (egaf-app-root-effect app) nil))
-    (when-let* ((sc (egaf-app-scope app)))
-      (ignore-errors (egaf-scope-stop sc))
-      (setf (egaf-app-scope app) nil))
-    (when (functionp (egaf-app-on-unmount app))
-      (ignore-errors (funcall (egaf-app-on-unmount app) app))
-      (setf (egaf-app-on-unmount app) nil))
-    (when (egaf-app-motion app)
-      (egaf--motion-clear (egaf-app-motion app)))
-    (dolist (peer (copy-sequence (egaf-app-peers app)))
-      (egaf--destroy-peer-view peer))
-    (setf (egaf-app-peers app) nil
-          (egaf-app-window-hosted app) nil)
-    (setq egaf--window-hosted-apps (delq app egaf--window-hosted-apps))
-    (egaf--update-window-hooks)
-    (egaf--unmount-all-instances (egaf-app-instances app))
-    (let ((cv (egaf-app-canvas app))
-          (buf (egaf-app-buffer app)))
-      (setf (egaf-app-headless app) nil
-            (egaf-app-canvas app) nil
-            (egaf-app-lbox app) nil
-            (egaf-app-raw-tree app) nil
-            (egaf-app-concrete-tree app) nil)
-      (when (and buf (buffer-live-p buf))
-        (with-current-buffer buf
-          (setq egaf--emulation-maps nil
-                emulation-mode-map-alists
-                (delq 'egaf--emulation-maps emulation-mode-map-alists)
-                egaf--inline-apps (delq app egaf--inline-apps))
-          (when (eq egaf--buffer-app app)
-            (setq egaf--buffer-app nil))))
-      (when (and cv (egfx-live-p cv))
-        (ignore-errors (egfx-set-ime-cursor-rect cv nil))
-        (ignore-errors (egfx-close cv)))))
+    (let ((egaf--in-unmount t))
+      (when (egaf-live-p app)
+        (ignore-errors (run-hook-with-args 'egaf-app-unmount-hook app)))
+      (when-let* ((nm (egaf-app-name app)))
+        (when (eq (gethash nm egaf--live-apps) app)
+          (remhash nm egaf--live-apps)))
+      (setq egaf--pending-apps (delq app egaf--pending-apps))
+      (dolist (entry (egaf-app-overlays app))
+        (when-let* ((tm (plist-get (cdr entry) :timer)))
+          (when (timerp tm) (ignore-errors (cancel-timer tm)))))
+      (setf (egaf-app-overlays app) nil)
+      (when (timerp (egaf-app-tooltip-timer app))
+        (ignore-errors (cancel-timer (egaf-app-tooltip-timer app)))
+        (setf (egaf-app-tooltip-timer app) nil))
+      (egaf--cancel-recommit-timer app)
+      (egaf--cancel-flush-timer app)
+      (when (timerp (egaf-app-persist-timer app))
+        (ignore-errors (cancel-timer (egaf-app-persist-timer app)))
+        (setf (egaf-app-persist-timer app) nil)
+        (egaf--persist-save-now app))
+      (when (fboundp 'egaf--dom-cleanup)
+        (egaf--dom-cleanup app))
+      (setf (egaf-app-dirty-scroll-coords app) nil)
+      (when (timerp (egaf-app-poll-timer app))
+        (ignore-errors (cancel-timer (egaf-app-poll-timer app)))
+        (setf (egaf-app-poll-timer app) nil))
+      (when-let* ((sc (egaf-app-scene app))
+                  (sb-tms (egaf--scene-scrollbar-timers sc)))
+        (maphash (lambda (_k tm)
+                   (when (timerp tm) (ignore-errors (cancel-timer tm))))
+                 sb-tms)
+        (clrhash sb-tms))
+      ;; Never unmask a standalone `egaf-mode' buffer during unmount: erase its
+      ;; projected DOM shadow text immediately and keep its solid `:bg' stealth
+      ;; mask intact so closing or switching windows can never flash DOM glyphs.
+      (when-let* ((buf (egaf-app-buffer app)))
+        (when (and (not (egaf-app-inline app)) (buffer-live-p buf))
+          (with-current-buffer buf
+            (when (bound-and-true-p egaf-dom-view-mode)
+              (setq-local egaf-dom-view-mode nil)
+              (when-let* ((bg (plist-get (egaf-app-style app) :bg)))
+                (egaf--sync-buffer-bg app bg)))
+            (setq-local cursor-type nil
+                        cursor-in-non-selected-windows nil)
+            (let ((inhibit-read-only t)
+                  (inhibit-modification-hooks t)
+                  (buffer-undo-list t))
+              (remove-overlays)
+              (erase-buffer)
+              (set-buffer-modified-p nil)))))
+      (when (and (egaf-app-inline app) (egaf-app-face-cookie app))
+        (when-let* ((buf (egaf-app-buffer app)))
+          (when (buffer-live-p buf)
+            (with-current-buffer buf
+              (ignore-errors
+                (face-remap-remove-relative (egaf-app-face-cookie app))))))
+        (setf (egaf-app-face-cookie app) nil))
+      (when-let* ((reff (egaf-app-root-effect app)))
+        (ignore-errors (egaf-reactive-effect-stop reff t))
+        (setf (egaf-app-root-effect app) nil))
+      (when-let* ((sc (egaf-app-scope app)))
+        (ignore-errors (egaf-scope-stop sc))
+        (setf (egaf-app-scope app) nil))
+      (when (functionp (egaf-app-on-unmount app))
+        (ignore-errors (funcall (egaf-app-on-unmount app) app))
+        (setf (egaf-app-on-unmount app) nil))
+      (when (egaf-app-motion app)
+        (egaf--motion-clear (egaf-app-motion app)))
+      (let ((buf (egaf-app-buffer app)))
+        (dolist (peer (copy-sequence (egaf-app-peers app)))
+          (egaf--destroy-peer-view peer buf))
+        (setf (egaf-app-peers app) nil
+              (egaf-app-window-hosted app) nil)
+        (setq egaf--window-hosted-apps (delq app egaf--window-hosted-apps))
+        (egaf--update-window-hooks)
+        (egaf--unmount-all-instances (egaf-app-instances app))
+        (let ((cv (egaf-app-canvas app)))
+          (setf (egaf-app-headless app) nil
+                (egaf-app-canvas app) nil
+                (egaf-app-lbox app) nil
+                (egaf-app-raw-tree app) nil
+                (egaf-app-concrete-tree app) nil)
+          (when (and buf (buffer-live-p buf))
+            (with-current-buffer buf
+              (setq egaf--emulation-maps nil
+                    emulation-mode-map-alists
+                    (delq 'egaf--emulation-maps emulation-mode-map-alists)
+                    egaf--inline-apps (delq app egaf--inline-apps))
+              (when (eq egaf--buffer-app app)
+                (setq egaf--buffer-app nil))))
+          (when (and cv (egfx-live-p cv))
+            (egaf--retire-canvas cv buf))))))
   t)
 
 (defun egaf--buffer-cleanup ()
   "Buffer-local `kill-buffer-hook' unmounting any live `egaf-app' instances."
   (when (null (buffer-base-buffer))
-    (when egaf--buffer-app
-      (egaf-unmount egaf--buffer-app))
-    (dolist (inl (copy-sequence egaf--inline-apps))
-      (when (egaf-live-p inl)
-        (egaf-unmount inl)))
-    (setq egaf--inline-apps nil)))
+    (let ((buf (current-buffer)))
+      (when egaf--buffer-app
+        (egaf-unmount egaf--buffer-app))
+      (dolist (inl (copy-sequence egaf--inline-apps))
+        (when (egaf-live-p inl)
+          (egaf-unmount inl)))
+      (setq egaf--inline-apps nil)
+      (when (derived-mode-p 'egaf-mode)
+        (dolist (w (get-buffer-window-list buf nil t))
+          (when (and (window-live-p w)
+                     (window-parameter w 'window-side)
+                     (not (one-window-p t (window-frame w))))
+            (ignore-errors (delete-window w))))))))
 
 (defun egaf--bookmark-make-record ()
   "Construct an Emacs `bookmark.el' record for the current `egaf-mode' buffer."
@@ -3928,9 +4180,45 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
           (set-window-scroll-bars w 0 nil 0 nil))))))
 
 (defun egaf--sync-current-buffer-chrome (&optional _win)
-  "Sync zero-fringe/margin/scrollbar chrome for current `egaf-mode' buffer."
+  "Sync zero-fringe/margin/scrollbar chrome and ensure GUI mount when visible."
   (when (derived-mode-p 'egaf-mode)
-    (egaf--sync-window-chrome (current-buffer))))
+    (let ((buf (current-buffer)))
+      (egaf--sync-window-chrome buf)
+      (when (and (not noninteractive)
+                 (not egaf--in-unmount)
+                 (not egaf--in-sync-windows)
+                 (not (eq buf egaf--remounting-buffer))
+                 (not (eq buf egaf--opening-buffer))
+                 (not (eq egfx-default-backend 'mock))
+                 (not (bound-and-true-p egaf-dom-view-mode)))
+        (when-let* ((wins (egaf--live-buffer-windows buf))
+                    (gwin (cl-find-if (lambda (w)
+                                        (display-graphic-p (window-frame w)))
+                                      wins)))
+          (cond
+           ;; 1. Headless app buffer became visible in a graphic window:
+           ;;    promote seamlessly in place so raw DOM buffer never shows!
+           ((and (egaf-app-p egaf--buffer-app)
+                 (egaf-headless-p egaf--buffer-app)
+                 (not (eq (plist-get (egaf-app-host-options egaf--buffer-app)
+                                     :backend)
+                          'mock)))
+            (let ((app egaf--buffer-app))
+              (egaf--install-app-keymaps buf app)
+              (egaf--attach-canvas-to-app app :window gwin)
+              (run-hook-with-args 'egaf-app-mount-hook app)))
+           ;; 2. Live window-hosted app buffer re-entered a window (`C-x b', etc.)
+           ((and (egaf-app-p egaf--buffer-app)
+                 (egaf-live-p egaf--buffer-app)
+                 (egaf-app-window-hosted egaf--buffer-app))
+            (egaf--sync-app-windows egaf--buffer-app))
+           ;; 3. Previously unmounted `egaf-defapp' buffer revisited via `C-x b'
+           ((and (null egaf--buffer-app)
+                 egaf--buffer-app-name
+                 (gethash egaf--buffer-app-name egaf--app-specs)
+                 (not (memq buf egaf--retired-buffers)))
+            (with-selected-window gwin
+              (egaf--invoke-app-opener egaf--buffer-app-name nil)))))))))
 
 (defun egaf--disable-modal ()
   "Keep modal prose, line-wrap, fringes, and margins off in EGAF buffers."
@@ -3941,18 +4229,34 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
     (when (and (bound-and-true-p visual-line-mode)
                (fboundp 'visual-line-mode))
       (visual-line-mode -1))
-    (setq-local cursor-type nil
-                truncate-lines t
-                word-wrap nil
-                left-fringe-width 0
-                right-fringe-width 0
-                left-margin-width 0
-                right-margin-width 0
-                fringe-indicator-alist nil
-                fringe-cursor-alist nil
-                vertical-scroll-bar nil
-                horizontal-scroll-bar nil
-                tab-line-format nil)
+    (when (and (bound-and-true-p hl-line-mode)
+               (fboundp 'hl-line-mode))
+      (hl-line-mode -1))
+    (when (and (bound-and-true-p display-line-numbers-mode)
+               (fboundp 'display-line-numbers-mode))
+      (display-line-numbers-mode -1))
+    (when (and (bound-and-true-p whitespace-mode)
+               (fboundp 'whitespace-mode))
+      (whitespace-mode -1))
+    (let ((dom-view-p (bound-and-true-p egaf-dom-view-mode)))
+      (setq-local cursor-type (when dom-view-p
+                                (or (default-value 'cursor-type) '(bar . 2)))
+                  cursor-in-non-selected-windows (and dom-view-p t)
+                  truncate-lines t
+                  word-wrap nil
+                  left-fringe-width 0
+                  right-fringe-width 0
+                  left-margin-width 0
+                  right-margin-width 0
+                  fringe-indicator-alist nil
+                  fringe-cursor-alist nil
+                  vertical-scroll-bar nil
+                  horizontal-scroll-bar nil
+                  tab-line-format nil))
+    (when (and (egaf-app-p egaf--buffer-app)
+               (not (egaf-app-inline egaf--buffer-app)))
+      (when-let* ((bg (plist-get (egaf-app-style egaf--buffer-app) :bg)))
+        (egaf--sync-buffer-bg egaf--buffer-app bg)))
     (egaf--sync-window-chrome (current-buffer))))
 
 (define-derived-mode egaf-mode special-mode "EGAF"
@@ -3961,6 +4265,7 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
   (egaf--disable-modal)
   (setq-local buffer-read-only t
               cursor-type nil
+              cursor-in-non-selected-windows nil
               truncate-lines t
               word-wrap nil
               left-fringe-width 0
@@ -4101,7 +4406,7 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
         (egaf--call-with-peer-view app peer fn)
       (funcall fn)))))
 
-(defun egaf--destroy-peer-view (peer)
+(defun egaf--destroy-peer-view (peer &optional buf)
   "Dispose timers, animations, and GPU canvas owned by secondary PEER."
   (when (egaf--peer-view-p peer)
     (when (timerp (egaf--peer-view-recommit-timer peer))
@@ -4121,8 +4426,10 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
             (egaf--peer-view-lbox peer) nil
             (egaf--peer-view-concrete-tree peer) nil)
       (when (and cv (egfx-live-p cv))
-        (ignore-errors (egfx-set-ime-cursor-rect cv nil))
-        (ignore-errors (egfx-close cv))))))
+        (if buf
+            (egaf--retire-canvas cv buf)
+          (ignore-errors (egfx-set-ime-cursor-rect cv nil))
+          (ignore-errors (egfx-close cv)))))))
 
 (defun egaf--flush-peer-view (app peer)
   "Reconcile, lay out, and commit secondary split-window PEER for APP."
@@ -4373,6 +4680,10 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
                          (lambda () (egaf--recommit-scene app)))))))
     (setf (egaf-app-peers app) (append (egaf-app-peers app) (list peer)))
     (egaf--flush-peer-view app peer)
+    (when (and (buffer-live-p buf)
+               (buffer-local-value 'egaf-dom-view-mode buf)
+               (egfx-live-p cv))
+      (ignore-errors (egfx-configure cv :visible nil)))
     peer))
 
 (defun egaf--live-buffer-windows (buf)
@@ -4452,7 +4763,12 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
                  ;; Old primary window is offscreen/gone: re-anchor primary canvas.
                  ((egfx-live-p (egaf-app-canvas app))
                   (setf (egaf-app-window app) desired)
-                  (egfx-configure (egaf-app-canvas app) :in desired)
+                  (egfx-configure (egaf-app-canvas app)
+                                  :in desired
+                                  :visible (not (buffer-local-value
+                                                 'egaf-dom-view-mode buf)))
+                  (when (or (egaf-app-dirty app) (egaf-app-root-dirty app))
+                    (egaf--flush-app app))
                   (egfx-refresh (egaf-app-canvas app)))
                  (t
                   (apply #'egaf--attach-canvas-to-app app :window desired
@@ -4574,19 +4890,25 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
                              (lambda () (egaf--recommit-scene app)))))))
         (if (egaf-app-inline app)
             (cl-pushnew app egaf--inline-apps)
-          (setq egaf--buffer-app app))
+          (setq egaf--buffer-app app)
+          (when (egaf-app-name app)
+            (setq-local egaf--buffer-app-name (egaf-app-name app))))
         (when win-hosted-p
           (cl-pushnew app egaf--window-hosted-apps :test #'eq)
           (egaf--update-window-hooks))
+        (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
+        (when (and (bound-and-true-p egaf-dom-view-mode) (egfx-live-p cv))
+          (ignore-errors (egfx-configure cv :visible nil)))
         (when (and (not use-mock) (display-graphic-p))
           (let ((be (plist-get (egfx-canvas-info cv) :backend)))
             (unless (memq be '(native-gpu native-container))
-              (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
               (message "[egaf] Hardware GPU backend unavailable (active: %s); run M-x egfx-install-native RET egfx or M-x egfx-doctor"
                        be)))))
       (egaf-refresh app)
       (when win-hosted-p
-        (egaf--sync-app-windows app)))
+        (egaf--sync-app-windows app))
+      (when egaf--retired-canvases
+        (egaf--drain-retired-canvases)))
     app))
 
 (cl-defun egaf-mount (&key name buffer window in render state store styles
@@ -4694,14 +5016,24 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
             typo-source)
           (lambda (tp _old)
             (when tp (egaf-set-typography app tp)))))))
-    (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
+    (when headless
+      (setf (egaf-app-host-options app)
+            (list :columns columns :rows rows
+                  :width (round (float width)) :height (round (float height))
+                  :backend backend :fallback fallback
+                  :key-mode key-mode :occlusion occlusion
+                  :multi-window multi-window)))
     (with-current-buffer buf
       (when (and (not inline-p) egaf--buffer-app)
-        (egaf-unmount egaf--buffer-app))
+        (let ((egaf--remounting-buffer buf))
+          (egaf-unmount egaf--buffer-app)))
       (add-hook 'kill-buffer-hook #'egaf--buffer-cleanup nil t)
       (if inline-p
           (cl-pushnew app egaf--inline-apps)
-        (setq egaf--buffer-app app)))
+        (setq egaf--buffer-app app)
+        (when name
+          (setq-local egaf--buffer-app-name name))))
+    (egaf--sync-buffer-bg app (plist-get resolved-style :bg))
     (when name
       (puthash name app egaf--live-apps))
     (when (and sync-keys (functionp egaf-state-sync-function))
@@ -5393,13 +5725,53 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
                       (let ((ea (egaf-buffer-app existing-buf)))
                         (and ea (not (egaf-headless-p ea)))))))
         (progn
+          (dolist (w (get-buffer-window-list existing-buf nil t))
+            (when (and (window-live-p w)
+                       (window-parameter w 'window-side)
+                       (not (one-window-p t (window-frame w))))
+              (ignore-errors (delete-window w))))
           (kill-buffer existing-buf)
           nil)
-      (let* ((buf (if (bufferp buffer) buffer (get-buffer-create buf-name)))
+      (let* ((fresh-buf-p (null existing-buf))
+             (buf (if (bufferp buffer) buffer (get-buffer-create buf-name)))
+             (egaf--opening-buffer buf)
              (existing (egaf-buffer-app buf))
+             (_ (with-current-buffer buf
+                  (setq egaf--retired-buffers (delq buf egaf--retired-buffers))
+                  (unless (derived-mode-p 'egaf-mode)
+                    (egaf-mode))
+                  (when name
+                    (setq-local egaf--buffer-app-name name))
+                  ;; Re-opening the GUI app explicitly exits raw DOM text view.
+                  (when (and (not headless)
+                             (bound-and-true-p egaf-dom-view-mode)
+                             (fboundp 'egaf-dom-view-mode))
+                    (egaf-dom-view-mode -1))
+                  ;; Pre-apply stealth face mask BEFORE `switch-to-buffer' +
+                  ;; `(redisplay t)' so collapsing the minibuffer never paints
+                  ;; raw DOM glyphs or mismatched background even for 1 frame.
+                  (when (and (not use-mock) (display-graphic-p)
+                             (egfx-available-p 'native-gpu))
+                    (if (and existing (egaf-live-p existing))
+                        (when-let* ((ebg (plist-get (egaf-app-style existing) :bg)))
+                          (egaf--sync-buffer-bg existing ebg))
+                      (let* ((pre-pal (if (or (null palette) (keywordp palette)
+                                              (egaf-signal-p palette))
+                                          egaf-default-palette
+                                        palette))
+                             (pre-bg (plist-get
+                                      (egaf-style-resolve
+                                       pre-pal
+                                       (or aesthetic egaf-default-aesthetic)
+                                       style-overrides nil)
+                                      :bg)))
+                        (egaf--apply-stealth-mask-in-buffer pre-bg))))))
              (win
               (cond
-               (headless nil)
+               (headless
+                (when fresh-buf-p
+                  (ignore-errors (bury-buffer buf)))
+                nil)
                (side
                 (let ((w (display-buffer-in-side-window
                           buf `((side . ,side)
@@ -5412,6 +5784,17 @@ a subsequent non-headless `egaf-app-open' upgrades that instance in place."
                (t
                 (switch-to-buffer buf)
                 (selected-window)))))
+        ;; When invoked interactively (e.g. from `M-x' with `vertico' / `ivy'
+        ;; having expanded the minibuffer to 10+ lines), flush Emacs redisplay
+        ;; once BEFORE measuring `window-inside-pixel-edges' or attaching the
+        ;; native GPU subview so the collapsed 1-line echo area repaints cleanly
+        ;; with zero stale completion candidates or 1-line bottom geometry drift.
+        ;; Because `buf' is already pre-masked to solid `:bg' above, `(redisplay t)'
+        ;; never paints raw DOM characters while collapsing the minibuffer.
+        (when (and (not headless) (not use-mock) (not noninteractive)
+                   (window-live-p win))
+          (message nil)
+          (redisplay t))
         (cond
          ;; Case 1: Already live! Either return headless/GUI instance, promote
          ;; headless -> GUI, or re-attach canvas when previous window was closed

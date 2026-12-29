@@ -5194,5 +5194,105 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
       (when (egaf-live-p host) (egaf-unmount host))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-dom-stealth-masking-explicit-view-and-zero-flash-unmount ()
+  "Verify DOM text stays 100% stealth-masked unless `egaf-dom-toggle-view' is
+explicitly toggled, across headless->GUI promotion, popup close, and unmount."
+  (let* ((egaf-dom-sync-delay 0.0)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-dom-stealth-test*"))
+         (app nil))
+    (save-window-excursion
+      (unwind-protect
+          (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
+                    ((symbol-function 'egfx-available-p)
+                     (lambda (be &optional _f) (eq be 'native-gpu))))
+            ;; 1. Booting `:headless t' on a graphic display pre-masks ALL DOM &
+            ;;    overlay body faces (not just `default') while sparing `mode-line'
+            ;;    and `vertical-border'!
+            (with-current-buffer buf (egaf-mode))
+            (setq app
+                  (egaf-mount
+                   :name 'egaf-dom-stealth-demo
+                   :buffer buf
+                   :headless t
+                   :palette 'dark
+                   :state '(:items ((:id 1 :name "Alpha" :tag "HQ" :cpu 42.5)))
+                   :render
+                   (lambda (a st _vw _vh)
+                     (egaf-vstack :width 'fill :height 'fill :bg (plist-get st :bg)
+                       (egaf-text "Stealth Dashboard" :size 18.0 :weight 'bold)
+                       (egaf-ui-data-table
+                        :key 'st-dt :id 'st-table :scroll-id 'st-vlist :flex 1.0
+                        :row-id :id :rows (egaf-get a :items)
+                        :columns '((:key :name :title "Name" :width (:minmax 120.0 (:fr 1)))
+                                   (:key :tag  :title "Tag"  :width 64.0)
+                                   (:key :cpu  :title "CPU"  :width 72.0 :align right :format "%.1f")))))))
+            (let ((bg (plist-get (egaf-app-style app) :bg)))
+              (with-current-buffer buf
+                (dolist (f '(default
+                             egaf-dom-heading-face
+                             egaf-dom-primary-face
+                             egaf-dom-secondary-face
+                             egaf-dom-muted-face
+                             egaf-dom-badge-face
+                             egaf-dom-active-face
+                             swiper-line-face
+                             swiper-match-face-2
+                             avy-lead-face
+                             isearch
+                             region))
+                  (let ((entry (assq f face-remapping-alist)))
+                    (should entry)
+                    (should (equal (plist-get (cadr entry) :foreground) bg))
+                    (should (equal (plist-get (cadr entry) :background) bg))))
+                ;; Window-chrome faces MUST NOT be masked!
+                (should-not (assq 'mode-line face-remapping-alist))
+                (should-not (assq 'vertical-border face-remapping-alist))
+                (should (null cursor-type))
+                (should (null cursor-in-non-selected-windows)))
+              ;; 2. Promote headless -> GUI (simulating `native-gpu' canvas info)
+              ;;    and project full DOM text; stealth mask stays 100% active!
+              (let ((orig-info (symbol-function 'egfx-canvas-info)))
+                (cl-letf (((symbol-function 'egfx-canvas-info)
+                           (lambda (cv)
+                             (plist-put (copy-sequence (funcall orig-info cv))
+                                        :backend 'native-gpu))))
+                  (egaf--attach-canvas-to-app app :backend 'mock)
+                  (egaf-dom-ensure-synced app)
+                  (with-current-buffer buf
+                    (should (> (buffer-size) 20))
+                    (should-not egaf-dom-view-mode)
+                    (should (assq 'egaf-dom-badge-face face-remapping-alist))
+                    (should (assq 'egaf-dom-secondary-face face-remapping-alist))
+                    (should (null cursor-type)))
+                  ;; 3. Explicit `egaf-dom-toggle-view' unmasks DOM faces, restores
+                  ;;    a visible text cursor, and hides the GPU canvas.
+                  (should (eq (egaf-dom-toggle-view app) t))
+                  (with-current-buffer buf
+                    (should egaf-dom-view-mode)
+                    (should-not (assq 'egaf-dom-badge-face face-remapping-alist))
+                    (should-not (assq 'egaf-dom-secondary-face face-remapping-alist))
+                    (should cursor-type)
+                    (should-not (plist-get (egfx-canvas-info (egaf-canvas-of app))
+                                           :visible)))
+                  ;; 4. `egaf-dismiss-or-escape' (`ESC' / `q') exits explicit DOM
+                  ;;    text view back to the GPU GUI before quitting the window!
+                  (with-current-buffer buf
+                    (should (eq (egaf-dismiss-or-escape app) t))
+                    (should-not egaf-dom-view-mode)
+                    (should (assq 'egaf-dom-badge-face face-remapping-alist))
+                    (should (null cursor-type))
+                    (should (plist-get (egfx-canvas-info (egaf-canvas-of app))
+                                       :visible)))
+                  ;; 5. Unmounting erases all DOM shadow text immediately and keeps
+                  ;;    the stealth `:bg' mask intact (zero exposed DOM text on close!).
+                  (egaf-unmount app)
+                  (with-current-buffer buf
+                    (should (= (buffer-size) 0))
+                    (should (assq 'egaf-dom-badge-face face-remapping-alist))
+                    (should (null cursor-type)))))))
+        (when (and app (egaf-live-p app)) (egaf-unmount app))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

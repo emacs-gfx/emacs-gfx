@@ -1472,6 +1472,13 @@
 ;; Variable: egaf-edit-mode-map
 ;; Keymap active while `egaf-edit-mode' (`C-x C-q') edits the live GPU view.
 ;;
+;; Variable: egaf-dom-view-mode
+;; Buffer-local flag non-nil only when explicit raw DOM text view is toggled on.
+;;
+;; Function: egaf-dom-toggle-view (&optional app-or-name)
+;; Explicitly toggle between the 60 FPS GPU GUI and underlying DOM text buffer.
+;;;###autoload (autoload 'egaf-dom-toggle-view "egaf" nil t)
+;;
 ;; Function: egaf-dom-ensure-synced (&optional app-or-name)
 ;; Synchronize APP-OR-NAME's Spatial Buffer and return the buffer.
 ;;;###autoload (autoload 'egaf-dom-ensure-synced "egaf" nil nil)

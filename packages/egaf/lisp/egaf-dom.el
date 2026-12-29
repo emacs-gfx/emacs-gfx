@@ -1760,7 +1760,9 @@ falling back to C `split-string' vector line comparison in O(lines)."
                           (egaf--dom-set-spans st svec)
                           (with-current-buffer buf
                             (egaf--dom-install-buffer-hooks buf)
-                            (setq-local cursor-type nil)
+                            (unless (bound-and-true-p egaf-dom-view-mode)
+                              (setq-local cursor-type nil
+                                          cursor-in-non-selected-windows nil))
                             (let* ((old-plain (buffer-substring-no-properties
                                                (point-min) (point-max)))
                                    (old-len (length old-plain))
@@ -2699,8 +2701,9 @@ top/bottom line of the locked pane instead of snapping to BOL/EOL."
   (when-let* ((app (egaf-buffer-app))
               (st (egaf-app-dom app)))
     (when (and egaf-dom-enabled (egaf-live-p app))
-      (when cursor-type
-        (setq-local cursor-type nil))
+      (when (and cursor-type (not (bound-and-true-p egaf-dom-view-mode)))
+        (setq-local cursor-type nil
+                    cursor-in-non-selected-windows nil))
       (let* ((buf (egaf-app-buffer app))
              (prev-pt (egaf--dom-state-last-point st))
              (was-text (egaf--dom-text-state-p app))
@@ -2775,8 +2778,16 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
     (when (and egaf-dom-enabled (egaf-live-p app))
       (when (and (not (egaf-app-headless app))
                  (egaf-app-canvas app)
-                 cursor-type)
-        (setq-local cursor-type nil))
+                 (not (bound-and-true-p egaf-dom-view-mode)))
+        (when cursor-type
+          (setq-local cursor-type nil
+                      cursor-in-non-selected-windows nil))
+        ;; Mask any faces defined by lazy-loaded search/jump packages (`swiper', `avy')
+        ;; before their very first `redisplay_internal' frame!
+        (when (and egaf--face-mask-entries
+                   (/= (length (face-list)) egaf--cached-body-face-total))
+          (when-let* ((bg (plist-get (egaf-app-style app) :bg)))
+            (egaf--sync-buffer-bg app bg))))
       (let* ((buf (egaf-app-buffer app))
              (tw (egaf--dom-target-window buf)))
         (when (or (null win) (null tw) (eq win tw))
@@ -3082,8 +3093,13 @@ dragging past its top or bottom viewport edge."
           (egaf-dom--sync-visuals app t)
           t)
          ;; 2. No active selection: hide `text' caret and return to `navigation' state.
-         ((egaf--dom-state-caret-visible st)
+         ((and (egaf--dom-state-caret-visible st)
+               (not (bound-and-true-p egaf-dom-view-mode)))
           (egaf--dom-exit-text-state app)
+          t)
+         ;; 3. Explicit raw DOM text view active: return cleanly to GPU GUI view!
+         ((bound-and-true-p egaf-dom-view-mode)
+          (egaf-dom-view-mode -1)
           t)
          (t nil))))))
 
@@ -4377,6 +4393,60 @@ COLLECTION (defaulting to collection at `(point)' or the editable list)."
                    (insert (if (string-prefix-p "+ " tr) tr (concat "+ " tr))
                            "\n"))))))
          target-col)))))
+
+;;;; Explicit Opt-In Spatial DOM Text Buffer View (`egaf-dom-toggle-view')
+
+(defun egaf--dom-set-canvases-visible (app visible-p)
+  "Set native GPU canvas visibility on APP and all split-window peers."
+  (when (egaf-app-p app)
+    (let ((vis (not (null visible-p))))
+      (when-let* ((cv (egaf-app-canvas app)))
+        (when (egfx-live-p cv)
+          (ignore-errors (egfx-configure cv :visible vis))))
+      (dolist (peer (egaf-app-peers app))
+        (when-let* ((pcv (egaf--peer-view-canvas peer)))
+          (when (egfx-live-p pcv)
+            (ignore-errors (egfx-configure pcv :visible vis))))))))
+
+(define-minor-mode egaf-dom-view-mode
+  "Explicitly view the underlying Spatial DOM text buffer instead of the GPU UI.
+Spatial DOM text stays 100% invisible behind the GPU canvas by default and is
+only exposed when the user explicitly toggles this mode via
+`egaf-dom-toggle-view' (`ESC' or `q' returns to the GPU GUI)."
+  :lighter " EGAF-DOM"
+  :interactive nil
+  (let ((app (egaf-buffer-app)))
+    (if egaf-dom-view-mode
+        (if (not (and app (egaf-live-p app) (not (egaf-app-inline app))))
+            (setq-local egaf-dom-view-mode nil)
+          (egaf-dom-ensure-synced app)
+          (when-let* ((bg (plist-get (egaf-app-style app) :bg)))
+            (egaf--sync-buffer-bg app bg))
+          (egaf--dom-set-canvases-visible app nil))
+      (when (and app (not (egaf-app-inline app)))
+        (when-let* ((bg (plist-get (egaf-app-style app) :bg)))
+          (egaf--sync-buffer-bg app bg))
+        (when (egaf-live-p app)
+          (egaf--dom-set-canvases-visible app t)
+          (egaf-refresh app))))))
+
+(defun egaf-dom-toggle-view (&optional app-or-name)
+  "Explicitly toggle between the 60 FPS GPU GUI and underlying DOM text buffer."
+  (interactive)
+  (let* ((app (if app-or-name
+                  (egaf-app-find app-or-name)
+                (egaf-buffer-app)))
+         (buf (and app (egaf-app-buffer app))))
+    (unless (and app (egaf-live-p app) (buffer-live-p buf)
+                 (not (egaf-app-inline app)))
+      (user-error "No live window-hosted EGAF application in current buffer"))
+    (with-current-buffer buf
+      (egaf-dom-view-mode (if egaf-dom-view-mode -1 1))
+      (when (called-interactively-p 'interactive)
+        (message (if egaf-dom-view-mode
+                     "EGAF DOM text view active — press q / ESC or M-x egaf-dom-toggle-view to return to GUI"
+                   "Returned to EGAF GPU GUI view")))
+      egaf-dom-view-mode)))
 
 (provide 'egaf-dom)
 ;;; egaf-dom.el ends here

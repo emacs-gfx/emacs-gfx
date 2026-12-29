@@ -183,8 +183,9 @@ so Emacs's native jump badges shine cleanly through GPU/WebView layers."
     (when (and buf (buffer-live-p buf)
                (eq (window-frame win) frame)
                ;; EGAF apps render buffer overlays directly inside their GPU DOM.
-               (not (and (boundp 'egaf--buffer-app)
-                         (buffer-local-value 'egaf--buffer-app buf))))
+               (not (with-current-buffer buf
+                      (or (and (boundp 'egaf--buffer-app) egaf--buffer-app)
+                          (derived-mode-p 'egaf-mode)))))
       (let* ((fb-ov (egfx-surface-fallback-overlay surface))
              (mir-ovs (egfx-surface-mirror-overlays surface))
              (edges (window-inside-pixel-edges win))
