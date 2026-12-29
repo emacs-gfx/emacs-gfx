@@ -25,6 +25,8 @@
           (egfx-browser--space-last-buffer (make-hash-table :test #'equal))
           (egfx-browser--space-groups-cache (make-hash-table :test #'equal))
           (egfx-browser--space-split-secondary (make-hash-table :test #'equal))
+          (egfx-browser--space-baseline-profile nil)
+          (egfx-browser--space-baseline-proxy :unset)
           (egfx-browser-auto-save-session nil)
           (egfx-browser-auto-suspend-minutes nil)
           (egfx-browser-active-profile "default")
@@ -9923,6 +9925,101 @@ SQLite bookmark deletion tombstones, Omni-Switcher `Other Devices' recall,
       (when (buffer-live-p plain) (kill-buffer plain))
       (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t)))
       (egfx-browser--shell-teardown-if-idle))))
+
+(ert-deftest egfx-browser-test-echo-prefix-ownership-start-zoom-and-remote-profile-switch ()
+  "Verify #55 echo prefix/which-key ownership, #54 about:start zoom persistence, and #53 remote profile switch."
+  (egfx-browser-test--with-profile
+    (egfx-browser-test--with-native-harness _calls _emit
+      (let ((egfx-browser--space-baseline-profile nil)
+            (b1 nil)
+            (b2 nil))
+        (unwind-protect
+            (progn
+              ;; 1. (#55) Active incomplete prefix key or `which-key' popup blocks echo sweep,
+              ;;    while completed commands in `post-command-hook' still auto-clear normally.
+              (setq b1 (egfx-browser-open "about:start"))
+              (switch-to-buffer b1)
+              (let ((egfx-browser--force-echo-clear t)
+                    (fake-echo "y- -> m clip md  M copy md link")
+                    (wk-open nil)
+                    (fake-keys []))
+                (cl-letf (((symbol-function 'current-message) (lambda () fake-echo))
+                          ((symbol-function 'which-key--popup-showing-p) (lambda () wk-open))
+                          ((symbol-function 'this-single-command-keys) (lambda () fake-keys)))
+                  ;; Prefix key waiting (`this-command' nil, keys `[121]') -> busy!
+                  (let ((this-command nil))
+                    (setq fake-keys [121])
+                    (should (egfx-browser--echo-busy-p))
+                    (let ((noninteractive nil))
+                      (egfx-browser--echo-idle-sweep))
+                    (should (equal fake-echo "y- -> m clip md  M copy md link")))
+                  ;; `which-key' showing (side-window/frame OR echo-area `which-key--pages-obj')
+                  ;; -> busy even if keys vector were empty (e.g. `which-key-show-top-level')!
+                  (let ((this-command nil))
+                    (setq fake-keys []
+                          wk-open t)
+                    (should (egfx-browser--echo-busy-p)))
+                  (dlet ((which-key--pages-obj 'mock-pages))
+                    (let ((this-command nil))
+                      (setq fake-keys []
+                            wk-open nil)
+                      (should (egfx-browser--echo-busy-p))))
+                  ;; Completed command in `post-command-hook' (`this-command' non-nil) -> NOT busy!
+                  (let ((this-command 'egfx-browser-copy-url))
+                    (setq wk-open nil
+                          fake-keys [121 121]
+                          fake-echo "Copied URL: about:start")
+                    (should-not (egfx-browser--echo-busy-p))
+                    (egfx-browser--maybe-schedule-current-echo)
+                    (should (equal egfx-browser--last-echo-text "Copied URL: about:start"))
+                    (when (timerp egfx-browser--echo-clear-timer)
+                      (cancel-timer egfx-browser--echo-clear-timer)
+                      (setq egfx-browser--echo-clear-timer nil)))))
+
+              ;; 2. (#54) Zooming `about:start' persists across new tabs & cross-origin returns
+              ;;    without recording `about:start' in browsing history, and resets on `G x'.
+              (with-current-buffer b1
+                (should (equal (plist-get (egfx-browser-state b1) :zoom) 1.0))
+                (egfx-browser-zoom-in)
+                (egfx-browser-zoom-in)
+                (should (< (abs (- (plist-get (egfx-browser-state b1) :zoom) 1.2)) 0.005))
+                (should (eq (plist-get (egfx-browser-state b1) :zoom-override) t)))
+              ;; `about:start' must NEVER pollute browsing history.
+              (should (null (egfx-browser--store-history-list)))
+              ;; Opening a fresh `about:start' tab restores saved 1.2 zoom automatically.
+              (setq b2 (egfx-browser-open "about:start"))
+              (should (< (abs (- (plist-get (egfx-browser-state b2) :zoom) 1.2)) 0.005))
+              ;; Navigating `b2' to an external site (zoom 1.5) and returning to `about:start'
+              ;; restores `about:start's 1.2 zoom cleanly.
+              (with-current-buffer b2
+                (egfx-browser-goto "https://zoom-other.example/")
+                (egfx-browser--apply-zoom 1.5)
+                (should (< (abs (- (plist-get (egfx-browser-state b2) :zoom) 1.5)) 0.005))
+                (egfx-browser-goto "about:start")
+                (should (< (abs (- (plist-get (egfx-browser-state b2) :zoom) 1.2)) 0.005))
+                ;; `egfx-browser-reset-site' (`G x') resets `about:start' zoom across sibling tabs.
+                (egfx-browser-reset-site))
+              (should (< (abs (- (plist-get (egfx-browser-state b1) :zoom) 1.0)) 0.005))
+              (should (< (abs (- (plist-get (egfx-browser-state b2) :zoom) 1.0)) 0.005))
+              (should-not (plist-get (egfx-browser-state b1) :zoom-override))
+
+              ;; 3. (#53) `egfx-browser-profile-switch' to `"default"' while attached to
+              ;;    `remote:dsm' exits the remote Space so `(egfx-browser--active-profile-name)'
+              ;;    and newly opened tabs use `"default"' rather than `"remote-dsm"'.
+              (setq egfx-browser--active-session-id "remote:dsm"
+                    egfx-browser-active-profile "default")
+              (should (equal (egfx-browser--active-profile-name) "remote-dsm"))
+              (should (equal (egfx-browser-profile-switch "default") "default"))
+              (should (equal (egfx-browser--active-session) "default"))
+              (should (equal (egfx-browser--active-profile-name) "default"))
+              (should (equal egfx-browser-active-profile "default"))
+              (let ((b3 (egfx-browser-open "https://local-default.example/")))
+                (unwind-protect
+                    (should (equal (plist-get (egfx-browser-state b3) :profile) "default"))
+                  (when (buffer-live-p b3) (kill-buffer b3)))))
+          (when (buffer-live-p b1) (kill-buffer b1))
+          (when (buffer-live-p b2) (kill-buffer b2))
+          (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t))))))))
 
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

@@ -419,6 +419,20 @@ pub fn compute_code_fingerprint(app_root: &Path) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Compute deterministic 16-hex SHA-256 `binary_fingerprint` of the running
+/// `egfx-meshd` executable so binary upgrades hot-restart stale daemons even
+/// when `protocol_rev`, `code_fingerprint`, or archive file mtimes match.
+pub fn compute_binary_fingerprint() -> String {
+    let Ok(exe) = std::env::current_exe() else {
+        return String::new();
+    };
+    let Ok(bytes) = fs::read(exe) else {
+        return String::new();
+    };
+    let digest = Sha256::digest(&bytes);
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 pub fn broker_is_stale(info: &Value, app_root: &Path) -> bool {
     let engine = info.get("engine").and_then(|v| v.as_str()).unwrap_or("");
     if engine != "rust-kernel" {
@@ -437,6 +451,14 @@ pub fn broker_is_stale(info: &Value, app_root: &Path) -> bool {
         .unwrap_or("");
     if fp.is_empty() || fp != compute_code_fingerprint(app_root) {
         return true;
+    }
+    if let Some(bfp) = info.get("binary_fingerprint").and_then(|v| v.as_str()) {
+        if !bfp.is_empty() {
+            let cur_bfp = compute_binary_fingerprint();
+            if !cur_bfp.is_empty() && bfp != cur_bfp {
+                return true;
+            }
+        }
     }
     let started = info
         .get("started_at")
@@ -681,6 +703,16 @@ mod tests {
             "started_at": now_sec() + 60.0,
         });
         assert!(!broker_is_stale(&rust_info, &tmp));
+
+        let mismatch_bfp_info = json!({
+            "version": SERVER_VERSION,
+            "engine": "rust-kernel",
+            "protocol_rev": BROKER_PROTOCOL_REV,
+            "code_fingerprint": fp,
+            "binary_fingerprint": "0000000000000000",
+            "started_at": now_sec() + 60.0,
+        });
+        assert!(broker_is_stale(&mismatch_bfp_info, &tmp));
 
         let _ = fs::remove_dir_all(&tmp);
     }

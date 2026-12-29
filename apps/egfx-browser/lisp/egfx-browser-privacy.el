@@ -38,7 +38,10 @@
 (defvar egfx-browser--user-agent)
 (defvar egfx-browser--zoom)
 (defvar egfx-browser--active-session-id nil)
+(defvar egfx-browser--space-baseline-profile nil)
 (defvar egfx-browser-download-directory)
+
+(declare-function egfx-browser-session-switch "egfx-browser-session" (&optional session-id))
 
 (declare-function egfx-browser--ensure-buffer "egfx-browser-app" ())
 (declare-function egfx-browser--all-buffers "egfx-browser-app" ())
@@ -222,7 +225,11 @@ opened tabs share the remote session's WebView data store and tunnel."
 
 (defun egfx-browser-profile-switch (name)
   "Switch the active `egfx-browser' profile to NAME (creating it if needed).
-New tabs, bookmarks, history, and sessions will use profile NAME."
+New tabs, bookmarks, history, and sessions will use profile NAME.  When
+currently attached to a federated `remote:*' workspace and switching to a
+local profile such as \"default\", automatically returns the active Space to
+\"default\" so new tabs are not routed back into the remote session's isolated
+profile."
   (interactive
    (progn
      (egfx-browser--prefs-ensure-hydrated)
@@ -233,16 +240,51 @@ New tabs, bookmarks, history, and sessions will use profile NAME."
   (let ((pname (string-trim (or name ""))))
     (unless (egfx-browser--profile-valid-name-p pname)
       (user-error "Invalid profile name %S (use letters, digits, -, _)" name))
-    (let ((dir (egfx-browser--profile-dir-for pname)))
-      (unless (string= pname "default")
-        (make-directory dir t))
-      (let ((saved (egfx-browser--pref-set 'egfx-browser-active-profile pname)))
-        (when (fboundp 'egfx-browser--refresh-all-chrome)
-          (egfx-browser--refresh-all-chrome))
-        (when (called-interactively-p 'any)
-          (message "Active browser profile: %s (%s) [%s]"
-                   pname dir (if saved "saved" "session only"))))
-      pname)))
+    (let* ((prev-sid (and (boundp 'egfx-browser--active-session-id)
+                          (stringp egfx-browser--active-session-id)
+                          egfx-browser--active-session-id))
+           (prev-remote-p (and prev-sid (egfx-browser--store-remote-session-p prev-sid)))
+           (prev-rem-prof
+            (and prev-remote-p
+                 (let ((egfx-browser-active-profile "default"))
+                   (egfx-browser--active-profile-name))))
+           (exited-remote nil))
+      (when egfx-browser--space-baseline-profile
+        (setq egfx-browser--space-baseline-profile pname))
+      (when (and prev-remote-p (not (equal pname prev-rem-prof)))
+        (setq exited-remote prev-sid)
+        (if (fboundp 'egfx-browser-session-switch)
+            (egfx-browser-session-switch "default")
+          (setq egfx-browser--active-session-id "default")))
+      (let* ((saved (egfx-browser--pref-set 'egfx-browser-active-profile pname))
+             (cur-sid (and (boundp 'egfx-browser--active-session-id)
+                           (stringp egfx-browser--active-session-id)
+                           egfx-browser--active-session-id)))
+        (when (and cur-sid
+                   (not (egfx-browser--store-remote-session-p cur-sid))
+                   (fboundp 'egfx-browser--store-v4-ensure-session)
+                   (fboundp 'egfx-browser--store-space-configure))
+          (let* ((meta (ignore-errors (egfx-browser--store-v4-ensure-session cur-sid)))
+                 (bound-prof (string-trim (or (plist-get meta :profile) ""))))
+            (when (and (not (string-empty-p bound-prof))
+                       (not (equal bound-prof pname)))
+              (ignore-errors
+                (egfx-browser--store-space-configure
+                 cur-sid :profile (if (string= pname "default") "" pname))))))
+        (let* ((eff (egfx-browser--active-profile-name))
+               (dir (egfx-browser--profile-dir-for eff)))
+          (unless (string= eff "default")
+            (make-directory dir t))
+          (when (fboundp 'egfx-browser--refresh-all-chrome)
+            (egfx-browser--refresh-all-chrome))
+          (when (called-interactively-p 'any)
+            (message "Active browser profile: %s (%s) [%s%s]"
+                     eff dir
+                     (if saved "saved" "session only")
+                     (if exited-remote
+                         (format "; exited Space %s -> default" exited-remote)
+                       "")))
+          eff)))))
 
 (defun egfx-browser-profile-delete (name)
   "Delete named `egfx-browser' profile NAME and its stored data.

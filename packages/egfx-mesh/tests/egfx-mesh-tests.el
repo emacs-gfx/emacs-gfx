@@ -483,5 +483,35 @@
                 (should-not (string-search "\x1b" (alist-get 'status (car files))))))
           (ignore-errors (delete-directory repo t)))))))
 
+(ert-deftest egfx-mesh-test-stale-broker-binary-detection ()
+  "Verify `egfx-mesh--broker-stale-p' detects outdated daemon binaries and fingerprints."
+  (let ((fake-bin (make-temp-file "egfx-meshd-fake-")))
+    (unwind-protect
+        (progn
+          (with-temp-file fake-bin
+            (insert "fake-egfx-meshd-v2"))
+          (let* ((bfp (egfx-mesh--binary-fingerprint fake-bin))
+                 (now (float-time))
+                 (fresh `((protocol_rev . 14)
+                          (engine . "rust-kernel")
+                          (binary_fingerprint . ,bfp)
+                          (started_at . ,(+ now 60.0))))
+                 (wrong-bfp `((protocol_rev . 14)
+                              (engine . "rust-kernel")
+                              (binary_fingerprint . "0000000000000000")
+                              (started_at . ,(+ now 60.0))))
+                 (older-start `((protocol_rev . 14)
+                                (engine . "rust-kernel")
+                                (started_at . ,(- now 120.0))))
+                 (py-fallback `((protocol_rev . 14)
+                                (engine . "python-fallback")
+                                (started_at . ,(+ now 60.0)))))
+            (should (and (stringp bfp) (= (length bfp) 16)))
+            (should-not (egfx-mesh--broker-stale-p fresh fake-bin))
+            (should (egfx-mesh--broker-stale-p wrong-bfp fake-bin))
+            (should (egfx-mesh--broker-stale-p older-start fake-bin))
+            (should (egfx-mesh--broker-stale-p py-fallback fake-bin))))
+      (ignore-errors (delete-file fake-bin)))))
+
 (provide 'egfx-mesh-tests)
 ;;; egfx-mesh-tests.el ends here

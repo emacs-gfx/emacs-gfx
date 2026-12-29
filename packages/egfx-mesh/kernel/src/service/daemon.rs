@@ -20,9 +20,10 @@ use crate::fabric::{
 use crate::pty::PtySupervisor;
 use crate::service::inbox::AttentionInbox;
 use crate::service::protocol::{
-    compute_code_fingerprint, has_local_desktop_gui, kernel_capabilities, load_live_remotes_file,
-    resolve_app_root, sanitize_remote_slug, write_atomic_0600, EventRingBuffer, RpcFail,
-    BROKER_PROTOCOL_REV, ERR_AUTH, ERR_METHOD_NOT_FOUND, SERVER_VERSION,
+    compute_binary_fingerprint, compute_code_fingerprint, has_local_desktop_gui,
+    kernel_capabilities, load_live_remotes_file, resolve_app_root, sanitize_remote_slug,
+    write_atomic_0600, EventRingBuffer, RpcFail, BROKER_PROTOCOL_REV, ERR_AUTH,
+    ERR_METHOD_NOT_FOUND, SERVER_VERSION,
 };
 use crate::vault::{
     bool_field, f64_field, gen_id, generate_strong_password, generate_token, generate_totp,
@@ -91,6 +92,7 @@ pub struct KernelDaemon {
     pub token: String,
     pub started_at: f64,
     pub code_fingerprint: String,
+    pub binary_fingerprint: String,
     pub db: BrowserDb,
     pub vault: Arc<CredentialVault>,
     pub sync: Arc<SyncEngine>,
@@ -179,6 +181,7 @@ impl KernelDaemon {
 
         let daemon = Arc::new(Self {
             code_fingerprint: compute_code_fingerprint(&app_root),
+            binary_fingerprint: compute_binary_fingerprint(),
             app_root,
             runtime_dir,
             token: generate_token(),
@@ -345,10 +348,12 @@ impl KernelDaemon {
         let info = json!({
             "pid": my_pid,
             "version": SERVER_VERSION,
+            "kernel_version": env!("CARGO_PKG_VERSION"),
             "engine": "rust-kernel",
             "protocol_rev": BROKER_PROTOCOL_REV,
             "capabilities": caps,
             "code_fingerprint": self.code_fingerprint,
+            "binary_fingerprint": self.binary_fingerprint,
             "app_root": self.app_root.to_string_lossy(),
             "transport": transport_name,
             "address": bind_addr,
@@ -733,11 +738,13 @@ impl KernelDaemon {
                 "client_id": cid,
                 "server_pid": std::process::id(),
                 "version": SERVER_VERSION,
+                "kernel_version": env!("CARGO_PKG_VERSION"),
                 "engine": "rust-kernel",
                 "protocol_rev": BROKER_PROTOCOL_REV,
                 "capabilities": kernel_capabilities(worker_available),
                 "worker_available": worker_available,
                 "code_fingerprint": self.code_fingerprint,
+                "binary_fingerprint": self.binary_fingerprint,
                 "store_dir": self.db.store_dir().to_string_lossy(),
                 "latest_seq": latest_seq,
             }));
@@ -811,10 +818,12 @@ impl KernelDaemon {
                     "ok": true,
                     "server_pid": std::process::id(),
                     "version": SERVER_VERSION,
+                    "kernel_version": env!("CARGO_PKG_VERSION"),
                     "engine": "rust-kernel",
                     "protocol_rev": BROKER_PROTOCOL_REV,
                     "capabilities": kernel_capabilities(worker_available),
                     "code_fingerprint": self.code_fingerprint,
+                    "binary_fingerprint": self.binary_fingerprint,
                     "app_root": self.app_root.to_string_lossy(),
                     "runtime_dir": self.runtime_dir.to_string_lossy(),
                     "store_dir": self.db.store_dir().to_string_lossy(),

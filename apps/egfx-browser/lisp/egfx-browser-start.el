@@ -640,6 +640,10 @@ or local/remote boundaries."
 ;; Mounting, Refreshing & Bridge Action Dispatch
 ;; ---------------------------------------------------------------------------
 
+(defvar egfx-browser--last-origin)
+(defvar egfx-browser--zoom)
+(declare-function egfx-browser--store-site-zoom-get "egfx-browser-store" (origin))
+
 (defun egfx-browser--start-page-load-in-buffer (buf)
   "Render the built-in offline start page into live browser buffer BUF."
   (when (buffer-live-p buf)
@@ -657,6 +661,19 @@ or local/remote boundaries."
               egfx-browser--inline-html-active t)
         (when changed
           (egfx-browser--update-buffer-name))
+        (when (and (not egfx-browser--private)
+                   (not (equal (bound-and-true-p egfx-browser--last-origin)
+                               egfx-browser--start-page-url)))
+          (setq egfx-browser--last-origin egfx-browser--start-page-url)
+          (let* ((egfx-browser--store-dir-override egfx-browser--profile-dir)
+                 (target-z (or (ignore-errors
+                                 (egfx-browser--store-site-zoom-get
+                                  egfx-browser--start-page-url))
+                               1.0)))
+            (when (> (abs (- target-z (or egfx-browser--zoom 1.0))) 0.01)
+              (setq egfx-browser--zoom target-z)
+              (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
+                (egfx-browser--call egfx-browser--canvas 'set-zoom target-z)))))
         (when (and egfx-browser--canvas (egfx-live-p egfx-browser--canvas))
           (let ((prev-html (and (boundp 'egfx-browser--spare-claimed-html)
                                 egfx-browser--spare-claimed-html))

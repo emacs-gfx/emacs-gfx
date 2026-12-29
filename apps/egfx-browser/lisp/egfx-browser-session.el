@@ -616,26 +616,36 @@ WebView is not mounted)."
     (let* ((meta (egfx-browser--store-v4-ensure-session session-id))
            (sprof (string-trim (or (plist-get meta :profile) "")))
            (sprx (string-trim (or (plist-get meta :proxy) ""))))
-      (unless egfx-browser--space-baseline-profile
-        (setq egfx-browser--space-baseline-profile
-              (or (and (boundp 'egfx-browser-active-profile)
-                       egfx-browser-active-profile)
-                  "default")))
-      (when (eq egfx-browser--space-baseline-proxy :unset)
-        (setq egfx-browser--space-baseline-proxy
-              (and (boundp 'egfx-browser-proxy) egfx-browser-proxy)))
-      (let ((eff-prof (if (not (string-empty-p sprof))
-                          sprof
-                        (or egfx-browser--space-baseline-profile "default")))
-            (eff-prx (if (not (string-empty-p sprx))
-                         (if (string= sprx "direct") "direct" sprx)
-                       egfx-browser--space-baseline-proxy)))
+      (cond
+       ((not (string-empty-p sprof))
+        (unless egfx-browser--space-baseline-profile
+          (setq egfx-browser--space-baseline-profile
+                (or (and (boundp 'egfx-browser-active-profile)
+                         egfx-browser-active-profile)
+                    "default")))
         (when (boundp 'egfx-browser-active-profile)
-          (setq egfx-browser-active-profile eff-prof)
-          (unless (string= eff-prof "default")
-            (ignore-errors (make-directory (egfx-browser--profile-dir-for eff-prof) t))))
+          (setq egfx-browser-active-profile sprof)
+          (unless (string= sprof "default")
+            (ignore-errors (make-directory (egfx-browser--profile-dir-for sprof) t)))))
+       (egfx-browser--space-baseline-profile
+        (let ((restored egfx-browser--space-baseline-profile))
+          (setq egfx-browser--space-baseline-profile nil)
+          (when (boundp 'egfx-browser-active-profile)
+            (setq egfx-browser-active-profile restored)
+            (unless (string= restored "default")
+              (ignore-errors (make-directory (egfx-browser--profile-dir-for restored) t)))))))
+      (cond
+       ((not (string-empty-p sprx))
+        (when (eq egfx-browser--space-baseline-proxy :unset)
+          (setq egfx-browser--space-baseline-proxy
+                (and (boundp 'egfx-browser-proxy) egfx-browser-proxy)))
         (when (boundp 'egfx-browser-proxy)
-          (setq egfx-browser-proxy eff-prx))))))
+          (setq egfx-browser-proxy (if (string= sprx "direct") "direct" sprx))))
+       ((not (eq egfx-browser--space-baseline-proxy :unset))
+        (let ((restored-prx egfx-browser--space-baseline-proxy))
+          (setq egfx-browser--space-baseline-proxy :unset)
+          (when (boundp 'egfx-browser-proxy)
+            (setq egfx-browser-proxy restored-prx))))))))
 
 (defun egfx-browser-space-list ()
   "Return ordered list of user-facing 3-in-1 Space plists."

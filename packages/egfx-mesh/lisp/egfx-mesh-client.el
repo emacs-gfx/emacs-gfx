@@ -85,6 +85,9 @@ Automatically upgraded by `egfx-browser' when loaded to open at 120 FPS."
 (defvar egfx-mesh--auto-install-attempted nil
   "Non-nil once on-demand `egfx-install-native' for `egfx-mesh' ran.")
 
+(defvar egfx-mesh--binary-fingerprint-cache nil
+  "Cached `(STAMP . HEX16)' for `egfx-mesh--binary-fingerprint'.")
+
 (declare-function egfx-browser-open "egfx-browser" (&optional url other-window))
 (declare-function egfx-native-find-module "egfx" (package &optional explicit-file root-dir))
 (declare-function egfx-install-native "egfx" (package &optional force expected-sha256))
@@ -216,27 +219,101 @@ Never spawns an external OS browser."
               obj))
         (error nil)))))
 
+(defun egfx-mesh--browser-app-root ()
+  "Locate installed `egfx-browser' root directory for `code_fingerprint' parity."
+  (let ((lib (ignore-errors (locate-library "egfx-browser"))))
+    (when (and (stringp lib) (not (string-suffix-p ".eln" lib)))
+      (let* ((dir (file-name-directory (file-truename lib)))
+             (root (if (string= (file-name-nondirectory (directory-file-name dir)) "lisp")
+                       (file-name-directory (directory-file-name dir))
+                     dir)))
+        (when (file-directory-p root)
+          (directory-file-name (expand-file-name root)))))))
+
+(defun egfx-mesh--binary-fingerprint (bin-path)
+  "Compute cached 16-hex SHA-256 fingerprint of executable BIN-PATH, or nil."
+  (when (and (stringp bin-path) (file-readable-p bin-path))
+    (let* ((attrs (file-attributes bin-path))
+           (stamp (and attrs
+                       (list bin-path
+                             (file-attribute-size attrs)
+                             (file-attribute-modification-time attrs)))))
+      (when stamp
+        (if (and egfx-mesh--binary-fingerprint-cache
+                 (equal (car egfx-mesh--binary-fingerprint-cache) stamp))
+            (cdr egfx-mesh--binary-fingerprint-cache)
+          (let ((fp (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (let ((coding-system-for-read 'binary))
+                        (insert-file-contents-literally bin-path))
+                      (substring (secure-hash 'sha256 (current-buffer)) 0 16))))
+            (setq egfx-mesh--binary-fingerprint-cache (cons stamp fp))
+            fp))))))
+
+(defun egfx-mesh--broker-stale-p (info &optional bin-path)
+  "Return non-nil when running daemon INFO predates current `egfx-meshd' binary."
+  (when info
+    (let* ((rev (or (alist-get 'protocol_rev info) 0))
+           (eng (alist-get 'engine info))
+           (bfp (alist-get 'binary_fingerprint info))
+           (started (or (alist-get 'started_at info) 0))
+           (bin (or bin-path
+                    (let ((egfx-mesh--auto-install-attempted t))
+                      (egfx-mesh--daemon-binary))))
+           (attrs (and (stringp bin) (file-exists-p bin) (file-attributes bin))))
+      (or (not (integerp rev))
+          (< rev 14)
+          (not (equal eng "rust-kernel"))
+          (and (stringp bin)
+               (stringp bfp)
+               (not (string-empty-p bfp))
+               (when-let* ((local-bfp (egfx-mesh--binary-fingerprint bin)))
+                 (not (equal bfp local-bfp))))
+          (and attrs
+               (numberp started)
+               (> started 0)
+               (> (float-time (file-attribute-modification-time attrs))
+                  (+ started 0.5)))))))
+
 (defun egfx-mesh--spawn-daemon ()
-  "Spawn `egfx-meshd' in background and return `broker.json' alist once ready."
+  "Spawn or hot-upgrade `egfx-meshd' in background and return `broker.json'."
   (when-let* ((bin (egfx-mesh--daemon-binary)))
-    (let ((default-directory (file-name-as-directory (expand-file-name "~" "/")))
-          (rdir (egfx-mesh--runtime-dir))
-          (sdir (egfx-mesh--store-dir)))
-      (when-let* ((stale (egfx-mesh--read-broker-info t))
-                  (spid (alist-get 'pid stale)))
-        (ignore-errors (signal-process spid 'TERM))
-        (sleep-for 0.08))
+    (let* ((app-root (egfx-mesh--browser-app-root))
+           (default-directory
+            (if app-root
+                (file-name-as-directory app-root)
+              (file-name-as-directory (expand-file-name "~" "/"))))
+           (process-environment
+            (if app-root
+                (cons (concat "EGFX_BROWSER_APP_ROOT=" app-root)
+                      process-environment)
+              process-environment))
+           (rdir (egfx-mesh--runtime-dir))
+           (sdir (egfx-mesh--store-dir)))
       (make-directory sdir t)
-      (call-process bin nil 0 nil
-                    "daemon"
-                    "--runtime-dir" rdir
-                    "--store-dir" sdir)
-      (let ((deadline (+ (float-time) 3.0))
-            (info nil))
-        (while (and (null info) (< (float-time) deadline))
-          (sleep-for 0.04)
-          (setq info (egfx-mesh--read-broker-info)))
-        info))))
+      (ignore-errors
+        (call-process bin nil nil nil
+                      "ctl"
+                      "--runtime-dir" rdir
+                      "--store-dir" sdir
+                      "--json"
+                      "check"))
+      (or (egfx-mesh--read-broker-info)
+          (progn
+            (when-let* ((stale (egfx-mesh--read-broker-info t))
+                        (spid (alist-get 'pid stale)))
+              (ignore-errors (signal-process spid 'TERM))
+              (sleep-for 0.08))
+            (call-process bin nil 0 nil
+                          "daemon"
+                          "--runtime-dir" rdir
+                          "--store-dir" sdir)
+            (let ((deadline (+ (float-time) 3.0))
+                  (info nil))
+              (while (and (null info) (< (float-time) deadline))
+                (sleep-for 0.04)
+                (setq info (egfx-mesh--read-broker-info)))
+              info))))))
 
 (defun egfx-mesh-connected-p ()
   "Return non-nil when connected and authenticated to `egfx-meshd'."
@@ -346,20 +423,21 @@ Never spawns an external OS browser."
           (funcall (cdr cbs) '((message . "Mesh daemon disconnected"))))))))
 
 (defun egfx-mesh-ensure-connected (&optional spawn)
-  "Ensure socket connection to `egfx-meshd', spawning it when SPAWN is non-nil."
+  "Ensure socket connection to `egfx-meshd', spawning it when SPAWN is non-nil.
+Automatically hot-upgrades a running `egfx-meshd' when the on-disk daemon
+binary has been updated."
   (if (egfx-mesh-connected-p)
       t
     (let* ((default-directory (file-name-as-directory (expand-file-name "~" "/")))
            (raw (egfx-mesh--read-broker-info))
+           (stale-p (and raw (egfx-mesh--broker-stale-p raw)))
            (info (cond
-                  ((and raw (>= (or (alist-get 'protocol_rev raw) 0) 14)) raw)
-                  (spawn
-                   ;; Upgrade pre-v14 daemon seamlessly if needed
-                   (when raw
-                     (when-let* ((pid (alist-get 'pid raw)))
-                       (ignore-errors (signal-process pid 'TERM))
-                       (sleep-for 0.1)))
-                   (egfx-mesh--spawn-daemon))
+                  ((and raw (not stale-p)) raw)
+                  ((or spawn
+                       (and stale-p
+                            (let ((egfx-mesh--auto-install-attempted t))
+                              (egfx-mesh--daemon-binary))))
+                   (or (egfx-mesh--spawn-daemon) raw))
                   (raw raw)
                   (t nil))))
       (when info

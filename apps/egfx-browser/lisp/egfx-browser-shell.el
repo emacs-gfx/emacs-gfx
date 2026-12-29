@@ -5851,6 +5851,19 @@ When IN-EMACS is non-nil on a download item, opens directly in Emacs."
                                           (egfx-browser--client-memory-status-fast)))
                                 (state (or (plist-get mst :state) 'offline))
                                 (docs (or (plist-get mst :doc-count) 0))
+                                (sdir (plist-get mst :store-dir))
+                                (smatch (plist-get mst :store-matches-profile))
+                                (mismatch-note
+                                 (when (and (stringp sdir)
+                                            (not (string-empty-p sdir))
+                                            (not smatch))
+                                   (list
+                                    (egaf-text
+                                     (format "Note: daemon store differs from active profile (%s)"
+                                             (if (fboundp 'egfx-browser--active-profile-name)
+                                                 (egfx-browser--active-profile-name)
+                                               "custom"))
+                                     :size (- base-px 2.0) :color fg-mut))))
                                 (qbytes (string-bytes (string-trim query))))
                            (egaf-vstack :width 'fill :height 270.0 :align 'center :justify 'center :gap 8.0
                              (pcase state
@@ -5877,26 +5890,28 @@ When IN-EMACS is non-nil on a download item, opens directly in Emacs."
                                  (egaf-text "Run M-x egfx-install-native RET egfx-mesh to enable full-text indexing"
                                             :size (- base-px 1.5) :color fg-mut)))
                                (_
-                                (cond
-                                 ((<= docs 0)
-                                  (list
-                                   (egaf-text "0 pages indexed yet"
-                                              :size base-px :weight 'semibold :color fg-sec)
-                                   (egaf-text "Browse http(s) pages for 3.5s or run M + (egfx-browser-memory-index-page)"
-                                              :size (- base-px 1.5) :color fg-mut)))
-                                 ((< qbytes 3)
-                                  (list
-                                   (egaf-text (format "Type 3+ characters to search full-text page memory (%d indexed)"
-                                                      docs)
-                                              :size base-px :weight 'semibold :color fg-sec)
-                                   (egaf-text "Trigram FTS5 matches any 3+ ASCII letters or 1+ CJK character"
-                                              :size (- base-px 1.5) :color fg-mut)))
-                                 (t
-                                  (list
-                                   (egaf-text "No indexed pages matched your query"
-                                              :size base-px :weight 'semibold :color fg-sec)
-                                   (egaf-text "Press RET to search the web or open your query directly"
-                                              :size (- base-px 1.5) :color fg-mut))))))))
+                                (append
+                                 (cond
+                                  ((<= docs 0)
+                                   (list
+                                    (egaf-text "0 pages indexed yet"
+                                               :size base-px :weight 'semibold :color fg-sec)
+                                    (egaf-text "Browse http(s) pages for 3.5s or run M + (egfx-browser-memory-index-page)"
+                                               :size (- base-px 1.5) :color fg-mut)))
+                                  ((< qbytes 3)
+                                   (list
+                                    (egaf-text (format "Type 3+ characters to search full-text page memory (%d indexed)"
+                                                       docs)
+                                               :size base-px :weight 'semibold :color fg-sec)
+                                    (egaf-text "Trigram FTS5 matches any 3+ ASCII letters or 1+ CJK character"
+                                               :size (- base-px 1.5) :color fg-mut)))
+                                  (t
+                                   (list
+                                    (egaf-text "No indexed pages matched your query"
+                                               :size base-px :weight 'semibold :color fg-sec)
+                                    (egaf-text "Press RET to search the web or open your query directly"
+                                               :size (- base-px 1.5) :color fg-mut))))
+                                 mismatch-note)))))
                        (egaf-vstack :width 'fill :height 270.0 :align 'center :justify 'center :gap 6.0
                          (egaf-text "No matching items" :size base-px :weight 'semibold :color fg-sec)
                          (egaf-text "Press RET to search or open your query directly"

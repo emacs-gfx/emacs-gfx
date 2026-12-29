@@ -307,6 +307,9 @@ Each function receives a single plist argument:
 (defvar egfx-browser--client-fingerprint-cache nil
   "Cached `(STAMPS . HEX16)' for `egfx-browser--client-code-fingerprint'.")
 
+(defvar egfx-browser--client-binary-fingerprint-cache nil
+  "Cached `(STAMP . HEX16)' for `egfx-browser--client-binary-fingerprint'.")
+
 (defvar egfx-browser--client-watch-timer nil
   "Lightweight timer watching for `broker.json' appearance in `on-demand' mode.")
 
@@ -809,13 +812,18 @@ Signals `egfx-browser-error' on failure or timeout."
        (when (fboundp 'egfx-browser--downloads-record-remote)
          (egfx-browser--downloads-record-remote data)))
       ("remote.disconnected"
-       (dolist (st (append (alist-get 'stopped data) nil))
-         (when-let* ((prof (alist-get 'profile st)))
-           (remhash prof egfx-browser--client-remote-health)
-           (when (fboundp 'egfx-browser--clear-remote-loopback-cache)
-             (egfx-browser--clear-remote-loopback-cache prof)))
-         (when-let* ((sid (alist-get 'session_id st)))
-           (remhash sid egfx-browser--client-remote-health)))
+       (let ((leave-remote nil))
+         (dolist (st (append (alist-get 'stopped data) nil))
+           (when-let* ((prof (alist-get 'profile st)))
+             (remhash prof egfx-browser--client-remote-health)
+             (when (fboundp 'egfx-browser--clear-remote-loopback-cache)
+               (egfx-browser--clear-remote-loopback-cache prof)))
+           (when-let* ((sid (alist-get 'session_id st)))
+             (remhash sid egfx-browser--client-remote-health)
+             (when (equal sid my-sid)
+               (setq leave-remote t))))
+         (when (and leave-remote (fboundp 'egfx-browser-session-switch))
+           (ignore-errors (egfx-browser-session-switch "default"))))
        (when (fboundp 'egfx-browser--refresh-all-chrome)
          (egfx-browser--refresh-all-chrome)))
       ("remote.cookies"
@@ -1079,6 +1087,26 @@ Passes `EGFX_BROWSER_APP_ROOT' and `default-directory' so a cached
             (setq egfx-browser--client-fingerprint-cache (cons stamps fp))
             fp))))))
 
+(defun egfx-browser--client-binary-fingerprint (bin-path)
+  "Compute cached 16-hex SHA-256 fingerprint of executable BIN-PATH, or nil."
+  (when (and (stringp bin-path) (file-readable-p bin-path))
+    (let* ((attrs (file-attributes bin-path))
+           (stamp (and attrs
+                       (list bin-path
+                             (file-attribute-size attrs)
+                             (file-attribute-modification-time attrs)))))
+      (when stamp
+        (if (and egfx-browser--client-binary-fingerprint-cache
+                 (equal (car egfx-browser--client-binary-fingerprint-cache) stamp))
+            (cdr egfx-browser--client-binary-fingerprint-cache)
+          (let ((fp (with-temp-buffer
+                      (set-buffer-multibyte nil)
+                      (let ((coding-system-for-read 'binary))
+                        (insert-file-contents-literally bin-path))
+                      (substring (secure-hash 'sha256 (current-buffer)) 0 16))))
+            (setq egfx-browser--client-binary-fingerprint-cache (cons stamp fp))
+            fp))))))
+
 (defun egfx-browser--client-broker-stale-p (info)
   "Return non-nil when running broker INFO predates current kernel or assets."
   (when info
@@ -1086,6 +1114,7 @@ Passes `EGFX_BROWSER_APP_ROOT' and `default-directory' so a cached
            (eng (alist-get 'engine info))
            (ver (alist-get 'version info))
            (fp (alist-get 'code_fingerprint info))
+           (bfp (alist-get 'binary_fingerprint info))
            (started (or (alist-get 'started_at info) 0))
            (addr (alist-get 'address info))
            (live-addr-p (or (equal (alist-get 'transport info) "tcp")
@@ -1104,6 +1133,12 @@ Passes `EGFX_BROWSER_APP_ROOT' and `default-directory' so a cached
           (and rust-bin
                (or (equal eng "python-fallback")
                    (and (eql ver 1) (null eng))))
+          (and live-addr-p
+               rust-bin
+               (stringp bfp)
+               (not (string-empty-p bfp))
+               (when-let* ((local-bfp (egfx-browser--client-binary-fingerprint rust-bin)))
+                 (not (equal bfp local-bfp))))
           (if (and (stringp fp) (not (string-empty-p fp)))
               (or (when-let* ((local-fp (egfx-browser--client-code-fingerprint root)))
                     (not (equal fp local-fp)))

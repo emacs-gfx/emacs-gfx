@@ -499,7 +499,7 @@ Never disturbs an active minibuffer or messages from other commands."
            (lambda (expected)
              (setq egfx-browser--echo-clear-timer nil)
              (when (and (equal egfx-browser--last-echo-text expected)
-                        (not (active-minibuffer-window))
+                        (not (egfx-browser--echo-busy-p))
                         (equal (current-message) expected))
                (setq egfx-browser--last-echo-text nil)
                (let ((message-log-max nil))
@@ -508,10 +508,18 @@ Never disturbs an active minibuffer or messages from other commands."
   text)
 
 (defun egfx-browser--echo-busy-p ()
-  "Return non-nil when the echo area is actively owned by minibuffer/hints/menu."
+  "Return non-nil when the echo area is owned by minibuffer, prefix, or menu."
   (or (active-minibuffer-window)
+      (bound-and-true-p isearch-mode)
       (and (boundp 'egfx-browser--hints-state) egfx-browser--hints-state)
-      (and (boundp 'transient--window) (window-live-p transient--window))))
+      (and (boundp 'transient--window) (window-live-p transient--window))
+      (and (fboundp 'which-key--popup-showing-p)
+           (which-key--popup-showing-p))
+      (bound-and-true-p which-key--automatic-display)
+      (bound-and-true-p which-key--pages-obj)
+      (and (null this-command)
+           (or prefix-arg
+               (> (length (this-single-command-keys)) 0)))))
 
 (defun egfx-browser--maybe-schedule-current-echo (&optional msg-override)
   "Schedule auto-clear for the current echo-area message if non-empty.

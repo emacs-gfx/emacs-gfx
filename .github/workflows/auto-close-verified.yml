@@ -118,7 +118,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      GH_TOKEN: ${{ secrets.PROJECTION_TOKEN || secrets.GITHUB_TOKEN }}
+      DEFAULT_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ORG_GH_TOKEN: ${{ secrets.ISSUE_TRIAGE_TOKEN || secrets.PROJECTION_TOKEN || '' }}
       SELF_REPO: ${{ github.repository }}
       TARGET_REPO: ${{ inputs.repo || '' }}
       WAIT_DAYS: ${{ inputs.days || '10' }}
@@ -134,14 +135,29 @@ jobs:
           import urllib.parse
 
           self_repo = os.environ["SELF_REPO"]
+          default_token = (os.environ.get("DEFAULT_GH_TOKEN") or "").strip()
+          org_token = (os.environ.get("ORG_GH_TOKEN") or "").strip()
           target_repo = (os.environ.get("TARGET_REPO") or "").strip()
           wait_days = float(os.environ.get("WAIT_DAYS") or "10")
           dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
           label = "fixed-pending-verify"
           maintainer_assocs = {"OWNER", "MEMBER", "COLLABORATOR"}
           perm_cache = {}
+          warned_repos = set()
 
-          def gh_api(path, method="GET", fields=None, paginate=False, allow_fail=False):
+          def token_for_repo(repo=None):
+              if not repo or repo == self_repo:
+                  return default_token or org_token
+              return org_token or default_token
+
+          def env_for_repo(repo=None):
+              env = os.environ.copy()
+              tok = token_for_repo(repo)
+              if tok:
+                  env["GH_TOKEN"] = tok
+              return env
+
+          def gh_api(path, method="GET", fields=None, paginate=False, allow_fail=False, repo=None):
               cmd = ["gh", "api", path]
               if paginate:
                   cmd += ["--paginate", "--slurp"]
@@ -150,7 +166,7 @@ jobs:
               if fields:
                   for k, v in fields.items():
                       cmd += ["-f", f"{k}={v}"]
-              proc = subprocess.run(cmd, capture_output=True, text=True)
+              proc = subprocess.run(cmd, capture_output=True, text=True, env=env_for_repo(repo))
               if proc.returncode != 0:
                   if allow_fail:
                       return None
@@ -161,6 +177,27 @@ jobs:
               if paginate:
                   return [item for page in data for item in (page or [])]
               return data
+
+          def remove_label_safe(repo, num):
+              proc = subprocess.run(
+                  ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
+                  capture_output=True,
+                  text=True,
+                  env=env_for_repo(repo),
+              )
+              if proc.returncode == 0:
+                  return True
+              err = (proc.stderr or proc.stdout or "").strip()
+              if repo != self_repo and ("Resource not accessible" in err or "HTTP 403" in err):
+                  if repo not in warned_repos:
+                      warned_repos.add(repo)
+                      print(
+                          f"::warning::Skipping write on {repo}: ORG_GH_TOKEN lacks Issues:write "
+                          f"(grant Issues: Read and write or set ISSUE_TRIAGE_TOKEN). Detail: {err}"
+                      )
+              else:
+                  print(f"::warning::Failed removing {label} on {repo}#{num}: {err}")
+              return False
 
           def discover_repos():
               if target_repo:
@@ -188,6 +225,7 @@ jobs:
                   perm = gh_api(
                       f"repos/{repo}/collaborators/{urllib.parse.quote(login, safe='')}/permission",
                       allow_fail=True,
+                      repo=repo,
                   )
                   role = None
                   if isinstance(perm, dict) and (
@@ -198,7 +236,7 @@ jobs:
                   perm_cache[ckey] = role
               if perm_cache[ckey]:
                   return f"permission={perm_cache[ckey]}"
-              events = gh_api(f"repos/{repo}/issues/{num}/events?per_page=100", paginate=True) or []
+              events = gh_api(f"repos/{repo}/issues/{num}/events?per_page=100", paginate=True, repo=repo) or []
               for ev in events:
                   if (
                       ev.get("event") == "labeled"
@@ -220,6 +258,7 @@ jobs:
                   f"repos/{repo}/issues?state=open&labels={label}&per_page=100",
                   paginate=True,
                   allow_fail=True,
+                  repo=repo,
               )
               if not issues:
                   continue
@@ -228,7 +267,7 @@ jobs:
                       continue
                   checked += 1
                   num = issue["number"]
-                  comments = gh_api(f"repos/{repo}/issues/{num}/comments?per_page=100", paginate=True)
+                  comments = gh_api(f"repos/{repo}/issues/{num}/comments?per_page=100", paginate=True, repo=repo)
                   if not comments:
                       print(f"SKIP {repo}#{num}: no comments yet")
                       continue
@@ -247,15 +286,12 @@ jobs:
                               f"external reply ({login}, assoc={assoc or 'NONE'})"
                           )
                       else:
-                          print(
-                              f"CLEAR LABEL {repo}#{num}: external reply "
-                              f"({login}, assoc={assoc or 'NONE'})"
-                          )
-                          subprocess.run(
-                              ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
-                              check=False,
-                          )
-                          cleared += 1
+                          if remove_label_safe(repo, num):
+                              print(
+                                  f"CLEAR LABEL {repo}#{num}: external reply "
+                                  f"({login}, assoc={assoc or 'NONE'})"
+                              )
+                              cleared += 1
                       continue
                   last_ts = dt.datetime.fromisoformat(last["created_at"].replace("Z", "+00:00"))
                   elapsed = (now - last_ts).total_seconds() / 86400.0
@@ -276,16 +312,31 @@ jobs:
                       "without further reports. Feel free to comment anytime if you still run into this "
                       "and we'll reopen right away."
                   )
-                  gh_api(f"repos/{repo}/issues/{num}/comments", method="POST", fields={"body": body})
-                  gh_api(
-                      f"repos/{repo}/issues/{num}",
-                      method="PATCH",
-                      fields={"state": "closed", "state_reason": "completed"},
-                  )
-                  subprocess.run(
-                      ["gh", "issue", "edit", str(num), "-R", repo, "--remove-label", label],
-                      check=False,
-                  )
+                  try:
+                      gh_api(
+                          f"repos/{repo}/issues/{num}/comments",
+                          method="POST",
+                          fields={"body": body},
+                          repo=repo,
+                      )
+                      gh_api(
+                          f"repos/{repo}/issues/{num}",
+                          method="PATCH",
+                          fields={"state": "closed", "state_reason": "completed"},
+                          repo=repo,
+                      )
+                  except RuntimeError as exc:
+                      err = str(exc)
+                      if repo != self_repo and ("Resource not accessible" in err or "HTTP 403" in err):
+                          if repo not in warned_repos:
+                              warned_repos.add(repo)
+                              print(
+                                  f"::warning::Skipping auto-close on {repo}: ORG_GH_TOKEN lacks "
+                                  f"Issues:write. Detail: {err}"
+                              )
+                          continue
+                      raise
+                  remove_label_safe(repo, num)
                   print(f"CLOSED {repo}#{num} as completed ({elapsed:.2f}d silent)")
                   closed += 1
 

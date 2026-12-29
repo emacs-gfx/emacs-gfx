@@ -742,6 +742,9 @@ plain search queries."
     (cond
      ((string-empty-p s)
       "unknown")
+     ((and (fboundp 'egfx-browser--start-page-url-p)
+           (egfx-browser--start-page-url-p s))
+      egfx-browser--start-page-url)
      ((let ((case-fold-search t))
         (string-prefix-p "file://" s))
       (let* ((rest (substring s 7))
@@ -842,6 +845,12 @@ One of `error', `secure', `insecure', or `local'."
       (unless (string= (buffer-name) want)
         (rename-buffer (generate-new-buffer-name want))))))
 
+(defun egfx-browser--zoom-persistable-url-p (url)
+  "Return non-nil when URL supports persisted `site_prefs' zoom."
+  (or (egfx-browser--store-trackable-url-p url)
+      (and (fboundp 'egfx-browser--start-page-url-p)
+           (egfx-browser--start-page-url-p url))))
+
 (defun egfx-browser--record-navigation (url &optional title typed)
   "Record URL into SQLite history, per-tab history, and apply site zoom."
   (when (egfx-browser--store-trackable-url-p url)
@@ -867,17 +876,18 @@ One of `error', `secure', `insecure', or `local'."
                   (1+ (or egfx-browser--native-nav-depth 0))))
           (setq egfx-browser--virtual-fwd-history nil
                 egfx-browser--in-virtual-history nil)
-          (push (list :url url :title (or title "")) egfx-browser--tab-history))))
-    ;; Apply remembered per-origin zoom when entering a new origin (non-private only).
-    (unless egfx-browser--private
-      (let ((orig (egfx-browser--origin-of url)))
-        (unless (equal orig egfx-browser--last-origin)
-          (setq egfx-browser--last-origin orig)
-          (let ((target-z (or (egfx-browser--store-site-zoom-get orig) 1.0)))
-            (when (> (abs (- target-z (or egfx-browser--zoom 1.0))) 0.01)
-              (setq egfx-browser--zoom target-z)
-              (when egfx-browser--canvas
-                (egfx-browser--call egfx-browser--canvas 'set-zoom target-z)))))))))
+          (push (list :url url :title (or title "")) egfx-browser--tab-history)))))
+  ;; Apply remembered per-origin zoom when entering a new origin (non-private only).
+  (when (and (not egfx-browser--private)
+             (egfx-browser--zoom-persistable-url-p url))
+    (let ((orig (egfx-browser--origin-of url)))
+      (unless (equal orig egfx-browser--last-origin)
+        (setq egfx-browser--last-origin orig)
+        (let ((target-z (or (egfx-browser--store-site-zoom-get orig) 1.0)))
+          (when (> (abs (- target-z (or egfx-browser--zoom 1.0))) 0.01)
+            (setq egfx-browser--zoom target-z)
+            (when egfx-browser--canvas
+              (egfx-browser--call egfx-browser--canvas 'set-zoom target-z))))))))
 
 (defun egfx-browser--tab-history-entries ()
   "Return ordered per-tab history entries for the current browser buffer."
@@ -3845,6 +3855,13 @@ post-load fallback for non-HTML documents (PDFs/media)."
                       html (egfx-browser--start-page-html ref-buf)))))
           (unless html
             (setq html (egfx-browser--start-page-html)))
+          (let ((start-z (let ((egfx-browser--store-dir-override pdir))
+                           (or (ignore-errors
+                                 (egfx-browser--store-site-zoom-get
+                                  egfx-browser--start-page-url))
+                               1.0))))
+            (when (> (abs (- start-z 1.0)) 0.01)
+              (egfx-browser--call cv 'set-zoom start-z)))
           (egfx-browser--call cv 'load-html html nil)
           (setq egfx-browser--spare-webview
                 (list :canvas cv
@@ -3909,13 +3926,20 @@ post-load fallback for non-HTML documents (PDFs/media)."
         (setq egfx-browser--spare-webview nil)
         (setcar (plist-get sp :owner-cell) buf)
         (with-current-buffer buf
-          (setq egfx-browser--canvas cv
-                egfx-browser--last-enhance-sig (plist-get sp :enhance-sig)
-                egfx-browser--spare-claimed-ready
-                (and (car (plist-get sp :ready-cell)) t)
-                egfx-browser--spare-claimed-html (plist-get sp :html)
-                egfx-browser--spare-claimed-gen (plist-get sp :data-gen)
-                egfx-browser--inline-html-active t))
+          (let ((start-z (let ((egfx-browser--store-dir-override pdir))
+                           (or (ignore-errors
+                                 (egfx-browser--store-site-zoom-get
+                                  egfx-browser--start-page-url))
+                               1.0))))
+            (setq egfx-browser--canvas cv
+                  egfx-browser--zoom start-z
+                  egfx-browser--last-origin egfx-browser--start-page-url
+                  egfx-browser--last-enhance-sig (plist-get sp :enhance-sig)
+                  egfx-browser--spare-claimed-ready
+                  (and (car (plist-get sp :ready-cell)) t)
+                  egfx-browser--spare-claimed-html (plist-get sp :html)
+                  egfx-browser--spare-claimed-gen (plist-get sp :data-gen)
+                  egfx-browser--inline-html-active t)))
         (egfx-configure cv :z-index 0 :background (nth 7 want-key))
         (egfx-browser--spare-schedule-warm)
         cv))))
@@ -6142,6 +6166,16 @@ Defaults to `egfx-browser-scroll-step'."
   (egfx-browser-eval-js
    "window.__egfxBridge?window.__egfxBridge.scroll(0,0,'bottom'):window.scrollTo(0,Math.max(document.body.scrollHeight,document.documentElement.scrollHeight));"))
 
+(defun egfx-browser--sync-spare-start-zoom (pdir factor)
+  "Keep any unclaimed pre-warmed `about:start' spare WebView in PDIR at FACTOR."
+  (when-let* ((sp egfx-browser--spare-webview)
+              (sp-cv (plist-get sp :canvas))
+              (sp-key (plist-get sp :key))
+              ((null (car-safe (plist-get sp :owner-cell))))
+              ((egfx-live-p sp-cv))
+              ((equal (car-safe sp-key) (and (stringp pdir) (expand-file-name pdir)))))
+    (egfx-browser--call sp-cv 'set-zoom factor)))
+
 (defun egfx-browser--apply-zoom (factor)
   "Clamp, apply, and persist per-origin zoom FACTOR for the current buffer.
 Synchronizes sibling non-private tabs on the same origin and profile."
@@ -6149,12 +6183,15 @@ Synchronizes sibling non-private tabs on the same origin and profile."
     (setq egfx-browser--zoom z)
     (egfx-browser--call egfx-browser--canvas 'set-zoom z)
     (when (and (not egfx-browser--private)
-               (egfx-browser--store-trackable-url-p egfx-browser--url))
+               (egfx-browser--zoom-persistable-url-p egfx-browser--url))
       (let ((orig (egfx-browser--origin-of egfx-browser--url))
             (pdir (and (stringp egfx-browser--profile-dir)
                        (expand-file-name egfx-browser--profile-dir))))
         (setq egfx-browser--last-origin orig)
         (ignore-errors (egfx-browser--store-site-zoom-set orig z))
+        (when (and (fboundp 'egfx-browser--start-page-url-p)
+                   (egfx-browser--start-page-url-p orig))
+          (egfx-browser--sync-spare-start-zoom pdir z))
         (dolist (b (egfx-browser--all-buffers))
           (when (and (buffer-live-p b)
                      (not (eq b (current-buffer)))
@@ -6162,7 +6199,7 @@ Synchronizes sibling non-private tabs on the same origin and profile."
             (let ((b-url (buffer-local-value 'egfx-browser--url b))
                   (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
               (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) pdir)
-                         (egfx-browser--store-trackable-url-p b-url)
+                         (egfx-browser--zoom-persistable-url-p b-url)
                          (equal (egfx-browser--origin-of b-url) orig))
                 (with-current-buffer b
                   (setq egfx-browser--zoom z
@@ -6180,12 +6217,15 @@ Handles native `Ctrl+Wheel' and trackpad pinch zoom callbacks."
     (when (> (abs (- z (or egfx-browser--zoom 1.0))) 0.003)
       (setq egfx-browser--zoom z)
       (when (and (not egfx-browser--private)
-                 (egfx-browser--store-trackable-url-p egfx-browser--url))
+                 (egfx-browser--zoom-persistable-url-p egfx-browser--url))
         (let ((orig (egfx-browser--origin-of egfx-browser--url))
               (pdir (and (stringp egfx-browser--profile-dir)
                          (expand-file-name egfx-browser--profile-dir))))
           (setq egfx-browser--last-origin orig)
           (ignore-errors (egfx-browser--store-site-zoom-set orig z))
+          (when (and (fboundp 'egfx-browser--start-page-url-p)
+                     (egfx-browser--start-page-url-p orig))
+            (egfx-browser--sync-spare-start-zoom pdir z))
           (dolist (b (egfx-browser--all-buffers))
             (when (and (buffer-live-p b)
                        (not (eq b (current-buffer)))
@@ -6193,7 +6233,7 @@ Handles native `Ctrl+Wheel' and trackpad pinch zoom callbacks."
               (let ((b-url (buffer-local-value 'egfx-browser--url b))
                     (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
                 (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) pdir)
-                           (egfx-browser--store-trackable-url-p b-url)
+                           (egfx-browser--zoom-persistable-url-p b-url)
                            (equal (egfx-browser--origin-of b-url) orig))
                   (with-current-buffer b
                     (setq egfx-browser--zoom z
@@ -6863,13 +6903,16 @@ Returns non-nil if any override was removed."
          (had-sp (egfx-browser--store-site-reset orig))
          (had-ab (egfx-browser--adblock-site-reset orig pdir))
          (exp-pdir (expand-file-name pdir)))
+    (when (and (fboundp 'egfx-browser--start-page-url-p)
+               (egfx-browser--start-page-url-p orig))
+      (egfx-browser--sync-spare-start-zoom exp-pdir 1.0))
     (dolist (b (egfx-browser--all-buffers))
       (when (and (buffer-live-p b)
                  (not (buffer-local-value 'egfx-browser--private b)))
         (let ((b-url (buffer-local-value 'egfx-browser--url b))
               (b-pdir (buffer-local-value 'egfx-browser--profile-dir b)))
           (when (and (equal (and (stringp b-pdir) (expand-file-name b-pdir)) exp-pdir)
-                     (egfx-browser--store-trackable-url-p b-url)
+                     (egfx-browser--zoom-persistable-url-p b-url)
                      (equal (egfx-browser--origin-of b-url) orig))
             (with-current-buffer b
               (setq egfx-browser--user-agent-tab-override nil)
@@ -6900,7 +6943,7 @@ on the same origin and profile."
                 ((and (stringp origin) (not (string-empty-p (string-trim origin))))
                  (egfx-browser--origin-of (string-trim origin)))
                 (in-browser
-                 (and (egfx-browser--store-trackable-url-p egfx-browser--url)
+                 (and (egfx-browser--zoom-persistable-url-p egfx-browser--url)
                       (egfx-browser--origin-of egfx-browser--url)))
                 (t nil))))
     (cond
@@ -7487,7 +7530,7 @@ BUFFER defaults to the current buffer."
               :act-msg (or egfx-browser--act-msg "")
               :need-human (and egfx-browser--need-human t)
               :zoom-override (and (not egfx-browser--private)
-                                  (egfx-browser--store-trackable-url-p egfx-browser--url)
+                                  (egfx-browser--zoom-persistable-url-p egfx-browser--url)
                                   (let ((egfx-browser--store-dir-override egfx-browser--profile-dir))
                                     (and (egfx-browser--store-site-zoom-get
                                           (egfx-browser--origin-of egfx-browser--url))
@@ -8656,14 +8699,23 @@ using that remote profile."
                               (append hosts '("all")) nil t nil nil (car hosts)))
            (and current-prefix-arg t))))
   (egfx-browser-server-connect)
-  (let ((res (egfx-browser--client-rpc-sync
-              "remote.disconnect"
-              `(("host" . ,(or host "all"))
-                ("close_tabs" . ,(if close-tabs t :json-false)))
-              10.0)))
+  (let* ((target-host (or host "all"))
+         (res (egfx-browser--client-rpc-sync
+               "remote.disconnect"
+               `(("host" . ,target-host)
+                 ("close_tabs" . ,(if close-tabs t :json-false)))
+               10.0))
+         (cur-sid (egfx-browser--active-session)))
     (egfx-browser--clear-remote-loopback-cache)
     (when (fboundp 'egfx-mesh-set-active-node)
       (funcall 'egfx-mesh-set-active-node nil))
+    (when (and (egfx-browser--store-remote-session-p cur-sid)
+               (or (equal target-host "all")
+                   (null (egfx-browser--client-remote-entry-for nil cur-sid))
+                   (let ((slug (egfx-browser--sanitize-remote-slug target-host)))
+                     (or (equal cur-sid (concat "remote:" slug))
+                         (string-prefix-p (concat "remote:" slug ":") cur-sid)))))
+      (ignore-errors (egfx-browser-session-switch "default")))
     (egfx-browser--refresh-all-chrome)
     (when (called-interactively-p 'any)
       (message "Disconnected %d remote browser connection(s)"
