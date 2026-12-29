@@ -95,7 +95,14 @@ async function fetchDashboard(stateDir, params = {}) {
     fetchQuotesMap([...new Set([...bmList, ...watchSymbols, activeSym, ...alertSyms])]),
     streamHealthy
       ? Promise.resolve(null)
-      : fetchKline(activeSym, { period, adj, days: Number(params.days) || 360, indicator_cfg: params.indicator_cfg || null, state_dir: stateDir }).catch((err) => ({
+      : fetchKline(activeSym, {
+          period,
+          adj,
+          days: Number(params.days) || 360,
+          include_auction: Boolean(params.include_auction),
+          indicator_cfg: params.indicator_cfg || null,
+          state_dir: stateDir,
+        }).catch((err) => ({
           symbol: activeSym,
           name: activeSym,
           period,

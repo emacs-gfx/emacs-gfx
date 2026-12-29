@@ -57,8 +57,14 @@
 ;; Variable: egaf-market-alert-push-command
 ;; Optional external command list or function invoked when push alerts fire.
 ;;
+;; Variable: egaf-market-mode-line-style
+;; Segment density (`full', `compact', or `minimal') for `egaf-market-mode-line-mode'.
+;;
 ;; Variable: egaf-market-map
 ;; User-customizable sparse keymap for `egaf-market' buffers.
+;;
+;; Hook: egaf-market-hook
+;; Normal hook run inside `*egaf-market*' buffer after mounting the workstation.
 ;;
 ;; Hook: egaf-market-data-hook
 ;; Normal hook run with `(APP)' whenever live market or portfolio state updates.
@@ -148,8 +154,12 @@
 ;;;###autoload (autoload 'egaf-market-check-env "egaf-market" nil t)
 ;;
 ;; Function: egaf-market-org-insert-link ()
-;; Insert an Org `[[market:<symbol>][...]]' quote link at point.
+;; Insert an Org `[[market:<symbol>::<period>][...]]' quote link at point.
 ;;;###autoload (autoload 'egaf-market-org-insert-link "egaf-market" nil t)
+;;
+;; Function: egaf-market-org-insert-chart (&optional out-file)
+;; Export active K-line or intraday chart to SVG and embed inline in Org.
+;;;###autoload (autoload 'egaf-market-org-insert-chart "egaf-market" nil t)
 ;;
 ;; Function: egaf-market-org-open-link (path)
 ;; Follow an Org `market:' link PATH into `egaf-market'.
@@ -250,6 +260,11 @@ runtime (`M-x egaf-nodejs-install')."
 (defconst egaf-market--periods
   '("1d" "5d" "1m" "5m" "15m" "30m" "60m" "1D" "1W" "1M" "1Q" "1Y")
   "Ordered charting periods from `分时' (`1d') up to `年K' (`1Y').")
+
+(defcustom egaf-market-hook nil
+  "Normal hook run inside `*egaf-market*' buffer after mounting the workstation."
+  :type 'hook
+  :group 'egaf-market)
 
 (defun egaf-market--saved-bool (saved key default)
   "Read boolean KEY from SAVED plist (`:false' -> nil), falling back to DEFAULT."
@@ -355,6 +370,16 @@ runtime (`M-x egaf-nodejs-install')."
                   (round s-cnt)
                 90))
          (w-open (egaf-market--saved-bool saved :watch_open t))
+         (wf-open (egaf-market--saved-bool saved :watch_footer_open t))
+         (s-auc (plist-get saved :show_auction))
+         (show-auc (cond ((equal s-auc "on") t)
+                         ((equal s-auc "off") nil)
+                         ((eq s-auc t) t)
+                         ((eq s-auc :false) nil)
+                         (t 'auto)))
+         (pinned-syms (cl-remove-if-not
+                       (lambda (x) (and (stringp x) (not (string-empty-p x))))
+                       (plist-get saved :pinned_symbols)))
          (f5-open (egaf-market--saved-bool saved :f5_dock_open t))
          (al-sound (egaf-market--saved-bool saved :alert_sound nil))
          (al-os (egaf-market--saved-bool saved :alert_os_notify t))
@@ -461,6 +486,9 @@ runtime (`M-x egaf-nodejs-install')."
           :dock-ticks init-dticks
           :refresh-interval iv
           :watch-open w-open
+          :watch-footer-open wf-open
+          :show-auction show-auc
+          :pinned-symbols pinned-syms
           :f5-dock-open f5-open
           :f5-drawer-open nil
           :f5-sub 'orderbook
@@ -630,14 +658,18 @@ runtime (`M-x egaf-nodejs-install')."
           (let ((boot-gen (egaf-market-client-kline-gen client)))
             (egaf-market-api-call
              client "bootstrap"
-             (list :symbol (egaf-untracked (egaf-get app :selected-symbol))
-                   :period (egaf-untracked (egaf-get app :period))
-                   :adj (egaf-untracked (egaf-get app :adj))
-                   :indicator_cfg (egaf-market-api-indicator-cfg app)
-                   :paused (if (egaf-untracked (egaf-get app :paused)) t :false)
-                   :benchmarks (vconcat bms)
-                   :days 360
-                   :include_sectors t)
+             (let ((bsym (egaf-untracked (egaf-get app :selected-symbol)))
+                   (bper (egaf-untracked (egaf-get app :period))))
+               (list :symbol bsym
+                     :period bper
+                     :adj (egaf-untracked (egaf-get app :adj))
+                     :include_auction
+                     (if (egaf-market-api-want-auction-p app bsym bper) t :false)
+                     :indicator_cfg (egaf-market-api-indicator-cfg app)
+                     :paused (if (egaf-untracked (egaf-get app :paused)) t :false)
+                     :benchmarks (vconcat bms)
+                     :days 360
+                     :include_sectors t))
              (lambda (ok data err)
                (when (egaf-live-p app)
                  (if ok
@@ -687,7 +719,11 @@ runtime (`M-x egaf-nodejs-install')."
       (add-hook 'window-buffer-change-functions reveal-fn)
       (add-hook 'window-selection-change-functions reveal-fn)))
   (egaf-market-api-ensure-dock-ticks app)
-  (egaf-market--bootstrap app))
+  (egaf-market--bootstrap app)
+  (when-let* ((buf (egaf-app-buffer app)))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (run-hooks 'egaf-market-hook)))))
 
 (defun egaf-market--cleanup (app)
   "Flush snapshot, unregister reveal hooks, close float, and stop worker."
@@ -729,6 +765,7 @@ runtime (`M-x egaf-nodejs-install')."
         (egaf-market-api-call
          client "poll"
          (list :symbol sym :period per :adj adj :days 360
+               :include_auction (if (egaf-market-api-want-auction-p app sym per) t :false)
                :indicator_cfg (egaf-market-api-indicator-cfg app)
                :benchmarks (vconcat bms)
                :board_kind bkind
@@ -1234,6 +1271,8 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
     ("a"   "实时到价突破与异动预警中心" :action :open-alerts)
     ("n"   "盘面随手记与 K 线时间轴锚点" :action :open-note)
     ("o"   "导出结构化投研档案 (Org/AI)" #'egaf-market-export-dossier)
+    ("L"   "插入/复制当前标的 Org 深链"  #'egaf-market-org-insert-link)
+    ("C"   "导出 SVG 图表内嵌 Org 文档"  #'egaf-market-org-insert-chart)
     ("R"   "生成盘后复盘日报 (Org/AI)"   #'egaf-market-daily-review)
     ("D"   "诊断运行环境与多源行情延迟" :action :check-env)
     ("z"   "折叠 / 展开左侧自选栏"    :action :toggle-watch-pane :transient t)
@@ -1254,6 +1293,10 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
       (egaf-batch
         (egaf-set sb :benchmarks (egaf-untracked (egaf-get main :benchmarks)))
         (egaf-set sb :watchlist (egaf-untracked (egaf-get main :watchlist)))
+        (egaf-set sb :real-holdings (egaf-untracked (egaf-get main :real-holdings)))
+        (egaf-set sb :portfolio (egaf-untracked (egaf-get main :portfolio)))
+        (egaf-set sb :pinned-symbols (egaf-untracked (egaf-get main :pinned-symbols)))
+        (egaf-set sb :watch-footer-open (egaf-untracked (egaf-get main :watch-footer-open t)))
         (egaf-set sb :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
         (egaf-set sb :kline (egaf-untracked (egaf-get main :kline)))
         (egaf-set sb :kline-bars (egaf-untracked (egaf-get main :kline-bars)))

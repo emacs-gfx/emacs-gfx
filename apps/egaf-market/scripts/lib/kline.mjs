@@ -236,12 +236,12 @@ async function fetchTencentCandleFallback(sym, pcode, adjMode, fetchLim) {
   return rawBars;
 }
 
-function sanitizeBars(rawBars, sym = '', pcode = '1D') {
+function sanitizeBars(rawBars, sym = '', pcode = '1D', allowAuction = false) {
   const out = [];
   for (const b of rawBars || []) {
     const c = toNum(b?.close);
     if (c === null || c <= 0) continue;
-    if (sym && !isRegularSubdailyTs(sym, pcode, b?.full_time || canonicalBarTs(b, pcode), b?.volume)) {
+    if (sym && !isRegularSubdailyTs(sym, pcode, b?.full_time || canonicalBarTs(b, pcode), b?.volume, allowAuction)) {
       continue;
     }
     const rawO = toNum(b?.open);
@@ -321,15 +321,40 @@ function isLocalSeriesUpToDate(localHit, sym, pcode, reqLim) {
     return (!openNow && maxYmd >= expYmd) || ageMs < openTtl;
   }
   if (pcode === '1d') {
+    if (localHit.mode !== 'intraday' || localHit.watermark?.meta?.mode === 'candle') {
+      return false;
+    }
     const isRegSession =
       /^(sh|sz|bj)\d{6}$/i.test(sym) || /^hk/i.test(sym) || isUsSessionSym(sym);
     const firstStr = String(localHit.bars[0]?.day || localHit.bars[0]?.full_time || '');
     const firstHm = firstStr.slice(-5);
-    const hasSessionHead = !isRegSession || (firstHm >= '09:30' && firstHm <= '09:35');
+    const hasSessionHead = !isRegSession || (firstHm >= '09:15' && firstHm <= '09:31');
     if (!hasSessionHead) return false;
+    if (isRegSession && localHit.bars.length >= 4) {
+      // Reject legacy 5-minute candle spacing (`09:35, 09:40, 09:45'); real 1d
+      // intraday series always has 1-minute cadence (`diff <= 2` min).
+      let hasOneMinStep = false;
+      const probeN = Math.min(localHit.bars.length - 1, 8);
+      for (let i = 0; i < probeN; i++) {
+        const a = String(localHit.bars[i]?.day || '').slice(-5);
+        const b = String(localHit.bars[i + 1]?.day || '').slice(-5);
+        if (/^\d{2}:\d{2}$/.test(a) && /^\d{2}:\d{2}$/.test(b)) {
+          const ma = Number(a.slice(0, 2)) * 60 + Number(a.slice(3, 5));
+          const mb = Number(b.slice(0, 2)) * 60 + Number(b.slice(3, 5));
+          if (mb > ma && mb - ma <= 2) {
+            hasOneMinStep = true;
+            break;
+          }
+        }
+      }
+      if (!hasOneMinStep) return false;
+    }
     return (!openNow && maxYmd >= expYmd && localHit.bars.length >= 180) || ageMs < 8000;
   }
   if (pcode === '5d') {
+    if (localHit.mode !== 'intraday' || localHit.watermark?.meta?.mode === 'candle') {
+      return false;
+    }
     if (localHit.bars.length < 400) return false;
     return (!openNow && maxYmd >= expYmd && localHit.bars.length >= 500) || ageMs < 15000;
   }
@@ -368,6 +393,7 @@ async function fetchKline(
   rawSymbol,
   {
     period, scale = 240, days = 360, adj = 'qfq', include_f5 = true,
+    include_auction = false,
     indicator_cfg = null, state_dir, force_network = false, background = false,
   } = {}
 ) {
@@ -375,6 +401,7 @@ async function fetchKline(
   const sym = await resolveSymbol(rawSymbol);
   const effStateDir = state_dir || getDefaultStateDir();
   const pcode = normalizePeriodCode(period ?? scale);
+  const wantAuction = Boolean(include_auction) && pcode === '1d' && /^(sh|sz|bj)\d{6}$/i.test(sym);
   const adjMode = ['qfq', 'hfq', 'none'].includes(String(adj)) ? String(adj) : 'qfq';
   const indCfg = normalizeIndicatorConfig(indicator_cfg);
   const cfgSig = `${indCfg.ma.join(',')}|${indCfg.boll_n}|${indCfg.boll_k}`;
@@ -385,7 +412,7 @@ async function fetchKline(
       : pcode === '1d'
         ? Math.max(420, lim)
         : Math.max(360, lim);
-  const ckey = `k2:${sym}:${pcode}:${adjMode}:${cfgSig}`;
+  const ckey = `k2:${sym}:${pcode}:${adjMode}:${cfgSig}${wantAuction ? ':auc1' : ''}`;
   const isIntra = pcode === '1d' || pcode === '5d';
   const isDailyPlus = ['1D', '1W', '1M', '1Q', '1Y'].includes(pcode);
   const memTtl = isIntra ? 4500 : isDailyPlus ? 90000 : 22000;
@@ -463,16 +490,23 @@ async function fetchKline(
   // small delta tail fetch (`delta_only: true`).
   const localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
     limit: Math.max(storeLim + 65, lim + 65),
+    includeAuction: wantAuction,
   });
+  const localHasAuction =
+    !wantAuction ||
+    (localHit.bars.length > 0 &&
+      String(localHit.bars[0]?.day || '') >= '09:15' &&
+      String(localHit.bars[0]?.day || '') < '09:30');
   const localUpToDate =
     !force_network &&
+    localHasAuction &&
     localHit.bars.length > 0 &&
     isLocalSeriesUpToDate(localHit, sym, pcode, Math.min(lim, 120));
   if (
     localUpToDate &&
     (localHit.bars.length >= Math.min(lim, 60) || localHit.exhausted_head || isIntra)
   ) {
-    const cleanDbBars = sanitizeBars(localHit.bars, sym, pcode);
+    const cleanDbBars = sanitizeBars(localHit.bars, sym, pcode, wantAuction);
     if (cleanDbBars.length) {
       let fastQ =
         (liveStream.active && liveStream.symbol === sym && liveStream.quote) ||
@@ -573,14 +607,19 @@ async function fetchKline(
 
   const secidPromise = resolveEmSecid(sym);
   const isCnOrHk = /^(sh|sz|bj)\d{6}$/.test(sym) || sym.startsWith('hk');
-  let mode = isIntra ? 'intraday' : 'candle';
+  // Structural invariant: `1d` (`分时') and `5d` (`5日') are ALWAYS `'intraday'`
+  // line charts — never mutate `mode` to `'candle'` or pollute `ohlcv_bars`
+  // under `1d`/`5d` with multi-day 5m/15m candlesticks.
+  const mode = isIntra ? 'intraday' : 'candle';
   let bars = [];
   let prevClose = null;
 
   if (mode === 'intraday') {
     const ndays = pcode === '5d' ? 5 : 1;
     // Tencent minute/5d is ~86-130ms with zero WAF drops; use primary for CN/HK
-    if (isCnOrHk) {
+    // EXCEPT when `wantAuction' (`9:15-9:25' call auction) is requested, which
+    // requires Eastmoney `trends2/get?...&iscr=1'.
+    if (isCnOrHk && !wantAuction) {
       try {
         const tcIntra = await fetchTencentIntradayFallback(sym, ndays);
         if (tcIntra?.bars?.length) {
@@ -593,8 +632,9 @@ async function fetchKline(
     if (!bars.length && secid) {
       try {
         const trendsHost = ndays > 1 ? 'push2his.eastmoney.com' : 'push2.eastmoney.com';
-        const u = `https://${trendsHost}/api/qt/stock/trends2/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays}&iscr=0`;
-        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 2800 }))?.data;
+        const iscr = wantAuction ? 1 : 0;
+        const u = `https://${trendsHost}/api/qt/stock/trends2/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays}&iscr=${iscr}`;
+        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: background ? 2800 : 4200 }))?.data;
         if (d?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(d.name));
         prevClose = toNum(d?.preClose);
         if (Array.isArray(d?.trends) && d.trends.length) {
@@ -626,16 +666,33 @@ async function fetchKline(
         }
       } catch { /* fallback below */ }
     }
-    if (!bars.length && !isCnOrHk) {
+    if (!bars.length && (!isCnOrHk || wantAuction)) {
       try {
         const tcIntra = await fetchTencentIntradayFallback(sym, ndays);
         if (tcIntra?.bars?.length) {
           bars = tcIntra.bars;
           if (prevClose === null) prevClose = tcIntra.prevClose;
         }
-      } catch { /* fall back to 5m candle below */ }
+      } catch { /* fall back to 1m intraday failover below */ }
     }
-    if (!bars.length) mode = 'candle';
+    // Tertiary true 1-minute (`m1`) intraday failover for CN A-shares on `1d`:
+    // isolate strictly to the latest trading date and compute intraday VWAP.
+    if (!bars.length && pcode === '1d' && /^(sh|sz|bj)\d{6}$/.test(sym)) {
+      try {
+        const tc1m = await fetchTencentMinuteBars(sym, '1m', 260);
+        if (tc1m.length) {
+          const latestYmd = String(tc1m[tc1m.length - 1]?.full_time || '').slice(0, 10);
+          const daySlice = /^\d{4}-\d{2}-\d{2}$/.test(latestYmd)
+            ? tc1m.filter((b) => String(b.full_time || '').startsWith(latestYmd))
+            : tc1m.slice(-241);
+          bars = daySlice.map((b) => ({
+            ...b,
+            day: String(b.full_time || b.day || '').slice(-5),
+          }));
+          ensureIntradayAvg(bars);
+        }
+      } catch { /* fall back to cached local series below */ }
+    }
   }
 
   const fetchSinaUsMinuteBars = async (targetLim) => {
@@ -899,9 +956,8 @@ async function fetchKline(
   }
 
   if (!bars.length) {
-    mode = 'candle';
     const isAgg = pcode === '1W' || pcode === '1M' || pcode === '1Q' || pcode === '1Y';
-    const scMap = { '1d': 5, '5d': 15, '1m': 1, '5m': 5, '15m': 15, '30m': 30, '60m': 60 };
+    const scMap = { '1d': 1, '5d': 15, '1m': 1, '5m': 5, '15m': 15, '30m': 30, '60m': 60 };
     const sc = scMap[pcode] || 240;
     const fetchLim = pcode === '1Y' ? 2000 : isAgg ? 800 : storeLim + 65;
     let rawBars = [];
@@ -926,7 +982,7 @@ async function fetchKline(
               }));
           }
         } else {
-          const effSc = [1, 5, 15, 30, 60].includes(sc) ? sc : 15;
+          const effSc = [5, 15, 30, 60].includes(sc) ? sc : 5;
           const url = `https://stock2.finance.sina.com.cn/futures/api/jsonp.php/var%20_${fut}_${effSc}/InnerFuturesNewService.getFewMinLine?symbol=${fut}&type=${effSc}`;
           const txt = await fetchText(url, { headers: SINA_HEADERS, encoding: 'gb18030' });
           const l = txt.indexOf('[');
@@ -936,6 +992,7 @@ async function fetchKline(
               .slice(-fetchLim)
               .map((x) => ({
                 day: String(x.d || '').slice(5, 16),
+                full_time: String(x.d || '').slice(0, 16),
                 open: toNum(x.o),
                 high: toNum(x.h),
                 low: toNum(x.l),
@@ -967,19 +1024,22 @@ async function fetchKline(
       } else if (sym.startsWith('yh_') || sym.startsWith('hf_')) {
         const yhMap = { hf_GC: 'GC=F', hf_SI: 'SI=F', hf_CL: 'CL=F', hf_OIL: 'BZ=F', hf_HG: 'HG=F' };
         const yh = sym.startsWith('yh_') ? sym.slice(3) : yhMap[sym] || sym.slice(3);
-        const interval = pcode === '1Y' ? '1mo' : sc === 240 ? '1d' : `${sc}m`;
+        const effYhSc = sc === 1 ? 1 : sc;
+        const interval = pcode === '1Y' ? '1mo' : effYhSc === 240 ? '1d' : `${effYhSc}m`;
         const range =
           pcode === '1Y'
             ? 'max'
-            : sc === 240
+            : effYhSc === 240
               ? isAgg || fetchLim > 520
                 ? '10y'
                 : '2y'
-              : sc === 60
+              : effYhSc === 60
                 ? '3mo'
-                : sc >= 15
+                : effYhSc >= 15
                   ? '1mo'
-                  : '5d';
+                  : pcode === '1d'
+                    ? '1d'
+                    : '5d';
         const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yh)}?range=${range}&interval=${interval}`;
         const payload = JSON.parse(await fetchText(url));
         const res = payload?.chart?.result?.[0];
@@ -997,10 +1057,15 @@ async function fetchKline(
             const ny = usTzP ? formatEpochMsInNewYork(ms) : null;
             const iso = new Date(ms).toISOString();
             const fullTime =
-              sc === 240
+              effYhSc === 240
                 ? (ny ? ny.dateYmd : iso.slice(0, 10))
                 : (ny ? ny.fullTime : `${iso.slice(0, 10)} ${iso.slice(11, 16)}`);
-            const dayStr = sc === 240 ? fullTime.slice(0, 10) : fullTime.slice(5, 16);
+            const dayStr =
+              effYhSc === 240
+                ? fullTime.slice(0, 10)
+                : pcode === '1d'
+                  ? fullTime.slice(11, 16)
+                  : fullTime.slice(5, 16);
             rawBars.push({
               day: dayStr,
               full_time: fullTime,
@@ -1012,7 +1077,7 @@ async function fetchKline(
             });
           }
         }
-      } else if (/^(sh|sz|bj)\d{6}$/.test(sym)) {
+      } else if (!isIntra && /^(sh|sz|bj)\d{6}$/.test(sym)) {
         const effSc = [5, 15, 30, 60, 240].includes(sc) ? sc : 240;
         const url = `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${sym}&scale=${effSc}&ma=no&datalen=${fetchLim}`;
         const arr = JSON.parse(await fetchText(url, { headers: SINA_HEADERS })) || [];
@@ -1029,7 +1094,21 @@ async function fetchKline(
           .filter((b) => b.close !== null);
       }
       if (isAgg) rawBars = aggregateDailyBars(rawBars, pcode);
-      enrichTechnicalIndicators(rawBars, indCfg);
+      if (mode === 'intraday') {
+        if (pcode === '1d' && rawBars.length) {
+          const latestYmd = String(rawBars[rawBars.length - 1]?.full_time || '').slice(0, 10);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(latestYmd)) {
+            rawBars = rawBars.filter((b) => String(b.full_time || '').startsWith(latestYmd));
+          }
+          rawBars = rawBars.map((b) => ({
+            ...b,
+            day: String(b.full_time || b.day || '').slice(-5),
+          }));
+        }
+        ensureIntradayAvg(rawBars);
+      } else {
+        enrichTechnicalIndicators(rawBars, indCfg);
+      }
       bars = rawBars.slice(-storeLim);
     } catch { /* fall through to lastGoodCache below */ }
   }
@@ -1055,7 +1134,7 @@ async function fetchKline(
     }
     const dbHit = getCachedBars(effStateDir, sym, pcode, adjMode, 0);
     if (dbHit?.bars?.length) {
-      const cleanDbBars = sanitizeBars(dbHit.bars, sym, pcode);
+      const cleanDbBars = sanitizeBars(dbHit.bars, sym, pcode, wantAuction);
       if (cleanDbBars.length) {
         if (indicator_cfg && dbHit.mode === 'candle') {
           enrichTechnicalIndicators(cleanDbBars, indCfg);
@@ -1111,7 +1190,7 @@ async function fetchKline(
 
   let finalExhausted = Boolean(localHit.exhausted_head);
   if (bars.length) {
-    bars = sanitizeBars(bars, sym, pcode);
+    bars = sanitizeBars(bars, sym, pcode, wantAuction);
     if (mode === 'intraday') {
       ensureIntradayAvg(bars);
       const refOpen = toNum(bars[0]?.open) ?? toNum(bars[0]?.close);
@@ -1151,9 +1230,10 @@ async function fetchKline(
     }
     const mergedRowHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
       limit: storeLim + 65,
+      includeAuction: wantAuction,
     });
     if (mergedRowHit.bars.length) {
-      const mergedBars = sanitizeBars(mergedRowHit.bars, sym, pcode);
+      const mergedBars = sanitizeBars(mergedRowHit.bars, sym, pcode, wantAuction);
       if (mode === 'candle') {
         enrichTechnicalIndicators(mergedBars, indCfg);
       } else {

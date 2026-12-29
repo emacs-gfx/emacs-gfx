@@ -222,9 +222,15 @@ Emacs on Windows (`w32') cannot parse 8-digit `#RRGGBBAA' colors and logs
            (obdr (egaf--popup-opaque-color border-color obg)))
       ;; Strip any frame-level transparency injected by user/Doom/transwin hooks
       ;; so popup dialogs and floating companion monitors stay 100% opaque.
+      ;; On Cocoa (`ns'), `ns_set_alpha' ignores `nil', so explicitly restore
+      ;; `100' (`1.0' NSWindow alphaValue) before clearing the parameter.
       (when (frame-parameter frame 'alpha)
+        (when (eq window-system 'ns)
+          (ignore-errors (set-frame-parameter frame 'alpha 100)))
         (ignore-errors (set-frame-parameter frame 'alpha nil)))
       (when (frame-parameter frame 'alpha-background)
+        (when (eq window-system 'ns)
+          (ignore-errors (set-frame-parameter frame 'alpha-background 100)))
         (ignore-errors (set-frame-parameter frame 'alpha-background nil)))
       (when obg
         (set-frame-parameter frame 'background-color obg))
@@ -656,20 +662,11 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                              :placement 'center
                              :margin 12
                              :top-ratio 0.16)))
-                ;; Warm macOS AppKit NSWindow backing store & CAMetalLayer at 0 alpha
-                ;; so the first interactive popup open takes ~2 ms instead of ~26 ms.
-                ;; Strictly gated to `ns': on Win32 (`w32') and X11 (`x'), setting
-                ;; `alpha' to `0.0' clamps to `frame-alpha-lower-limit' (`20%'),
-                ;; flashing a translucent frame and permanently attaching
-                ;; `WS_EX_LAYERED' / float `alpha = 1.0' to the child-frame HWND.
-                (when (and (eq window-system 'ns) cframe (frame-live-p cframe))
-                  (egfx-with-sync-inhibited
-                    (set-frame-parameter cframe 'alpha 0.0)
-                    (make-frame-visible cframe)
-                    (when (fboundp 'egfx-refresh)
-                      (egfx-refresh (frame-root-window cframe)))
-                    (make-frame-invisible cframe t)
-                    (set-frame-parameter cframe 'alpha nil)))
+                ;; Keep spare child-frame strictly hidden (`visibility . nil')
+                ;; and 100% opaque (`alpha . nil') across all window systems:
+                ;; never set `alpha' to `0.0', which Emacs clamps to
+                ;; `frame-alpha-lower-limit' (`20%') and Cocoa leaves stuck at
+                ;; `0.20' when cleared to `nil'.
                 (puthash (cons parent slot) spare egaf--popup-pool)))))))))
 
 (defun egaf--popup-schedule-prewarm (&optional app)

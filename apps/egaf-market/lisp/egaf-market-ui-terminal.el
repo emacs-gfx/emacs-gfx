@@ -690,6 +690,18 @@ into VISIBLE without ever exceeding the single-row width budget."
                    (egaf-market-ui-open-ai app "stock" t t)))
                (,(format "▲ 置顶 %s 到自选首位" nm)
                 ,(lambda (_e) (egaf-market-api-watchlist-pin-top app sym)))
+               (,(format "%s 底部快捷栏 (%s)"
+                         (if (member sym (egaf-untracked (egaf-get app :pinned-symbols)))
+                             "✓ 取消钉选"
+                           "📌 钉选到")
+                         nm)
+                ,(lambda (_e)
+                   (let ((pinned-now (egaf-market-api-toggle-pin-symbol app sym)))
+                     (egaf-ui-notify
+                      app (format "%s: %s"
+                                  (if pinned-now "📌 已钉选到底部快捷栏" "已取消底部钉选")
+                                  nm)
+                      :variant 'info :duration 1.6 :placement 'top-center))))
                (,(format "查看 %s F9 深度资料" nm)
                 ,(lambda (_e)
                    (egaf-market-api-select-symbol app sym)
@@ -758,7 +770,9 @@ into VISIBLE without ever exceeding the single-row width budget."
                  (egaf-text (egaf-market-ui--fmt-pct n)
                             :size (if compact-p 10.0 10.5)
                             :font (egaf-market-ui--num-font s) :weight 'bold
-                            :color col :ellipsis nil))))))))))
+                            :color col :ellipsis nil)))))))
+      (egaf-market-watch-footer
+       :key 'watch-footer :compact-p compact-p :id-prefix "mkt-wftr"))))
 
 (defun egaf-market-ui--dir-arrow-cmds (cx cy height up-p color)
   "Return GPU vector arrow commands at (CX, CY) with digit-matching HEIGHT."
@@ -1605,13 +1619,26 @@ into VISIBLE without ever exceeding the single-row width budget."
           :on-click (lambda (_e) (egaf-market-ui-open-ai app "stock" t)))
          (when (>= cw 560.0)
            (egaf-market-ui--chip
-            "档案"
+            "档案 ▾"
             :id 'mkt-hero-dossier :st st
             :height 21.0 :pad-x 7.0 :radius 4.0 :font-size 10.5
-            :tooltip "一键导出当前标的完整 Org 投研档案 (支持直发 AI 研判)"
-            :on-click (lambda (_e)
-                        (when (fboundp 'egaf-market-export-dossier)
-                          (funcall 'egaf-market-export-dossier sym)))))))
+            :tooltip "Org 投研档案、周期深链与高清 SVG 图表内联导出"
+            :on-click
+            (lambda (ev)
+              (egaf-ui-popup-menu
+               app ev
+               `(("生成完整 Org 投研档案 (*Market Dossier*)"
+                  ,(lambda (_e)
+                     (when (fboundp 'egaf-market-export-dossier)
+                       (funcall 'egaf-market-export-dossier sym))))
+                 ("插入 / 复制当前标的 Org 周期深链 ([[market:代码::周期]])"
+                  ,(lambda (_e)
+                     (when (fboundp 'egaf-market-org-insert-link)
+                       (funcall 'egaf-market-org-insert-link))))
+                 ("导出高清 SVG 图表并内嵌 Org 文档"
+                  ,(lambda (_e)
+                     (when (fboundp 'egaf-market-org-insert-chart)
+                       (funcall 'egaf-market-org-insert-chart)))))))))))
      ;; Row 2: Live Big Price on Left + Adaptive Full-Width Proportional Metrics Matrix on Right
      (egaf-hstack :width 'fill :gap 14.0 :align 'center
        (egaf-hstack :gap 8.0 :align 'baseline :flex-shrink 0.0
@@ -1747,8 +1774,25 @@ into VISIBLE without ever exceeding the single-row width budget."
           ("1D" . "日K") ("1W" . "周K") ("1M" . "月K")
           ("1Q" . "季K") ("1Y" . "年K"))))
      (egaf-spacer)
-     ;; Right Zone: Price Adjustment Selector + Interactive Chart Action Tools (Ghost-idle, tinted when active)
+     ;; Right Zone: Call Auction / Price Adjustment Selector + Interactive Chart Action Tools
      (egaf-hstack :gap 3.0 :row-gap 3.0 :wrap t :align 'center
+       (when (and intra-p (egaf-market-api-cn-auction-capable-p sym period))
+         (let ((auc-on (egaf-market-api-want-auction-p app sym period)))
+           (egaf-market-ui--chip
+            "竞价" :id 'mkt-btn-auction :st st
+            :active auc-on
+            :height 21.0 :pad-x 6.5 :radius 4.0 :font-size 10.0
+            :tooltip "展开 / 折叠 A 股 09:15~09:25 早盘集合竞价撮合曲线与成交量"
+            :on-click
+            (lambda (_e)
+              (let ((now-on (egaf-market-api-toggle-auction app)))
+                (egaf-ui-notify
+                 app (if now-on
+                         "已展开 09:15~09:25 集合竞价走势"
+                       "已收起集合竞价前导区")
+                 :variant 'info :duration 1.6 :placement 'top-center))))))
+       (when (and intra-p (egaf-market-api-cn-auction-capable-p sym period))
+         (egaf-market-ui--meta-sep st 10.5))
        (unless intra-p
          (egaf-market-ui--chip
           adj-lbl :id 'mkt-adj-menu :st st
@@ -1978,8 +2022,7 @@ into VISIBLE without ever exceeding the single-row width budget."
                 (cl-find sym (append (egaf-untracked (egaf-get app :watchlist))
                                      (egaf-untracked (egaf-get app :benchmarks)))
                          :test #'equal :key (lambda (r) (plist-get r :symbol)))))
-         (eff-mode (or (plist-get kl :mode)
-                       (if intra-p "intraday" "candle")))
+         (eff-mode (if intra-p "intraday" "candle"))
          (eff-prev-close
           (cond
            ((equal period "5d") (plist-get kl :prev_close))

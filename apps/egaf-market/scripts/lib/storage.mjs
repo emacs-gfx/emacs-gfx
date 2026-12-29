@@ -67,7 +67,7 @@ export function isValidBarTsForPeriod(ts, period = '1D') {
   return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s);
 }
 
-export function isRegularSubdailyTs(symbol = '', period = '1D', ts = '', vol = null) {
+export function isRegularSubdailyTs(symbol = '', period = '1D', ts = '', vol = null, allowAuction = false) {
   if (DAILY_PLUS_PERIODS.has(period)) return true;
   const s = String(ts || '').trim();
   const m = s.match(/(\d{2}:\d{2})$/);
@@ -75,6 +75,9 @@ export function isRegularSubdailyTs(symbol = '', period = '1D', ts = '', vol = n
   const hhmm = m[1];
   const sym = String(symbol || '');
   if (/^(sh|sz|bj)\d{6}$/i.test(sym)) {
+    if (allowAuction && period === '1d' && hhmm >= '09:15' && hhmm < '09:30') {
+      return true;
+    }
     if (!((hhmm >= '09:30' && hhmm <= '11:30') || (hhmm >= '13:00' && hhmm <= '15:00'))) {
       return false;
     }
@@ -515,6 +518,49 @@ const MARKET_MIGRATIONS = [
       } catch { /* optional */ }
     },
   },
+  {
+    version: 10,
+    up(db) {
+      // Purge any `1d` / `5d` intraday series poisoned by legacy 5m/15m
+      // `mode:"candle"` fallback writes or multi-day `MM-DD HH:MM` labels stored
+      // under `period = '1d'`, leaving all candle periods and clean intraday untouched.
+      const badWms = db
+        .prepare(
+          `SELECT series_key FROM _egaf_watermarks
+            WHERE scope = 'ohlcv'
+              AND (series_key GLOB '*:1d:*' OR series_key GLOB '*:5d:*')
+              AND meta_json LIKE '%"mode":"candle"%'`
+        )
+        .all();
+      const bad1dSyms = db
+        .prepare(
+          `SELECT DISTINCT symbol, period, adj FROM ohlcv_bars
+            WHERE period = '1d' AND length(day) > 5`
+        )
+        .all();
+      const delBars = db.prepare(
+        'DELETE FROM ohlcv_bars WHERE symbol = ? AND period = ? AND adj = ?'
+      );
+      const delWm = db.prepare(
+        "DELETE FROM _egaf_watermarks WHERE scope = 'ohlcv' AND series_key = ?"
+      );
+      for (const w of badWms) {
+        const sk = String(w.series_key || '');
+        const parts = sk.split(':');
+        if (parts.length >= 3) {
+          const adj = parts.pop();
+          const per = parts.pop();
+          const sym = parts.join(':');
+          delBars.run(sym, per, adj);
+          delWm.run(sk);
+        }
+      }
+      for (const r of bad1dSyms) {
+        delBars.run(r.symbol, r.period, r.adj);
+        delWm.run(`${r.symbol}:${r.period}:${r.adj}`);
+      }
+    },
+  },
 ];
 
 export function cnSessionInfo(nowMs = Date.now()) {
@@ -656,6 +702,8 @@ function rowToBar(row, period) {
   if (row.change_amt != null) b.change = Number(row.change_amt);
   if (DAILY_PLUS_PERIODS.has(period)) {
     b.day = String(row.ts).slice(0, 10);
+  } else if (period === '1d' && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(String(row.ts || ''))) {
+    b.day = String(row.ts).slice(11, 16);
   }
   return b;
 }
@@ -665,14 +713,18 @@ export function queryOhlcvBars(
   symbol,
   period,
   adj = 'qfq',
-  { limit = 450, sinceTs = '', untilTs = '' } = {}
+  { limit = 450, sinceTs = '', untilTs = '', includeAuction = false } = {}
 ) {
   const db = openMarketDb(stateDir);
   if (!db || !symbol || !period) {
     return { bars: [], watermark: null, mode: 'candle', prev_close: null, exhausted_head: false, updated_at: 0 };
   }
+  const isIntraPeriod = period === '1d' || period === '5d';
   const effAdj = adj || 'qfq';
   const wm = getWatermark(db, 'ohlcv', seriesKeyOf(symbol, period, effAdj));
+  if (isIntraPeriod && wm?.meta?.mode === 'candle') {
+    return { bars: [], watermark: null, mode: 'intraday', prev_close: null, exhausted_head: false, updated_at: 0 };
+  }
   const lim = Math.max(1, Math.min(5000, Number(limit) || 450));
   let rows;
   if (sinceTs && untilTs) {
@@ -705,7 +757,7 @@ export function queryOhlcvBars(
   }
   rows.reverse();
   if (!DAILY_PLUS_PERIODS.has(period) && rows.length > 0) {
-    rows = rows.filter((r) => isRegularSubdailyTs(symbol, period, r.ts, r.volume));
+    rows = rows.filter((r) => isRegularSubdailyTs(symbol, period, r.ts, r.volume, Boolean(includeAuction)));
   }
 
   // For single-day intraday (`1d'), isolate strictly to the latest stored trading date
@@ -717,7 +769,7 @@ export function queryOhlcvBars(
   }
 
   const bars = rows.map((r) => rowToBar(r, period));
-  const mode = wm?.meta?.mode || (period === '1d' || period === '5d' ? 'intraday' : 'candle');
+  const mode = isIntraPeriod ? 'intraday' : 'candle';
   const prevClose = Number.isFinite(Number(wm?.meta?.prev_close)) ? Number(wm.meta.prev_close) : null;
   return {
     bars,
@@ -742,7 +794,7 @@ export function upsertOhlcvBars(
     return { written: 0, drift_need_full_refresh: false, watermark: null };
   }
   const effAdj = adj || 'qfq';
-  const effMode = mode || (period === '1d' || period === '5d' ? 'intraday' : 'candle');
+  const effMode = period === '1d' || period === '5d' ? 'intraday' : 'candle';
   const skey = seriesKeyOf(symbol, period, effAdj);
 
   const rawNormalized = [];
@@ -751,13 +803,17 @@ export function upsertOhlcvBars(
     if (!Number.isFinite(c) || c <= 0) continue;
     const ts = canonicalBarTs(b, period);
     if (!ts || !isValidBarTsForPeriod(ts, period)) continue;
-    if (!isRegularSubdailyTs(symbol, period, ts, b.volume)) continue;
+    if (!isRegularSubdailyTs(symbol, period, ts, b.volume, period === '1d')) continue;
     const o = Number.isFinite(Number(b.open)) && Number(b.open) > 0 ? Number(b.open) : c;
     const h = Math.max(Number.isFinite(Number(b.high)) && Number(b.high) > 0 ? Number(b.high) : c, o, c);
     const l = Math.min(Number.isFinite(Number(b.low)) && Number(b.low) > 0 ? Number(b.low) : c, o, c);
     rawNormalized.push({
       ts,
-      day: DAILY_PLUS_PERIODS.has(period) ? ts.slice(0, 10) : String(b.day || ts),
+      day: DAILY_PLUS_PERIODS.has(period)
+        ? ts.slice(0, 10)
+        : period === '1d'
+          ? ts.slice(11, 16)
+          : String(b.day || ts),
       open: o,
       high: h,
       low: l,

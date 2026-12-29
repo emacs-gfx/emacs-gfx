@@ -252,7 +252,7 @@ function syncLiveStreamBaseline(klineObj) {
       const bd = extractBarDateYmd(liveStream.bars[liveStream.bars.length - 1]);
       if (bd) liveStream.barsDate = bd;
     }
-    liveStream.mode = klineObj.mode || (['1d', '5d'].includes(liveStream.period) ? 'intraday' : 'candle');
+    liveStream.mode = ['1d', '5d'].includes(liveStream.period) ? 'intraday' : 'candle';
     if (klineObj.prev_close != null) liveStream.prevClose = klineObj.prev_close;
     if (!liveStream.quote && klineObj.quote) liveStream.quote = { ...klineObj.quote };
     if (!liveStream.f5 && klineObj.f5) {
@@ -272,7 +272,7 @@ function syncLiveStreamBaseline(klineObj) {
   }
 }
 
-function computeMinuteBucket(period, mode, dateYmd, timeHms, sym = '', allowExtended = false) {
+function computeMinuteBucket(period, mode, dateYmd, timeHms, sym = '', allowExtended = false, allowAuction = false) {
   const cleanTime = String(timeHms || '').trim();
   const m = cleanTime.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
   if (!m) return null;
@@ -290,9 +290,8 @@ function computeMinuteBucket(period, mode, dateYmd, timeHms, sym = '', allowExte
 
   if (!allowExtended && (mode === 'intraday' || ['1m', '5m', '15m', '30m', '60m'].includes(period))) {
     if (isCn) {
-      // Strictly gate to continuous auction [09:30..11:30] & [13:00..15:00];
-      // ignore pre-open (<09:30), lunch break (11:31..12:59), and post-close fixed-price (>=15:01).
-      if (tot < 570 || (tot > 690 && tot < 780) || tot > 900) return null;
+      const minCnTot = allowAuction && mode === 'intraday' && period === '1d' ? 555 : 570;
+      if (tot < minCnTot || (tot > 690 && tot < 780) || tot > 900) return null;
     } else if (isHk) {
       if (tot < 570 || (tot > 720 && tot < 780) || tot > 960) return null;
     } else if (isUsEq) {
@@ -384,7 +383,15 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
 
   if (mode === 'intraday') {
     const bucketObj = tradeTime
-      ? computeMinuteBucket(period, 'intraday', effTradeDate, tradeTime, liveStream.symbol, liveStream.simulating)
+      ? computeMinuteBucket(
+          period,
+          'intraday',
+          effTradeDate,
+          tradeTime,
+          liveStream.symbol,
+          liveStream.simulating,
+          Boolean(liveStream.includeAuction)
+        )
       : null;
     if (!bucketObj && !liveStream.simulating) return null;
     const bucket = bucketObj?.day || '';
@@ -649,8 +656,17 @@ function ingestEastmoneyStockFrame(frame, gen) {
   // Pre-market / un-opened session guard: before 09:25/09:30 open, Eastmoney sends
   // today's `f86' heartbeat while `f46/f44/f45/f47' are '-' or 0. Never treat 0 as
   // a valid OHLC price or append a synthetic zero-volume candle before the session opens.
+  const inCallAuction = Boolean(
+    liveStream.includeAuction &&
+      liveStream.mode === 'intraday' &&
+      liveStream.period === '1d' &&
+      rawLast !== null &&
+      liveStream.lastTradeTime >= '09:15:00' &&
+      liveStream.lastTradeTime < '09:30:00'
+  );
   const hasSessionActivity =
     liveStream.simulating ||
+    inCallAuction ||
     rawOpen !== null ||
     rawHigh !== null ||
     rawLow !== null ||
@@ -971,7 +987,8 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
             liveStream.symbol,
             liveStream.period,
             b.full_time || canonicalBarTs(b, liveStream.period),
-            b.volume
+            b.volume,
+            Boolean(liveStream.includeAuction)
           )
       );
     if (fullBars.length) {
@@ -1025,7 +1042,8 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
           liveStream.symbol,
           liveStream.period,
           b.full_time || canonicalBarTs(b, liveStream.period),
-          b.volume
+          b.volume,
+          Boolean(liveStream.includeAuction)
         )
       ) {
         continue;
@@ -1184,6 +1202,9 @@ async function subscribeLiveStream(stateDir, params = {}) {
   liveStream.stateDir = stateDir || getDefaultStateDir();
   liveStream.sseBase = sseBase;
   liveStream.watchdogMs = watchdogMs;
+  liveStream.includeAuction = Boolean(
+    params.include_auction && period === '1d' && /^(sh|sz|bj)\d{6}$/i.test(sym)
+  );
   liveStream.rawStock = {};
   liveStream.barsDate = '';
   liveStream.hfqFactor = null;
@@ -1229,7 +1250,13 @@ async function subscribeLiveStream(stateDir, params = {}) {
     liveStream.quote = null;
     liveStream.f5 = null;
     liveStream.ticks = [];
-    fetchKline(sym, { period, adj, days: 360, state_dir: liveStream.stateDir })
+    fetchKline(sym, {
+      period,
+      adj,
+      days: 360,
+      include_auction: liveStream.includeAuction,
+      state_dir: liveStream.stateDir,
+    })
       .then((kl) => {
         if (gen === liveStream.gen) syncLiveStreamBaseline(kl);
       })
@@ -1273,8 +1300,9 @@ async function subscribeLiveStream(stateDir, params = {}) {
     );
     if (liveStream.mode === 'intraday') {
       const ndays = period === '5d' ? 5 : 1;
+      const iscr = liveStream.includeAuction && ndays === 1 ? 1 : 0;
       consumeSseLoop(
-        `/api/qt/stock/trends2/sse?secid=${encodeURIComponent(secid)}&mpi=1000&dpt=pc.hq&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays}&iscr=0`,
+        `/api/qt/stock/trends2/sse?secid=${encodeURIComponent(secid)}&mpi=1000&dpt=pc.hq&ut=fa5fd1943c7b386f172d6893dbfba10b&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=${ndays}&iscr=${iscr}`,
         gen,
         ctrl.signal,
         ingestEastmoneyTrendsFrame,
@@ -1527,7 +1555,7 @@ async function startMarketSimulation(stateDir, params = {}) {
   liveStream.secid = (await resolveEmSecid(sym)) || '1.601899';
   liveStream.period = period;
   liveStream.adj = adj;
-  liveStream.mode = baseKl.mode || (['1d', '5d'].includes(period) ? 'intraday' : 'candle');
+  liveStream.mode = ['1d', '5d'].includes(period) ? 'intraday' : 'candle';
   liveStream.stateDir = stateDir || getDefaultStateDir();
   liveStream.rawStock = {};
 

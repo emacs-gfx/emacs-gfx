@@ -3291,5 +3291,163 @@ process.stdout.write(JSON.stringify({
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-call-auction-modeline-submenu-footer-org-svg-and-hook ()
+  "Verify 9:15-9:25 call auction, Doom mode-line submenu, watch footer, Org SVG chart & `egaf-market-hook'."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-morning-suite-" t))
+         (egaf-market-state-dir tmp-dir)
+         (egaf-market-persist-in-mock t)
+         (egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (hook-buf nil)
+         (hook-ml-preserved nil)
+         (egaf-market-hook
+          (list (lambda ()
+                  (setq hook-buf (current-buffer)
+                        hook-ml-preserved (not (null mode-line-format))))))
+         (orig-canvas (symbol-function 'egfx-canvas))
+         (cap-down nil)
+         (cap-up nil)
+         (cap-click nil))
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'egfx-canvas)
+                     (lambda (&rest args)
+                       (setq cap-down (plist-get args :on-pointer-down)
+                             cap-up (plist-get args :on-pointer-up)
+                             cap-click (plist-get args :on-click))
+                       (apply orig-canvas args))))
+            (let* ((buf (egaf-market))
+                   (app (and buf (egaf-buffer-app buf))))
+              (unwind-protect
+                  (cl-flet ((click-id (id)
+                              (let ((r (egaf-layout-rect app id))
+                                    (sc (egaf-app-effective-scale app)))
+                                (should r)
+                                (let ((cx (* sc (+ (nth 0 r) (* 0.5 (nth 2 r)))))
+                                      (cy (* sc (+ (nth 1 r) (* 0.5 (nth 3 r))))))
+                                  (funcall cap-down  (list :type 'pointer-down :button 'left :x cx :y cy))
+                                  (funcall cap-up    (list :type 'pointer-up   :button 'left :x cx :y cy))
+                                  (funcall cap-click (list :type 'click        :button 'left :x cx :y cy))
+                                  (egaf-refresh app)))))
+                    (egfx-configure (egaf-canvas-of app) :width 1280 :height 820)
+                    (egaf-refresh app)
+                    ;; 1. `egaf-market-hook' runs inside `*egaf-market*' with native `mode-line' preserved.
+                    (should (eq hook-buf buf))
+                    (should hook-ml-preserved)
+
+                    ;; 2. `9:15-9:25' Call Auction (`mkt-btn-auction') on CN `1d' intraday.
+                    (egaf-set app :show-auction nil)
+                    (egaf-market-api-select-symbol app "sh601899" "1d" "qfq" t)
+                    (egaf-refresh app)
+                    (should (= (length (egaf-get app :kline-bars)) 241))
+                    (should (equal (plist-get (car (egaf-get app :kline-bars)) :day) "09:30"))
+                    (should (egaf-layout-rect app 'mkt-btn-auction))
+                    (click-id 'mkt-btn-auction)
+                    (should (eq (egaf-get app :show-auction) t))
+                    (should (= (length (egaf-get app :kline-bars)) 256))
+                    (should (equal (plist-get (car (egaf-get app :kline-bars)) :day) "09:15"))
+                    (should (equal (plist-get (nth 15 (egaf-get app :kline-bars)) :day) "09:30"))
+                    (should (equal (plist-get (egaf-market-api-load-settings) :show_auction) "on"))
+
+                    ;; 3. Doom-harmonious `mode-line' segment + hierarchical submenu.
+                    (egaf-set app :real-holdings
+                              '(:total_value_cny 120000.0 :total_pnl_cny 8600.0
+                                :items ((:symbol "sh600519" :name "贵州茅台" :qty 100 :cost 1500.0 :last 1586.0))))
+                    (let ((egaf-market-mode-line-style 'full))
+                      (let ((seg (egaf-market--format-mode-line app)))
+                        (should-not (string-match-p "\\[\\|\\]" seg))
+                        (should (string-match-p "实盘 \\+8,600" seg))
+                        (should (keymapp (get-text-property 1 'keymap seg)))))
+                    (let ((egaf-market-mode-line-style 'compact))
+                      (let ((seg-c (egaf-market--format-mode-line app)))
+                        (should-not (string-match-p "实盘" seg-c))
+                        (should (string-match-p "▾" seg-c))))
+                    (let* ((mspec (egaf-market--mode-line-menu-spec app))
+                           (wl-sub (lookup-key mspec [wls]))
+                           (st-sub (lookup-key mspec [style])))
+                      (should (keymapp wl-sub))
+                      (should (keymapp st-sub))
+                      (let ((sw-cmd (lookup-key wl-sub [wl-1])))
+                        (should (commandp sw-cmd))))
+
+                    ;; 4. Collapsible Bottom Watchlist Holdings / Pinned Footer.
+                    (should (egaf-layout-rect app 'mkt-wftr-box))
+                    (egaf-market-api-toggle-pin-symbol app "hk00700")
+                    (egaf-refresh app)
+                    (should (equal (egaf-get app :pinned-symbols) '("hk00700")))
+                    (click-id 'mkt-wftr-row-0)
+                    (should (equal (egaf-get app :selected-symbol) "hk00700"))
+                    (click-id 'mkt-wftr-toggle)
+                    (should-not (egaf-get app :watch-footer-open))
+                    (should (eq (plist-get (egaf-market-api-load-settings) :watch_footer_open) :false))
+                    (click-id 'mkt-wftr-toggle)
+                    (should (egaf-get app :watch-footer-open))
+
+                    ;; 5. Org Timeframe Deep-Links (`[[market:sym::period]]') & Inline Vector SVG Chart.
+                    (egaf-market-org-open-link "sh601899::1D")
+                    (egaf-refresh app)
+                    (should (equal (egaf-get app :selected-symbol) "sh601899"))
+                    (should (equal (egaf-get app :period) "1D"))
+                    (let ((org-file (expand-file-name "notes.org" tmp-dir)))
+                      (with-temp-buffer
+                        (setq buffer-file-name org-file
+                              default-directory (file-name-directory org-file))
+                        (org-mode)
+                        (egaf-market-org-insert-link)
+                        (insert "\n")
+                        (let ((svg-path (egaf-market-org-insert-chart)))
+                          (should (file-readable-p svg-path))
+                          (with-temp-buffer
+                            (insert-file-contents svg-path)
+                            (should (string-match-p "<svg " (buffer-string)))
+                            (should (string-match-p "<polyline " (buffer-string))))
+                          (let ((org-txt (buffer-string)))
+                            (should (string-match-p "\\[\\[market:sh601899::1D\\]" org-txt))
+                            (should (string-match-p "\\[\\[file:market-charts/.*\\.svg\\]\\]" org-txt))))
+                        (set-buffer-modified-p nil)))
+
+                    ;; 6. Structural `1d'/`5d' Intraday Invariant & Migration v10 Self-Heal:
+                    ;;    Poisoned `1d' series (`mode:"candle"' + `MM-DD HH:MM' 5m bars) is rejected
+                    ;;    by C SQLite reader and purged by Worker v10 while keeping `1D' intact.
+                    (when (and (egaf-db-available-p) (executable-find "node"))
+                      (let* ((heal-dir (expand-file-name "v10-heal" tmp-dir))
+                             (_ (make-directory heal-dir t))
+                             (db-file (expand-file-name "market.sqlite" heal-dir))
+                             (storage-url (concat "file://"
+                                                  (expand-file-name
+                                                   "scripts/lib/storage.mjs"
+                                                   (file-name-directory
+                                                    (locate-library "egaf-market"))))))
+                        (let ((db (sqlite-open db-file)))
+                          (unwind-protect
+                              (progn
+                                (sqlite-execute db "CREATE TABLE _egaf_meta (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);")
+                                (sqlite-execute db "INSERT INTO _egaf_meta VALUES ('schema_version', '9', 1798500000000);")
+                                (sqlite-execute db "CREATE TABLE _egaf_watermarks (scope TEXT NOT NULL, series_key TEXT NOT NULL, min_cursor TEXT DEFAULT '', max_cursor TEXT DEFAULT '', item_count INTEGER DEFAULT 0, exhausted_head INTEGER DEFAULT 0, meta_json TEXT DEFAULT '{}', updated_at INTEGER NOT NULL, PRIMARY KEY (scope, series_key));")
+                                (sqlite-execute db "CREATE TABLE symbol_meta (symbol TEXT PRIMARY KEY, name TEXT NOT NULL, market TEXT DEFAULT '', type_label TEXT DEFAULT '', decimals INTEGER, updated_at INTEGER NOT NULL);")
+                                (sqlite-execute db "CREATE TABLE ohlcv_bars (symbol TEXT NOT NULL, period TEXT NOT NULL, adj TEXT NOT NULL, ts TEXT NOT NULL, day TEXT NOT NULL, open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL DEFAULT 0, amount REAL DEFAULT 0, avg REAL, turnover REAL, amplitude REAL, change_pct REAL, change_amt REAL, PRIMARY KEY (symbol, period, adj, ts)) WITHOUT ROWID;")
+                                (sqlite-execute db "INSERT INTO ohlcv_bars (symbol, period, adj, ts, day, open, high, low, close, volume) VALUES ('sz300347', '1d', 'qfq', '2026-12-29 09:35', '12-29 09:35', 41.48, 42.18, 41.42, 41.79, 7066);")
+                                (sqlite-execute db "INSERT INTO _egaf_watermarks VALUES ('ohlcv', 'sz300347:1d:qfq', '2026-12-29 09:35', '2026-12-29 09:35', 1, 0, '{\"mode\":\"candle\",\"prev_close\":41.67}', 1798500000000);")
+                                (sqlite-execute db "INSERT INTO ohlcv_bars (symbol, period, adj, ts, day, open, high, low, close, volume) VALUES ('sz300347', '1D', 'qfq', '2026-12-29', '2026-12-29', 41.48, 42.32, 40.85, 41.19, 175000);")
+                                (sqlite-execute db "INSERT INTO _egaf_watermarks VALUES ('ohlcv', 'sz300347:1D:qfq', '2026-12-29', '2026-12-29', 1, 0, '{\"mode\":\"candle\",\"prev_close\":41.67}', 1798500000000);"))
+                            (sqlite-close db)))
+                        ;; C SQLite direct reader rejects poisoned `1d' rows even before v10 runs.
+                        (let ((egaf-market-state-dir heal-dir)
+                              (egfx-default-backend 'native))
+                          (should-not (egaf-market-api--read-local-kline app "sz300347" "1d" "qfq" nil)))
+                        ;; Opening DB via `storage.mjs' runs Migration v10: purges poisoned `1d', preserves `1D'.
+                        (should (= 0 (call-process
+                                      "node" nil nil nil "--input-type=module" "-e"
+                                      (format "import { queryOhlcvBars, closeAllDbs } from %S;
+const r1d = queryOhlcvBars(%S, 'sz300347', '1d', 'qfq');
+const r1D = queryOhlcvBars(%S, 'sz300347', '1D', 'qfq');
+closeAllDbs();
+if (r1d.bars.length !== 0 || r1d.mode !== 'intraday' || r1D.bars.length !== 1 || r1D.mode !== 'candle') process.exit(1);"
+                                              storage-url heal-dir heal-dir)))))))
+                (when (egaf-live-p app) (egaf-unmount app))
+                (when (buffer-live-p buf) (kill-buffer buf))))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

@@ -3119,6 +3119,9 @@ INITIAL-MODE selects `import' (default) or `export'."
             (egaf-set fapp :watchlist new-wl)
             (egaf-set fapp :watchlist-groups (egaf-untracked (egaf-get main :watchlist-groups)))
             (egaf-set fapp :real-holdings (egaf-untracked (egaf-get main :real-holdings)))
+            (egaf-set fapp :portfolio (egaf-untracked (egaf-get main :portfolio)))
+            (egaf-set fapp :pinned-symbols (egaf-untracked (egaf-get main :pinned-symbols)))
+            (egaf-set fapp :watch-footer-open (egaf-untracked (egaf-get main :watch-footer-open t)))
             (egaf-set fapp :watch-flashes next-fl)
             (egaf-set fapp :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
             (egaf-set fapp :kline (egaf-untracked (egaf-get main :kline)))
@@ -3202,6 +3205,9 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             :watchlist (egaf-untracked (egaf-get app :watchlist))
                             :watchlist-groups (egaf-untracked (egaf-get app :watchlist-groups))
                             :real-holdings (egaf-untracked (egaf-get app :real-holdings))
+                            :portfolio (egaf-untracked (egaf-get app :portfolio))
+                            :pinned-symbols (egaf-untracked (egaf-get app :pinned-symbols))
+                            :watch-footer-open (egaf-untracked (egaf-get app :watch-footer-open t))
                             :watch-flashes (egaf-untracked (egaf-get app :watch-flashes))
                             :selected-symbol (egaf-untracked (egaf-get app :selected-symbol))
                             :kline (egaf-untracked (egaf-get app :kline))
@@ -3554,6 +3560,10 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             (egaf-text (egaf-market-ui--fmt-pct v)
                                        :size 11.0 :font nfont :weight 'bold
                                        :color (egaf-market-ui--delta-color fapp st v)))))))
+                   ;; 4b. Collapsible Bottom Holdings / Pinned Quick-Watch Strip
+                   (unless (eq eff-flt 'holdings)
+                     (egaf-market-ui--render-watch-footer
+                      fapp st :compact-p t :target-app app :id-prefix "mkt-flftr"))
                    ;; 5. Clean 7dp bottom card breathing margin (covers last row divider cleanly)
                    (egaf-box :id 'mkt-float-bottom-pad
                              :width 'fill :height 7.0 :margin-top -1.0 :flex-shrink 0.0

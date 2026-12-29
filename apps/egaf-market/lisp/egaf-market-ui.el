@@ -164,6 +164,10 @@
          (:key :change_pct :title "涨跌" :width 58.0 :align right :mono t
           :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
           :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v)))))
+      (egaf-market-ui--render-watch-footer
+       app st :compact-p t
+       :target-app (or (egaf-app-find 'egaf-market) app)
+       :id-prefix "mkt-sbftr")
       (egaf-ui-statusbar
        :left (egaf-text (format "自选 %d" (length (egaf-get app :watchlist)))
                         :size 10.5 :color (egaf-style-get st :text-muted))
