@@ -113,6 +113,14 @@
       "url": "https://github.com/emacs-gfx/emacs-gfx.git",
       "project": false
     },
+    "reel": {
+      "path": "apps/reel",
+      "role": "application",
+      "branch": "main",
+      "repo": "emacs-gfx/emacs-gfx",
+      "url": "https://github.com/emacs-gfx/emacs-gfx.git",
+      "project": false
+    },
     "egfx-game": {
       "path": "games/egfx-game",
       "role": "game-core",

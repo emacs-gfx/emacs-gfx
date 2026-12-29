@@ -1979,26 +1979,34 @@ Each item in ITEMS is `(ID LABEL FILL)' or `(:id ID :label L :fill F)'."
 
 (egaf-defcomponent egaf-ui-timeline (&key (duration 10.0) (playhead 0.0) bind
                                           (zoom 1.0) scroll-sec
+                                          in-point out-point markers
                                           tracks selected-id
                                           (header-width 96.0) (ruler-height 22.0)
                                           (track-gap 4.0)
                                           format-time (show-hover-line t)
                                           on-seek on-select on-item-context-menu
+                                          on-item-drag on-marker-click
+                                          on-scroll-sec
                                           dom-ignore key id ruler-id body-id style)
   "Multi-track non-linear timeline with zoomed windowing and isolated scrub.
 TRACKS is a list of track plists:
   `(:id ID :title STR :icon SYM :kind clips|waveform|keyframes|markers
     :height PX :color HEX :items (...) :bins [...] :silences ((S . E)))'
-Hover scrubbing state stays isolated inside this component so pointer
-sweeps never invalidate sibling panels."
+Optional IN-POINT / OUT-POINT highlight an active sub-range on the ruler,
+MARKERS renders chapter pins `((:id ID :sec SEC :label L))', and ON-ITEM-DRAG
+`(lambda (entry track-id mode new-start new-end phase))' enables direct mouse
+drag-move and left/right edge trimming on timeline bars."
   (let* ((st (egaf-ui--st style))
          (eff-bind (egaf-ui--resolve-bind bind))
          (dur (max 0.5 (float (or duration 10.0))))
          (cur (max 0.0 (min dur (float (or (egaf-ui--bind-read eff-bind playhead) 0.0)))))
          (zm (max 1.0 (min 16.0 (float (or zoom 1.0)))))
          (win-span (/ dur zm))
-         (win-start (if (numberp scroll-sec)
-                        (max 0.0 (min (- dur win-span) (float scroll-sec)))
+         (pan-sig (egaf-use-signal :pan nil))
+         (drag-sig (egaf-use-signal :item-drag nil))
+         (eff-scroll (or scroll-sec (egaf-sig-get pan-sig)))
+         (win-start (if (and (> zm 1.001) (numberp eff-scroll))
+                        (max 0.0 (min (- dur win-span) (float eff-scroll)))
                       (max 0.0 (min (- dur win-span) (- cur (* 0.5 win-span))))))
          (win-end (+ win-start win-span))
          (hov-sig (egaf-use-signal :hov nil))
@@ -2093,13 +2101,40 @@ sweeps never invalidate sibling panels."
       :on-hover on-leave-ev
       :on-click seek-ev
       :on-drag seek-ev
+      :on-wheel
+      (when (> zm 1.001)
+        (lambda (ev)
+          (let* ((dx (float (or (plist-get ev :dx) 0.0)))
+                 (dy (float (or (plist-get ev :dy) 0.0)))
+                 (delta (if (> (abs dx) 0.01) dx dy)))
+            (when (> (abs delta) 0.01)
+              (let ((next-s (max 0.0 (min (- dur win-span)
+                                          (+ win-start (* delta 0.015 win-span))))))
+                (egaf-sig-set pan-sig next-s)
+                (when (functionp on-scroll-sec)
+                  (funcall on-scroll-sec next-s)))))))
       (egaf-vstack :width 'fill :height total-lane-h :gap 0.0
-        ;; 1. Time Ruler
+        ;; 1. Time Ruler (with optional In/Out range bracket & Chapter Markers)
         (egaf-zstack
          :id (or ruler-id (and (symbolp id) (intern (format "%s-ruler" id))))
          :width 'fill :height rh
          :bg (egaf-ui--tok st :surface-chrome)
          :border-bottom (list 1.0 (egaf-ui--tok st :border-subtle))
+         (when (or (numberp in-point) (numberp out-point))
+           (let* ((rs (max win-start (float (or in-point 0.0))))
+                  (re (min win-end (float (or out-point dur)))))
+             (when (> re (+ rs 0.01))
+               (egaf-box :position 'absolute
+                         :left (list :ratio (max 0.0 (funcall sec->frac rs)))
+                         :top 0.0
+                         :width (list :ratio (min 1.0 (/ (- re rs) win-span)))
+                         :height rh
+                         :bg (egaf-color-alpha accent 0.16)
+                         :border-left (when (and (numberp in-point) (>= in-point win-start))
+                                        (list 2.0 accent))
+                         :border-right (when (and (numberp out-point) (<= out-point win-end))
+                                         (list 2.0 accent))
+                         :pointer-events 'none))))
          (cl-loop
           for tick = first-tick then (+ tick step)
           while (<= tick (+ win-end 0.0001))
@@ -2113,7 +2148,41 @@ sweeps never invalidate sibling panels."
                        :pointer-events 'none
             (egaf-box :width 1.0 :height 8.0 :bg (egaf-ui--tok st :border-strong))
             (egaf-text (funcall fmt tick) :size 9.5 :font num-fnt
-                       :color (egaf-ui--tok st :text-muted) :ellipsis nil))))
+                       :color (egaf-ui--tok st :text-muted) :ellipsis nil)))
+         (cl-loop
+          for mk in markers
+          for midx from 0
+          for msec = (float (or (plist-get mk :sec) (plist-get mk :start) 0.0))
+          for mf = (funcall sec->frac msec)
+          for right-side-p = (> mf 0.70)
+          for mlbl = (or (plist-get mk :label) (format "M%d" (1+ midx)))
+          for mcol = (or (plist-get mk :color) (egaf-ui--tok st :warning) accent)
+          for mref = mk
+          when (and (>= mf 0.0) (<= mf 0.995))
+          collect
+          (egaf-hstack :key (format "mk-%d" midx)
+                       :id (when (and (symbolp id) (plist-get mk :id))
+                             (intern (format "%s-marker-%s" id (plist-get mk :id))))
+                       :position 'absolute
+                       :left (unless right-side-p (list :ratio mf))
+                       :right (when right-side-p
+                                (list :ratio (max 0.0 (- 1.0 mf))))
+                       :top 1.0 :height (- rh 3.0)
+                       :padding '(0 5) :gap 2.0 :radius 3.0 :align 'center
+                       :cursor 'hand
+                       :bg (egaf-ui--tok st :surface-elevated)
+                       :border (list 1.0 (egaf-color-alpha mcol 0.55))
+                       :border-left (unless right-side-p (list 2.5 mcol))
+                       :border-right (when right-side-p (list 2.5 mcol))
+                       :tooltip (format "%s @ %s" mlbl (funcall fmt msec))
+                       :on-click
+                       (lambda (ev)
+                         (egaf-stop-propagation ev)
+                         (egaf-ui--bind-write eff-bind on-seek msec)
+                         (when (functionp on-marker-click)
+                           (funcall on-marker-click mref)))
+            (egaf-text mlbl :size 9.0 :weight 'bold :color (egaf-ui--tok st :text)
+                       :ellipsis t :max-width 84.0))))
         ;; 2. Track Lanes
         (cl-loop
          for tr in tracks
@@ -2218,11 +2287,72 @@ sweeps never invalidate sibling panels."
                    (egaf-stop-propagation ev)
                    (when (functionp on-select)
                      (funcall on-select item-ref track-ref)))
+                 :on-pointer-down
+                 (when (and (functionp on-item-drag)
+                            (not (plist-get entry :locked)))
+                   (lambda (ev)
+                     (egaf-stop-propagation ev)
+                     (let* ((ifrac (float (or (plist-get ev :fraction-x) 0.5)))
+                            (gx (float (or (plist-get ev :x) 0.0)))
+                            (mode (cond ((<= ifrac 0.12) 'trim-start)
+                                        ((>= ifrac 0.88) 'trim-end)
+                                        (t 'move))))
+                       (egaf-sig-set drag-sig
+                                     (list mode is0 ie0 gx
+                                           (max 12.0 (float (or (nth 2 (plist-get ev :rect)) 80.0)))
+                                           (- ve vs))))))
+                 :on-drag
+                 (when (and (functionp on-item-drag)
+                            (not (plist-get entry :locked)))
+                   (lambda (ev)
+                     (egaf-stop-propagation ev)
+                     (let* ((phase (or (plist-get ev :phase) 'move))
+                            (gx (float (or (plist-get ev :x) 0.0)))
+                            (ifrac (float (or (plist-get ev :fraction-x) 0.5)))
+                            (info (or (egaf-sig-peek drag-sig)
+                                      (let ((m (list (cond ((<= ifrac 0.12) 'trim-start)
+                                                           ((>= ifrac 0.88) 'trim-end)
+                                                           (t 'move))
+                                                     is0 ie0 gx 80.0 (- ve vs))))
+                                        (egaf-sig-set drag-sig m)
+                                        m)))
+                            (mode (nth 0 info))
+                            (s0 (nth 1 info))
+                            (e0 (nth 2 info))
+                            (x0 (nth 3 info))
+                            (px-w (max 12.0 (float (nth 4 info))))
+                            (sec-w (max 0.05 (float (nth 5 info))))
+                            (dsec (* (/ (- gx x0) px-w) sec-w))
+                            (min-len 0.25)
+                            (ns s0)
+                            (ne e0))
+                       (pcase mode
+                         ('trim-start
+                          (setq ns (max 0.0 (min (- e0 min-len) (+ s0 dsec)))))
+                         ('trim-end
+                          (setq ne (min dur (max (+ s0 min-len) (+ e0 dsec)))))
+                         (_
+                          (let ((len (- e0 s0)))
+                            (setq ns (max 0.0 (min (- dur len) (+ s0 dsec)))
+                                  ne (+ ns len)))))
+                       (funcall on-item-drag item-ref track-ref mode ns ne phase)
+                       (when (eq phase 'end)
+                         (egaf-sig-set drag-sig nil)))))
                  :on-context-menu
                  (when (functionp on-item-context-menu)
                    (lambda (ev)
                      (egaf-stop-propagation ev)
                      (funcall on-item-context-menu ev item-ref track-ref)))
+                 (when (and (functionp on-item-drag)
+                            (not (plist-get entry :locked))
+                            sel-p)
+                   (list
+                    (egaf-box :position 'absolute :left 1.5 :top 4.0
+                              :width 2.5 :height (max 6.0 (- th 8.0)) :radius 999.0
+                              :bg (egaf-color-alpha icol 0.85) :pointer-events 'none)
+                    (egaf-box :position 'absolute :right 1.5 :top 4.0
+                              :width 2.5 :height (max 6.0 (- th 8.0)) :radius 999.0
+                              :bg (egaf-color-alpha icol 0.85) :pointer-events 'none)))
                  (when (and (stringp thumb) (not (string-empty-p thumb)))
                    (egaf-image thumb :width 'fill :height th :fit 'cover
                                :opacity 0.28 :radius 5.0 :pointer-events 'none))
