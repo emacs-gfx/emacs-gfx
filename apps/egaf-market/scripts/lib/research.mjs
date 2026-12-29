@@ -683,13 +683,151 @@ async function fetchSinaMarketCenterRows(node, sort, num = 80, industryLabel = '
     .filter(Boolean);
 }
 
+async function fetchEmDatacenterBoardStocks(boardCode = '', boardName = '') {
+  const rawCode = String(boardCode || '').trim();
+  const cleanNm = cleanBoardName(boardName);
+  const INDEX_RAW_ALIAS = {
+    沪深300: 'HS300_',
+    中证500: 'ZZ500_',
+    上证50: '上证50_',
+    上证180: '上证180_',
+    上证380: '上证380_',
+    深成500: '深成500_',
+    央视50: '央视50_',
+  };
+  const filters = [];
+  const f10Match = rawCode.match(/^f10:(\d+)$/i);
+  if (f10Match) {
+    filters.push(`(BOARD_CODE="${f10Match[1]}")`);
+  } else if (/^BK\d+$/i.test(rawCode)) {
+    const bkNorm = `BK${rawCode.slice(2).padStart(4, '0')}`.toUpperCase();
+    filters.push(`(NEW_BOARD_CODE="${bkNorm}")`);
+  }
+  if (cleanNm) {
+    if (INDEX_RAW_ALIAS[cleanNm]) {
+      filters.push(`(BOARD_NAME="${INDEX_RAW_ALIAS[cleanNm]}")`);
+    }
+    filters.push(`(BOARD_NAME="${cleanNm}")`);
+    if (!cleanNm.endsWith('_')) {
+      filters.push(`(BOARD_NAME="${cleanNm}_")`);
+    }
+  }
+  if (!filters.length) return [];
+
+  let items = [];
+  let matchedBoardLabel = cleanNm;
+  for (const flt of filters) {
+    try {
+      const u = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_CORETHEME_BOARDTYPE&columns=SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,BOARD_NAME,BOARD_CODE,NEW_BOARD_CODE&filter=${encodeURIComponent(flt)}&pageNumber=1&pageSize=180`;
+      const j = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 4200 }));
+      const rows = j?.result?.data;
+      if (Array.isArray(rows) && rows.length > 0) {
+        items = rows;
+        if (!matchedBoardLabel && rows[0]?.BOARD_NAME) {
+          matchedBoardLabel = cleanBoardName(rows[0].BOARD_NAME);
+        }
+        break;
+      }
+    } catch { /* try next filter */ }
+  }
+  if (!items.length) return [];
+
+  const seen = new Set();
+  const candidates = [];
+  for (const r of items) {
+    const sc = String(r.SECUCODE || '').trim().toUpperCase();
+    const code6 = String(r.SECURITY_CODE || sc.split('.')[0] || '').trim();
+    if (!/^\d{6}$/.test(code6)) continue;
+    const sym = sc.endsWith('.SH')
+      ? `sh${code6}`
+      : sc.endsWith('.BJ')
+        ? `bj${code6}`
+        : sc.endsWith('.SZ')
+          ? `sz${code6}`
+          : /^(6|5)/.test(code6)
+            ? `sh${code6}`
+            : /^(920|8[378]|43)/.test(code6)
+              ? `bj${code6}`
+              : `sz${code6}`;
+    if (seen.has(sym)) continue;
+    seen.add(sym);
+    candidates.push({
+      sym,
+      code: code6,
+      name: String(r.SECURITY_NAME_ABBR || sym),
+    });
+  }
+  if (!candidates.length) return [];
+
+  const chunks = [];
+  for (let i = 0; i < candidates.length; i += 75) {
+    chunks.push(candidates.slice(i, i + 75).map((c) => c.sym));
+  }
+  const [quoteMaps, flowMap] = await Promise.all([
+    Promise.all(chunks.map((ch) => fetchTencentCnQuotesMap(ch).catch(() => ({})))),
+    fetchText(
+      'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_ssggzj?page=1&num=120&sort=netamount&asc=0&bankuai=&shichang=',
+      { headers: SINA_HEADERS, timeoutMs: 2600 }
+    )
+      .then((t) => {
+        const arr = JSON.parse(t);
+        const m = {};
+        for (const it of Array.isArray(arr) ? arr : []) {
+          const s = normalizeSync(it.symbol);
+          if (s && toNum(it.netamount) !== null) {
+            m[s] = roundN(toNum(it.netamount, 0) / 1e4, 0);
+          }
+        }
+        return m;
+      })
+      .catch(() => ({})),
+  ]);
+  const tcMap = Object.assign({}, ...quoteMaps);
+  const out = candidates
+    .map((c) => {
+      const tc = tcMap[c.sym] || {};
+      const last = tc.last ?? null;
+      if (!last || last <= 0) return null;
+      const pe = tc.pe_ttm ?? null;
+      const pb = tc.pb ?? null;
+      const roe =
+        tc.roe ?? (pe && pe > 0 && pb && pb > 0 ? roundN((pb / pe) * 100, 1) : null);
+      return {
+        symbol: c.sym,
+        code: c.code,
+        name: tc.name || c.name,
+        market: 'CN',
+        industry: matchedBoardLabel || '板块成分',
+        last,
+        change_pct: tc.change_pct ?? 0,
+        change: tc.change ?? 0,
+        amount_yi: tc.amount_yi ?? null,
+        turnover_pct: tc.turnover_pct ?? null,
+        vol_ratio: tc.vol_ratio ?? null,
+        inflow_wan: flowMap[c.sym] ?? null,
+        mcap_yi: tc.mcap_yi ?? null,
+        pe_ttm: pe,
+        pb,
+        roe,
+        ytd_pct: null,
+      };
+    })
+    .filter(Boolean);
+  out.sort((a, b) => (b.change_pct ?? -999) - (a.change_pct ?? -999));
+  return out;
+}
+
 async function fetchSinaScreenerFallback(presetKey, boardCode = '', boardName = '') {
   if (boardCode || boardName) {
+    const dcRows = await fetchEmDatacenterBoardStocks(boardCode, boardName);
+    if (dcRows.length > 0) return dcRows;
     const sinaNode = await resolveSinaBoardNode(boardCode, boardName);
     if (sinaNode) {
       const lbl = boardName || sinaBoardNameByCode.get(sinaNode) || '板块成分';
       return await fetchSinaMarketCenterRows(sinaNode, 'changepercent', 80, lbl, 'CN');
     }
+    // Never fall through to an unrelated default market preset when a specific board was requested!
+    return [];
   }
   switch (presetKey) {
     case 'cn_inflow': {
@@ -948,7 +1086,7 @@ async function fetchScreener(stateDir, params = {}) {
   const presetKey = typeof params.preset === 'string' ? params.preset : 'cn_inflow';
   if (presetKey === 'cbond' && !params.board_code && !params.board_name) {
     const ckey = 'scr:cbond_double_low';
-    const dsKey = 'scr:cbond::::all:all:all:all';
+    const dsKey = 'scr2:cbond::::all:all:all:all';
     const hit = cacheGet(ckey, 15000);
     if (hit) return hit;
     try {
@@ -1024,11 +1162,13 @@ async function fetchScreener(stateDir, params = {}) {
     minInflowWan !== null || kwList.length > 0;
 
   const isBkBoard = Boolean(boardCode && /^BK\d+$/i.test(boardCode));
+  const isF10Board = Boolean(boardCode && /^f10:\d+$/i.test(boardCode));
   const isSinaBoard = Boolean(boardCode && /^(new_|gn_|sw_)/i.test(boardCode));
   const isClsBoard = /^cls\d+$/i.test(boardCode);
-  let fromBoardEndpoint = isBkBoard || isSinaBoard || isClsBoard;
+  const wantSpecificBoard = Boolean(boardCode || boardName);
+  let fromBoardEndpoint = isBkBoard || isF10Board || isSinaBoard || isClsBoard;
   const baseCfg = isBkBoard
-    ? { fs: `b:${boardCode}`, fid: 'f3', po: 1, market: 'CN' }
+    ? { fs: `b:${boardCode}+f:!50`, fid: 'f3', po: 1, market: 'CN' }
     : SCREENER_PRESETS[presetKey] || SCREENER_PRESETS.cn_inflow;
   const sortFidMap = {
     roe: 'f37',
@@ -1050,10 +1190,17 @@ async function fetchScreener(stateDir, params = {}) {
       ? 180
       : 80;
   const multiPage = Boolean(hasQuantFilters && !isBkBoard && cfg.market === 'CN');
-  const ckey = `scr:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${cfg.fid}:${pz}:${multiPage ? 2 : 1}`;
+  const ckey = `scr2:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${cfg.fid}:${pz}:${multiPage ? 2 : 1}`;
   let rawRows = cacheGet(ckey, 10000);
   if (!rawRows) {
-    if (isClsBoard) {
+    if (isF10Board) {
+      try {
+        rawRows = await fetchEmDatacenterBoardStocks(boardCode, boardName);
+        if (rawRows.length) cacheSet(ckey, rawRows);
+      } catch {
+        rawRows = lastGoodGet(ckey) || null;
+      }
+    } else if (isClsBoard) {
       try {
         rawRows = await fetchClsBoardStocks(boardCode, boardName);
         if (!boardName && sinaBoardNameByCode.has(boardCode)) {
@@ -1135,7 +1282,7 @@ async function fetchScreener(stateDir, params = {}) {
     if (!rawRows || !rawRows.length) {
       rawRows = lastGoodGet(ckey) || null;
     }
-    if (!rawRows || !rawRows.length) {
+    if ((!rawRows || !rawRows.length) && !wantSpecificBoard) {
       const fallbackSyms = [...new Set([...loadWatchlist(stateDir), ...DEFAULT_WATCHLIST])];
       const qmap = await fetchQuotesMap(fallbackSyms);
       rawRows = fallbackSyms
@@ -1240,10 +1387,10 @@ async function fetchScreener(stateDir, params = {}) {
     rows,
   };
   if (rows.length && !hasQuantFilters) {
-    const dsKey = `scr:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
+    const dsKey = `scr2:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
     putCachedDataset(effStateDir, dsKey, scrOut, { scope: 'screener' });
     if (boardCode || boardName) {
-      const resolvedKey = `scr:${presetKey}:${boardCode}:${boardName}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
+      const resolvedKey = `scr2:${presetKey}:${boardCode}:${boardName}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
       if (resolvedKey !== dsKey) {
         putCachedDataset(effStateDir, resolvedKey, scrOut, { scope: 'screener' });
       }
@@ -1610,7 +1757,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
   });
   if (
     dsHit?.payload &&
-    dsHit.payload.schema >= 3 &&
+    dsHit.payload.schema >= 4 &&
     Array.isArray(dsHit.payload.boards) &&
     (!isCnA ||
       (dsHit.payload.boards.length > 0 &&
@@ -1766,12 +1913,15 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     seenBoardNames.add(name);
     const live = liveBdByName.get(name) || {};
     const sb = ssbkByName.get(name) || {};
+    const sbNewBk = String(sb.NEW_BOARD_CODE || '').trim();
     const sbCodeRaw = String(sb.BOARD_CODE || '').trim();
-    const fallbackBk = sbCodeRaw
-      ? /^BK/i.test(sbCodeRaw)
-        ? sbCodeRaw.toUpperCase()
-        : `BK${sbCodeRaw.padStart(4, '0')}`
-      : '';
+    const fallbackBk = /^BK\d+$/i.test(sbNewBk)
+      ? sbNewBk.toUpperCase()
+      : sbCodeRaw
+        ? /^BK\d+$/i.test(sbCodeRaw)
+          ? sbCodeRaw.toUpperCase()
+          : `f10:${sbCodeRaw}`
+        : '';
     const code = live.code || (rawCode ? String(rawCode).toUpperCase() : '') || fallbackBk || name;
     const indLv = indLevelByName.get(name) || extra.indLevel || null;
     let kind = 'concept';
@@ -2315,7 +2465,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
   }
 
   const out = {
-    schema: 3,
+    schema: 4,
     symbol: sym,
     boards,
     industry_boards: industryBoards,
@@ -2357,7 +2507,7 @@ async function fetchF9Profile(rawSymbol, stateDir = getDefaultStateDir()) {
     })?.payload ||
     null;
   if (
-    sqlF9?.schema >= 3 &&
+    sqlF9?.schema >= 4 &&
     sqlF9?.overview &&
     (sqlF9.financials?.length || sqlF9.segments?.length || sqlF9.shareholders?.length)
   ) {
@@ -2945,7 +3095,7 @@ async function fetchF9Profile(rawSymbol, stateDir = getDefaultStateDir()) {
   ]);
 
   const out = {
-    schema: 3,
+    schema: 4,
     symbol: sym,
     quote,
     f5,

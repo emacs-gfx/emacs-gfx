@@ -219,7 +219,10 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (should r-ibar)
                   (should (>= (nth 1 r-ibar) (+ (nth 1 r-ohlc) (nth 3 r-ohlc)))))
 
-                ;; F5 right dock 8-domain switcher (`五档｜盘口(必读·短线·资金·雷达)｜资讯｜公告｜研报｜财务｜资料｜AI').
+                ;; F5 right dock: crisp 264dp, 3 real-time tabs (`五档｜盘口(必读·短线·资金·雷达)｜AI'),
+                ;; and no duplicate `Aa' button on main toolbar.
+                (should-not (egaf-layout-rect app 'mkt-btn-appearance))
+                (should (= (round (nth 2 (egaf-layout-rect app 'mkt-f5-dock))) 264))
                 (click-id 'mkt-f5-tabs-brief)
                 (should (eq (egaf-get app :f5-sub) 'brief))
                 (should (egaf-layout-rect app 'mkt-pankou-subbar))
@@ -236,28 +239,6 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 (should (egaf-layout-rect app 'mkt-f5-limitradar-root))
                 (click-id 'mkt-pankou-mustread)
                 (should (eq (egaf-get app :pankou-sub) 'mustread))
-                (click-id 'mkt-f5-tabs-news)
-                (should (eq (egaf-get app :f5-sub) 'news))
-                (should (egaf-layout-rect app 'mkt-f5-news-root))
-                (click-id 'mkt-f5-tabs-ann)
-                (should (eq (egaf-get app :f5-sub) 'ann))
-                (should (egaf-layout-rect app 'mkt-f5-ann-root))
-                (click-id 'mkt-f5-tabs-reports)
-                (should (eq (egaf-get app :f5-sub) 'reports))
-                (should (egaf-layout-rect app 'mkt-f5-reports-root))
-                (click-id 'mkt-f5-tabs-finance)
-                (should (eq (egaf-get app :f5-sub) 'finance))
-                (should (egaf-layout-rect app 'mkt-f5-finance-root))
-                (click-id 'mkt-f5-tabs-profile)
-                (should (eq (egaf-get app :f5-sub) 'profile))
-                (should (egaf-layout-rect app 'mkt-f5-profile-root))
-                ;; Right dock 1-click width toggle (`324dp <-> 436dp')
-                (let ((w0 (nth 2 (egaf-layout-rect app 'mkt-f5-dock))))
-                  (click-id 'mkt-f5-wide-toggle)
-                  (should (egaf-get app :f5-dock-wide))
-                  (should (> (nth 2 (egaf-layout-rect app 'mkt-f5-dock)) (+ w0 90.0)))
-                  (click-id 'mkt-f5-wide-toggle)
-                  (should-not (egaf-get app :f5-dock-wide)))
                 (click-id 'mkt-f5-tabs-orderbook)
                 (should (eq (egaf-get app :f5-sub) 'orderbook))
 
@@ -286,27 +267,32 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 (click-id 'mkt-f-mc-large)
                 (should (equal (egaf-get app :scr-mcap) "large"))
 
-                ;; 4. Workspace 3 (`F9资料' Deep Company Research + 7-Domain Sub-Nav + Centered GPU Modal + PK).
+                ;; 4. Workspace 3 (`F9资料' 5 Orthogonal Zero-Duplication Domains + Modal + PK).
                 (click-id 'mkt-tabs-f9)
                 (should (eq (egaf-get app :tab) 'f9))
+                (should (eq (egaf-get app :f9-sub) 'profile))
                 (should (egaf-layout-rect app 'mkt-f9-subbar))
                 (should (egaf-layout-rect app 'mkt-f9-scroll))
+                (should (egaf-layout-rect app 'mkt-f9-profile-card))
+                (should (egaf-layout-rect app 'mkt-f9-boards-card))
+                (click-id 'mkt-f9-sub-finance)
+                (should (eq (egaf-get app :f9-sub) 'finance))
                 (should (egaf-layout-rect app 'mkt-f9-val-band))
                 (should (egaf-layout-rect app 'mkt-f9-peers))
                 (should (consp (plist-get (egaf-get app :f9-data) :peers)))
                 (should (consp (plist-get (egaf-get app :f9-data) :financials)))
                 (should (consp (plist-get (egaf-get app :f9-data) :reports)))
-                (click-id 'mkt-f9-sub-pankou)
-                (should (eq (egaf-get app :f9-sub) 'pankou))
-                (should (egaf-layout-rect app 'mkt-f9-pk-mustread))
-                (should (egaf-layout-rect app 'mkt-f9-pk-capital))
-                (should (egaf-layout-rect app 'mkt-f9-pk-shortterm))
-                (should (egaf-layout-rect app 'mkt-f9-pk-limitradar))
+                (click-id 'mkt-f9-sub-news)
+                (should (eq (egaf-get app :f9-sub) 'news))
+                (should (egaf-layout-rect app 'mkt-f9-news-card))
+                (click-id 'mkt-f9-sub-ann)
+                (should (eq (egaf-get app :f9-sub) 'ann))
+                (should (egaf-layout-rect app 'mkt-f9-ann-card))
                 (click-id 'mkt-f9-sub-reports)
                 (should (eq (egaf-get app :f9-sub) 'reports))
                 (should (egaf-layout-rect app 'mkt-f9-reports-card))
-                (click-id 'mkt-f9-sub-overview)
-                (should (eq (egaf-get app :f9-sub) 'overview))
+                (click-id 'mkt-f9-sub-profile)
+                (should (eq (egaf-get app :f9-sub) 'profile))
                 ;; Announcement opens as a centered EGAF GPU Modal (NO raw plain-text buffer split!).
                 (egaf-market-api-open-announcement
                  app (car (plist-get (egaf-get app :f9-data) :announcements)))
@@ -465,16 +451,19 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (should (eq (egaf-popup-placement cpop) 'center))
                   (egaf-popup-close cpop))
 
-                ;; 8. Medium 860px split-window resize: F5 dock hides automatically so
-                ;; Watchlist still receives >= 232px width without clipping `%Chg'!
+                ;; 8. Medium 860px split-window resize: F5 panel moves inline BELOW the K-line
+                ;; (zero floating drawer!), while Watchlist still receives >= 230px on the left!
                 (egfx-configure (egaf-canvas-of app) :width 860 :height 760)
                 (when (functionp cap-resize)
                   (funcall cap-resize (egaf-canvas-of app) 860 760))
-                (should (null (egaf-layout-rect app 'mkt-f5-tabs)))
+                (should-not (egaf-layout-rect app 'mkt-f5-drawer))
+                (should (egaf-layout-rect app 'mkt-f5-tabs))
+                (should (> (nth 1 (egaf-layout-rect app 'mkt-f5-tabs))
+                           (nth 1 (egaf-layout-rect app 'mkt-kline-vector))))
                 (should (>= (nth 2 (egaf-layout-rect app 'mkt-watch-table)) 230.0))
 
-                ;; 9. Narrow 500px split-window resize: toolbar wraps cleanly into 2 rows
-                ;; and terminal split flips vertically (`y(watch) > y(kline)', full 500px width!).
+                ;; 9. Narrow 500px split-window resize: toolbar wraps cleanly into 2 rows,
+                ;; and inline bottom deck switches smoothly between Watchlist and F5 Orderbook/Pankou!
                 (egfx-configure (egaf-canvas-of app) :width 500 :height 760)
                 (when (functionp cap-resize)
                   (funcall cap-resize (egaf-canvas-of app) 500 760))
@@ -486,7 +475,15 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (should r-set)
                   (should (>= (nth 1 r-set) (+ (nth 1 r-tabs) (nth 3 r-tabs))))
                   (should (> (nth 1 r-watch) (nth 1 r-kline)))
-                  (should (>= (nth 2 r-watch) 480.0))))
+                  (should (>= (nth 2 r-watch) 480.0))
+                  ;; Switch inline bottom deck directly to `五档盘口' below K-line (no floating drawer!)
+                  (click-id 'mkt-nbot-f5)
+                  (should-not (egaf-layout-rect app 'mkt-f5-drawer))
+                  (let ((r-f5 (egaf-layout-rect app 'mkt-f5-dock)))
+                    (should r-f5)
+                    (should (> (nth 1 r-f5) (nth 1 r-kline)))
+                    (should (>= (nth 2 r-f5) 480.0)))
+                  (click-id 'mkt-nbot-watch)))
             (ignore-errors (egaf-popup-destroy 'egaf-market-omnibox))
             (when (buffer-live-p buf)
               (kill-buffer buf))))))))
@@ -590,6 +587,33 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
               (should (eq (egaf-get app :tab) 'screener))
               (should (equal (egaf-get app :scr-board-code) "new_ylqx"))
               (should (equal (egaf-get app :scr-board-name) "医疗器械"))
+              (should (egaf-layout-rect app 'mkt-scr-board-chip))
+
+              ;; 2b. Verify clicking board chips inside `盘口必读' (`mkt-pk-board-0') and
+              ;;     `F9 -> 公司资料' (`mkt-f9-board-0') drills to `选股' with that board's constituents!
+              (egfx-configure (egaf-canvas-of app) :width 1280 :height 820)
+              (egaf-market-ui-switch-tab app 'terminal)
+              (egaf-batch
+                (egaf-set app :f5-dock-open t)
+                (egaf-set app :f5-sub 'brief)
+                (egaf-set app :pankou-sub 'mustread))
+              (egaf-market-api-load-stock-brief app "sh601899")
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-pk-board-0))
+              (egaf-app-click app 'mkt-pk-board-0)
+              (egaf-refresh app)
+              (should (eq (egaf-get app :tab) 'screener))
+              (should (not (string-empty-p (or (egaf-get app :scr-board-name) ""))))
+              (should (egaf-layout-rect app 'mkt-scr-board-chip))
+              (should (equal (plist-get (car (plist-get (egaf-get app :scr-data) :rows)) :industry)
+                             (egaf-get app :scr-board-name)))
+              (egaf-market-ui-switch-tab app 'f9)
+              (egaf-set app :f9-sub 'profile)
+              (egaf-refresh app)
+              (should (egaf-layout-rect app 'mkt-f9-board-0))
+              (egaf-app-click app 'mkt-f9-board-0)
+              (egaf-refresh app)
+              (should (eq (egaf-get app :tab) 'screener))
               (should (egaf-layout-rect app 'mkt-scr-board-chip))
 
               ;; 3. Exhaustive `egaf-layout-audit' across all 20 workspace views x 6 widths (400..1480px) = 120 layouts!
@@ -2701,14 +2725,15 @@ process.stdout.write(JSON.stringify({
             (should (string-match-p "17.45" (or (plist-get (car (egaf-get app :ai-turns)) :content) "")))
             (should (null (egaf-layout-audit app)))
 
-            ;; Narrow viewports (`860px' & `500px') with slide-over AI drawer open -> 0 layout issues
+            ;; Narrow viewports (`860px' & `500px') on `看盘': AI renders INLINE below K-line
+            ;; (ZERO floating right drawer on `看盘'!), while non-terminal tabs use `mkt-ai-drawer'
             (dolist (w '(860 500))
               (egfx-configure (egaf-canvas-of app) :width w :height 820)
-              (egaf-set app :ai-drawer-open t)
+              (egaf-market-ui-open-ai app "stock" nil)
               (egaf-refresh app)
-              (should (egaf-layout-rect app 'mkt-ai-drawer))
+              (should-not (egaf-layout-rect app 'mkt-ai-drawer))
+              (should (egaf-layout-rect app 'mkt-ai-scroll))
               (should (null (egaf-layout-audit app))))
-            (egaf-set app :ai-drawer-open nil)
             (egfx-configure (egaf-canvas-of app) :width 1280 :height 820)
             (egaf-refresh app)
             (egaf-app-click app 'mkt-ai-save-note)
@@ -3558,8 +3583,9 @@ if (p2.symbols.join(',') !== want2) { console.error('p2 mismatch:', p2.symbols);
                     (should (egaf-layout-rect app 'mkt-f5-intraday-flow))
                     (click-id 'mkt-f5-expand-f9)
                     (should (eq (egaf-get app :tab) 'f9))
-                    (should (eq (egaf-get app :f9-sub) 'pankou))
-                    (should (egaf-layout-rect app 'mkt-f9-pk-mustread))
+                    (should (eq (egaf-get app :f9-sub) 'profile))
+                    (should (egaf-layout-rect app 'mkt-f9-profile-card))
+                    (should (egaf-layout-rect app 'mkt-f9-boards-card))
                     (click-id 'mkt-f9-back)
                     (should (eq (egaf-get app :tab) 'terminal))
                     (click-id 'mkt-f5-tabs-orderbook)

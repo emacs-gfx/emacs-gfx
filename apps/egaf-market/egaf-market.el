@@ -633,8 +633,9 @@ runtime (`M-x egaf-nodejs-install')."
           :ai-turns nil
           :ai-followup-input ""
           :f9-mode 'single
-          :f9-sub 'overview
+          :f9-sub 'profile
           :f9-loading nil
+          :narrow-bottom-tab 'watch
           :f9-data init-f9
           :pk-symbols '("sh601899" "sh600547" "sh600489")
           :pk-days 250

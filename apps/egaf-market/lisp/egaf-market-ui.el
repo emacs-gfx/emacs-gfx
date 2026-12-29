@@ -40,9 +40,7 @@
   "Render responsive `egaf-market' research & charting workstation for VW."
   (let* ((tab (egaf-get app :tab 'terminal))
          (pulse-pos (egaf-get app :pulse-position 'top))
-         (f5-drawer (and (eq tab 'terminal) (< vw 1020.0)
-                         (egaf-get app :f5-drawer-open nil)))
-         (ai-drawer-allowed (or (not (eq tab 'terminal)) (< vw 1020.0)))
+         (ai-drawer-allowed (not (eq tab 'terminal)))
          (ai-drawer (and ai-drawer-allowed (egaf-get app :ai-drawer-open nil)))
          (ticket-drawer (and (eq tab 'paper)
                              (eq (egaf-get app :paper-mode 'real) 'sim)
@@ -96,16 +94,6 @@
          :on-close (lambda () (egaf-set app :ai-drawer-open nil))
          :body (when ai-drawer
                  (egaf-market-ai-panel :key 'ai-drawer-comp :in-drawer t))))
-      ;; Only mount slide-over drawers on narrow viewports where they can open!
-      (when (and (eq tab 'terminal) (< vw 1020.0))
-        (egaf-ui-drawer
-         f5-drawer
-         :key 'mkt-f5-drawer :id 'mkt-f5-drawer
-         :side 'right :width (min 292.0 (max 248.0 (- vw 40.0)))
-         :title "F5 五档盘口 · 逐笔 · 资金"
-         :on-close (lambda () (egaf-set app :f5-drawer-open nil))
-         :body (when f5-drawer
-                 (egaf-market-f5-pane :key 'f5-drawer-comp :in-drawer t))))
       (when (and (eq tab 'paper) (< vw 920.0))
         (egaf-ui-drawer
          ticket-drawer

@@ -44,11 +44,10 @@
          (info (and cv (egfx-live-p cv) (egfx-canvas-info cv))))
     (float (or (plist-get info :width) 1280.0))))
 
-(defun egaf-market-ui-ai-visible-p (app &optional vw)
+(defun egaf-market-ui-ai-visible-p (app &optional _vw)
   "Return non-nil when the AI companion panel or drawer is currently visible."
-  (let ((tab (egaf-untracked (egaf-get app :tab 'terminal)))
-        (w (float (or vw (egaf-market-ui--canvas-w app)))))
-    (if (and (eq tab 'terminal) (>= w 1020.0))
+  (let ((tab (egaf-untracked (egaf-get app :tab 'terminal))))
+    (if (eq tab 'terminal)
         (and (egaf-untracked (egaf-get app :f5-dock-open t))
              (eq (egaf-untracked (egaf-get app :f5-sub)) 'ai))
       (egaf-untracked (egaf-get app :ai-drawer-open nil)))))
@@ -90,12 +89,12 @@
   "Reveal AI companion panel/drawer on APP and optionally run SCOPE analysis."
   (when (egaf-live-p app)
     (let* ((tab (egaf-untracked (egaf-get app :tab 'terminal)))
-           (vw (egaf-market-ui--canvas-w app))
            (eff-scope (or scope (egaf-market-ui--default-ai-scope-for-tab app))))
-      (if (and (eq tab 'terminal) (>= vw 1020.0))
+      (if (eq tab 'terminal)
           (egaf-batch
             (egaf-set app :f5-dock-open t)
             (egaf-set app :f5-sub 'ai)
+            (egaf-set app :narrow-bottom-tab 'f5)
             (egaf-set app :ai-drawer-open nil))
         (egaf-set app :ai-drawer-open t))
       (when (and (not auto-run)
@@ -108,11 +107,10 @@
         (egaf-market-api-ai-analyze app :scope eff-scope :force force)))))
 
 (defun egaf-market-ui-toggle-ai (app)
-  "Toggle AI Research Copilot panel (inline on wide `看盘', drawer elsewhere)."
+  "Toggle AI Research Copilot panel (inline on `看盘', drawer elsewhere)."
   (when (egaf-live-p app)
-    (let ((tab (egaf-untracked (egaf-get app :tab 'terminal)))
-          (vw (egaf-market-ui--canvas-w app)))
-      (if (and (eq tab 'terminal) (>= vw 1020.0))
+    (let ((tab (egaf-untracked (egaf-get app :tab 'terminal))))
+      (if (eq tab 'terminal)
           (if (and (egaf-untracked (egaf-get app :f5-dock-open t))
                    (eq (egaf-untracked (egaf-get app :f5-sub)) 'ai))
               (egaf-set app :f5-sub 'orderbook)
@@ -448,7 +446,7 @@
               :on-click (lambda (_e)
                           (egaf-market-api-ai-analyze
                            app :scope scope :mode "standard" :tier "deep" :force t)))
-             (unless in-drawer
+             (unless (or in-drawer (< (egaf-market-ui--canvas-w app) 1020.0))
                (egaf-market-ui--chip
                 (if wide-p "收窄" "拓宽")
                 :id 'mkt-ai-wide-btn :st st :active wide-p

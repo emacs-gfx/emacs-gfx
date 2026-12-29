@@ -658,7 +658,7 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
          (idx-bds (list '(:code "BK0500" :name "沪深300"  :kind "index" :change_pct 0.97 :leader "紫金矿业")
                         '(:code "BK0611" :name "上证50"   :kind "index" :change_pct 0.42 :leader "贵州茅台")
                         '(:code "BK0821" :name "MSCI中国" :kind "index" :change_pct 0.35 :leader "招商银行"))))
-    (list :schema 3
+    (list :schema 4
           :symbol sym
           :boards (append ind-bds reg-bds con-bds idx-bds)
           :industry_boards ind-bds
@@ -718,7 +718,7 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
          (nm (or (plist-get q :name) sym))
          (base (or (plist-get q :last) 25.0))
          (br (egaf-market-api--mock-stock-brief (plist-get q :symbol))))
-    (list :schema 3
+    (list :schema 4
           :symbol (plist-get q :symbol)
           :quote q
           :f5 (egaf-market-api--mock-f5 (plist-get q :symbol) base)
@@ -3782,7 +3782,7 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
            (sql-hit (unless mem-hit
                       (egaf-market-api--read-local-dataset (format "brief:%s" sym) 30.0)))
            (cached-pl (or (cdr mem-hit) (cdr sql-hit)))
-           (v2-p (>= (or (plist-get cached-pl :schema) 0) 3))
+           (v2-p (>= (or (plist-get cached-pl :schema) 0) 4))
            (fresh-p (and v2-p
                          (or (and mem-hit (< (- (float-time) (car mem-hit)) 20.0))
                              (car sql-hit))))
@@ -3812,7 +3812,7 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                     (when sql-hit
                       (egaf-market-api--cache-put client ckey (cdr sql-hit))
                       (cons (if (and (car sql-hit)
-                                     (>= (or (plist-get (cdr sql-hit) :schema) 0) 3))
+                                     (>= (or (plist-get (cdr sql-hit) :schema) 0) 4))
                                 (float-time)
                               0.0)
                             (cdr sql-hit)))))
@@ -3863,12 +3863,12 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                     (egaf-untracked (egaf-get app :scr-chg)) "all"))
            (turn (or (plist-get overrides :turn)
                      (egaf-untracked (egaf-get app :scr-turn)) "all"))
-           (ckey (format "scr:%s:%s:%s:%s:%s:%s:%s"
+           (ckey (format "scr2:%s:%s:%s:%s:%s:%s:%s"
                          preset (or bcode "") (or bname "") mcap pe chg turn))
            (ds-key (if (and (equal preset "cbond")
                             (string-empty-p (or bcode ""))
                             (string-empty-p (or bname "")))
-                       "scr:cbond::::all:all:all:all"
+                       "scr2:cbond::::all:all:all:all"
                      ckey))
            (mem-hit (egaf-market-api--cache-get client ckey))
            (sql-hit (unless mem-hit
@@ -3877,6 +3877,12 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                     (when sql-hit
                       (egaf-market-api--cache-put client ckey (cdr sql-hit))
                       (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit)))))
+           (old-preset (or (egaf-untracked (egaf-get app :scr-preset)) "cn_inflow"))
+           (old-bcode (or (egaf-untracked (egaf-get app :scr-board-code)) ""))
+           (old-bname (or (egaf-untracked (egaf-get app :scr-board-name)) ""))
+           (scope-changed-p (or (not (equal preset old-preset))
+                                (not (equal (or bcode "") old-bcode))
+                                (not (equal (or bname "") old-bname))))
            (gen (cl-incf (egaf-market-client-scr-gen client))))
       (egaf-batch
         (egaf-set app :last-interact-ts (float-time))
@@ -3891,6 +3897,8 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
             (progn
               (egaf-set app :scr-data (cdr hit))
               (egaf-set app :scr-loading nil))
+          (when scope-changed-p
+            (egaf-set app :scr-data nil))
           (egaf-set app :scr-loading t)))
       (ignore-errors (egaf-scroll-to app 'mkt-screener-scroll 0.0))
       (unless (and hit (< (- (float-time) (car hit)) 10.0))
