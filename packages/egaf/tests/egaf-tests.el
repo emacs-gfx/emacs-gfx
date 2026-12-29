@@ -4214,7 +4214,7 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
                           :state '(:theme emacs :font wenkai :q "" :pos 0.0 :nav home)
                           :render #'make-ui))
               (should (eq (egaf-get app2 :theme) 'dark))
-              (should (eq (egaf-get app2 :font) 'editorial))
+              (should (eq (egaf-get app2 :font) 'source-sans))
               (should (= (round (egaf-get app2 :pos)) 50))))
         (when (and app1 (egaf-live-p app1)) (egaf-unmount app1))
         (when (and app2 (egaf-live-p app2)) (egaf-unmount app2))
@@ -4620,6 +4620,20 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
               (should-not (plist-get res :ok))
               (should (eq (plist-get res :reason) 'too-old))
               (should (= (plist-get res :major) 16)))
+
+            ;; 4b. Nonexistent `default-directory' and leading noisy stdout lines
+            ;;     never break `egaf-nodejs--probe-binary'.
+            (let ((noisy-node (expand-file-name (if win-p "noisy-node.cmd" "noisy-node") bin-dir)))
+              (with-temp-file noisy-node
+                (insert (if win-p
+                            "@echo off\r\necho Active code page: 65001\r\necho v22.24.0\r\n"
+                          "#!/bin/sh\necho \"Active code page: 65001\"\necho v22.24.0\n")))
+              (set-file-modes noisy-node #o755)
+              (let* ((default-directory "/nonexistent-egaf-dir-xyz/")
+                     (res (egaf-nodejs-info noisy-node 18 t)))
+                (should (plist-get res :ok))
+                (should (= (plist-get res :major) 22))
+                (should (equal (plist-get res :version) "v22.24.0"))))
 
             ;; 5. Semver descending sort puts v22 ahead of v8 (not lexicographical).
             (let ((sorted (egaf-nodejs--sort-versions-desc

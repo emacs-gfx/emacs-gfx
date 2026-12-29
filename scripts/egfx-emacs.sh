@@ -192,6 +192,9 @@ ${native_override_elisp}
       (let ((font (egfx-trial--first-font (cdr entry))))
         (when font
           (set-fontset-font t (car entry) (font-spec :family font)))))
+    ;; The trial fills its frame with egfx's own UI; the stock tool bar only
+    ;; takes a strip of rows above it.
+    (tool-bar-mode -1)
     ;; Fill the screen workarea on startup without entering macOS native
     ;; full-screen Space; applied after fonts so metrics do not resize it away,
     ;; and scoped to the initial frame so child frames stay sized.

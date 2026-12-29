@@ -68,7 +68,9 @@ egfx_font_stack_parse (const char *spec, egfx_font_entry_t *out, int cap)
 bool
 egfx_font_is_mono_alias (const char *name)
 {
-	return name && (strcmp(name, "mono") == 0 || strcmp(name, "monospace") == 0);
+	return name && (strcmp(name, "mono") == 0 ||
+	                strcmp(name, "monospace") == 0 ||
+	                strcmp(name, "ui-monospace") == 0);
 }
 
 bool
@@ -84,7 +86,9 @@ egfx_font_is_sans_alias (const char *name)
 {
 	return name && (strcmp(name, "sans") == 0 ||
 	                strcmp(name, "sans-serif") == 0 ||
+	                strcmp(name, "ui-sans-serif") == 0 ||
 	                strcmp(name, "system") == 0 ||
+	                strcmp(name, "system-ui") == 0 ||
 	                strcmp(name, "default") == 0 ||
 	                egfx_font_is_tabular_alias(name));
 }

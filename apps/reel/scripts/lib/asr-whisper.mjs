@@ -1,5 +1,5 @@
 // Offline Word/Token-Level Speech Recognition via `whisper-cli` (whisper.cpp Metal GPU)
-// Adapted directly from `~/.pi/agent/shared/skills/speaking-drill/scripts/lib/{stt.mjs,metrics.mjs}`.
+// Token-level phrase grouping, filler detection, and silence trimming for Reel NLE.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';

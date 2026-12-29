@@ -1979,6 +1979,38 @@ automatically dismisses itself and calls ON-READY `(INFO)' upon recovery."
                           (plist-get istate :error)))
            (show-p (and (not skip-p)
                         (or busy (not (plist-get info :ok))))))
+      ;; Auto-reprobe whenever user switches back into this buffer or frame after
+      ;; installing Node.js externally (e.g. `winget` / `.msi` / `brew`) so the
+      ;; banner dismisses itself on reveal without requiring a manual button click.
+      (egaf-use-effect
+       :nodejs-reveal-watch (list show-p busy)
+       (lambda ()
+         (when (and show-p (not busy) (not noninteractive) app (egaf-live-p app))
+           (let* ((last-probe (list (float-time)))
+                  (check-fn
+                   (lambda (&rest _)
+                     (when (and (egaf-live-p app)
+                                (> (- (float-time) (car last-probe)) 1.0))
+                       (let ((buf (egaf-app-buffer app)))
+                         (when (and (buffer-live-p buf)
+                                    (get-buffer-window buf 'visible))
+                           (setcar last-probe (float-time))
+                           (let* ((pvar (car prog-var-cell))
+                                  (cur-p (or (and (symbolp pvar) (boundp pvar)
+                                                  (symbol-value pvar))
+                                             program))
+                                  (fresh (egaf-nodejs-info cur-p min-major t)))
+                             (when (plist-get fresh :ok)
+                               (run-hook-with-args 'egaf-nodejs-ready-hook fresh)))))))))
+             (add-hook 'window-buffer-change-functions check-fn)
+             (add-hook 'window-selection-change-functions check-fn)
+             (when (boundp 'after-focus-change-function)
+               (add-function :after after-focus-change-function check-fn))
+             (lambda ()
+               (remove-hook 'window-buffer-change-functions check-fn)
+               (remove-hook 'window-selection-change-functions check-fn)
+               (when (boundp 'after-focus-change-function)
+                 (remove-function after-focus-change-function check-fn)))))))
       (when show-p
         (let* ((tone-col (if busy (egaf-ui--tok st :accent)
                            (egaf-ui--tok st :warning)))

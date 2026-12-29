@@ -107,6 +107,11 @@ can immediately dismiss setup banners and start workers without restart.")
 (defvar egaf-nodejs--probe-cache (make-hash-table :test #'equal)
   "Map `(PROG GLOBAL MIN-MAJOR)' -> `(:ts FLOAT :info PLIST)'.")
 
+(defvar egaf-nodejs--had-missing-p nil
+  "Non-nil after any probe returned `:ok nil' until a valid runtime is found.
+Allows background polls or buffer reveals that discover a newly installed
+Node.js runtime to fire `egaf-nodejs-ready-hook' automatically.")
+
 (defvar egaf-nodejs--install-state
   (list :busy nil :stage 'idle :message "" :error nil)
   "Live state plist for any active `egaf-nodejs-install-async' task.")
@@ -435,7 +440,12 @@ and toolchain variables directly instead of assuming `~' equals `%USERPROFILE%'.
 Recovers newly installed Node.js without requiring an Emacs restart."
   (when (eq system-type 'windows-nt)
     (ignore-errors
-      (let* ((sysroot (or (egaf-nodejs--env-dir "SystemRoot") "C:/Windows"))
+      (let* ((default-directory
+              (if (and (stringp temporary-file-directory)
+                       (file-directory-p temporary-file-directory))
+                  temporary-file-directory
+                "/"))
+             (sysroot (or (egaf-nodejs--env-dir "SystemRoot") "C:/Windows"))
              (reg (or (let ((p (expand-file-name "System32/reg.exe" sysroot)))
                         (and (file-exists-p p) p))
                       (executable-find "reg.exe")))
@@ -484,25 +494,40 @@ Recovers newly installed Node.js without requiring an Emacs restart."
           :detail (format "文件不存在: %s" bin)
           :install-hint (egaf-nodejs--install-hint)))
    (t
-    (let* ((ver (string-trim
+    (let* ((bin-dir (and (stringp bin) (file-name-directory bin)))
+           (default-directory
+            (cond ((and bin-dir (file-directory-p bin-dir)) bin-dir)
+                  ((and (stringp temporary-file-directory)
+                        (file-directory-p temporary-file-directory))
+                   temporary-file-directory)
+                  (t "/")))
+           (ver (string-trim
                  (or (ignore-errors
                        (with-temp-buffer
                          (when (zerop (call-process bin nil t nil "--version"))
                            (buffer-string))))
                      "")))
-           (maj (if (string-match "\\`v?\\([0-9]+\\)" ver)
-                    (string-to-number (match-string 1 ver))
-                  0)))
+           (maj (cond
+                 ((string-match "\\`v?\\([0-9]+\\)\\.[0-9]+" ver)
+                  (string-to-number (match-string 1 ver)))
+                 ((string-match "\\bv\\([0-9]+\\)\\.[0-9]+\\.[0-9]+" ver)
+                  (string-to-number (match-string 1 ver)))
+                 ((string-match "\\`v?\\([0-9]+\\)" ver)
+                  (string-to-number (match-string 1 ver)))
+                 (t 0)))
+           (clean-ver (if (string-match "\\(v[0-9]+\\.[0-9]+\\.[0-9]+[^\r\n \t]*\\)" ver)
+                          (match-string 1 ver)
+                        ver)))
       (cond
        ((>= maj min-major)
-        (list :ok t :path bin :version ver :major maj :source source
+        (list :ok t :path bin :version clean-ver :major maj :source source
               :configured configured :reason nil
-              :detail (format "Node.js %s (%s)" ver bin)
+              :detail (format "Node.js %s (%s)" clean-ver bin)
               :install-hint nil))
        ((> maj 0)
-        (list :ok nil :path bin :version ver :major maj :source source
+        (list :ok nil :path bin :version clean-ver :major maj :source source
               :configured configured :reason 'too-old
-              :detail (format "检测到 Node.js %s (%s)，需 >= %d" ver bin min-major)
+              :detail (format "检测到 Node.js %s (%s)，需 >= %d" clean-ver bin min-major)
               :install-hint (egaf-nodejs--install-hint)))
        (t
         (list :ok nil :path bin :version "" :major 0 :source source
@@ -610,6 +635,19 @@ FORCE is non-nil."
         (plist-get cached :info)
       (let ((res (egaf-nodejs--probe-uncached program min-v)))
         (puthash key (list :ts now :info res) egaf-nodejs--probe-cache)
+        (if (plist-get res :ok)
+            (when egaf-nodejs--had-missing-p
+              (setq egaf-nodejs--had-missing-p nil)
+              (unless noninteractive
+                (run-at-time
+                 0 nil
+                 (lambda ()
+                   (run-hook-with-args 'egaf-nodejs-ready-hook res)))))
+          ;; Only arm auto-recovery notification for default auto-discovery probes
+          ;; (never for synthetic explicit validation calls).
+          (when (and (egaf-nodejs--default-program-p program)
+                     (egaf-nodejs--default-program-p egaf-nodejs-program))
+            (setq egaf-nodejs--had-missing-p t)))
         res))))
 
 (defun egaf-nodejs-executable (&optional program min-major force)

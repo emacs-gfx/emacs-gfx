@@ -1492,7 +1492,7 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
        :ffprobe "/opt/homebrew/bin/ffprobe"
        :mpv "/opt/homebrew/bin/mpv"
        :rsvg "/opt/homebrew/bin/rsvg-convert"
-       :screencast "/Users/geekinney/.local/bin/macos-screencast"
+       :screencast "/opt/homebrew/bin/macos-screencast"
        :hw_videotoolbox t
        :hevc_videotoolbox t))
     ((or "ensure_demo" "probe_import")
