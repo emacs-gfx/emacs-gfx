@@ -10,6 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import zlib from 'node:zlib';
+import { createFrameEngine, escapeFilterPath } from './lib/av-frames.mjs';
+import { createTelemetryEngine, telemetrySidecarPath } from './lib/telemetry.mjs';
+import { createWhisperEngine } from './lib/asr-whisper.mjs';
+import { createScopesEngine } from './lib/scopes-lut.mjs';
 
 const HOME = os.homedir();
 const EXTRA_PATHS = [
@@ -124,6 +128,39 @@ function runProc(cmd, args, opts = {}) {
   });
 }
 
+const frameEngine = createFrameEngine({
+  cacheRoot,
+  swiftc: SWIFTC,
+  ffmpeg: FFMPEG,
+  childEnv: CHILD_ENV,
+  runProc,
+  ensureDir,
+});
+
+const telemetryEngine = createTelemetryEngine({
+  cacheRoot,
+  swiftc: SWIFTC,
+  ffmpeg: FFMPEG,
+  childEnv: CHILD_ENV,
+  runProc,
+  ensureDir,
+});
+
+const whisperEngine = createWhisperEngine({
+  cacheRoot,
+  whisperCli: WHISPER_CLI,
+  ffmpeg: FFMPEG,
+  runProc,
+  ensureDir,
+});
+
+const scopesEngine = createScopesEngine({
+  cacheRoot,
+  ffmpeg: FFMPEG,
+  runProc,
+  ensureDir,
+});
+
 function escapeXml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -156,6 +193,42 @@ function formatMmSs(sec, precise = false) {
 // ---------------------------------------------------------------------------
 
 let activeMpvFile = '';
+let mpvClockSock = null;
+let lastMpvClockEmit = 0;
+
+async function ensureMpvClockObserver() {
+  if (mpvClockSock && !mpvClockSock.destroyed) return;
+  const sockPath = resolveMpvSock();
+  const sock = await connectMpv(sockPath, 200);
+  if (!sock) return;
+  mpvClockSock = sock;
+  let buf = '';
+  sock.on('close', () => { if (mpvClockSock === sock) mpvClockSock = null; });
+  sock.on('error', () => { if (mpvClockSock === sock) mpvClockSock = null; });
+  sock.on('data', (d) => {
+    buf += d.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl);
+      buf = buf.slice(nl + 1);
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (msg && msg.event === 'property-change' && msg.name === 'time-pos' && typeof msg.data === 'number') {
+        const now = Date.now();
+        if (activeMpvFile && now - lastMpvClockEmit >= 65) {
+          lastMpvClockEmit = now;
+          emitEvent('monitor_clock', {
+            file: activeMpvFile,
+            src_sec: Math.round(msg.data * 1000) / 1000,
+          });
+        }
+      }
+    }
+  });
+  try {
+    sock.write(JSON.stringify({ command: ['observe_property', 1001, 'time-pos'] }) + '\n');
+  } catch { /* ignore */ }
+}
 
 function resolveMpvSock() {
   if (process.platform === 'win32') {
@@ -341,6 +414,7 @@ async function syncMonitorPlayer(params = {}) {
         await mpv.send(['set_property', 'pause', false]);
       }
     }
+    ensureMpvClockObserver().catch(() => {});
     return { available: true, playing: true, file, sec: targetSec };
   } finally {
     mpv.close();
@@ -349,6 +423,10 @@ async function syncMonitorPlayer(params = {}) {
 
 async function quitMonitorPlayer() {
   activeMpvFile = '';
+  if (mpvClockSock && !mpvClockSock.destroyed) {
+    try { mpvClockSock.destroy(); } catch { /* ignore */ }
+  }
+  mpvClockSock = null;
   const sockPath = resolveMpvSock();
   const sock = await connectMpv(sockPath, 180);
   if (!sock) return { quit: true };
@@ -1226,6 +1304,10 @@ async function analyzeAndExtract(videoFile, opts = {}) {
     }
   }
 
+  const sidecarTelemetry = fs.existsSync(telemetrySidecarPath(absFile))
+    ? telemetrySidecarPath(absFile)
+    : '';
+
   const result = {
     id: `asset-${fileKey.slice(0, 8)}`,
     file: absFile,
@@ -1239,6 +1321,7 @@ async function analyzeAndExtract(videoFile, opts = {}) {
     has_audio: Boolean(aStream),
     size_bytes: stat.size,
     sidecar_subtitle: sidecarSub,
+    telemetry_file: sidecarTelemetry,
     frames,
     waveform: envData.waveform,
     silences: envData.silences,
@@ -1291,36 +1374,7 @@ async function probeAudioFile(audioFile) {
 }
 
 async function extractExactFrame(params = {}) {
-  const absFile = path.resolve(params.file || '');
-  if (!fs.existsSync(absFile)) {
-    throw new Error(`Media file missing: ${absFile}`);
-  }
-  const stat = fs.statSync(absFile);
-  const sec = Math.max(0, Number(params.sec || 0));
-  const msBucket = Math.round(sec * 25) * 40; // 40ms frame bucket (~25fps key)
-  const w = Math.max(480, Math.min(1920, Number(params.width || 1280)));
-  const key = crypto
-    .createHash('sha1')
-    .update(`${absFile}:${stat.size}:${msBucket}:${w}`)
-    .digest('hex')
-    .slice(0, 18);
-  const outDir = ensureDir(path.join(cacheRoot, 'exact-frames'));
-  const outJpg = path.join(outDir, `ef_${key}.jpg`);
-  if (!fs.existsSync(outJpg)) {
-    const r = await runProc(FFMPEG, [
-      '-y', '-hide_banner', '-loglevel', 'error',
-      '-ss', (msBucket / 1000).toFixed(3),
-      '-i', absFile,
-      '-vf', `scale=${w}:-2`,
-      '-frames:v', '1',
-      '-q:v', '2',
-      outJpg,
-    ]);
-    if (r.code !== 0 || !fs.existsSync(outJpg)) {
-      throw new Error(`Exact frame decode failed: ${r.stderr.slice(0, 200)}`);
-    }
-  }
-  return { file: outJpg, sec: msBucket / 1000, source_file: absFile };
+  return frameEngine.decodeFrame(params);
 }
 
 // ---------------------------------------------------------------------------
@@ -1663,6 +1717,9 @@ async function listCaptureTargets() {
     has_hw_encoder: hasVideoToolbox(),
     has_mpv: Boolean(MPV_BIN),
     has_rsvg: Boolean(RSVG),
+    has_whisper: whisperEngine.available(),
+    whisper_model: whisperEngine.modelPath() || '',
+    builtin_luts: scopesEngine.ensureStudioLuts(),
     displays,
     windows: windows.slice(0, 24),
     recent_files: recentFiles.slice(0, 20),
@@ -1723,14 +1780,22 @@ async function startRecording(params = {}) {
     });
   });
 
-  activeRec = { child, outFile, startedAt, exitPromise, tickTimer };
+  const telemetryTap = await telemetryEngine.startTapForVideo(outFile).catch(() => null);
+
+  activeRec = { child, outFile, startedAt, exitPromise, tickTimer, telemetryTap };
   await sleep(350);
   if (child.exitCode !== null) {
     clearInterval(tickTimer);
+    if (telemetryTap) telemetryTap.stop();
     activeRec = null;
     throw new Error(`Recording exited immediately: ${logs.trim().slice(0, 260)}`);
   }
-  return { recording: true, output: outFile, pid: child.pid };
+  return {
+    recording: true,
+    output: outFile,
+    telemetry_file: telemetryTap?.file || '',
+    pid: child.pid,
+  };
 }
 
 async function stopRecording() {
@@ -1740,6 +1805,7 @@ async function stopRecording() {
   const session = activeRec;
   activeRec = null;
   clearInterval(session.tickTimer);
+  if (session.telemetryTap) session.telemetryTap.stop();
   try {
     session.child.kill('SIGINT');
   } catch { /* ignore */ }
@@ -1794,21 +1860,26 @@ function resolveOutputDimensions(aspect, resolution, srcW, srcH) {
   return { W: w, H: h };
 }
 
-function computeStageGeometry(W, H, srcW, srcH, paddingDp, windowBar) {
+function computeStageGeometry(W, H, srcW, srcH, paddingDp, windowBar, smartReframe = false) {
   const scaleRef = Math.min(W, H) / 720.0;
   const pad = Math.round(Math.max(0, Number(paddingDp ?? 52)) * scaleRef);
   const barH = windowBar ? Math.max(20, Math.round(28 * scaleRef)) : 0;
   const availW = Math.max(120, W - pad * 2);
   const availH = Math.max(100, H - pad * 2 - barH);
   const srcRatio = (srcW || 16) / Math.max(1, srcH || 9);
+  const outStageRatio = availW / Math.max(1, availH);
+  const useSmartCrop = Boolean(smartReframe) && outStageRatio < srcRatio * 0.84;
+
   let vw = availW;
-  let vh = Math.round(vw / srcRatio);
-  if (vh > availH) {
+  let vh = useSmartCrop ? availH : Math.round(vw / srcRatio);
+  if (!useSmartCrop && vh > availH) {
     vh = availH;
     vw = Math.round(vh * srcRatio);
   }
   if (vw % 2 !== 0) vw -= 1;
   if (vh % 2 !== 0) vh -= 1;
+  let preW = useSmartCrop ? Math.max(vw, Math.round(vh * srcRatio)) : vw;
+  if (preW % 2 !== 0) preW += 1;
   const fw = vw;
   const fh = vh + barH;
   const fx = Math.round((W - fw) * 0.5);
@@ -1823,8 +1894,36 @@ function computeStageGeometry(W, H, srcW, srcH, paddingDp, windowBar) {
     vy: fy + barH,
     vw,
     vh,
+    preW,
+    preH: vh,
+    useSmartCrop,
     scaleRef,
   };
+}
+
+function renderClickRipplePng(outFile, size = 56) {
+  const buf = Buffer.alloc(size * size * 4);
+  const c = size * 0.5;
+  const rOuter = size * 0.42;
+  const rInner = size * 0.14;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dist = Math.hypot(x + 0.5 - c, y + 0.5 - c);
+      const ringAlpha = Math.max(0, 1.0 - Math.abs(dist - rOuter) / 2.6);
+      const dotAlpha = dist <= rInner ? 0.85 : dist <= rInner + 1.5 ? Math.max(0, 1 - (dist - rInner) / 1.5) * 0.85 : 0;
+      const glowAlpha = dist < rOuter ? Math.max(0, (1 - dist / rOuter) * 0.18) : 0;
+      const a = Math.min(1, ringAlpha * 0.92 + dotAlpha + glowAlpha);
+      if (a > 0.01) {
+        const off = (y * size + x) * 4;
+        buf[off] = 96;
+        buf[off + 1] = 165;
+        buf[off + 2] = 250;
+        buf[off + 3] = Math.round(a * 255);
+      }
+    }
+  }
+  fs.writeFileSync(outFile, encodeRgbaPng(size, size, buf));
+  return outFile;
 }
 
 function buildAtempoChain(speed) {
@@ -2005,7 +2104,16 @@ async function composeAndExport(params = {}, mode = 'mp4') {
   const radiusDp = Math.max(0, Number(params.radius ?? 14));
   const windowBar = Boolean(params.window_bar ?? true);
   const padDp = Number(params.padding ?? 48);
-  const geom = computeStageGeometry(W, H, primaryMeta.width, primaryMeta.height, padDp, windowBar);
+  const smartReframe = params.smart_reframe !== false;
+  const geom = computeStageGeometry(
+    W,
+    H,
+    primaryMeta.width,
+    primaryMeta.height,
+    padDp,
+    windowBar,
+    smartReframe
+  );
   const effRadius = Math.round(radiusDp * geom.scaleRef);
 
   const exportDir = ensureDir(
@@ -2220,7 +2328,8 @@ async function composeAndExport(params = {}, mode = 'mp4') {
       .filter((m) => m && String(m.label || '').trim())
       .sort((a, b) => Number(a.sec ?? a.start ?? 0) - Number(b.sec ?? b.start ?? 0));
 
-    const capH = Math.max(56, Math.round(H * 0.115));
+    const minDim = Math.min(W, H);
+    const capH = Math.max(56, Math.round(minDim * 0.104));
     captions.forEach((c, idx) => {
       const png = path.join(scratchDir, `cap_${idx}.png`);
       overlaySpecs.push({
@@ -2243,8 +2352,8 @@ async function composeAndExport(params = {}, mode = 'mp4') {
       });
     });
 
-    const hudW = Math.max(220, Math.round(W * 0.34));
-    const hudH = Math.max(42, Math.round(H * 0.062));
+    const hudW = Math.max(220, Math.round(Math.max(W * 0.34, minDim * 0.38)));
+    const hudH = Math.max(40, Math.round(minDim * 0.058));
     keysHud.forEach((k, idx) => {
       const png = path.join(scratchDir, `hud_${idx}.png`);
       overlaySpecs.push({
@@ -2266,8 +2375,8 @@ async function composeAndExport(params = {}, mode = 'mp4') {
     });
 
     if (params.chapter_pill_enabled !== false && markers.length > 0) {
-      const pillW = Math.max(240, Math.round(W * 0.28));
-      const pillH = Math.max(32, Math.round(H * 0.042));
+      const pillW = Math.max(240, Math.round(Math.max(W * 0.28, minDim * 0.34)));
+      const pillH = Math.max(32, Math.round(minDim * 0.042));
       markers.forEach((mk, idx) => {
         const ms = Math.max(0, Number(mk.sec ?? mk.start ?? 0));
         const me = idx + 1 < markers.length
@@ -2296,6 +2405,19 @@ async function composeAndExport(params = {}, mode = 'mp4') {
 
     await renderTextOverlays(overlaySpecs, scratchDir);
 
+    // Optional Click-Ripple Vector Pulse Overlays (from cursor telemetry)
+    const rawClicks = (Array.isArray(params.clicks) ? params.clicks : [])
+      .filter((ck) => ck && typeof ck.sec === 'number' && ck.sec >= 0 && ck.sec <= mainStageDur)
+      .slice(0, 14);
+    let clickRingInputIdx = -1;
+    const clickRingSize = Math.max(36, Math.round(52 * geom.scaleRef));
+    if (rawClicks.length > 0) {
+      const ringPng = path.join(scratchDir, 'click_ring.png');
+      renderClickRipplePng(ringPng, clickRingSize);
+      clickRingInputIdx = nextInputIdx++;
+      ffInputs.push('-loop', '1', '-t', (mainStageDur + 0.3).toFixed(3), '-i', ringPng);
+    }
+
     // Optional BGM inputs (looped with acrossfade if video exceeds BGM duration)
     let bgmStartIdx = -1;
     let bgmPasses = 0;
@@ -2319,6 +2441,8 @@ async function composeAndExport(params = {}, mode = 'mp4') {
     const filters = [];
 
     // 4a. Per-clip trim, speed, freeze-tail, normalize size/fps/SAR, and audio/anullsrc
+    const clipW = geom.preW;
+    const clipH = geom.preH;
     const vClipLbls = [];
     const aClipLbls = [];
     normClips.forEach((c, idx) => {
@@ -2326,8 +2450,8 @@ async function composeAndExport(params = {}, mode = 'mp4') {
       const vParts = [
         `trim=start=${c.s.toFixed(3)}:end=${c.e.toFixed(3)}`,
         `setpts=(PTS-STARTPTS)/${c.spd.toFixed(4)}`,
-        `scale=${geom.vw}:${geom.vh}:force_original_aspect_ratio=decrease:flags=lanczos`,
-        `pad=${geom.vw}:${geom.vh}:(ow-iw)/2:(oh-ih)/2:color=#0d1117`,
+        `scale=${clipW}:${clipH}:force_original_aspect_ratio=decrease:flags=lanczos`,
+        `pad=${clipW}:${clipH}:(ow-iw)/2:(oh-ih)/2:color=#0d1117`,
         'setsar=1',
         `fps=${fps}`,
       ];
@@ -2428,12 +2552,12 @@ async function composeAndExport(params = {}, mode = 'mp4') {
       curA = runA;
     }
 
-    // 4c. Privacy Blur/Mosaic Redactions (applied in unzoomed clip coordinate space so Auto-Zoom tracks them!)
+    // 4c. Privacy Blur/Mosaic Redactions (applied in unzoomed clip coordinate space so Auto-Zoom & Smart-Reframe track them!)
     redactAnns.forEach((ann, idx) => {
-      const rx = Math.max(0, Math.min(geom.vw - 16, Math.round(Number(ann.x ?? 0.3) * geom.vw)));
-      const ry = Math.max(0, Math.min(geom.vh - 16, Math.round(Number(ann.y ?? 0.3) * geom.vh)));
-      const rw = Math.max(16, Math.min(geom.vw - rx, Math.round(Number(ann.w ?? 0.25) * geom.vw)));
-      const rh = Math.max(16, Math.min(geom.vh - ry, Math.round(Number(ann.h ?? 0.14) * geom.vh)));
+      const rx = Math.max(0, Math.min(clipW - 16, Math.round(Number(ann.x ?? 0.3) * clipW)));
+      const ry = Math.max(0, Math.min(clipH - 16, Math.round(Number(ann.y ?? 0.3) * clipH)));
+      const rw = Math.max(16, Math.min(clipW - rx, Math.round(Number(ann.w ?? 0.25) * clipW)));
+      const rh = Math.max(16, Math.min(clipH - ry, Math.round(Number(ann.h ?? 0.14) * clipH)));
       const s = Math.max(0, Number(ann.start)).toFixed(3);
       const e = Math.min(mainStageDur + 0.2, Number(ann.end)).toFixed(3);
       const baseLbl = `vrbase${idx}`;
@@ -2452,25 +2576,69 @@ async function composeAndExport(params = {}, mode = 'mp4') {
       curV = outLbl;
     });
 
-    // 4d. Graphic Spotlight & Callout overlays on inner video frame (before or after zoom; before zoom tracks UI!)
-    annOverlays.forEach((ov, idx) => {
-      const nextLbl = `vann${idx}`;
-      filters.push(
-        `[${curV}][${ov.inputIdx}:v]overlay=x=${ov.x}:y=${ov.y}:enable='between(t,${ov.start.toFixed(3)},${ov.end.toFixed(3)})':shortest=1:format=auto[${nextLbl}]`
-      );
-      curV = nextLbl;
-    });
+    // 4c2. Cursor Click-Ripple Rings (tracked in clip space before Auto-Zoom & Smart-Reframe!)
+    if (clickRingInputIdx >= 0 && rawClicks.length > 0) {
+      rawClicks.forEach((ck, idx) => {
+        const cx = Math.max(0, Math.min(clipW - clickRingSize, Math.round(Number(ck.x ?? 0.5) * clipW - clickRingSize * 0.5)));
+        const cy = Math.max(0, Math.min(clipH - clickRingSize, Math.round(Number(ck.y ?? 0.5) * clipH - clickRingSize * 0.5)));
+        const cs = Math.max(0, Number(ck.sec)).toFixed(3);
+        const ce = (Math.max(0, Number(ck.sec)) + 0.42).toFixed(3);
+        const nextLbl = `vclk${idx}`;
+        filters.push(
+          `[${curV}][${clickRingInputIdx}:v]overlay=x=${cx}:y=${cy}:enable='between(t,${cs},${ce})':shortest=1:format=auto[${nextLbl}]`
+        );
+        curV = nextLbl;
+      });
+    }
 
-    // 4e. Non-destructive Color Grading (`eq`, `colorbalance`, `unsharp`)
+    // 4d. Graphic Spotlight & Callout overlays on inner video frame (when not smart-cropping)
+    if (!geom.useSmartCrop) {
+      annOverlays.forEach((ov, idx) => {
+        const nextLbl = `vann${idx}`;
+        filters.push(
+          `[${curV}][${ov.inputIdx}:v]overlay=x=${ov.x}:y=${ov.y}:enable='between(t,${ov.start.toFixed(3)},${ov.end.toFixed(3)})':shortest=1:format=auto[${nextLbl}]`
+        );
+        curV = nextLbl;
+      });
+    }
+
+    // 4e. Non-destructive `.cube` 3D LUT + Color Grading (`lut3d`, `eq`, `colorbalance`, `unsharp`)
+    const lutFile = params.lut_file && fs.existsSync(path.resolve(params.lut_file))
+      ? path.resolve(params.lut_file)
+      : '';
+    const gradeParts = [];
+    if (lutFile) {
+      gradeParts.push(`lut3d=file='${escapeFilterPath(lutFile)}'`);
+    }
     const gradeChain = buildColorGradeFilter(params.color_grade || {});
-    if (gradeChain) {
-      filters.push(`[${curV}]${gradeChain}[vgraded]`);
+    if (gradeChain) gradeParts.push(gradeChain);
+    if (gradeParts.length > 0) {
+      filters.push(`[${curV}]${gradeParts.join(',')}[vgraded]`);
       curV = 'vgraded';
     }
 
-    // 4f. Smooth 2x-supersampled Auto-Zoom camera curve
+    // 4f. Smooth 2x-supersampled Auto-Zoom & Smart Subject-Tracking Vertical/Square Reframe
     const zoomSpec = buildZoomExpressions(params.zooms);
-    if (zoomSpec) {
+    if (geom.useSmartCrop) {
+      const zExpr = zoomSpec ? zoomSpec.zExpr : '1.0';
+      const fxExpr = zoomSpec ? zoomSpec.fxExpr : '0.5';
+      const fyExpr = zoomSpec ? zoomSpec.fyExpr : '0.5';
+      const mult = isProxy ? 1.2 : 1.5;
+      let sw = Math.round(clipW * mult);
+      let sh = Math.round(clipH * mult);
+      let tw = Math.round(geom.vw * mult);
+      let th = Math.round(geom.vh * mult);
+      if (sw % 2 !== 0) sw++;
+      if (sh % 2 !== 0) sh++;
+      if (tw % 2 !== 0) tw++;
+      if (th % 2 !== 0) th++;
+      filters.push(`[${curV}]scale=${sw}:${sh}:flags=lanczos[vsup]`);
+      filters.push(
+        `[vsup]crop=w='${tw}/(${zExpr})':h='${th}/(${zExpr})':x='clip(${sw}*(${fxExpr})-out_w/2,0,${sw}-out_w)':y='clip(${sh}*(${fyExpr})-out_h/2,0,${sh}-out_h)'[vcrop]`
+      );
+      filters.push(`[vcrop]scale=${geom.vw}:${geom.vh}:flags=bilinear[vinner]`);
+      curV = 'vinner';
+    } else if (zoomSpec) {
       const sw = isProxy ? Math.round(geom.vw * 1.4) : geom.vw * 2;
       const sh = isProxy ? Math.round(geom.vh * 1.4) : geom.vh * 2;
       const swEven = sw % 2 === 0 ? sw : sw + 1;
@@ -3053,6 +3221,81 @@ async function exportQaSheet(params = {}) {
   }
 }
 
+async function runBatchExportQueue(params = {}) {
+  const jobs = Array.isArray(params.jobs) ? params.jobs : [];
+  const basePayload = params.base || params;
+  if (!jobs.length) {
+    throw new Error('Batch render queue has no selected targets');
+  }
+  const completed = [];
+  let lastMasterMp4 = basePayload.video_file || '';
+
+  for (let i = 0; i < jobs.length; i++) {
+    const job = jobs[i];
+    const kind = String(job.kind || 'mp4');
+    const jid = String(job.id || `${kind}-${i + 1}`);
+    const label = String(job.label || kind.toUpperCase());
+    emitEvent('queue_progress', {
+      job_index: i,
+      job_count: jobs.length,
+      job_id: jid,
+      label,
+      status: 'running',
+      percent: Math.round((i / jobs.length) * 100),
+    });
+
+    const merged = {
+      ...basePayload,
+      copy_clipboard: false,
+      ...(job.overrides || {}),
+    };
+    if (kind === 'qa-sheet' && lastMasterMp4) {
+      merged.video_file = lastMasterMp4;
+    }
+
+    let res;
+    if (kind === 'cover') {
+      res = await exportDualCovers(merged);
+    } else if (kind === 'qa-sheet') {
+      res = await exportQaSheet(merged);
+    } else if (kind === 'proxy') {
+      res = await composeAndExport(merged, 'proxy');
+    } else if (kind === 'gif') {
+      res = await composeAndExport(merged, 'gif');
+    } else if (kind === 'snapshot') {
+      res = await composeAndExport(merged, 'snapshot');
+    } else {
+      res = await composeAndExport(merged, 'mp4');
+      if (res?.file && merged.aspect !== '9:16') {
+        lastMasterMp4 = res.file;
+      } else if (res?.file && !lastMasterMp4) {
+        lastMasterMp4 = res.file;
+      }
+    }
+
+    const primaryFile = res?.file || res?.covers?.[0]?.file || '';
+    completed.push({
+      job_id: jid,
+      kind,
+      label,
+      file: primaryFile,
+      data: res,
+    });
+
+    emitEvent('queue_progress', {
+      job_index: i + 1,
+      job_count: jobs.length,
+      job_id: jid,
+      label,
+      status: 'done',
+      file: primaryFile,
+      percent: Math.round(((i + 1) / jobs.length) * 100),
+    });
+  }
+
+  return { count: completed.length, items: completed };
+}
+
 // ---------------------------------------------------------------------------
 // NDJSON RPC Dispatcher
 // ---------------------------------------------------------------------------
@@ -3070,6 +3313,8 @@ async function dispatch(op, params = {}) {
         screencast: SCREENCAST,
         swiftc: SWIFTC,
         whisper: WHISPER_CLI,
+        has_whisper: whisperEngine.available(),
+        whisper_model: whisperEngine.modelPath() || '',
         hw_videotoolbox: hasVideoToolbox(),
         hevc_videotoolbox: probeEncoders().hevc_vt,
         cache_dir: cacheRoot,
@@ -3091,6 +3336,14 @@ async function dispatch(op, params = {}) {
       return writeSubtitleFile(params);
     case 'auto_captions':
       return autoGenerateCaptions(params);
+    case 'transcribe_timeline':
+      return whisperEngine.transcribeTimeline(params);
+    case 'synthesize_telemetry':
+      return telemetryEngine.synthesizeFromTelemetry(params);
+    case 'analyze_scopes':
+      return scopesEngine.analyzeScopes(params);
+    case 'list_luts':
+      return { luts: scopesEngine.ensureStudioLuts() };
     case 'save_project':
       return saveProjectSnapshot(params);
     case 'load_project':
@@ -3119,12 +3372,15 @@ async function dispatch(op, params = {}) {
       return exportDualCovers(params);
     case 'export_qa_sheet':
       return exportQaSheet(params);
+    case 'batch_export':
+      return runBatchExportQueue(params);
     default:
       throw new Error(`Unknown reel-worker operation: ${op}`);
   }
 }
 
 process.on('exit', () => {
+  frameEngine.stop();
   const sockPath = resolveMpvSock();
   if (process.platform !== 'win32' && fs.existsSync(sockPath)) {
     try {

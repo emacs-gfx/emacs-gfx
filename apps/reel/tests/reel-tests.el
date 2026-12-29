@@ -204,5 +204,91 @@
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest reel-test-v03-whisper-textcut-telemetry-dualtrim-lut-and-queue ()
+  "Verify Whisper ASR, text-based ripple cut, telemetry, Dual-Trim, LUT & queue."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (buf nil)
+        (app nil))
+    (unwind-protect
+        (save-window-excursion
+          (setq buf (reel))
+          (setq app (egaf-buffer-app buf))
+          (let* ((cv (egaf-canvas-of app))
+                 (on-rsz (plist-get (egfx-canvas-info cv) :on-resize)))
+            (egfx-configure cv :width 1280 :height 800)
+            (when (functionp on-rsz) (funcall on-rsz cv 1280 800))
+            (egaf-refresh app))
+
+          ;; 1. Dual-Up Trim Monitor toggle (`reel-mon-dual-trim') + layout audit
+          (egaf-app-click app 'reel-mon-dual-trim)
+          (should (egaf-get app :dual-trim-pinned))
+          (should (consp (egaf-get app :trim-preview)))
+          (should (null (egaf-layout-audit app)))
+          (egaf-app-click app 'reel-mon-dual-trim)
+          (should (null (egaf-get app :trim-preview)))
+
+          ;; 2. Cursor Telemetry Auto-Zoom & Click-Ripple synthesis
+          (egaf-app-click app 'reel-btn-telemetry-zoom)
+          (should (>= (length (egaf-get app :clicks)) 2))
+          (should (>= (length (egaf-get app :zooms)) 2))
+
+          ;; 3. `.cube' 3D LUT & RGB/LUFS Scopes in Color/Audio Inspector
+          (egaf-app-click app 'reel-insp-tabs-color)
+          (egaf-app-click app 'reel-btn-refresh-scopes)
+          (should (consp (egaf-get app :scopes-rgb)))
+          (should (consp (egaf-get app :scopes-loudness)))
+          (should (null (egaf-layout-audit app)))
+          (when (egaf-get app :builtin-luts)
+            (egaf-app-click app 'reel-lut-kodak-2383)
+            (should (not (string-empty-p (egaf-get app :lut-file))))
+            (egaf-app-click app 'reel-btn-clear-lut)
+            (should (string-empty-p (egaf-get app :lut-file))))
+
+          ;; 4. Offline Whisper Word-Level ASR + Filler Excision + Text-Based Video Cut
+          (egaf-app-click app 'reel-tabs-captions)
+          (egaf-overlay-clear app)
+          (egaf-app-click app 'reel-cap-whisper)
+          (should (= (length (egaf-get app :captions)) 2))
+          (should (= (length (egaf-get app :detected-fillers)) 1))
+          ;; Excise detected filler word (`3.85..4.15s' -> 0.30s removed)
+          (let ((dur0 (egaf-get app :out-duration)))
+            (egaf-app-click app 'reel-cap-cut-fillers)
+            (should (null (egaf-get app :detected-fillers)))
+            (should (< (egaf-get app :out-duration) (- dur0 0.20))))
+          ;; Select first caption and run Text-Based Video Cut (`reel-cap-text-cut')
+          (let* ((first-cap (car (egaf-get app :captions)))
+                 (cid (plist-get first-cap :id))
+                 (dur1 (egaf-get app :out-duration)))
+            (egaf-batch
+              (egaf-set app :selected-kind 'caption)
+              (egaf-set app :selected-id cid))
+            (egaf-refresh app)
+            (egaf-app-click app 'reel-cap-text-cut)
+            (should (= (length (egaf-get app :captions)) 1))
+            (should (< (egaf-get app :out-duration) (- dur1 2.0))))
+
+          ;; 5. Magnetic snap points collection & J/K/L shuttle controls
+          (should (>= (length (reel-model-snap-points app)) 3))
+          (reel-shuttle-forward app)
+          (should (egaf-get app :playing))
+          (reel-shuttle-reverse app)
+          (should (< (egaf-get app :shuttle-rate) 0.0))
+          (reel-shuttle-stop app)
+          (should (not (egaf-get app :playing)))
+
+          ;; 6. Multi-Deliverable Batch Render Queue (`reel-exp-btn-queue')
+          (egaf-app-click app 'reel-tabs-export)
+          (egaf-overlay-clear app)
+          (should (null (egaf-layout-audit app)))
+          (egaf-app-click app 'reel-exp-btn-queue)
+          (should (>= (length (egaf-get app :exports)) 3)))
+      (when (get-buffer "*Reel Transcript*")
+        (kill-buffer "*Reel Transcript*"))
+      (when (and app (egaf-live-p app))
+        (egaf-unmount app))
+      (when (buffer-live-p buf)
+        (kill-buffer buf)))))
+
 (provide 'reel-tests)
 ;;; reel-tests.el ends here

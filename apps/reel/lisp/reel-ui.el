@@ -35,6 +35,8 @@
 (declare-function reel-toggle-record "reel" (&optional app))
 (declare-function reel-quick-jump "reel" ())
 (declare-function reel-dispatch "reel" ())
+(declare-function reel-prompt-import-lut "reel" (&optional app))
+(declare-function reel-synthesize-telemetry "reel" (&optional app))
 
 (defvar reel-bin-width)
 (defvar reel-inspector-width)
@@ -476,6 +478,129 @@
                      :color (if intro-p "#cbd5e1" "#e2e8f0")
                      :align 'center :ellipsis t))))))
 
+(defun reel-ui--render-dual-trim (trim st stage-w stage-h)
+  "Render 50/50 Dual-Up Trim Slip Monitor comparing Out-frame vs In-frame."
+  (let* ((lt (or (plist-get trim :left-title) "上段出点"))
+         (rt (or (plist-get trim :right-title) "下段入点"))
+         (ls (float (or (plist-get trim :left-sec) 0.0)))
+         (rs (float (or (plist-get trim :right-sec) 0.0)))
+         (lf (or (plist-get trim :left-frame) ""))
+         (rf (or (plist-get trim :right-frame) ""))
+         (tr (or (plist-get trim :transition) 'none))
+         (tr-lbl (or (nth 1 (assq tr reel-model-transitions)) "硬切"))
+         (seam (float (or (plist-get trim :seam-sec) 0.0)))
+         (card-w (max 88.0 (* 0.5 (- stage-w 34.0))))
+         (card-h (max 66.0 (- stage-h 54.0)))
+         (img-h (max 44.0 (- card-h 26.0)))
+         (num-fnt (or (egaf-style-get st :font-num) "tabular")))
+    (egaf-vstack :width stage-w :height stage-h :padding 10.0 :gap 6.0
+                 :align 'center :justify 'center :bg "#0b0f17"
+      (egaf-hstack :width 'fill :padding '(0 6) :justify 'between :align 'center
+        (egaf-text "双联切点修剪监视器 (Trim Slip)"
+                   :size 11.0 :weight 'bold :color "#e2e8f0" :ellipsis t)
+        (egaf-text (format "切点 %s · %s"
+                           (reel-model-format-time seam t) tr-lbl)
+                   :size 10.5 :font num-fnt :color "#93c5fd" :ellipsis nil))
+      (egaf-hstack :width 'fill :gap 10.0 :align 'center :justify 'center
+        (cl-loop
+         for side in (list (list lt ls lf) (list rt rs rf))
+         for s-lbl = (nth 0 side)
+         for s-sec = (nth 1 side)
+         for s-img = (nth 2 side)
+         collect
+         (egaf-vstack :width card-w :height card-h :radius 7.0 :overflow 'hidden
+                      :bg "#111827" :border '(1.0 "#ffffff24")
+           (egaf-hstack :width 'fill :height 24.0 :padding '(0 8)
+                        :justify 'between :align 'center
+                        :bg "#161e2e" :border-bottom '(1.0 "#ffffff14")
+             (egaf-text s-lbl :size 10.0 :weight 'medium
+                        :color "#cbd5e1" :ellipsis t)
+             (egaf-text (reel-model-format-time s-sec t)
+                        :size 10.0 :font num-fnt :color "#94a3b8" :ellipsis nil))
+           (if (and (stringp s-img) (not (string-empty-p s-img)))
+               (egaf-image s-img :width card-w :height img-h :fit 'cover)
+             (egaf-box :width card-w :height img-h :align 'center :justify 'center
+               (egaf-text "Decoding..." :size 10.5 :color "#64748b")))))))))
+
+(defun reel-ui--rgb-scope (st rgb-plist)
+  "Render 32-bin GPU vector RGB waveform/histogram scope card."
+  (let* ((rb (vconcat (plist-get rgb-plist :r)))
+         (gb (vconcat (plist-get rgb-plist :g)))
+         (bb (vconcat (plist-get rgb-plist :b)))
+         (luma (float (or (plist-get rgb-plist :luma_avg) 24.0)))
+         (clip (float (or (plist-get rgb-plist :highlight_clip_pct) 0.0)))
+         (num-fnt (or (egaf-style-get st :font-num) "tabular")))
+    (egaf-vstack :width 'fill :padding 8.0 :gap 5.0 :radius 6.0
+                 :bg (egaf-style-get st :bg-subtle)
+                 :border (list 1.0 (egaf-style-get st :border-subtle))
+      (egaf-hstack :width 'fill :justify 'between :align 'center
+        (egaf-text "RGB 分量示波器" :size 10.5 :weight 'bold
+                   :color (egaf-style-get st :text-secondary))
+        (egaf-text (format "Y %.1f%% · 高光 %.1f%%" luma clip)
+                   :size 10.0 :font num-fnt
+                   :color (egaf-style-get st :text-muted)))
+      (egaf-vector
+       :key 'reel-rgb-vec :width 'fill :height 54.0 :view-box 'pixel
+       :pointer-events 'none
+       :render
+       (lambda (w h)
+         (let ((cmds (list (list :line :x1 0.0 :y1 (* 0.5 h) :x2 w :y2 (* 0.5 h)
+                                 :stroke (egaf-color-alpha (egaf-style-get st :border) 0.45)
+                                 :line-width 1.0))))
+           (dolist (ch (list (cons rb "#f87171cc")
+                             (cons gb "#60a5fa99")
+                             (cons bb "#818cf8cc")))
+             (let* ((vec (car ch))
+                    (col (cdr ch))
+                    (n (length vec)))
+               (when (> n 1)
+                 (let ((pts nil))
+                   (dotimes (i n)
+                     (let* ((v (max 0.02 (min 1.0 (float (or (aref vec i) 0.1)))))
+                            (px (* (/ (float i) (float (1- n))) w))
+                            (py (- h 3.0 (* v (- h 6.0)))))
+                       (push (list px py) pts)))
+                   (push (list :polyline :points (nreverse pts)
+                               :stroke col :line-width 1.4)
+                         cmds)))))
+           (nreverse cmds)))))))
+
+(defun reel-ui--lufs-meter (st lufs-plist)
+  "Render EBU R128 Integrated LUFS, LRA & True-Peak readout bar."
+  (let* ((ilufs (float (or (plist-get lufs-plist :integrated_lufs) -18.0)))
+         (lra (float (or (plist-get lufs-plist :lra_lu) 7.0)))
+         (tp (float (or (plist-get lufs-plist :true_peak_dbtp) -2.0)))
+         (pct (max 0.04 (min 1.0 (/ (+ ilufs 42.0) 42.0))))
+         (target-pct (/ (+ -16.0 42.0) 42.0))
+         (num-fnt (or (egaf-style-get st :font-num) "tabular")))
+    (egaf-vstack :width 'fill :padding 8.0 :gap 6.0 :radius 6.0
+                 :bg (egaf-style-get st :bg-subtle)
+                 :border (list 1.0 (egaf-style-get st :border-subtle))
+      (egaf-hstack :width 'fill :justify 'between :align 'center
+        (egaf-text "EBU R128 响度表" :size 10.5 :weight 'bold
+                   :color (egaf-style-get st :text-secondary))
+        (egaf-text (if (<= ilufs -65.0)
+                       "纯画面片段（自动静音轨）"
+                     (format "I %.1f LUFS · TP %.1f dB" ilufs tp))
+                   :size 10.0 :font num-fnt
+                   :color (if (> tp -0.5)
+                              (egaf-style-get st :danger)
+                            (egaf-style-get st :text-muted))))
+      (egaf-zstack :width 'fill :height 8.0 :radius 999.0 :overflow 'hidden
+                   :bg (egaf-style-get st :track)
+        (egaf-box :position 'absolute :left 0.0 :top 0.0
+                  :width (list :ratio pct) :height 8.0 :radius 999.0
+                  :bg (if (> ilufs -12.0)
+                          (egaf-style-get st :danger)
+                        (egaf-style-get st :accent)))
+        (egaf-box :position 'absolute :left (list :ratio target-pct) :top 0.0
+                  :width 1.5 :height 8.0 :bg (egaf-style-get st :text)))
+      (egaf-hstack :width 'fill :justify 'between :align 'center
+        (egaf-text (format "LRA %.1f LU" lra) :size 9.5 :font num-fnt
+                   :color (egaf-style-get st :text-subtle))
+        (egaf-text "母带基准 -16.0 LUFS" :size 9.5 :font num-fnt
+                   :color (egaf-style-get st :text-subtle))))))
+
 (egaf-defcomponent reel-ui--stage-panel (&key avail-w avail-h compact-p show-top-bar)
   "WYSIWYG 60 FPS GPU Monitor + Telemetry Strip + SMPTE Transport Bar."
   (let* ((app (egaf-use-app))
@@ -502,6 +627,11 @@
          (win-bar-p (egaf-get app :window-bar))
          (safe-grid-p (egaf-get app :safe-grid))
          (card-preview (egaf-get app :card-preview))
+         (trim-preview (egaf-get app :trim-preview))
+         (dual-pinned (egaf-get app :dual-trim-pinned))
+         (smart-reframe-p (egaf-get app :smart-reframe t))
+         (clicks (egaf-get app :clicks))
+         (lut-title (or (egaf-get app :lut-title) ""))
          (cpreset (egaf-get app :color-preset 'neutral))
          (bright (float (or (egaf-get app :brightness) 0.0)))
          (cap-style (egaf-get app :caption-style 'glass))
@@ -558,8 +688,19 @@
          (inner-avail-w (max 80.0 (- stage-w (* 2.0 eff-pad))))
          (inner-avail-h (max 60.0 (- stage-h (* 2.0 eff-pad) bar-h)))
          (src-ar (/ (float (max 1 src-w)) (float (max 1 src-h))))
-         (vid-w (min inner-avail-w (* inner-avail-h src-ar)))
-         (vid-h (/ vid-w (max 0.3 src-ar)))
+         (out-inner-ar (/ inner-avail-w (max 1.0 inner-avail-h)))
+         (smart-crop-p (and smart-reframe-p (< out-inner-ar (* src-ar 0.84))))
+         (vid-w (if smart-crop-p
+                    inner-avail-w
+                  (min inner-avail-w (* inner-avail-h src-ar))))
+         (vid-h (if smart-crop-p
+                    inner-avail-h
+                  (/ vid-w (max 0.3 src-ar))))
+         (active-click
+          (cl-find-if (lambda (ck)
+                        (let ((dt (- ph (float (or (plist-get ck :sec) -9.0)))))
+                          (and (>= dt -0.04) (<= dt 0.42))))
+                      clicks))
          (eff-rad (max 0.0 (min 24.0 (* rad-dp (max 0.65 ui-ratio)))))
          (max-dx (* 0.5 vid-w (max 0.0 (- z-scale 1.0))))
          (max-dy (* 0.5 vid-h (max 0.0 (- z-scale 1.0))))
@@ -610,11 +751,22 @@
                   (reel-ui--hairline st 11.0)
                   (egaf-text (or (nth 1 (assq cpreset reel-model-color-presets)) "")
                              :size 11.0 :color (egaf-style-get st :text-secondary)
-                             :ellipsis nil))))))
-          ;; Right: Interactive Monitor Toggles (Safe Grid, Intro/Outro Preview, Mute)
+                             :ellipsis nil)))
+               (unless (string-empty-p lut-title)
+                 (list
+                  (reel-ui--hairline st 11.0)
+                  (egaf-text (format "LUT %s" lut-title)
+                             :size 11.0 :color (egaf-style-get st :accent)
+                             :ellipsis t))))))
+          ;; Right: Interactive Monitor Toggles (Dual Trim, Safe Grid, Intro/Outro Preview, Mute)
           (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
             (unless compact-p
               (list
+               (egaf-ui-button
+                "双联" :id 'reel-mon-dual-trim :variant 'ghost :size 'xs
+                :active (or dual-pinned (not (null trim-preview)))
+                :tooltip "双联切点修剪监视器：同屏对比上段出点与下段入点 (T)"
+                :on-click (lambda (_e) (reel-model-toggle-dual-trim app)))
                (egaf-ui-button
                 "片头" :id 'reel-mon-intro-prev :variant 'ghost :size 'xs
                 :active (eq card-preview 'intro)
@@ -650,8 +802,12 @@
          :align 'center :justify 'center
          :bg wp-fill
          :border (list 1.0 (egaf-style-get st :border))
-         (if (memq card-preview '(intro outro))
-             (reel-ui--render-card-preview card-preview app ui-ratio stage-w stage-h)
+         (cond
+          (trim-preview
+           (reel-ui--render-dual-trim trim-preview st stage-w stage-h))
+          ((memq card-preview '(intro outro))
+           (reel-ui--render-card-preview card-preview app ui-ratio stage-w stage-h))
+          (t
            (list
             ;; Framed Video Window Card (macOS header + GPU Auto-Zoom viewport)
             (egaf-vstack
@@ -725,7 +881,21 @@
                 collect (reel-ui--render-annotation-layer
                          ann vid-w vid-h ui-ratio
                          (and (eq sel-kind 'annotation)
-                              (equal (plist-get ann :id) sel-id)))))))
+                              (equal (plist-get ann :id) sel-id))))
+               ;; Live Cursor Click-Ripple Ring
+               (when active-click
+                 (let* ((dt (max 0.0 (- ph (float (or (plist-get active-click :sec) 0.0)))))
+                        (prog (min 1.0 (/ dt 0.42)))
+                        (rsz (+ 22.0 (* 26.0 prog)))
+                        (cx (- (* (float (or (plist-get active-click :x) 0.5)) vid-w)
+                               (* 0.5 rsz)))
+                        (cy (- (* (float (or (plist-get active-click :y) 0.5)) vid-h)
+                               (* 0.5 rsz))))
+                   (egaf-box :position 'absolute :left cx :top cy
+                             :width rsz :height rsz :radius 999.0
+                             :border (list 2.0 (egaf-color-alpha "#60a5fa" (- 0.95 (* 0.75 prog))))
+                             :bg (egaf-color-alpha "#60a5fa" (- 0.22 (* 0.20 prog)))
+                             :pointer-events 'none))))))
             ;; Top-Right Chapter Pill Overlay
             (when active-ch
               (let ((cidx (car active-ch))
@@ -804,7 +974,7 @@
                (egaf-box :position 'absolute
                          :left 0.0 :top (* 2.0 (/ stage-h 3.0))
                          :width stage-w :height 1.0 :bg "#ffffff1c"
-                         :pointer-events 'none)))))))
+                         :pointer-events 'none))))))))
       ;; Bottom 40.0 dp SMPTE Transport & NLE Blade Strip
       (egaf-hstack :width 'fill :height bot-h :padding '(0 10) :gap 6.0
                    :align 'center :justify 'between :overflow 'hidden
@@ -1272,10 +1442,49 @@
              ;; Stage Inspector Sub-Tabs (`look` / `color` / `audio` / `cards`)
              (pcase itab
                ('color
-                (let ((cpreset (egaf-get app :color-preset 'neutral)))
+                (let ((cpreset (egaf-get app :color-preset 'neutral))
+                      (lut-file (or (egaf-get app :lut-file) ""))
+                      (lut-title (or (egaf-get app :lut-title) ""))
+                      (builtin-luts (egaf-get app :builtin-luts))
+                      (rgb-scopes (egaf-get app :scopes-rgb)))
                   (list
+                   (reel-ui--rgb-scope st rgb-scopes)
                    (egaf-vstack :width 'fill :gap 5.0
-                     (egaf-text "影调 LUT 风格预设" :size 11.5 :weight 'medium
+                     (egaf-hstack :width 'fill :justify 'between :align 'center
+                       (egaf-text "3D LUT 调色矩阵 (.cube)" :size 11.5 :weight 'medium
+                                  :color (egaf-style-get st :text-secondary))
+                       (egaf-ui-button
+                        "测光" :id 'reel-btn-refresh-scopes :variant 'ghost :size 'xs
+                        :on-click (lambda (_e) (reel-model-refresh-scopes app))))
+                     (egaf-hstack :width 'fill :gap 4.0 :wrap t
+                       (cl-loop
+                        for l in builtin-luts
+                        for lf = (plist-get l :file)
+                        for ltitle = (or (plist-get l :title) "LUT")
+                        for lid = (or (plist-get l :id) "lut")
+                        for act-p = (and (not (string-empty-p lut-file))
+                                         (equal lut-file lf))
+                        collect
+                        (let ((tf lf) (tt ltitle))
+                          (egaf-ui-button
+                           ltitle
+                           :id (intern (format "reel-lut-%s" lid))
+                           :variant (if act-p 'primary 'secondary)
+                           :size 'xs
+                           :on-click
+                           (lambda (_e)
+                             (reel-model-apply-lut app (if act-p "" tf) tt)))))
+                       (egaf-ui-button
+                        "加载 .cube..." :id 'reel-btn-pick-lut
+                        :variant 'secondary :size 'xs :icon 'folder
+                        :on-click (lambda (_e) (reel-prompt-import-lut app)))
+                       (unless (string-empty-p lut-file)
+                         (egaf-ui-button
+                          (format "卸载 %s" lut-title) :id 'reel-btn-clear-lut
+                          :variant 'ghost :size 'xs
+                          :on-click (lambda (_e) (reel-model-apply-lut app ""))))))
+                   (egaf-vstack :width 'fill :gap 5.0
+                     (egaf-text "影调风格预设" :size 11.5 :weight 'medium
                                 :color (egaf-style-get st :text-secondary))
                      (egaf-hstack :width 'fill :gap 5.0 :wrap t
                        (cl-loop
@@ -1320,6 +1529,8 @@
                     (lambda (_e)
                       (reel-model-push-undo app)
                       (egaf-batch
+                        (egaf-set app :lut-file "")
+                        (egaf-set app :lut-title "")
                         (egaf-set app :color-preset 'neutral)
                         (egaf-set app :brightness 0.0)
                         (egaf-set app :contrast 1.0)
@@ -1327,8 +1538,10 @@
                         (egaf-set app :sharpness 0.0)))))))
                ('audio
                 (let ((bgm-file (or (egaf-get app :bgm-file) ""))
-                      (bgm-title (or (egaf-get app :bgm-title) "未挂载配乐")))
+                      (bgm-title (or (egaf-get app :bgm-title) "未挂载配乐"))
+                      (lufs-scopes (egaf-get app :scopes-loudness)))
                   (list
+                   (reel-ui--lufs-meter st lufs-scopes)
                    (egaf-vstack :width 'fill :gap 6.0
                      (egaf-text "背景配乐轨 (M1 BGM)" :size 11.5 :weight 'medium
                                 :color (egaf-style-get st :text-secondary))
@@ -1436,14 +1649,22 @@
                    (egaf-text "macOS 窗口红黄绿标题栏" :size 12.0
                               :color (egaf-style-get st :text-secondary))
                    (egaf-ui-toggle :id 'reel-toggle-winbar :bind :window-bar))
+                 (egaf-hstack :width 'fill :justify 'between :align 'center
+                   (egaf-text "竖屏/方屏智能重构图" :size 12.0
+                              :color (egaf-style-get st :text-secondary))
+                   (egaf-ui-toggle :id 'reel-toggle-reframe :bind :smart-reframe))
                  (egaf-divider)
                  (egaf-vstack :width 'fill :gap 6.0
-                   (egaf-text "一键智能精剪" :size 11.5 :weight 'medium
+                   (egaf-text "一键智能精剪与遥测" :size 11.5 :weight 'medium
                               :color (egaf-style-get st :text-secondary))
                    (egaf-hstack :width 'fill :gap 6.0 :wrap t
                      (egaf-ui-button
-                      "智能铺设运镜" :id 'reel-btn-autozoom
+                      "光标遥测运镜" :id 'reel-btn-telemetry-zoom
                       :variant 'secondary :size 'xs :icon 'sparkles
+                      :on-click (lambda (_e) (reel-synthesize-telemetry app)))
+                     (egaf-ui-button
+                      "节拍铺设运镜" :id 'reel-btn-autozoom
+                      :variant 'secondary :size 'xs :icon 'video
                       :on-click (lambda (_e) (reel-model-auto-generate-zooms app)))
                      (egaf-ui-button
                       "智能剪除静音" :id 'reel-btn-insp-autocut
@@ -1631,6 +1852,7 @@
        :in-point in-pt
        :out-point out-pt
        :markers markers
+       :snap-points (reel-model-snap-points app sel-id)
        :selected-id sel-id
        :header-width (if narrow-p 66.0 98.0)
        :ruler-height 20.0
@@ -1806,8 +2028,8 @@
        :left
        (egaf-text
         (if ultra-narrow-p
-            "SPC 播停 · s 分割 · z 运镜 · n 标注 · ? 帮助"
-          "SPC 播放 · ,/. 逐帧 · s 分割 · z 运镜 · n 标注 · A 波纹去静音 · u/U 撤销 · e 导出 · ? 帮助")
+            "SPC 播停 · j/k/l 穿梭 · s 分割 · z 运镜 · ? 帮助"
+          "SPC 播放 · j/k/l 穿梭 · T 双联修剪 · W 词级听写 · A 去静音 · Q 批量交付 · ? 帮助")
         :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis t)
        :right
        (egaf-text

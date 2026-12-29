@@ -419,12 +419,16 @@ Returns `(WAVEFORM-VECTOR . OUTPUT-SILENCES)' across CLIPS and ASSETS."
         (aref vec idx)))))
 
 (defun reel-model-stage-frame-at (app src-file src-duration frames src-sec)
-  "Return exact HiDPI frame for `(SRC-FILE, SRC-SEC)', else filmstrip."
-  (let ((exact (egaf-get app :exact-frame)))
+  "Return exact/scrub HiDPI frame for `(SRC-FILE, SRC-SEC)', else filmstrip."
+  (let ((exact (egaf-get app :exact-frame))
+        (lut (or (egaf-get app :lut-file) ""))
+        (rate (float (or (egaf-get app :shuttle-rate) 1.0))))
     (if (and (consp exact)
-             (not (egaf-get app :playing))
+             (or (not (egaf-get app :playing)) (< rate 0.0))
              (equal (plist-get exact :source-file) src-file)
-             (< (abs (- (float (or (plist-get exact :sec) -9.0)) (float src-sec))) 0.09)
+             (equal (or (plist-get exact :lut) "") lut)
+             (< (abs (- (float (or (plist-get exact :sec) -9.0)) (float src-sec)))
+                (if (< rate 0.0) 0.16 0.09))
              (stringp (plist-get exact :file))
              (not (string-empty-p (plist-get exact :file))))
         (plist-get exact :file)
@@ -484,13 +488,14 @@ Returns `(:scale FLOAT :fx FLOAT :fy FLOAT :env FLOAT :id SYM-OR-NIL)'."
 ;;;; Undo / Redo Snapshot Stack (60 Steps) & Timeline Recomputation
 
 (defconst reel-model--history-keys
-  '(:assets :clips :zooms :captions :keys-hud :annotations :markers
+  '(:assets :clips :zooms :captions :keys-hud :annotations :markers :clicks
     :in-point :out-point :wallpaper :aspect :padding :radius :shadow
-    :window-bar :color-preset :brightness :contrast :saturation :sharpness
-    :caption-style :bilingual :bgm-file :bgm-title :bgm-volume :bgm-ducking
-    :voice-boost :loudnorm :intro-enabled :intro-title :intro-subtitle
-    :outro-enabled :outro-headline :outro-cmd :chapter-pill-enabled
-    :cover-style :cover-title :cover-subtitle :cover-badge)
+    :window-bar :color-preset :lut-file :lut-title :brightness :contrast
+    :saturation :sharpness :caption-style :bilingual :bgm-file :bgm-title
+    :bgm-volume :bgm-ducking :voice-boost :loudnorm :intro-enabled
+    :intro-title :intro-subtitle :outro-enabled :outro-headline :outro-cmd
+    :chapter-pill-enabled :smart-reframe :cover-style :cover-title
+    :cover-subtitle :cover-badge)
   "State keys captured in each Undo/Redo snapshot.")
 
 (defun reel-model--snapshot (app)
@@ -590,9 +595,145 @@ remaps `:zooms', `:captions', `:keys-hud', `:annotations', and `:markers'."
                      (egaf-get app :annotations) old-laid-clips laid dur))
           (egaf-set app :markers
                     (reel-model--ripple-markers
-                     (egaf-get app :markers) old-laid-clips laid dur)))
+                     (egaf-get app :markers) old-laid-clips laid dur))
+          (egaf-set app :clicks
+                    (reel-model--ripple-markers
+                     (egaf-get app :clicks) old-laid-clips laid dur)))
         (when (> ph dur)
           (egaf-set app :playhead dur))))))
+
+(defun reel-model-snap-points (app &optional exclude-id)
+  "Collect magnetic timeline snap timestamps on APP (excluding EXCLUDE-ID)."
+  (egaf-untracked
+    (let ((pts (list 0.0
+                     (float (or (egaf-get app :playhead) 0.0))
+                     (float (or (egaf-get app :out-duration) 10.0)))))
+      (when-let* ((ip (egaf-get app :in-point)) ((numberp ip)))
+        (push (float ip) pts))
+      (when-let* ((op (egaf-get app :out-point)) ((numberp op)))
+        (push (float op) pts))
+      (dolist (mk (egaf-get app :markers))
+        (when-let* ((ms (plist-get mk :sec)) ((numberp ms)))
+          (push (float ms) pts)))
+      (dolist (c (egaf-get app :clips))
+        (unless (or (plist-get c :muted) (equal (plist-get c :id) exclude-id))
+          (when-let* ((cs (plist-get c :start)) ((numberp cs)))
+            (push (float cs) pts))
+          (when-let* ((ce (plist-get c :end)) ((numberp ce)))
+            (push (float ce) pts))))
+      (delete-dups (mapcar #'reel-model--round2 pts)))))
+
+(defun reel-model-excise-time-range (app out-start out-end &optional reason)
+  "Non-destructively razor-cut and ripple-excise `[OUT-START .. OUT-END]' on V1."
+  (let* ((s0 (max 0.0 (float (or out-start 0.0))))
+         (e0 (float (or out-end 0.0)))
+         (clips (egaf-untracked (egaf-get app :clips)))
+         (old-laid (car (reel-model-layout-clips clips)))
+         (total-dur (cdr (reel-model-layout-clips clips))))
+    (if (or (<= (- e0 s0) 0.12) (>= (- e0 s0) (- total-dur 0.25)))
+        (progn
+          (egaf-ui-notify app "待剪除区间过短或覆盖全片，已取消裁剪" :variant 'warning)
+          nil)
+      (let ((next-clips nil)
+            (cut-p nil))
+        (dolist (c old-laid)
+          (if (plist-get c :muted)
+              (push c next-clips)
+            (let* ((cs (float (or (plist-get c :start) 0.0)))
+                   (ce (float (or (plist-get c :end) cs)))
+                   (ss (float (or (plist-get c :src-start) 0.0)))
+                   (se (float (or (plist-get c :src-end) ss)))
+                   (spd (max 0.25 (float (or (plist-get c :speed) 1.0)))))
+              (cond
+               ;; Clip lies completely outside [s0, e0]
+               ((or (<= ce (+ s0 0.02)) (>= cs (- e0 0.02)))
+                (push c next-clips))
+               ;; Clip is completely swallowed by [s0, e0]
+               ((and (>= cs (- s0 0.05)) (<= ce (+ e0 0.05)))
+                (setq cut-p t))
+               ;; [s0, e0] sits strictly inside this single clip -> split into left & right
+               ((and (> s0 (+ cs 0.12)) (< e0 (- ce 0.12)))
+                (let ((left (copy-sequence c))
+                      (right (copy-sequence c))
+                      (src-cut-l (min se (+ ss (* (- s0 cs) spd))))
+                      (src-cut-r (min se (+ ss (* (- e0 cs) spd))))
+                      (rid (reel-model-next-id app "clip")))
+                  (setq cut-p t
+                        left (plist-put left :src-end (reel-model--round2 src-cut-l))
+                        left (plist-put left :freeze-tail 0.0)
+                        right (plist-put right :id rid)
+                        right (plist-put right :src-start (reel-model--round2 src-cut-r))
+                        right (plist-put right :transition 'none))
+                  (push left next-clips)
+                  (push right next-clips)))
+               ;; Overlap cuts tail of clip
+               ((> s0 (+ cs 0.10))
+                (let ((cp (copy-sequence c))
+                      (src-cut (min se (+ ss (* (- s0 cs) spd)))))
+                  (setq cut-p t
+                        cp (plist-put cp :src-end (reel-model--round2 src-cut))
+                        cp (plist-put cp :freeze-tail 0.0))
+                  (push cp next-clips)))
+               ;; Overlap cuts head of clip
+               ((< e0 (- ce 0.10))
+                (let ((cp (copy-sequence c))
+                      (src-cut (min (- se 0.08) (+ ss (* (- e0 cs) spd)))))
+                  (setq cut-p t
+                        cp (plist-put cp :src-start (reel-model--round2 src-cut)))
+                  (push cp next-clips)))))))
+        (if (or (not cut-p) (null next-clips))
+            nil
+          (reel-model-push-undo app)
+          (let ((ordered (nreverse next-clips)))
+            (egaf-batch
+              ;; Drop captions that were inside the excised range BEFORE ripple remap
+              (egaf-set app :captions
+                        (cl-remove-if
+                         (lambda (cap)
+                           (let ((xs (float (or (plist-get cap :start) 0.0)))
+                                 (xe (float (or (plist-get cap :end) 0.0))))
+                             (and (>= xs (- s0 0.08)) (<= xe (+ e0 0.08)))))
+                         (egaf-untracked (egaf-get app :captions))))
+              (egaf-set app :clips ordered)
+              (egaf-set app :playhead (min s0 (max 0.0 (- total-dur (- e0 s0)))))
+              (reel-model-recompute-timeline app old-laid))
+            (reel-model-schedule-exact-frame app)
+            (when reason
+              (egaf-ui-notify
+               app (format "%s（已波纹剪除 %.2fs 画面）" reason (- e0 s0))
+               :variant 'success))
+            t))))))
+
+(defun reel-model-text-cut-caption (app caption-id)
+  "Delete CAPTION-ID and ripple-excise its `[start..end]' video slice on V1."
+  (let* ((caps (egaf-untracked (egaf-get app :captions)))
+         (target (cl-find-if (lambda (c) (equal (plist-get c :id) caption-id)) caps)))
+    (if (null target)
+        (egaf-ui-notify app "未找到待联动剪除的台词行" :variant 'warning)
+      (reel-model-excise-time-range
+       app
+       (float (or (plist-get target :start) 0.0))
+       (float (or (plist-get target :end) 0.0))
+       "已按台词联动剪除对应视频片段"))))
+
+(defun reel-model-excise-all-fillers (app)
+  "Ripple-excise all ASR-detected filler/hesitation spans on APP."
+  (let* ((fillers (egaf-untracked (egaf-get app :detected-fillers)))
+         (sorted (sort (copy-sequence fillers)
+                       (lambda (a b)
+                         (> (float (or (plist-get a :start) 0.0))
+                            (float (or (plist-get b :start) 0.0))))))
+         (removed 0))
+    (if (null sorted)
+        (egaf-ui-notify app "当前未检出需要剔除的口癖词（嗯/呃/那个/um/uh）" :variant 'info)
+      (dolist (fl sorted)
+        (when (reel-model-excise-time-range
+               app (plist-get fl :start) (plist-get fl :end))
+          (setq removed (1+ removed))))
+      (egaf-set app :detected-fillers nil)
+      (egaf-ui-notify
+       app (format "已自动波纹剪除 %d 处口癖停顿词" removed)
+       :variant 'success))))
 
 ;;;; Industrial NLE Clip, Track, Range & Overlay Operations
 
@@ -1169,11 +1310,13 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
                      ('annotation :annotations))))
          (reel-model-update-item app lkey iid (list :start ns :end ne))))
       ('clip
-       ;; Edge-trimming a clip directly adjusts its `:src-start' or `:src-end'!
+       ;; Edge-trimming a clip directly adjusts `:src-start' or `:src-end'
+       ;; and activates live Dual-Up Trim Slip Monitor during the drag!
        (when (memq mode '(trim-start trim-end))
          (let* ((clips (egaf-untracked (egaf-get app :clips)))
                 (assets (egaf-untracked (egaf-get app :assets)))
-                (c (cl-find-if (lambda (x) (equal (plist-get x :id) iid)) clips))
+                (cidx (cl-position-if (lambda (x) (equal (plist-get x :id) iid)) clips))
+                (c (and cidx (nth cidx clips)))
                 (asset (and c (reel-model-clip-asset assets c)))
                 (max-src (float (or (and asset (plist-get asset :duration))
                                     (egaf-untracked (egaf-get app :src-duration))
@@ -1192,7 +1335,109 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
                (let ((nse (min max-src (max (+ ss 0.25) (+ se (* (- ne old-e) spd))))))
                  (reel-model-update-item
                   app :clips iid (list :src-end (reel-model--round2 nse))
-                  (eq phase 'end)))))))))))
+                  (eq phase 'end))))
+             (if (eq phase 'end)
+                 (unless (egaf-untracked (egaf-get app :dual-trim-pinned))
+                   (egaf-set app :trim-preview nil))
+               (reel-model-refresh-trim-preview app iid mode)))))))))
+
+(defun reel-model-refresh-trim-preview (app &optional clip-id mode)
+  "Populate `:trim-preview' with Outgoing Out-frame & Incoming In-frame."
+  (egaf-untracked
+    (let* ((clips (cl-remove-if (lambda (c) (plist-get c :muted))
+                                (egaf-get app :clips)))
+           (assets (egaf-get app :assets))
+           (ph (float (or (egaf-get app :playhead) 0.0)))
+           (idx (or (and clip-id
+                         (cl-position-if
+                          (lambda (c) (equal (plist-get c :id) clip-id)) clips))
+                    ;; Otherwise pick seam nearest to playhead
+                    (let ((best-i 0)
+                          (best-d 1e9))
+                      (dotimes (i (max 0 (1- (length clips))))
+                        (let* ((c0 (nth i clips))
+                               (d (abs (- (float (or (plist-get c0 :end) 0.0)) ph))))
+                          (when (< d best-d)
+                            (setq best-d d best-i i))))
+                      best-i)))
+           (left-c (if (and (eq mode 'trim-start) (> idx 0))
+                       (nth (1- idx) clips)
+                     (nth idx clips)))
+           (right-c (if (and (eq mode 'trim-start) (> idx 0))
+                        (nth idx clips)
+                      (and (< (1+ idx) (length clips)) (nth (1+ idx) clips)))))
+      ;; Fallback when timeline has only 1 clip: show clip In-point vs Out-point!
+      (unless right-c
+        (setq right-c left-c))
+      (when left-c
+        (let* ((la (reel-model-clip-asset assets left-c (egaf-get app :source-file)))
+               (ra (reel-model-clip-asset assets right-c (egaf-get app :source-file)))
+               (lf (or (plist-get left-c :file) (and la (plist-get la :file)) ""))
+               (rf (or (plist-get right-c :file) (and ra (plist-get ra :file)) ""))
+               (lsec (if (eq left-c right-c)
+                         (float (or (plist-get left-c :src-start) 0.0))
+                       (max 0.0 (- (float (or (plist-get left-c :src-end) 1.0)) 0.04))))
+               (rsec (if (eq left-c right-c)
+                         (max 0.0 (- (float (or (plist-get right-c :src-end) 1.0)) 0.04))
+                       (float (or (plist-get right-c :src-start) 0.0))))
+               (lthumb (reel-model-frame-at
+                        (and la (plist-get la :frames))
+                        (and la (plist-get la :duration)) lsec))
+               (rthumb (reel-model-frame-at
+                        (and ra (plist-get ra :frames))
+                        (and ra (plist-get ra :duration)) rsec))
+               (state (list :seam-sec (float (or (plist-get left-c :end) 0.0))
+                            :left-title (if (eq left-c right-c)
+                                            (format "入点 In · %s" (or (plist-get left-c :label) "Clip"))
+                                          (format "上段出点 · %s" (or (plist-get left-c :label) "A")))
+                            :left-sec lsec
+                            :left-frame (or lthumb "")
+                            :right-title (if (eq left-c right-c)
+                                             (format "出点 Out · %s" (or (plist-get right-c :label) "Clip"))
+                                           (format "下段入点 · %s" (or (plist-get right-c :label) "B")))
+                            :right-sec rsec
+                            :right-frame (or rthumb "")
+                            :transition (or (plist-get right-c :transition) 'none))))
+          (egaf-set app :trim-preview state)
+          (unless (egaf-headless-p app)
+            (let ((w (reel-model-ensure-worker app)))
+              (when (and (not (string-empty-p lf)) (file-exists-p lf))
+                (egaf-worker-call
+                 w "extract_frame"
+                 (list :file lf :sec lsec :width 768 :exact :false)
+                 (lambda (r1)
+                   (when (and (egaf-live-p app) (plist-get r1 :ok)
+                              (egaf-untracked (egaf-get app :trim-preview)))
+                     (let ((cur (copy-sequence (egaf-untracked (egaf-get app :trim-preview)))))
+                       (egaf-set app :trim-preview
+                                 (plist-put cur :left-frame
+                                            (plist-get (plist-get r1 :data) :file))))))
+                 :timeout 2.5))
+              (when (and (not (string-empty-p rf)) (file-exists-p rf))
+                (egaf-worker-call
+                 w "extract_frame"
+                 (list :file rf :sec rsec :width 768 :exact :false)
+                 (lambda (r2)
+                   (when (and (egaf-live-p app) (plist-get r2 :ok)
+                              (egaf-untracked (egaf-get app :trim-preview)))
+                     (let ((cur (copy-sequence (egaf-untracked (egaf-get app :trim-preview)))))
+                       (egaf-set app :trim-preview
+                                 (plist-put cur :right-frame
+                                            (plist-get (plist-get r2 :data) :file))))))
+                 :timeout 2.5)))))))))
+
+(defun reel-model-toggle-dual-trim (app)
+  "Toggle pinned Dual-Up Trim Slip Monitor on APP's center GPU stage."
+  (let ((pinned (not (egaf-untracked (egaf-get app :dual-trim-pinned)))))
+    (egaf-set app :dual-trim-pinned pinned)
+    (if pinned
+        (progn
+          (egaf-set app :card-preview nil)
+          (reel-model-refresh-trim-preview
+           app
+           (and (eq (egaf-untracked (egaf-get app :selected-kind)) 'clip)
+                (egaf-untracked (egaf-get app :selected-id)))))
+      (egaf-set app :trim-preview nil))))
 
 ;;;; Default Showcase State & Worker RPC / Audio Monitor Bridge
 
@@ -1293,6 +1538,37 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
      '(:source "rhythm" :count 2
        :captions ((:start 0.3 :end 3.5 :primary "自动分段台词 1" :secondary "Scene 1.1")
                   (:start 4.2 :end 8.0 :primary "自动分段台词 2" :secondary "Scene 2.1"))))
+    ("transcribe_timeline"
+     '(:source "whisper-cli" :model "ggml-large-v3-turbo-q5_0.bin" :count 2
+       :captions ((:start 0.4 :end 3.8 :primary "在源码中直接启动多轨 GPU 视频工作台"
+                   :secondary "" :has_filler nil
+                   :words ((:text "在源码中" :start 0.4 :end 1.4 :p 0.96 :filler nil)))
+                  (:start 4.2 :end 7.9 :primary "删改台词即可反向波纹裁剪视频片段"
+                   :secondary "" :has_filler nil
+                   :words ((:text "删改台词" :start 4.2 :end 5.3 :p 0.95 :filler nil))))
+       :fillers ((:start 3.85 :end 4.15 :word "嗯"))))
+    ("synthesize_telemetry"
+     '(:source "motion_hotspots"
+       :clicks ((:sec 1.4 :x 0.38 :y 0.34) (:sec 5.8 :x 0.62 :y 0.44))
+       :zooms ((:start 1.08 :end 3.33 :scale 1.85 :fx 0.38 :fy 0.34 :label "1.85x")
+               (:start 5.48 :end 7.73 :scale 1.95 :fx 0.62 :fy 0.44 :label "1.95x"))
+       :huds ((:start 1.4 :end 3.0 :keys "C-M + Click"))))
+    ("analyze_scopes"
+     (list :rgb (list :r (make-list 32 0.42)
+                      :g (make-list 32 0.56)
+                      :b (make-list 32 0.68)
+                      :luma_avg 28.4
+                      :highlight_clip_pct 0.2)
+           :loudness '(:integrated_lufs -16.6 :lra_lu 8.4 :true_peak_dbtp -1.4 :target_lufs -16.0)
+           :builtin_luts '((:id "kodak-2383" :title "Kodak 2383 胶片印片" :file "/tmp/kodak-2383.cube")
+                           (:id "crisp-code" :title "Crisp Code 终端高反差" :file "/tmp/crisp-code.cube"))))
+    ("list_luts"
+     '(:luts ((:id "kodak-2383" :title "Kodak 2383 胶片印片" :file "/tmp/kodak-2383.cube"))))
+    ("batch_export"
+     '(:count 3
+       :items ((:job_id "master-16x9" :kind "mp4" :label "16:9 横屏母带" :file "/tmp/reel-master-16x9.mp4")
+               (:job_id "shorts-9x16" :kind "mp4" :label "9:16 竖版重构图" :file "/tmp/reel-shorts-9x16.mp4")
+               (:job_id "covers" :kind "cover" :label "双比例宣发封面" :file "/tmp/reel-cover-16x9.png"))))
     ("save_project"
      (list :file "/tmp/reel-demo.reel.json"
            :title (or (plist-get params :title) "Reel Demo")
@@ -1380,6 +1656,35 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
                          (egaf-batch
                            (egaf-set app :export-progress (/ pct 100.0))
                            (egaf-set app :export-stage stage))))
+                      ("queue_progress"
+                       (egaf-batch
+                         (egaf-set app :export-progress
+                                   (/ (float (or (plist-get msg :percent) 0.0)) 100.0))
+                         (egaf-set app :queue-status
+                                   (format "[%d/%d] %s"
+                                           (or (plist-get msg :job_index) 1)
+                                           (or (plist-get msg :job_count) 1)
+                                           (or (plist-get msg :label) "")))))
+                      ("monitor_clock"
+                       ;; Lock Elisp playhead directly to mpv hardware audio DAC clock!
+                       (when (and (egaf-untracked (egaf-get app :playing))
+                                  (> (float (or (egaf-untracked (egaf-get app :shuttle-rate)) 1.0))
+                                     0.0))
+                         (let* ((mfile (plist-get msg :file))
+                                (msec (float (or (plist-get msg :src_sec) -1.0)))
+                                (cur-ph (float (or (egaf-untracked (egaf-get app :playhead)) 0.0)))
+                                (clips (egaf-untracked (egaf-get app :clips)))
+                                (mapped (reel-model-output-to-source clips cur-ph))
+                                (aclip (cdr mapped)))
+                           (when (and aclip (>= msec 0.0)
+                                      (equal (plist-get aclip :file) mfile))
+                             (let* ((cs (float (or (plist-get aclip :start) 0.0)))
+                                    (ss (float (or (plist-get aclip :src-start) 0.0)))
+                                    (spd (max 0.25 (float (or (plist-get aclip :speed) 1.0))))
+                                    (hw-ph (+ cs (/ (- msec ss) spd))))
+                               (when (and (> (abs (- hw-ph cur-ph)) 0.045)
+                                          (< (abs (- hw-ph cur-ph)) 1.5))
+                                 (egaf-set app :playhead hw-ph)))))))
                       ("record_tick"
                        (egaf-set app :record-elapsed
                                  (float (or (plist-get msg :elapsed) 0.0))))))))))
@@ -1433,21 +1738,23 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
          #'ignore
          :timeout 2.5)))))
 
-(defun reel-model-schedule-exact-frame (app)
-  "Debounce a crisp `1280px' single-frame decode when APP pauses on a frame."
+(defun reel-model-schedule-exact-frame (app &optional fast-scrub)
+  "Debounce a crisp `1280px' (or `768px' FAST-SCRUB) VideoToolbox frame decode."
   (when (and app (egaf-live-p app) (not (egaf-headless-p app)))
     (when-let* ((old (gethash app reel-model--exact-timers)))
       (when (timerp old) (ignore-errors (cancel-timer old))))
-    (unless (egaf-untracked (egaf-get app :playing))
+    (when (or fast-scrub (not (egaf-untracked (egaf-get app :playing))))
       (puthash
        app
        (run-at-time
-        0.05 nil
-        (lambda (a)
+        (if fast-scrub 0.015 0.045) nil
+        (lambda (a scrub-p)
           (remhash a reel-model--exact-timers)
-          (when (and (egaf-live-p a) (not (egaf-untracked (egaf-get a :playing))))
+          (when (and (egaf-live-p a)
+                     (or scrub-p (not (egaf-untracked (egaf-get a :playing)))))
             (egaf-untracked
               (let* ((ph (float (or (egaf-get a :playhead) 0.0)))
+                     (lut (or (egaf-get a :lut-file) ""))
                      (mapped (reel-model-output-to-source (egaf-get a :clips) ph))
                      (src-sec (car mapped))
                      (clip (cdr mapped))
@@ -1463,7 +1770,11 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
                   (egaf-worker-call
                    (reel-model-ensure-worker a)
                    "extract_frame"
-                   (list :file file :sec src-sec :width 1280)
+                   (list :file file
+                         :sec src-sec
+                         :width (if scrub-p 768 1280)
+                         :exact (if scrub-p :false t)
+                         :lut_file lut)
                    (lambda (res)
                      (when (and (egaf-live-p a) (plist-get res :ok))
                        (let* ((d (plist-get res :data))
@@ -1472,9 +1783,10 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
                            (egaf-set a :exact-frame
                                      (list :file ef
                                            :sec (plist-get d :sec)
+                                           :lut lut
                                            :source-file (plist-get d :source_file)))))))
-                   :timeout 5.0))))))
-        app)
+                   :timeout 4.0))))))
+        app fast-scrub)
        reel-model--exact-timers))))
 
 ;;;; Media Application, Multi-Asset Ingestion, SRT & Project Persistence
@@ -1686,6 +1998,189 @@ MODE may be:
           app (format "已导出字幕文件: %s" (file-name-nondirectory dest))
           :variant 'success))))))
 
+(defun reel-model-transcribe-whisper (app &optional lang)
+  "Run offline `whisper-cli' word-level ASR across APP's audio-bearing clips."
+  (let* ((assets (egaf-untracked (egaf-get app :assets)))
+         (fallback (or (egaf-untracked (egaf-get app :source-file)) ""))
+         (clips (cl-loop
+                 for c in (egaf-untracked (egaf-get app :clips))
+                 unless (plist-get c :muted)
+                 for a = (reel-model-clip-asset assets c fallback)
+                 collect (list :file (or (plist-get c :file)
+                                         (and a (plist-get a :file))
+                                         fallback)
+                               :has_audio (if (and a (not (plist-get a :has-audio)))
+                                              :false t)
+                               :src_start (plist-get c :src-start)
+                               :src_end (plist-get c :src-end)
+                               :start (plist-get c :start)
+                               :end (plist-get c :end)
+                               :speed (or (plist-get c :speed) 1.0)))))
+    (egaf-set app :asr-running t)
+    (egaf-ui-notify app "正在调用本地 whisper.cpp (Metal GPU) 离线识别词级台词..."
+                    :variant 'info)
+    (egaf-worker-call
+     (reel-model-ensure-worker app)
+     "transcribe_timeline"
+     (list :language (or lang "auto")
+           :source_file fallback
+           :out_duration (egaf-untracked (egaf-get app :out-duration))
+           :clips clips)
+     (lambda (res)
+       (when (egaf-live-p app)
+         (egaf-set app :asr-running nil)
+         (if (not (plist-get res :ok))
+             (egaf-ui-notify
+              app (format "离线语音转写失败: %s" (or (plist-get res :error) ""))
+              :variant 'danger :duration 4.0)
+           (let* ((d (plist-get res :data))
+                  (raw (plist-get d :captions))
+                  (fillers (plist-get d :fillers))
+                  (caps (mapcar (lambda (c)
+                                  (list :id (reel-model-next-id app "cap")
+                                        :start (plist-get c :start)
+                                        :end (plist-get c :end)
+                                        :primary (or (plist-get c :primary) "")
+                                        :secondary (or (plist-get c :secondary) "")
+                                        :words (plist-get c :words)))
+                                raw)))
+             (if (null caps)
+                 (egaf-ui-notify app "当前视频轨未识别到清晰人声台词" :variant 'warning)
+               (reel-model-push-undo app)
+               (egaf-batch
+                 (egaf-set app :captions caps)
+                 (egaf-set app :detected-fillers fillers))
+               (egaf-ui-notify
+                app (format "离线 Whisper 识别完成: %d 句词级字幕%s"
+                            (length caps)
+                            (if fillers
+                                (format "（检出 %d 处口癖可一键剪除）" (length fillers))
+                              ""))
+                :variant 'success))))))
+     :timeout 240.0)))
+
+(defun reel-model-synthesize-telemetry (app &optional telemetry-file)
+  "Synthesize Auto-Zoom keyframes, Click Ripples & HUDs from cursor telemetry."
+  (let* ((clips (cl-loop
+                 for c in (egaf-untracked (egaf-get app :clips))
+                 unless (plist-get c :muted)
+                 collect (list :file (plist-get c :file)
+                               :src_start (plist-get c :src-start)
+                               :src_end (plist-get c :src-end)
+                               :start (plist-get c :start)
+                               :end (plist-get c :end)
+                               :speed (or (plist-get c :speed) 1.0)))))
+    (egaf-ui-notify app "正在分析光标点击遥测与界面交互热点..." :variant 'info)
+    (egaf-worker-call
+     (reel-model-ensure-worker app)
+     "synthesize_telemetry"
+     (append (when telemetry-file (list :telemetry_file (expand-file-name telemetry-file)))
+             (list :source_file (or (egaf-untracked (egaf-get app :source-file)) "")
+                   :out_duration (egaf-untracked (egaf-get app :out-duration))
+                   :clips clips))
+     (lambda (res)
+       (when (egaf-live-p app)
+         (if (not (plist-get res :ok))
+             (egaf-ui-notify
+              app (format "遥测分析失败: %s" (or (plist-get res :error) ""))
+              :variant 'danger)
+           (let* ((d (plist-get res :data))
+                  (src-tag (equal (plist-get d :source) "telemetry_sidecar"))
+                  (zooms (mapcar (lambda (z)
+                                   (list :id (reel-model-next-id app "zoom")
+                                         :start (plist-get z :start)
+                                         :end (plist-get z :end)
+                                         :scale (plist-get z :scale)
+                                         :fx (plist-get z :fx)
+                                         :fy (plist-get z :fy)
+                                         :label (plist-get z :label)))
+                                 (plist-get d :zooms)))
+                  (clicks (mapcar (lambda (ck)
+                                    (list :id (reel-model-next-id app "clk")
+                                          :sec (plist-get ck :sec)
+                                          :x (plist-get ck :x)
+                                          :y (plist-get ck :y)))
+                                  (plist-get d :clicks)))
+                  (huds (mapcar (lambda (h)
+                                  (list :id (reel-model-next-id app "hud")
+                                        :start (plist-get h :start)
+                                        :end (plist-get h :end)
+                                        :keys (plist-get h :keys)))
+                                (plist-get d :huds))))
+             (reel-model-push-undo app)
+             (egaf-batch
+               (when zooms (egaf-set app :zooms zooms))
+               (egaf-set app :clicks clicks)
+               (when huds
+                 (egaf-set app :keys-hud
+                           (sort (append (copy-sequence (egaf-untracked (egaf-get app :keys-hud)))
+                                         huds)
+                                 (lambda (a b) (< (plist-get a :start) (plist-get b :start)))))))
+             (egaf-ui-notify
+              app (format "已从%s生成 %d 段跟随运镜与 %d 处点击波纹"
+                          (if src-tag "录屏旁路遥测" "画面交互热点")
+                          (length zooms) (length clicks))
+              :variant 'success)))))
+     :timeout 60.0)))
+
+(defun reel-model-refresh-scopes (app)
+  "Compute real 32-bin RGB frame histogram & EBU R128 LUFS loudness on APP."
+  (when (and app (egaf-live-p app))
+    (egaf-untracked
+      (let* ((ph (float (or (egaf-get app :playhead) 0.0)))
+             (clips (egaf-get app :clips))
+             (assets (egaf-get app :assets))
+             (mapped (reel-model-output-to-source clips ph))
+             (src-sec (car mapped))
+             (clip (cdr mapped))
+             (asset (and clip (reel-model-clip-asset assets clip (egaf-get app :source-file))))
+             (file (or (and clip (plist-get clip :file))
+                       (and asset (plist-get asset :file))
+                       (egaf-get app :source-file) ""))
+             (exact (egaf-get app :exact-frame))
+             (ff (and (consp exact) (plist-get exact :file))))
+        (egaf-worker-call
+         (reel-model-ensure-worker app)
+         "analyze_scopes"
+         (list :file file
+               :frame_file (or ff "")
+               :sec src-sec
+               :lut_file (or (egaf-get app :lut-file) "")
+               :has_audio (if (and asset (plist-get asset :has-audio)) t :false)
+               :src_start (or (and clip (plist-get clip :src-start)) 0.0)
+               :src_end (or (and clip (plist-get clip :src-end)) 15.0))
+         (lambda (res)
+           (when (and (egaf-live-p app) (plist-get res :ok))
+             (let ((d (plist-get res :data)))
+               (egaf-batch
+                 (egaf-set app :scopes-rgb (plist-get d :rgb))
+                 (egaf-set app :scopes-loudness (plist-get d :loudness))
+                 (when-let* ((luts (plist-get d :builtin_luts)))
+                   (egaf-set app :builtin-luts luts))))))
+         :timeout 25.0)))))
+
+(defun reel-model-apply-lut (app lut-file &optional lut-title)
+  "Apply `.cube' 3D LUT file LUT-FILE (or empty string to clear) on APP."
+  (let ((clean (if (and (stringp lut-file) (not (string-empty-p lut-file)))
+                   (expand-file-name lut-file)
+                 "")))
+    (reel-model-push-undo app)
+    (egaf-batch
+      (egaf-set app :lut-file clean)
+      (egaf-set app :lut-title
+                (if (string-empty-p clean)
+                    ""
+                  (or lut-title (file-name-base clean))))
+      (egaf-set app :exact-frame nil))
+    (reel-model-schedule-exact-frame app)
+    (reel-model-refresh-scopes app)
+    (egaf-ui-notify
+     app (if (string-empty-p clean)
+             "已卸载 3D LUT，恢复基础调色"
+           (format "已挂载 3D LUT「%s」并刷新实时示波器"
+                   (or lut-title (file-name-nondirectory clean))))
+     :variant 'success)))
+
 (defun reel-model-auto-captions (app)
   "Auto-populate `:captions' from sidecar SRT or timeline clip rhythm."
   (let* ((clips (mapcar (lambda (c)
@@ -1861,6 +2356,8 @@ MODE may be:
                   :radius (or (egaf-get app :radius) 14.0)
                   :shadow (symbol-name (egaf-get app :shadow 'floating))
                   :window_bar (if (egaf-get app :window-bar) t :false)
+                  :smart_reframe (if (egaf-get app :smart-reframe t) t :false)
+                  :lut_file (or (egaf-get app :lut-file) "")
                   :color_grade (list :preset (symbol-name (egaf-get app :color-preset 'neutral))
                                      :brightness (or (egaf-get app :brightness) 0.0)
                                      :contrast (or (egaf-get app :contrast) 1.0)
@@ -1901,7 +2398,12 @@ MODE may be:
                   :captions caps-json
                   :keys_hud hud-json
                   :annotations ann-json
-                  :markers mk-json))
+                  :markers mk-json
+                  :clicks (mapcar (lambda (ck)
+                                    (list :sec (plist-get ck :sec)
+                                          :x (plist-get ck :x)
+                                          :y (plist-get ck :y)))
+                                  (egaf-get app :clicks))))
            (merged (copy-sequence base))
            (ep extra-plist))
       (while ep
@@ -1963,6 +2465,90 @@ MODE may be:
                (when (functionp on-done)
                  (funcall on-done data))))))
        :timeout 360.0))))
+
+(defun reel-model-run-batch-queue (app &optional on-done)
+  "Execute checked multi-platform render queue targets sequentially on APP."
+  (if (egaf-untracked (egaf-get app :exporting))
+      (egaf-ui-notify app "当前已有渲染任务正在运行" :variant 'warning)
+    (let* ((qmap (egaf-untracked (egaf-get app :queue-targets)))
+           (base-title (or (egaf-untracked (egaf-get app :title)) "Reel"))
+           (jobs nil))
+      (when (alist-get 'master-16x9 qmap t)
+        (push (list :id "master-16x9" :kind "mp4" :label "16:9 横屏大师母带"
+                    :overrides (list :aspect "16:9"
+                                     :title (concat base-title "-16x9")))
+              jobs))
+      (when (alist-get 'shorts-9x16 qmap t)
+        (push (list :id "shorts-9x16" :kind "mp4" :label "9:16 竖版智能重构图"
+                    :overrides (list :aspect "9:16"
+                                     :smart_reframe t
+                                     :padding 20.0
+                                     :title (concat base-title "-9x16-Shorts")))
+              jobs))
+      (when (alist-get 'covers qmap t)
+        (push (list :id "covers" :kind "cover" :label "16:9+4:3 双尺寸封面"
+                    :overrides (list :title base-title))
+              jobs))
+      (when (alist-get 'gif qmap t)
+        (push (list :id "gif" :kind "gif" :label "GitHub 自适应预算 GIF"
+                    :overrides (list :aspect "16:9"
+                                     :title (concat base-title "-Demo")))
+              jobs))
+      (when (alist-get 'qa-sheet qmap t)
+        (push (list :id "qa-sheet" :kind "qa-sheet" :label "3x3 九宫格分镜质检表"
+                    :overrides (list :title base-title))
+              jobs))
+      (setq jobs (nreverse jobs))
+      (if (null jobs)
+          (egaf-ui-notify app "请至少勾选 1 项批量交付目标" :variant 'warning)
+        (let ((base (reel-model-build-export-payload app))
+              (worker (reel-model-ensure-worker app)))
+          (egaf-batch
+            (egaf-set app :exporting 'queue)
+            (egaf-set app :export-progress 0.04)
+            (egaf-set app :queue-status (format "准备队列 (%d 项)..." (length jobs))))
+          (egaf-worker-call
+           worker "batch_export"
+           (list :base base :jobs jobs)
+           (lambda (res)
+             (when (egaf-live-p app)
+               (if (not (plist-get res :ok))
+                   (progn
+                     (egaf-batch
+                       (egaf-set app :exporting nil)
+                       (egaf-set app :export-progress 0.0)
+                       (egaf-set app :queue-status ""))
+                     (egaf-ui-notify
+                      app (format "批量队列失败: %s" (or (plist-get res :error) ""))
+                      :variant 'danger :duration 4.0))
+                 (let* ((d (plist-get res :data))
+                        (items (plist-get d :items))
+                        (hist (egaf-untracked (egaf-get app :exports)))
+                        (new-hist hist)
+                        (last-f nil))
+                   (dolist (it items)
+                     (let ((f (plist-get it :file))
+                           (k (intern (or (plist-get it :kind) "mp4")))
+                           (it-data (plist-get it :data)))
+                       (when (and (stringp f) (not (string-empty-p f)))
+                         (setq last-f f))
+                       (setq new-hist
+                             (cons (append (list :kind k)
+                                           (if (consp it-data) it-data (list :file f)))
+                                   new-hist))))
+                   (egaf-batch
+                     (egaf-set app :exporting nil)
+                     (egaf-set app :export-progress 1.0)
+                     (egaf-set app :queue-status
+                               (format "已完成全部 %d 项交付" (length items)))
+                     (when last-f (egaf-set app :last-export last-f))
+                     (egaf-set app :exports (seq-take new-hist 30)))
+                   (egaf-ui-notify
+                    app (format "批量交付矩阵完成（共 %d 套产物）" (length items))
+                    :variant 'success :duration 4.0)
+                   (when (functionp on-done)
+                     (funcall on-done d))))))
+           :timeout 600.0))))))
 
 (provide 'reel-model)
 ;;; reel-model.el ends here

@@ -28,7 +28,9 @@
 (declare-function reel-load-project-file "reel" (file &optional app))
 (declare-function reel-toggle-record "reel" (&optional app))
 (declare-function reel-refresh-targets "reel" (&optional app))
-(declare-function reel-load-demo "reel" (&optional app))
+(declare-function reel-load-demo "reel" (&optional app initial-only))
+(declare-function reel-transcribe-whisper "reel" (&optional app))
+(declare-function reel-run-render-queue "reel" (&optional app))
 
 (defun reel-ui-views--hairline (st &optional h)
   "Render a crisp `1px' vertical separator of height H (default 12 dp)."
@@ -282,29 +284,46 @@
          (sel-id (egaf-get app :selected-id))
          (sel-row (cl-find-if (lambda (x) (equal (plist-get x :id) sel-id))
                               sorted-rows))
+         (asr-running (egaf-get app :asr-running))
+         (fillers (egaf-get app :detected-fillers))
+         (text-cut-p (egaf-get app :text-based-cut t))
          (compact-p (< vw 720.0)))
     (egaf-vstack :width 'fill :flex 1.0 :bg (egaf-style-get st :bg)
       (egaf-ui-scope-bar
        :left
        (egaf-hstack :gap 5.0 :align 'center :overflow 'hidden
          (egaf-ui-button
+          (if asr-running "Whisper 识别中..." "Whisper 词级听写")
+          :id 'reel-cap-whisper :variant 'cta :size 'xs
+          :icon 'mic :disabled asr-running
+          :tooltip "调用本机 whisper.cpp (Metal) 离线转写词级时间戳字幕 (W)"
+          :on-click (lambda (_e) (reel-transcribe-whisper app)))
+         (when fillers
+           (egaf-ui-button
+            (format "剔除口癖 (%d)" (length fillers))
+            :id 'reel-cap-cut-fillers :variant 'secondary :size 'xs
+            :icon 'scissors
+            :tooltip "一键波纹剪除检出的嗯/呃/那个/um/uh口癖片段"
+            :on-click (lambda (_e) (reel-model-excise-all-fillers app))))
+         (egaf-ui-button
           "+ 字幕" :id 'reel-cap-add :variant 'secondary :size 'xs
           :icon 'captions
           :on-click (lambda (_e) (reel-model-add-caption-at-playhead app)))
-         (egaf-ui-button
-          "+ 按键" :id 'reel-hud-add :variant 'secondary :size 'xs
-          :icon 'terminal
-          :on-click (lambda (_e) (reel-model-add-hud-at-playhead app)))
-         (egaf-ui-button
-          "+ 章节" :id 'reel-mk-add :variant 'secondary :size 'xs
-          :icon 'clock
-          :on-click (lambda (_e) (reel-model-add-marker-at-playhead app)))
          (unless compact-p
            (list
             (egaf-ui-button
-             "智能分段" :id 'reel-cap-auto :variant 'ghost :size 'xs
-             :icon 'sparkles
-             :on-click (lambda (_e) (reel-model-auto-captions app)))
+             "+ 按键" :id 'reel-hud-add :variant 'ghost :size 'xs
+             :icon 'terminal
+             :on-click (lambda (_e) (reel-model-add-hud-at-playhead app)))
+            (egaf-ui-button
+             "+ 章节" :id 'reel-mk-add :variant 'ghost :size 'xs
+             :icon 'clock
+             :on-click (lambda (_e) (reel-model-add-marker-at-playhead app)))
+            (egaf-ui-button
+             "删词剪片" :id 'reel-cap-textcut-toggle :variant 'ghost :size 'xs
+             :active text-cut-p
+             :tooltip "开启后在 C-x C-q 或文稿 buffer 删掉台词行会同步波纹剪除对应视频"
+             :on-click (lambda (_e) (egaf-update app :text-based-cut #'not)))
             (egaf-ui-button
              "导入 SRT" :id 'reel-cap-import-srt :variant 'ghost :size 'xs
              :icon 'folder
@@ -314,13 +333,21 @@
              :icon 'download
              :on-click (lambda (_e) (reel-model-export-subtitles app)))
             (egaf-ui-button
-             "文本视图" :id 'reel-cap-buf :variant 'ghost :size 'xs
+             "文稿剪片" :id 'reel-cap-buf :variant 'ghost :size 'xs
              :icon 'code
              :on-click (lambda (_e) (reel-open-transcript-buffer app)))))
          (when sel-row
-           (egaf-ui-button
-            "删除" :id 'reel-cap-del :variant 'ghost :size 'xs :icon 'trash
-            :on-click (lambda (_e) (reel-model-delete-selected app)))))
+           (list
+            (when (eq (plist-get sel-row :row-kind) 'caption)
+              (egaf-ui-button
+               "剪除本句画面" :id 'reel-cap-text-cut :variant 'secondary :size 'xs
+               :icon 'scissors
+               :on-click
+               (lambda (_e)
+                 (reel-model-text-cut-caption app (plist-get sel-row :id)))))
+            (egaf-ui-button
+             "仅删字" :id 'reel-cap-del :variant 'ghost :size 'xs :icon 'trash
+             :on-click (lambda (_e) (reel-model-delete-selected app))))))
        :right
        (egaf-ui-search-bar
         :id 'reel-cap-search :input-id 'reel-cap-search-input
@@ -562,6 +589,10 @@
             '((30 "30 FPS") (60 "60 FPS"))
             :bind :export-fps :id 'reel-exp-fps :item-width 64.0))
           (egaf-ui-settings-row
+           "竖屏 / 方屏智能焦点重构图 (Smart Reframe)"
+           (egaf-ui-toggle :id 'reel-exp-reframe :bind :smart-reframe)
+           :description "输出 9:16 竖版或 1:1 方屏时自动跟随运镜与鼠标焦点横移裁切，告别上下大黑边")
+          (egaf-ui-settings-row
            "导出后自动复制文件引用到剪贴板"
            (egaf-ui-toggle :id 'reel-exp-copy :bind :copy-on-export)
            :description "经 macOS furl 校验回读，可直接 Cmd+V 粘贴发送动图与视频"))
@@ -583,10 +614,50 @@
             (egaf-ui-input
              :id 'reel-input-cover-subtitle :bind :cover-subtitle
              :label "封面副标题（用 · 分隔双行）"))))
-       ;; Column 2: 6-Target Render Hub & Verified Artifacts List
+       ;; Column 2: Multi-Platform Render Queue + 6-Target Hub & Artifacts List
        (egaf-vstack :width 'fill :gap 16.0
+         (let ((qtargets (egaf-get app :queue-targets))
+               (qstatus (or (egaf-get app :queue-status) "")))
+           (egaf-ui-settings-section
+            "多平台批量交付矩阵 (Batch Render Queue)"
+            :subtitle "一次勾选后台串行输出 B 站/YouTube 16:9 横屏母带、短视频 9:16 智能重构图竖版、双封面、GIF 与质检表。"
+            :right
+            (egaf-ui-button
+             (if (eq exp-kind 'queue)
+                 (format "队列渲染中 %d%%" (round (* exp-prog 100.0)))
+               "启动批量交付队列")
+             :id 'reel-exp-btn-queue :variant 'cta :size 'xs
+             :icon 'layers :disabled (not (null exp-kind))
+             :on-click (lambda (_e) (reel-run-render-queue app)))
+            (egaf-vstack :width 'fill :padding '(8 12) :gap 8.0
+              (egaf-hstack :width 'fill :gap 6.0 :wrap t
+                (cl-loop
+                 for pair in '((master-16x9 "16:9 横屏母带")
+                               (shorts-9x16 "9:16 竖版重构图")
+                               (covers      "16:9+4:3 双封面")
+                               (gif         "GitHub 预算 GIF")
+                               (qa-sheet    "3x3 分镜质检表"))
+                 for qid = (car pair)
+                 for qlbl = (cadr pair)
+                 for on-p = (alist-get qid qtargets t)
+                 collect
+                 (let ((target-q qid))
+                   (egaf-ui-button
+                    qlbl
+                    :id (intern (format "reel-qtoggle-%s" qid))
+                    :variant (if on-p 'secondary 'ghost)
+                    :active on-p :size 'xs
+                    :on-click
+                    (lambda (_e)
+                      (let ((cp (copy-alist (egaf-untracked (egaf-get app :queue-targets)))))
+                        (setf (alist-get target-q cp nil nil #'eq)
+                              (not (alist-get target-q cp t)))
+                        (egaf-set app :queue-targets cp)))))))
+              (unless (string-empty-p qstatus)
+                (egaf-text qstatus :size 11.0 :font "tabular"
+                           :color (egaf-style-get st :accent))))))
          (egaf-ui-settings-section
-          "一键合成与多产物交付"
+          "单目标即时渲染"
           :right (when exp-kind
                    (egaf-text
                     (format "正在渲染 %s · %d%%"

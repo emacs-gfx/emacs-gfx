@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: multimedia, video, tools, gui, graphics
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.23") (egaf "0.1.18"))
@@ -117,6 +117,34 @@
 ;; Function: reel-cycle-shuttle-rate (&optional app)
 ;; Cycle NLE preview shuttle rate (`1.0x' -> `1.5x' -> `2.0x' -> `1.0x').
 ;;;###autoload (autoload 'reel-cycle-shuttle-rate "reel" nil t)
+;;
+;; Function: reel-shuttle-reverse (&optional app)
+;; Engage or accelerate reverse J-shuttle (`-1.0x' -> `-2.0x' -> `-4.0x').
+;;;###autoload (autoload 'reel-shuttle-reverse "reel" nil t)
+;;
+;; Function: reel-shuttle-stop (&optional app)
+;; Instant K-shuttle stop and exact `1280px' VideoToolbox frame decode.
+;;;###autoload (autoload 'reel-shuttle-stop "reel" nil t)
+;;
+;; Function: reel-shuttle-forward (&optional app)
+;; Engage or accelerate forward L-shuttle (`1.0x' -> `1.5x' -> `2.0x' -> `4.0x').
+;;;###autoload (autoload 'reel-shuttle-forward "reel" nil t)
+;;
+;; Function: reel-transcribe-whisper (&optional app)
+;; Transcribe timeline speech offline with `whisper-cli' word-level timestamps.
+;;;###autoload (autoload 'reel-transcribe-whisper "reel" nil t)
+;;
+;; Function: reel-synthesize-telemetry (&optional app)
+;; Synthesize Auto-Zoom camera, click ripples, and HUDs from cursor telemetry.
+;;;###autoload (autoload 'reel-synthesize-telemetry "reel" nil t)
+;;
+;; Function: reel-prompt-import-lut (&optional app)
+;; Prompt for a `.cube' 3D LUT file and apply live color grading & RGB scopes.
+;;;###autoload (autoload 'reel-prompt-import-lut "reel" nil t)
+;;
+;; Function: reel-run-render-queue (&optional app)
+;; Execute checked multi-platform deliverables (16:9, 9:16 Smart-Reframe, GIF, Covers, QA).
+;;;###autoload (autoload 'reel-run-render-queue "reel" nil t)
 ;;
 ;; Function: reel-toggle-monitor-mute (&optional app)
 ;; Toggle live `mpv' audio monitor mute state on `reel'.
@@ -280,17 +308,30 @@ Resolved via `egaf-resolve-dim'."
            (cur (float (or (egaf-untracked (egaf-get app :playhead)) 0.0)))
            (next (+ cur dt)))
       (puthash app now reel--play-last-ts)
-      (if (>= next stop-at)
-          (progn
-            (egaf-set app :playhead (if (numberp in-pt) (float in-pt) 0.0))
-            (reel--stop-playback app))
+      (cond
+       ;; Reverse J-shuttle (`rate < 0')
+       ((< rate 0.0)
+        (let ((low-pt (if (numberp in-pt) (float in-pt) 0.0)))
+          (if (<= next low-pt)
+              (progn
+                (egaf-set app :playhead low-pt)
+                (egaf-set app :shuttle-rate 1.0)
+                (reel--stop-playback app))
+            (egaf-set app :playhead next)
+            (reel-model-schedule-exact-frame app t))))
+       ;; Forward playback / L-shuttle (`rate > 0')
+       ((>= next stop-at)
+        (egaf-set app :playhead (if (numberp in-pt) (float in-pt) 0.0))
+        (egaf-set app :shuttle-rate 1.0)
+        (reel--stop-playback app))
+       (t
         (egaf-set app :playhead next)
         (let* ((mapped (reel-model-output-to-source
                         (egaf-untracked (egaf-get app :clips)) next dur))
                (cid (plist-get (cdr mapped) :id)))
           (unless (eq cid (gethash app reel--play-last-clip))
             (puthash app cid reel--play-last-clip)
-            (reel-model-sync-monitor app)))))))
+            (reel-model-sync-monitor app))))))))
 
 (defun reel-toggle-play (&optional app)
   "Toggle live stage preview playback and `mpv' audio monitoring on APP."
@@ -321,13 +362,70 @@ Resolved via `egaf-resolve-dim'."
   (interactive)
   (when-let* ((a (or app (egaf-app-find 'reel))))
     (let* ((cur (float (or (egaf-untracked (egaf-get a :shuttle-rate)) 1.0)))
-           (next (cond ((< cur 1.2) 1.5)
+           (next (cond ((< cur 0.0) 1.0)
+                       ((< cur 1.2) 1.5)
                        ((< cur 1.8) 2.0)
                        (t 1.0))))
       (egaf-set a :shuttle-rate next)
       (reel-model-sync-monitor a)
       (egaf-ui-notify a (format "监听穿梭速度: %.2gx" next)
                       :variant 'info :duration 1.4))))
+
+(defun reel--start-shuttle-clock (a rate)
+  "Start or update bi-directional shuttle playback on APP A at RATE."
+  (egaf-set a :card-preview nil)
+  (egaf-set a :shuttle-rate rate)
+  (when-let* ((old (gethash a reel--play-timers)))
+    (remhash a reel--play-timers)
+    (when (timerp old) (ignore-errors (cancel-timer old))))
+  (puthash a (float-time) reel--play-last-ts)
+  (remhash a reel--play-last-clip)
+  (egaf-set a :playing t)
+  (if (< rate 0.0)
+      ;; Pause mpv audio during reverse shuttle and stream VideoToolbox scrub frames
+      (let ((w (reel-model-ensure-worker a)))
+        (egaf-worker-call w "player_sync" '(:playing :false) #'ignore :timeout 1.5))
+    (reel-model-sync-monitor a))
+  (puthash a (run-at-time 0.033 0.033 #'reel--tick-playback a)
+           reel--play-timers))
+
+(defun reel-shuttle-reverse (&optional app)
+  "Engage or accelerate reverse J-shuttle (`-1.0x' -> `-2.0x' -> `-4.0x')."
+  (interactive)
+  (when-let* ((a (or app (egaf-app-find 'reel))))
+    (let* ((playing (egaf-untracked (egaf-get a :playing)))
+           (cur (float (or (egaf-untracked (egaf-get a :shuttle-rate)) 1.0)))
+           (ph (float (or (egaf-untracked (egaf-get a :playhead)) 0.0)))
+           (dur (max 0.5 (float (or (egaf-untracked (egaf-get a :out-duration)) 10.0))))
+           (next (cond ((not (and playing (< cur 0.0))) -1.0)
+                       ((> cur -1.5) -2.0)
+                       (t -4.0))))
+      (when (<= ph 0.05)
+        (egaf-set a :playhead dur))
+      (reel--start-shuttle-clock a next)
+      (egaf-ui-notify a (format "J 倒放穿梭: %.1fx" next)
+                      :variant 'info :duration 1.2))))
+
+(defun reel-shuttle-stop (&optional app)
+  "Instant K-shuttle stop and exact `1280px' VideoToolbox frame decode."
+  (interactive)
+  (when-let* ((a (or app (egaf-app-find 'reel))))
+    (egaf-set a :shuttle-rate 1.0)
+    (reel--stop-playback a)))
+
+(defun reel-shuttle-forward (&optional app)
+  "Engage or accelerate forward L-shuttle (`1.0x' -> `1.5x' -> `2.0x' -> `4.0x')."
+  (interactive)
+  (when-let* ((a (or app (egaf-app-find 'reel))))
+    (let* ((playing (egaf-untracked (egaf-get a :playing)))
+           (cur (float (or (egaf-untracked (egaf-get a :shuttle-rate)) 1.0)))
+           (next (cond ((not (and playing (> cur 0.0))) 1.0)
+                       ((< cur 1.2) 1.5)
+                       ((< cur 1.8) 2.0)
+                       (t 4.0))))
+      (reel--start-shuttle-clock a next)
+      (egaf-ui-notify a (format "L 正放穿梭: %.2gx" next)
+                      :variant 'info :duration 1.2))))
 
 (defun reel-toggle-monitor-mute (&optional app)
   "Toggle live `mpv' audio monitor mute state on APP."
@@ -436,6 +534,123 @@ Resolved via `egaf-resolve-dim'."
     (when (and (stringp picked) (file-regular-p picked))
       (reel-model-import-subtitles a picked))))
 
+(defun reel-prompt-import-lut (&optional app)
+  "Prompt for a `.cube' 3D LUT file and apply live grading & RGB scopes."
+  (interactive)
+  (let* ((a (or app (egaf-app-ensure 'reel)))
+         (lut-dir (expand-file-name
+                   "emacs-gfx/reel/luts/"
+                   (or (getenv "XDG_CACHE_HOME") (expand-file-name "~/.cache"))))
+         (start-dir (if (file-directory-p lut-dir) lut-dir default-directory))
+         (picked (read-file-name
+                  "加载达芬奇 3D LUT (.cube): "
+                  start-dir nil t nil
+                  (lambda (f)
+                    (or (file-directory-p f)
+                        (string-suffix-p ".cube" (downcase f)))))))
+    (when (and (stringp picked) (file-regular-p picked))
+      (reel-model-apply-lut a picked))))
+
+(defun reel-transcribe-whisper (&optional app)
+  "Transcribe timeline speech offline with `whisper-cli' word-level timestamps."
+  (interactive)
+  (when-let* ((a (or app (egaf-app-ensure 'reel))))
+    (reel-model-transcribe-whisper a "auto")))
+
+(defun reel-synthesize-telemetry (&optional app)
+  "Synthesize Auto-Zoom camera, click ripples, and HUDs from cursor telemetry."
+  (interactive)
+  (when-let* ((a (or app (egaf-app-ensure 'reel))))
+    (reel-model-synthesize-telemetry a)))
+
+(defun reel-run-render-queue (&optional app)
+  "Execute checked multi-platform deliverables in the background render queue."
+  (interactive)
+  (when-let* ((a (or app (egaf-app-ensure 'reel))))
+    (reel-model-run-batch-queue a)))
+
+(defun reel--parse-mmss-sec (mmss)
+  "Parse `MM:SS.d' timestamp string MMSS to float seconds."
+  (when (and (stringp mmss)
+             (string-match "\\`\\([0-9]+\\):\\([0-9]+\\(?:\\.[0-9]+\\)?\\)\\'" mmss))
+    (+ (* 60.0 (string-to-number (match-string 1 mmss)))
+       (string-to-number (match-string 2 mmss)))))
+
+(defun reel--transcript-jump-at-point ()
+  "Jump `reel' playhead to the timestamp on the current transcript line."
+  (when-let* ((a (egaf-app-find 'reel)))
+    (save-excursion
+      (beginning-of-line)
+      (when (re-search-forward "\\[\\([0-9]+:[0-9.]+\\)" (line-end-position) t)
+        (when-let* ((sec (reel--parse-mmss-sec (match-string 1))))
+          (reel-shuttle-stop a)
+          (egaf-set a :playhead sec)
+          (reel-model-schedule-exact-frame a)
+          (message "Reel 播放头已跳转至 %s" (match-string 1)))))))
+
+(defun reel--transcript-cut-line-at-point ()
+  "Delete current subtitle line and ripple-cut its video slice on `reel'."
+  (when-let* ((a (egaf-app-find 'reel)))
+    (let ((line (buffer-substring-no-properties
+                 (line-beginning-position) (line-end-position))))
+      (if (not (string-match "\\[\\([0-9]+:[0-9.]+\\) -> \\([0-9]+:[0-9.]+\\)\\]" line))
+          (user-error "请将光标移至带 `[MM:SS.d -> MM:SS.d]' 的台词行")
+        (let ((s (reel--parse-mmss-sec (match-string 1 line)))
+              (e (reel--parse-mmss-sec (match-string 2 line)))
+              (inhibit-read-only t))
+          (when (and s e (reel-model-excise-time-range a s e "已从文稿删句并波纹剪片"))
+            (delete-region (line-beginning-position)
+                           (min (point-max) (1+ (line-end-position))))))))))
+
+(defun reel--transcript-commit-buffer ()
+  "Sync edited `*Reel Transcript*' subtitles and ripple-cut deleted lines."
+  (when-let* ((a (egaf-app-find 'reel)))
+    (let ((orig-caps (egaf-untracked (egaf-get a :captions)))
+          (surviving-ranges nil)
+          (updated-caps nil))
+      (save-excursion
+        (goto-char (point-min))
+        (while (re-search-forward
+                "^- \\[\\([0-9]+:[0-9.]+\\) -> \\([0-9]+:[0-9.]+\\)\\] \\(.*\\)$"
+                nil t)
+          (let* ((s (reel--parse-mmss-sec (match-string 1)))
+                 (e (reel--parse-mmss-sec (match-string 2)))
+                 (body (string-trim (match-string 3))))
+            (unless (string-prefix-p "`" body)
+              (let* ((parts (split-string body " | "))
+                     (p1 (string-trim (or (car parts) "")))
+                     (p2 (string-trim (string-join (cdr parts) " | "))))
+                (push (cons s e) surviving-ranges)
+                (push (list :id (reel-model-next-id a "cap")
+                            :start s :end e
+                            :primary p1 :secondary p2)
+                      updated-caps))))))
+      (egaf-set a :captions (nreverse updated-caps))
+      ;; Any original caption whose interval disappeared gets ripple-cut when text-based-cut is on!
+      (when (egaf-untracked (egaf-get a :text-based-cut t))
+        (let ((deleted nil))
+          (dolist (oc orig-caps)
+            (let ((os (float (or (plist-get oc :start) 0.0)))
+                  (oe (float (or (plist-get oc :end) 0.0))))
+              (unless (cl-some (lambda (pair)
+                                 (and (< (abs (- (car pair) os)) 0.15)
+                                      (< (abs (- (cdr pair) oe)) 0.15)))
+                               surviving-ranges)
+                (push (cons os oe) deleted))))
+          (dolist (d (sort deleted (lambda (x y) (> (car x) (car y)))))
+            (reel-model-excise-time-range a (car d) (cdr d)))))
+      (message "已同步文稿修改至 Reel 时间轴"))))
+
+(defvar-keymap reel--transcript-mode-map
+  :doc "Keymap for `*Reel Transcript*' interactive text-based video editing."
+  "C-c C-j" (lambda () (interactive) (reel--transcript-jump-at-point))
+  "C-c C-k" (lambda () (interactive) (reel--transcript-cut-line-at-point))
+  "C-c C-c" (lambda () (interactive) (reel--transcript-commit-buffer)))
+
+(define-derived-mode reel--transcript-mode text-mode "Reel-Transcript"
+  "Editable transcript buffer synced with `reel' text-based ripple cutting."
+  :interactive nil)
+
 (defun reel-open-transcript-buffer (&optional app)
   "Project `reel' chapters, subtitles, and HUD cues into `*Reel Transcript*'."
   (interactive)
@@ -444,7 +659,8 @@ Resolved via `egaf-resolve-dim'."
            (markers (egaf-untracked (egaf-get a :markers)))
            (captions (egaf-untracked (egaf-get a :captions)))
            (huds (egaf-untracked (egaf-get a :keys-hud)))
-           (lines (list (format "# Reel Transcript & Chapters: %s\n" title))))
+           (lines (list (format "# Reel Transcript & Chapters: %s" title)
+                        "# Keys: C-c C-j 跳帧预览 · C-c C-k 删句并波纹剪片 · C-c C-c 批量提交删改\n")))
       (when markers
         (push "## Chapters\n" lines)
         (dolist (m markers)
@@ -470,8 +686,14 @@ Resolved via `egaf-resolve-dim'."
                         (reel-model-format-time (plist-get h :end) t)
                         (or (plist-get h :keys) ""))
                 lines)))
-      (egaf-open-text-view "*Reel Transcript*"
-                           (string-join (nreverse lines) "\n")))))
+      (let ((buf (get-buffer-create "*Reel Transcript*")))
+        (with-current-buffer buf
+          (let ((inhibit-read-only t))
+            (erase-buffer)
+            (insert (string-join (nreverse lines) "\n") "\n")
+            (goto-char (point-min))
+            (reel--transcript-mode)))
+        (pop-to-buffer buf)))))
 
 (defun reel-save-project (&optional app)
   "Atomically save the active non-destructive NLE project to `.reel.json'."
@@ -698,6 +920,8 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
           :ripple-lock t
           :safe-grid nil
           :card-preview nil
+          :trim-preview nil
+          :dual-trim-pinned nil
           :in-point nil
           :out-point nil
           :exact-frame nil
@@ -725,6 +949,10 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
           :keys-hud (plist-get defaults :keys-hud)
           :annotations (plist-get defaults :annotations)
           :markers (plist-get defaults :markers)
+          :clicks nil
+          :text-based-cut t
+          :asr-running nil
+          :detected-fillers nil
           :selected-kind 'stage
           :selected-id nil
           :caption-query ""
@@ -737,8 +965,14 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
           :radius 14.0
           :shadow 'floating
           :window-bar t
-          ;; Non-destructive Color Grading
+          :smart-reframe t
+          ;; Non-destructive Color Grading, `.cube' 3D LUT & Scopes
           :color-preset 'crisp-ui
+          :lut-file ""
+          :lut-title ""
+          :builtin-luts nil
+          :scopes-rgb nil
+          :scopes-loudness nil
           :brightness 0.0
           :contrast 1.0
           :saturation 1.0
@@ -777,6 +1011,12 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
           :export-codec 'h264
           :export-fps 60
           :copy-on-export t
+          :queue-targets '((master-16x9 . t)
+                           (shorts-9x16 . t)
+                           (covers . t)
+                           (gif . t)
+                           (qa-sheet . t))
+          :queue-status ""
           :cover-style 'editorial
           :cover-badge "EMACS GFX · REEL"
           :cover-title "Reel · 产品级录屏包装与多轨剪辑"
@@ -789,15 +1029,19 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
           :exports nil)))
 
 (defun reel--on-dom-commit (app diff-results)
-  "Reconcile `C-x C-q' live `egaf-dom' edits on `captions' back to APP."
+  "Reconcile `C-x C-q' live `egaf-dom' edits on `captions' back to APP.
+When `:text-based-cut' is active, deleting a caption row also ripple-cuts V1."
   (when (eq (egaf-app-name app) 'reel)
     (dolist (entry diff-results)
       (when (eq (plist-get entry :collection) 'captions)
-        (let* ((drafts (plist-get entry :items))
+        (let* ((orig-caps (egaf-untracked (egaf-get app :captions)))
+               (drafts (plist-get entry :items))
                (keep-caps nil)
                (keep-huds nil)
-               (keep-mks nil))
+               (keep-mks nil)
+               (surviving-ids (make-hash-table :test #'equal)))
           (dolist (row drafts)
+            (puthash (plist-get row :id) t surviving-ids)
             (pcase (plist-get row :row-kind)
               ('hud
                (push (list :id (plist-get row :id)
@@ -821,7 +1065,16 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
           (egaf-batch
             (egaf-set app :captions (nreverse keep-caps))
             (egaf-set app :keys-hud (nreverse keep-huds))
-            (egaf-set app :markers (nreverse keep-mks))))))))
+            (egaf-set app :markers (nreverse keep-mks)))
+          (when (egaf-untracked (egaf-get app :text-based-cut t))
+            (let ((excise-spans nil))
+              (dolist (oc orig-caps)
+                (unless (gethash (plist-get oc :id) surviving-ids)
+                  (push (cons (float (or (plist-get oc :start) 0.0))
+                              (float (or (plist-get oc :end) 0.0)))
+                        excise-spans)))
+              (dolist (sp (sort excise-spans (lambda (a b) (> (car a) (car b)))))
+                (reel-model-excise-time-range app (car sp) (cdr sp))))))))))
 
 (defun reel--on-global-mute (muted)
   "Honor `egfx-audio-mute-hook' Boss-Key mute across any live `reel' instance."
@@ -836,7 +1089,8 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
     (add-hook 'egfx-audio-mute-hook #'reel--on-global-mute))
   (when (string-empty-p (or (egaf-untracked (egaf-get app :source-file)) ""))
     (reel-load-demo app t))
-  (reel-refresh-targets app))
+  (reel-refresh-targets app)
+  (reel-model-refresh-scopes app))
 
 (defun reel--on-unmount (app)
   "Stop playback clock, quit `mpv' monitor, and terminate `reel-worker'."
@@ -844,8 +1098,13 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
   (reel-model-stop-worker app))
 
 (defun reel--on-escape (app)
-  "Clear card preview, pause playback, or reset selection before `q' quits."
+  "Clear card/trim preview, pause playback, or reset selection before `q'."
   (cond
+   ((egaf-untracked (egaf-get app :dual-trim-pinned))
+    (egaf-batch
+      (egaf-set app :dual-trim-pinned nil)
+      (egaf-set app :trim-preview nil))
+    t)
    ((egaf-untracked (egaf-get app :card-preview))
     (egaf-set app :card-preview nil)
     t)
@@ -888,7 +1147,23 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
    (list :play-pause #'reel-toggle-play
          :doc "播放或暂停 60 FPS 舞台预览与原声监听" :keys "SPC")
    (list :shuttle #'reel-cycle-shuttle-rate
-         :doc "切换预览穿梭监听倍速 (1x / 1.5x / 2x)" :keys "L")
+         :doc "切换预览穿梭监听倍速 (1x / 1.5x / 2x)")
+   (list :shuttle-rev #'reel-shuttle-reverse
+         :doc "J 键倒放变速穿梭 (-1x / -2x / -4x)" :keys "j")
+   (list :shuttle-stop #'reel-shuttle-stop
+         :doc "K 键急停并解码 1280px 精确帧" :keys "k")
+   (list :shuttle-fwd #'reel-shuttle-forward
+         :doc "L 键正放变速穿梭 (1x / 1.5x / 2x / 4x)" :keys "l")
+   (list :dual-trim #'reel-model-toggle-dual-trim
+         :doc "切换切点左右出点/入点双联修剪监视器" :keys "T")
+   (list :whisper-asr #'reel-transcribe-whisper
+         :doc "离线 whisper.cpp (Metal) 词级语音转写" :keys "W")
+   (list :telemetry-cam #'reel-synthesize-telemetry
+         :doc "从光标点击遥测/画面热点生成运镜与点击波纹" :keys "Y")
+   (list :import-lut #'reel-prompt-import-lut
+         :doc "加载 .cube 3D LUT 并刷新 RGB 示波器" :keys "D")
+   (list :render-queue #'reel-run-render-queue
+         :doc "启动多平台批量交付队列 (16:9 + 9:16 + GIF + 封面)" :keys "Q")
    (list :mute-monitor #'reel-toggle-monitor-mute
          :doc "切换舞台 mpv 同步原声监听静音" :keys "M")
    (list :quick-jump (lambda (_a) (reel-quick-jump))
@@ -1050,7 +1325,13 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
     ("J" "快速跳转 Omnibox" :action :quick-jump))
    ("多轨剪辑与视觉标注"
     ("SPC" "播放 / 暂停监听"  :action :play-pause)
-    ("L"   "切换监听倍速"     :action :shuttle)
+    ("j"   "J 倒放变速穿梭"   :action :shuttle-rev)
+    ("k"   "K 急停定帧"       :action :shuttle-stop)
+    ("l"   "L 正放变速穿梭"   :action :shuttle-fwd)
+    ("T"   "双联修剪监视器"   :action :dual-trim)
+    ("W"   "Whisper 词级听写" :action :whisper-asr)
+    ("Y"   "光标遥测生成运镜" :action :telemetry-cam)
+    ("D"   "加载 .cube LUT"   :action :import-lut)
     ("M"   "静音 / 开启监听"  :action :mute-monitor)
     ("s"   "在播放头分割片段" :action :split)
     ("d"   "复制当前选中项"   :action :duplicate)
@@ -1072,6 +1353,7 @@ When INITIAL-ONLY is non-nil, skip applying if real media was already loaded."
     ("+" "追加新视频片段"       :action :append-media)
     ("o" "替换主视频素材"       :action :import)
     ("R" "开始 / 停止录屏"      :action :record)
+    ("Q" "启动多端批量交付队列" :action :render-queue)
     ("e" "渲染 60FPS 大师 MP4"  :action :export-mp4)
     ("p" "极速渲染 540p 预演片" :action :export-proxy)
     ("G" "导出体积自适应 GIF"   :action :export-gif)

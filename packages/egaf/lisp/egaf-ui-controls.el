@@ -1980,6 +1980,7 @@ Each item in ITEMS is `(ID LABEL FILL)' or `(:id ID :label L :fill F)'."
 (egaf-defcomponent egaf-ui-timeline (&key (duration 10.0) (playhead 0.0) bind
                                           (zoom 1.0) scroll-sec
                                           in-point out-point markers
+                                          snap-points (snap-tolerance 0.16)
                                           tracks selected-id
                                           (header-width 96.0) (ruler-height 22.0)
                                           (track-gap 4.0)
@@ -1993,9 +1994,10 @@ TRACKS is a list of track plists:
   `(:id ID :title STR :icon SYM :kind clips|waveform|keyframes|markers
     :height PX :color HEX :items (...) :bins [...] :silences ((S . E)))'
 Optional IN-POINT / OUT-POINT highlight an active sub-range on the ruler,
-MARKERS renders chapter pins `((:id ID :sec SEC :label L))', and ON-ITEM-DRAG
-`(lambda (entry track-id mode new-start new-end phase))' enables direct mouse
-drag-move and left/right edge trimming on timeline bars."
+MARKERS renders chapter pins `((:id ID :sec SEC :label L))', SNAP-POINTS
+magnetically snaps dragged edges within SNAP-TOLERANCE seconds, and
+ON-ITEM-DRAG `(lambda (entry track-id mode new-start new-end phase))' enables
+direct mouse drag-move and left/right edge trimming on timeline bars."
   (let* ((st (egaf-ui--st style))
          (eff-bind (egaf-ui--resolve-bind bind))
          (dur (max 0.5 (float (or duration 10.0))))
@@ -2004,6 +2006,9 @@ drag-move and left/right edge trimming on timeline bars."
          (win-span (/ dur zm))
          (pan-sig (egaf-use-signal :pan nil))
          (drag-sig (egaf-use-signal :item-drag nil))
+         (snap-sig (egaf-use-signal :snap-sec nil))
+         (active-snap (egaf-sig-get snap-sig))
+         (snap-tol (/ (max 0.02 (float (or snap-tolerance 0.16))) (sqrt zm)))
          (eff-scroll (or scroll-sec (egaf-sig-get pan-sig)))
          (win-start (if (and (> zm 1.001) (numberp eff-scroll))
                         (max 0.0 (min (- dur win-span) (float eff-scroll)))
@@ -2325,16 +2330,43 @@ drag-move and left/right edge trimming on timeline bars."
                             (dsec (* (/ (- gx x0) px-w) sec-w))
                             (min-len 0.25)
                             (ns s0)
-                            (ne e0))
+                            (ne e0)
+                            (snapped-at nil)
+                            (find-snap
+                             (lambda (cand)
+                               (let ((best nil)
+                                     (best-d snap-tol))
+                                 (dolist (sp snap-points)
+                                   (when (numberp sp)
+                                     (let ((d (abs (- (float sp) cand))))
+                                       (when (<= d best-d)
+                                         (setq best-d d
+                                               best (float sp))))))
+                                 best))))
                        (pcase mode
                          ('trim-start
-                          (setq ns (max 0.0 (min (- e0 min-len) (+ s0 dsec)))))
+                          (setq ns (max 0.0 (min (- e0 min-len) (+ s0 dsec))))
+                          (when-let* ((sp (funcall find-snap ns)))
+                            (when (<= sp (- e0 min-len))
+                              (setq ns sp snapped-at sp))))
                          ('trim-end
-                          (setq ne (min dur (max (+ s0 min-len) (+ e0 dsec)))))
+                          (setq ne (min dur (max (+ s0 min-len) (+ e0 dsec))))
+                          (when-let* ((sp (funcall find-snap ne)))
+                            (when (>= sp (+ s0 min-len))
+                              (setq ne sp snapped-at sp))))
                          (_
                           (let ((len (- e0 s0)))
                             (setq ns (max 0.0 (min (- dur len) (+ s0 dsec)))
-                                  ne (+ ns len)))))
+                                  ne (+ ns len))
+                            (if-let* ((sp-s (funcall find-snap ns)))
+                                (setq ns (max 0.0 (min (- dur len) sp-s))
+                                      ne (+ ns len)
+                                      snapped-at ns)
+                              (when-let* ((sp-e (funcall find-snap ne)))
+                                (setq ne (min dur (max len sp-e))
+                                      ns (- ne len)
+                                      snapped-at ne))))))
+                       (egaf-sig-set snap-sig (unless (eq phase 'end) snapped-at))
                        (funcall on-item-drag item-ref track-ref mode ns ne phase)
                        (when (eq phase 'end)
                          (egaf-sig-set drag-sig nil)))))
@@ -2387,6 +2419,15 @@ drag-move and left/right edge trimming on timeline bars."
                      :pointer-events 'none
              (egaf-text (funcall fmt hsec) :size 9.5 :font num-fnt
                         :color (egaf-ui--tok st :text) :ellipsis nil)))))
+      ;; 3b. Active Magnetic Snap Guideline
+      (when (numberp active-snap)
+        (let ((sf (funcall sec->frac active-snap)))
+          (when (and (>= sf 0.0) (<= sf 1.0))
+            (egaf-box :position 'absolute
+                      :left (list :calc '- (list :ratio sf) 0.75)
+                      :top 0.0 :width 1.5 :height total-lane-h
+                      :bg (or (egaf-ui--tok st :warning) accent)
+                      :pointer-events 'none))))
       ;; 4. Live Playhead Cursor spanning ruler + all tracks
       (when play-vis-p
         (let ((cf (max 0.0 (min 1.0 play-frac))))
