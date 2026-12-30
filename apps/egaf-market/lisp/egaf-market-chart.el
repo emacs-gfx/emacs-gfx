@@ -648,11 +648,12 @@ or missing segments."
                           up-color down-color decimals bg-col
                           (round (* w 2.0)) (round (* h 2.0))))
               (cached (egaf-untracked (egaf-value cmd-cache))))
-         (if (or (= total 0) (and cached (equal (car cached) ckey)))
-             (progn
-               (when cached
-                 (egaf-untracked (egaf-set-value geom-ref (cadr cached))))
-               (and cached (cddr cached)))
+         (cond
+          ((= total 0) nil)
+          ((and cached (equal (car cached) ckey))
+           (egaf-untracked (egaf-set-value geom-ref (cadr cached)))
+           (cddr cached))
+          (t
            (let* ((cmds nil)
                   (axis-w (if (< w 460.0) 50.0 60.0))
                   (plot-w (max 60.0 (- w axis-w 4.0)))
@@ -1611,7 +1612,7 @@ or missing segments."
                    (egaf-untracked
                      (egaf-set-value geom-ref geom)
                      (egaf-set-value cmd-cache (cons ckey (cons geom built))))
-                   built))))))))))
+                   built)))))))))))
 
 (egaf-defcomponent egaf-market-chart-live-tip (&key bar-vec-ref geom-ref tail-bar
                                                     mode prev-close main-ind sub-ind

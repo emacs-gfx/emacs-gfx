@@ -947,6 +947,9 @@ into VISIBLE without ever exceeding the single-row width budget."
               (wb-col (egaf-market-ui--delta-color app st wb))
               (wc-col (egaf-market-ui--delta-color app st wc))
               (mcol (funcall px-col last-px))
+              (f5-loading (egaf-get app :f5-loading nil))
+              (kl-loading (egaf-get app :loading nil))
+              (ticks-loading (egaf-get app :dock-ticks-loading nil))
               (asks-h (if asks (* 19.0 (length asks)) 22.0))
               (bids-h (* 19.0 (length bids)))
               (book-h (+ 8.0 27.5 asks-h 29.0 bids-h 84.0 6.0))
@@ -1093,8 +1096,12 @@ into VISIBLE without ever exceeding the single-row width budget."
                          (cmds nil))
                     (egaf-untracked (egaf-set-value tick-vis-ref vis-rows))
                     (if (null slice)
-                        (push (list :text :x pad-x :y 12.0 :text "等待今日实时成交明细…"
-                                    :size 10.0 :color muted-col :valign 'middle)
+                        (push (list :text :x pad-x :y 12.0
+                                    :text (if (or ticks-loading f5-loading kl-loading)
+                                              "正在同步今日逐笔成交明细…"
+                                            "等待今日实时成交明细…")
+                                    :size 10.0 :color (if (or ticks-loading f5-loading kl-loading) acc-col muted-col)
+                                    :valign 'middle)
                               cmds)
                       (let ((tk-px-x (+ pad-x (* inner-w 0.56)))
                             (tk-arr-x (+ pad-x (* inner-w 0.56) 9.0)))
@@ -1180,8 +1187,12 @@ into VISIBLE without ever exceeding the single-row width budget."
                     (setq y (+ y 21.0))
                     (if (null asks)
                         (progn
-                          (push (list :text :x pad-x :y (+ y 8.0) :text "暂无五档委卖盘口"
-                                      :size 9.8 :color muted-col :valign 'middle)
+                          (push (list :text :x pad-x :y (+ y 8.0)
+                                      :text (if (or f5-loading kl-loading)
+                                                "正在同步五档买卖盘口…"
+                                              "暂无五档委卖盘口")
+                                      :size 9.8 :color (if (or f5-loading kl-loading) acc-col muted-col)
+                                      :valign 'middle)
                                 cmds)
                           (setq y (+ y row-h)))
                       (dolist (lv asks)
@@ -1283,8 +1294,12 @@ into VISIBLE without ever exceeding the single-row width budget."
                   ;; 2. Asks 卖5..卖1
                   (if (null asks)
                       (progn
-                        (push (list :text :x pad-x :y (+ y 9.0) :text "暂无五档委卖盘口"
-                                    :size 10.5 :color muted-col :valign 'middle)
+                        (push (list :text :x pad-x :y (+ y 9.0)
+                                    :text (if (or f5-loading kl-loading)
+                                              "正在同步五档买卖盘口…"
+                                            "暂无五档委卖盘口")
+                                    :size 10.5 :color (if (or f5-loading kl-loading) acc-col muted-col)
+                                    :valign 'middle)
                               cmds)
                         (setq y (+ y 22.0)))
                     (dolist (lv asks)
@@ -1478,12 +1493,13 @@ into VISIBLE without ever exceeding the single-row width budget."
               ('limitradar (egaf-market-ui--render-f5-limitradar-sub app st sym q f5))
               (_           (egaf-market-ui--render-f5-brief-sub app st sym q f5)))))))))))
 
-(defun egaf-market-ui--sec-hdr (title st &optional right-text)
+(defun egaf-market-ui--sec-hdr (title st &optional right-text syncing-p)
   "Render calm, non-button section header for right-dock `盘口' cards."
   (egaf-hstack :width 'fill :justify 'between :align 'center
     (egaf-text title :size 10.5 :weight 'bold :color (egaf-style-get st :text))
     (when (and (stringp right-text) (not (string-empty-p right-text)))
-      (egaf-text right-text :size 9.5 :color (egaf-style-get st :text-muted)))))
+      (egaf-text right-text :size 9.5
+                 :color (egaf-style-get st (if syncing-p :accent :text-muted))))))
 
 (defun egaf-market-ui--two-col-kv-grid (pairs st nfont)
   "Render compact 2-column `(LABEL VALUE COLOR)' matrix with Gestalt separation."
@@ -1637,24 +1653,62 @@ into VISIBLE without ever exceeding the single-row width budget."
          (txt-col (egaf-style-get st :text))
          (sec-col (egaf-style-get st :text-secondary))
          (muted-col (egaf-style-get st :text-muted))
+         (f5-loading (egaf-get app :f5-loading nil))
+         (kl-loading (egaf-get app :loading nil))
+         (brief-loading (egaf-get app :brief-loading nil))
+         (pending-str (if (or f5-loading kl-loading) "同步中" "—"))
          (raw-br (egaf-get app :stock-brief))
          (br (and (consp raw-br) (equal (plist-get raw-br :symbol) sym) raw-br))
          (last-px (plist-get q :last))
          (dec (egaf-market-ui--price-decimals last-px (plist-get q :decimals)))
+         (has-stage (or (numberp (plist-get f5 :chg_3d))
+                        (numberp (plist-get f5 :chg_5d))
+                        (numberp (plist-get f5 :high_52w))
+                        (numberp (plist-get f5 :hist_high))))
          (pct-cell
           (lambda (lbl val)
             (list lbl
-                  (if (numberp val) (egaf-market-ui--fmt-pct val) "—")
+                  (if (numberp val) (egaf-market-ui--fmt-pct val) pending-str)
                   (if (numberp val)
                       (egaf-market-ui--delta-color app st val)
                     muted-col))))
+         (px-cell
+          (lambda (lbl val col)
+            (list lbl
+                  (if (and (numberp val) (> val 0))
+                      (egaf-market-ui--fmt-price val dec)
+                    pending-str)
+                  (if (and (numberp val) (> val 0)) col muted-col))))
          (peers (plist-get br :live_peers))
-         (top-bds (seq-take
-                   (or (append (last (plist-get br :industry_boards) 2)
-                               (seq-take (plist-get br :concept_boards) 2))
-                       (plist-get br :boards))
-                   4))
+         (top-bds (let* ((inds (plist-get br :industry_boards))
+                         (cons (plist-get br :concept_boards))
+                         (pick-live (lambda (lst n)
+                                      (let ((with-pct (cl-remove-if-not
+                                                       (lambda (b) (numberp (plist-get b :change_pct)))
+                                                       lst))
+                                            (no-pct (cl-remove-if
+                                                     (lambda (b) (numberp (plist-get b :change_pct)))
+                                                     lst)))
+                                        (seq-take (append with-pct no-pct) n)))))
+                    (seq-take
+                     (or (append (funcall pick-live (reverse inds) 2)
+                                 (funcall pick-live cons 2))
+                         (funcall pick-live (plist-get br :boards) 4)
+                         (append
+                          (when (and (stringp (plist-get f5 :industry))
+                                     (not (string-empty-p (plist-get f5 :industry))))
+                            (list (list :code (or (plist-get f5 :industry_code) "")
+                                        :name (plist-get f5 :industry)
+                                        :kind "industry")))
+                          (mapcar (lambda (c) (list :code "" :name c :kind "concept"))
+                                  (seq-take (plist-get f5 :concepts) 3))))
+                     4)))
          (float-sh (plist-get f5 :float_shares))
+         (tot-sh (plist-get f5 :total_shares))
+         (has-cap-val (or (and (numberp float-sh) (> float-sh 0))
+                          (and (numberp tot-sh) (> tot-sh 0))
+                          (numberp (plist-get f5 :pe_dyn))
+                          (numberp (plist-get f5 :pe_static))))
          (strat-sh (plist-get br :strategic_shares))
          (free-sh (and (numberp float-sh) (> float-sh 0)
                        (max (* 0.15 float-sh)
@@ -1672,45 +1726,66 @@ into VISIBLE without ever exceeding the single-row width budget."
                      ((and free-sh (> free-sh 0) (numberp vol-raw) (> vol-raw 0))
                       (* 100.0 (/ (* (float vol-raw) lot-mult) (float free-sh))))
                      (t nil)))
+         (eq-like-p (and (stringp sym)
+                         (not (string-match-p "\\`\\(sh000\\|sz399\\|bj899\\|fx_\\|nf_\\)" (downcase sym)))))
          (hk-peer (plist-get f5 :hk_peer_code)))
     (egaf-vstack :id 'mkt-f5-brief-root :width 'fill :padding '(8 10) :gap 10.0
       ;; 1. Multi-Horizon Stage Returns & 52-Week / All-Time Extremes (`阶段表现与历史极值')
       (egaf-vstack :width 'fill :gap 6.0 :padding '(0 0 8 0)
                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-        (egaf-market-ui--sec-hdr "阶段表现与历史极值" st "前复权")
-        (egaf-market-ui--two-col-kv-grid
-         (list (funcall pct-cell "3日涨幅"  (plist-get f5 :chg_3d))
-               (funcall pct-cell "5日涨幅"  (plist-get f5 :chg_5d))
-               (funcall pct-cell "10日涨幅" (plist-get f5 :chg_10d))
-               (funcall pct-cell "20日涨幅" (plist-get f5 :chg_20d))
-               (funcall pct-cell "60日涨幅" (plist-get f5 :chg_60d))
-               (funcall pct-cell "近半年"   (plist-get f5 :chg_120d))
-               (funcall pct-cell "近1年"    (plist-get f5 :chg_1y))
-               (funcall pct-cell "今年以来" (plist-get f5 :chg_ytd))
-               (list "52周最高" (egaf-market-ui--fmt-price (plist-get f5 :high_52w) dec) up-col)
-               (list "52周最低" (egaf-market-ui--fmt-price (plist-get f5 :low_52w) dec) dn-col)
-               (list "历史最高" (egaf-market-ui--fmt-price (plist-get f5 :hist_high) dec) txt-col)
-               (list "历史最低" (egaf-market-ui--fmt-price (plist-get f5 :hist_low) dec) sec-col))
-         st nfont))
+        (egaf-market-ui--sec-hdr
+         "阶段表现与历史极值" st
+         (if (or f5-loading kl-loading) "正在同步最新…" "前复权")
+         (or f5-loading kl-loading))
+        (if (and (not has-stage) (or f5-loading kl-loading))
+            (egaf-text "正在同步阶段涨幅与历史极值…" :size 10.0 :color muted-col)
+          (egaf-market-ui--two-col-kv-grid
+           (list (funcall pct-cell "3日涨幅"  (plist-get f5 :chg_3d))
+                 (funcall pct-cell "5日涨幅"  (plist-get f5 :chg_5d))
+                 (funcall pct-cell "10日涨幅" (plist-get f5 :chg_10d))
+                 (funcall pct-cell "20日涨幅" (plist-get f5 :chg_20d))
+                 (funcall pct-cell "60日涨幅" (plist-get f5 :chg_60d))
+                 (funcall pct-cell "近半年"   (plist-get f5 :chg_120d))
+                 (funcall pct-cell "近1年"    (plist-get f5 :chg_1y))
+                 (funcall pct-cell "今年以来" (plist-get f5 :chg_ytd))
+                 (funcall px-cell "52周最高" (plist-get f5 :high_52w) up-col)
+                 (funcall px-cell "52周最低" (plist-get f5 :low_52w) dn-col)
+                 (funcall px-cell "历史最高" (plist-get f5 :hist_high) txt-col)
+                 (funcall px-cell "历史最低" (plist-get f5 :hist_low) sec-col))
+           st nfont)))
 
       ;; 2. Float Liquidity, Real Free-Float Turnover & Trading Regime (`盘口换手与交易制度')
       (egaf-vstack :width 'fill :gap 6.0 :padding '(0 0 8 0)
                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-        (egaf-market-ui--sec-hdr "流通盘口与交易属性" st)
+        (egaf-market-ui--sec-hdr
+         "流通盘口与交易属性" st
+         (when (or f5-loading kl-loading)
+           (if has-cap-val "正在同步最新…" "正在同步股本与估值…"))
+         (or f5-loading kl-loading))
         (egaf-market-ui--two-col-kv-grid
          (delq nil
-               (list (list "自由流通" (if free-sh (egaf-market-ui--fmt-compact free-sh) "—") txt-col)
-                     (list "换手(实)" (if real-turn (format "%.2f%%" real-turn) "—") txt-col)
-                     (list "总股本"   (egaf-market-ui--fmt-compact (plist-get f5 :total_shares)) txt-col)
-                     (list "流通股"   (egaf-market-ui--fmt-compact float-sh) txt-col)
+               (list (list "自由流通" (if free-sh (egaf-market-ui--fmt-compact free-sh) pending-str)
+                           (if free-sh txt-col muted-col))
+                     (list "换手(实)" (if real-turn (format "%.2f%%" real-turn) pending-str)
+                           (if real-turn txt-col muted-col))
+                     (list "总股本"   (if (and (numberp tot-sh) (> tot-sh 0))
+                                          (egaf-market-ui--fmt-compact tot-sh)
+                                        pending-str)
+                           (if (and (numberp tot-sh) (> tot-sh 0)) txt-col muted-col))
+                     (list "流通股"   (if (and (numberp float-sh) (> float-sh 0))
+                                          (egaf-market-ui--fmt-compact float-sh)
+                                        pending-str)
+                           (if (and (numberp float-sh) (> float-sh 0)) txt-col muted-col))
                      (funcall pct-cell "实体涨幅" (plist-get f5 :entity_pct))
                      (list "涨跌限制" (if (and (stringp (plist-get f5 :limit_rule))
                                                (not (string-empty-p (plist-get f5 :limit_rule))))
                                           (plist-get f5 :limit_rule)
-                                        "—")
+                                        pending-str)
                            sec-col)
-                     (list "市盈(动)" (if (plist-get f5 :pe_dyn) (format "%.2f" (plist-get f5 :pe_dyn)) "—") txt-col)
-                     (list "市盈(静)" (if (plist-get f5 :pe_static) (format "%.2f" (plist-get f5 :pe_static)) "—") txt-col)
+                     (list "市盈(动)" (if (plist-get f5 :pe_dyn) (format "%.2f" (plist-get f5 :pe_dyn)) pending-str)
+                           (if (plist-get f5 :pe_dyn) txt-col muted-col))
+                     (list "市盈(静)" (if (plist-get f5 :pe_static) (format "%.2f" (plist-get f5 :pe_static)) pending-str)
+                           (if (plist-get f5 :pe_static) txt-col muted-col))
                      (when (plist-get f5 :after_vol)
                        (list "盘后成交" (format "%s手" (egaf-market-ui--fmt-compact (plist-get f5 :after_vol))) sec-col))
                      (when (plist-get f5 :after_amt)
@@ -1728,7 +1803,7 @@ into VISIBLE without ever exceeding the single-row width budget."
                        :color (egaf-style-get st :accent)))))
 
       ;; 3. Compact 4-Chip Active Theme Quick Drill (Full Hierarchy Lives Exclusively in `F9 资料')
-      (when (consp top-bds)
+      (when (or (consp top-bds) (and eq-like-p brief-loading))
         (egaf-vstack :width 'fill :gap 5.0 :padding '(0 0 8 0)
                      :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
           (egaf-hstack :width 'fill :justify 'between :align 'center
@@ -1738,35 +1813,41 @@ into VISIBLE without ever exceeding the single-row width budget."
                       :hover (list :bg (egaf-style-get st :surface-hover))
                       :on-click (lambda (_e) (egaf-market-ui-expand-to-f9 app 'profile))
               (egaf-text "完整板块与指数 ›" :size 9.2 :color (egaf-style-get st :accent))))
-          (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :row-gap 5.0 :width 'fill
-            (cl-loop for bd in top-bds for i from 0
-                     collect (egaf-market-ui--board-grid-card
-                              app st nfont bd nil
-                              (intern (format "mkt-pk-board-%d" i)))))))
+          (if (consp top-bds)
+              (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :row-gap 5.0 :width 'fill
+                (cl-loop for bd in top-bds for i from 0
+                         collect (egaf-market-ui--board-grid-card
+                                  app st nfont bd nil
+                                  (intern (format "mkt-pk-board-%d" i)))))
+            (egaf-text "正在同步所属行业与概念板块…" :size 9.8 :color muted-col))))
 
       ;; 4. Live Comparable Industry Peers (`同业可比', clickable 2-column aligned grid!)
-      (when (consp peers)
+      (when (or (consp peers) (and eq-like-p brief-loading))
         (egaf-vstack :width 'fill :gap 5.0
-          (egaf-market-ui--sec-hdr "同业可比实时盘面" st "点击快切")
-          (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :row-gap 5.0 :width 'fill
-            (mapcar
-             (lambda (pr)
-               (let* ((psym (plist-get pr :symbol))
-                      (pnm (or (plist-get pr :name) psym))
-                      (ppct (plist-get pr :change_pct))
-                      (pcol (if (numberp ppct) (egaf-market-ui--delta-color app st ppct) sec-col)))
-                 (egaf-hstack :key (format "br-pr-%s" psym)
-                              :width 'fill :height 26.0 :padding '(0 8) :gap 4.0 :radius 3.5
-                              :justify 'between :align 'center :cursor 'hand
-                              :bg (egaf-style-get st :bg-subtle)
-                              :border (list 1.0 (egaf-style-get st :border-subtle))
-                              :hover (list :bg (egaf-style-get st :surface-hover))
-                              :on-click (lambda (_e) (egaf-market-api-select-symbol app psym))
-                   (egaf-text pnm :size 10.0 :color txt-col :flex 1.0 :ellipsis t)
-                   (egaf-text (if (numberp ppct) (egaf-market-ui--fmt-pct ppct) "—")
-                              :size 9.8 :font nfont :weight 'bold :color pcol
-                              :flex-shrink 0.0 :ellipsis nil))))
-             (seq-take peers 6)))))
+          (egaf-market-ui--sec-hdr "同业可比实时盘面" st
+                                   (if (and (null peers) brief-loading) "正在同步…" "点击快切")
+                                   (and (null peers) brief-loading))
+          (if (consp peers)
+              (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :row-gap 5.0 :width 'fill
+                (mapcar
+                 (lambda (pr)
+                   (let* ((psym (plist-get pr :symbol))
+                          (pnm (or (plist-get pr :name) psym))
+                          (ppct (plist-get pr :change_pct))
+                          (pcol (if (numberp ppct) (egaf-market-ui--delta-color app st ppct) sec-col)))
+                     (egaf-hstack :key (format "br-pr-%s" psym)
+                                  :width 'fill :height 26.0 :padding '(0 8) :gap 4.0 :radius 3.5
+                                  :justify 'between :align 'center :cursor 'hand
+                                  :bg (egaf-style-get st :bg-subtle)
+                                  :border (list 1.0 (egaf-style-get st :border-subtle))
+                                  :hover (list :bg (egaf-style-get st :surface-hover))
+                                  :on-click (lambda (_e) (egaf-market-api-select-symbol app psym))
+                       (egaf-text pnm :size 10.0 :color txt-col :flex 1.0 :ellipsis t)
+                       (egaf-text (if (numberp ppct) (egaf-market-ui--fmt-pct ppct) "—")
+                                  :size 9.8 :font nfont :weight 'bold :color pcol
+                                  :flex-shrink 0.0 :ellipsis nil))))
+                 (seq-take peers 6)))
+            (egaf-text "正在同步同业可比标的实时涨跌…" :size 9.8 :color muted-col))))
 
       (egaf-ui-button "打开 F9 基本面：资料 · 财务 · 资讯 · 公告 · 研报 ›"
                    :id 'mkt-f5-goto-f9 :variant 'secondary :size 'xs :width 'fill
@@ -1782,7 +1863,11 @@ into VISIBLE without ever exceeding the single-row width budget."
          (muted-col (egaf-style-get st :text-muted))
          (raw-br (egaf-get app :stock-brief))
          (br (and (consp raw-br) (equal (plist-get raw-br :symbol) sym) raw-br))
+         (f5-loading (egaf-get app :f5-loading nil))
+         (brief-loading (egaf-get app :brief-loading nil))
          (st-pl (plist-get br :short_term))
+         (has-oi (or (numberp (plist-get f5 :outer_vol))
+                     (numberp (plist-get f5 :inner_vol))))
          (outer-v (float (or (plist-get f5 :outer_vol) 0.0)))
          (inner-v (float (or (plist-get f5 :inner_vol) 0.0)))
          (tot-oi (max 1.0 (+ outer-v inner-v)))
@@ -1801,31 +1886,42 @@ into VISIBLE without ever exceeding the single-row width budget."
       ;; 1. Active Outer/Inner Tug-of-War & Big-Order Buy/Sell Summary
       (egaf-vstack :width 'fill :gap 6.0 :padding '(0 0 8 0)
                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-        (egaf-market-ui--sec-hdr "盘口主动买卖与大单博弈" st (format "单笔≥%d万" th-wan))
-        (egaf-hstack :width 'fill :justify 'between :align 'center
-          (egaf-text (format "主动外盘 %.1f%% (%s)" outer-pct
-                             (egaf-market-ui--fmt-compact (plist-get f5 :outer_vol)))
-                     :size 9.8 :font nfont :weight 'medium :color up-col)
-          (egaf-text (format "主动内盘 %.1f%% (%s)" (- 100.0 outer-pct)
-                             (egaf-market-ui--fmt-compact (plist-get f5 :inner_vol)))
-                     :size 9.8 :font nfont :weight 'medium :color dn-col))
-        (egaf-hstack :width 'fill :height 5.0 :radius 2.5 :overflow 'hidden
-                     :bg (egaf-style-get st :track)
-          (egaf-box :flex (max 0.05 (/ outer-v tot-oi)) :height 'fill :bg up-col)
-          (egaf-box :flex (max 0.05 (/ inner-v tot-oi)) :height 'fill :bg dn-col))
-        (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :width 'fill
-          (egaf-vstack :padding '(6 8) :gap 2.0 :radius 4.0 :bg (egaf-style-get st :bg-subtle)
-            (egaf-text (format "大单主买 (%d笔)" bb-cnt) :size 9.5 :color muted-col)
-            (egaf-text (format "%s万" (round bb-wan)) :size 11.5 :font nfont :weight 'bold :color up-col))
-          (egaf-vstack :padding '(6 8) :gap 2.0 :radius 4.0 :bg (egaf-style-get st :bg-subtle)
-            (egaf-text (format "大单主卖 (%d笔)" bs-cnt) :size 9.5 :color muted-col)
-            (egaf-text (format "%s万" (round bs-wan)) :size 11.5 :font nfont :weight 'bold :color dn-col)))
-        (egaf-hstack :width 'fill :justify 'between :align 'center :padding '(3 6)
-                     :radius 3.5 :bg (egaf-style-get st :bg-subtle)
-          (egaf-text "当日大单主动净差额" :size 9.8 :color muted-col)
-          (egaf-text (format "%+d万" (round bnet-wan))
-                     :size 10.5 :font nfont :weight 'bold
-                     :color (egaf-market-ui--delta-color app st bnet-wan))))
+        (egaf-market-ui--sec-hdr
+         "盘口主动买卖与大单博弈" st
+         (if (and (null st-pl) brief-loading)
+             "正在同步…"
+           (format "单笔≥%d万" th-wan))
+         (and (null st-pl) brief-loading))
+        (if (and (not has-oi) f5-loading)
+            (egaf-text "正在同步主动外盘与内盘成交占比…" :size 9.8 :color muted-col)
+          (list
+           (egaf-hstack :width 'fill :justify 'between :align 'center
+             (egaf-text (format "主动外盘 %.1f%% (%s)" outer-pct
+                                (egaf-market-ui--fmt-compact (plist-get f5 :outer_vol)))
+                        :size 9.8 :font nfont :weight 'medium :color up-col)
+             (egaf-text (format "主动内盘 %.1f%% (%s)" (- 100.0 outer-pct)
+                                (egaf-market-ui--fmt-compact (plist-get f5 :inner_vol)))
+                        :size 9.8 :font nfont :weight 'medium :color dn-col))
+           (egaf-hstack :width 'fill :height 5.0 :radius 2.5 :overflow 'hidden
+                        :bg (egaf-style-get st :track)
+             (egaf-box :flex (max 0.05 (/ outer-v tot-oi)) :height 'fill :bg up-col)
+             (egaf-box :flex (max 0.05 (/ inner-v tot-oi)) :height 'fill :bg dn-col))))
+        (if (and (null st-pl) (or brief-loading f5-loading))
+            (egaf-text "正在同步盘中大单主买主卖与分价筹码…" :size 9.8 :color muted-col)
+          (list
+           (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :width 'fill
+             (egaf-vstack :padding '(6 8) :gap 2.0 :radius 4.0 :bg (egaf-style-get st :bg-subtle)
+               (egaf-text (format "大单主买 (%d笔)" bb-cnt) :size 9.5 :color muted-col)
+               (egaf-text (format "%s万" (round bb-wan)) :size 11.5 :font nfont :weight 'bold :color up-col))
+             (egaf-vstack :padding '(6 8) :gap 2.0 :radius 4.0 :bg (egaf-style-get st :bg-subtle)
+               (egaf-text (format "大单主卖 (%d笔)" bs-cnt) :size 9.5 :color muted-col)
+               (egaf-text (format "%s万" (round bs-wan)) :size 11.5 :font nfont :weight 'bold :color dn-col)))
+           (egaf-hstack :width 'fill :justify 'between :align 'center :padding '(3 6)
+                        :radius 3.5 :bg (egaf-style-get st :bg-subtle)
+             (egaf-text "当日大单主动净差额" :size 9.8 :color muted-col)
+             (egaf-text (format "%+d万" (round bnet-wan))
+                        :size 10.5 :font nfont :weight 'bold
+                        :color (egaf-market-ui--delta-color app st bnet-wan))))))
 
       ;; 2. Key Intraday Volume-at-Price Support / Resistance Clusters (`分价筹码密集位')
       (when (consp klevels)
@@ -1925,13 +2021,21 @@ into VISIBLE without ever exceeding the single-row width budget."
          (muted-col (egaf-style-get st :text-muted))
          (raw-br (egaf-get app :stock-brief))
          (br (and (consp raw-br) (equal (plist-get raw-br :symbol) sym) raw-br))
+         (f5-loading (egaf-get app :f5-loading nil))
+         (brief-loading (egaf-get app :brief-loading nil))
          (lr (plist-get br :limit_radar))
+         (last-px (plist-get q :last))
          (lu (or (plist-get lr :limit_up) (plist-get f5 :limit_up)))
          (ld (or (plist-get lr :limit_down) (plist-get f5 :limit_down)))
          (lrule (or (plist-get lr :limit_rule) (plist-get f5 :limit_rule) "±10%"))
-         (dist-up (plist-get lr :dist_up_pct))
-         (dist-dn (plist-get lr :dist_down_pct))
-         (zt-now (plist-get lr :is_zt_now))
+         (dist-up (or (plist-get lr :dist_up_pct)
+                      (and (numberp lu) (> lu 0) (numberp last-px) (> last-px 0)
+                           (max 0.0 (/ (* (- (float lu) (float last-px)) 100.0) (float last-px))))))
+         (dist-dn (or (plist-get lr :dist_down_pct)
+                      (and (numberp ld) (> ld 0) (numberp last-px) (> last-px 0)
+                           (max 0.0 (/ (* (- (float last-px) (float ld)) 100.0) (float last-px))))))
+         (zt-now (or (plist-get lr :is_zt_now)
+                     (and (numberp lu) (> lu 0) (numberp last-px) (>= last-px (- lu 0.001)))))
          (seal-wan (or (plist-get lr :seal_wan) 0))
          (seal-lots (or (plist-get lr :seal_lots) 0))
          (zt-1y (or (plist-get lr :zt_count_1y) 0))
@@ -1942,7 +2046,7 @@ into VISIBLE without ever exceeding the single-row width budget."
          (amp20 (plist-get lr :avg_amp_20d))
          (mgain20 (plist-get lr :max_gain_20d))
          (hot-bds (plist-get lr :hot_boards))
-         (dec (egaf-market-ui--price-decimals (plist-get q :last) (plist-get q :decimals))))
+         (dec (egaf-market-ui--price-decimals last-px (plist-get q :decimals))))
     (egaf-vstack :id 'mkt-f5-limitradar-root :width 'fill :padding '(8 10) :gap 10.0
       ;; 1. Today's Limit-Up / Limit-Down Distance & Seal Monitor
       (egaf-vstack :width 'fill :gap 6.0 :padding '(0 0 8 0)
@@ -1953,19 +2057,24 @@ into VISIBLE without ever exceeding the single-row width budget."
                        :border (list 1.0 (if zt-now up-col (egaf-style-get st :border-subtle)))
             (egaf-text (if zt-now "当前已封涨停" "今日涨停价 / 距涨停") :size 9.5 :color muted-col)
             (egaf-hstack :width 'fill :justify 'between :align 'baseline
-              (egaf-text (if (and (numberp lu) (> lu 0)) (egaf-market-ui--fmt-price lu dec) "—")
+              (egaf-text (if (and (numberp lu) (> lu 0)) (egaf-market-ui--fmt-price lu dec)
+                           (if f5-loading "同步中" "—"))
                          :size 12.5 :font nfont :weight 'bold :color up-col)
               (egaf-text (cond (zt-now (format "封单 %d万" (round seal-wan)))
                                ((numberp dist-up) (format "差 %.2f%%" dist-up))
+                               (f5-loading "同步中")
                                (t "—"))
                          :size 9.8 :font nfont :weight 'medium :color up-col)))
           (egaf-vstack :padding '(7 8) :gap 2.0 :radius 4.0 :bg (egaf-style-get st :bg-subtle)
                        :border (list 1.0 (egaf-style-get st :border-subtle))
             (egaf-text "今日跌停价 / 安全垫" :size 9.5 :color muted-col)
             (egaf-hstack :width 'fill :justify 'between :align 'baseline
-              (egaf-text (if (and (numberp ld) (> ld 0)) (egaf-market-ui--fmt-price ld dec) "—")
+              (egaf-text (if (and (numberp ld) (> ld 0)) (egaf-market-ui--fmt-price ld dec)
+                           (if f5-loading "同步中" "—"))
                          :size 12.5 :font nfont :weight 'bold :color dn-col)
-              (egaf-text (if (numberp dist-dn) (format "距 -%.2f%%" dist-dn) "—")
+              (egaf-text (cond ((numberp dist-dn) (format "距 -%.2f%%" dist-dn))
+                               (f5-loading "同步中")
+                               (t "—"))
                          :size 9.8 :font nfont :color sec-col))))
         (when (and zt-now (> seal-lots 0))
           (egaf-hstack :width 'fill :justify 'between :padding '(4 8) :radius 3.5
@@ -1977,23 +2086,28 @@ into VISIBLE without ever exceeding the single-row width budget."
       ;; 2. 1-Year Limit-Up Gene & Stock Elasticity (`股性与封板基因')
       (egaf-vstack :width 'fill :gap 6.0 :padding '(0 0 8 0)
                    :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-        (egaf-market-ui--sec-hdr "近一年封板基因与股性活跃度" st "近250交易日统计")
-        (egaf-market-ui--two-col-kv-grid
-         (list (list "近1年涨停" (format "%d 次" zt-1y) (if (> zt-1y 0) up-col txt-col))
-               (list "近1年炸板" (format "%d 次" zb-1y) (if (> zb-1y 0) dn-col sec-col))
-               (list "封板成功率" (if (numberp srate) (format "%.1f%%" srate) "—")
-                     (if (and (numberp srate) (>= srate 70.0)) up-col txt-col))
-               (list "最高连板数" (if (> mstreak 0) (format "%d 连板" mstreak) "首板/无")
-                     (if (>= mstreak 2) up-col txt-col))
-               (list "最近涨停日" last-zt sec-col)
-               (list "20日均振幅" (if (numberp amp20) (format "%.2f%%" amp20) "—") txt-col)
-               (list "20日最大涨" (if (numberp mgain20) (egaf-market-ui--fmt-pct mgain20) "—")
-                     (if (numberp mgain20) (egaf-market-ui--delta-color app st mgain20) txt-col))
-               (list "换手活跃度" (if (plist-get f5 :turnover_pct)
-                                      (format "%.2f%%" (plist-get f5 :turnover_pct))
-                                    "—")
-                     txt-col))
-         st nfont))
+        (egaf-market-ui--sec-hdr
+         "近一年封板基因与股性活跃度" st
+         (if (and (null lr) brief-loading) "正在同步…" "近250交易日统计")
+         (and (null lr) brief-loading))
+        (if (and (null lr) brief-loading)
+            (egaf-text "正在统计近一年封板基因与股性活跃度…" :size 9.8 :color muted-col)
+          (egaf-market-ui--two-col-kv-grid
+           (list (list "近1年涨停" (format "%d 次" zt-1y) (if (> zt-1y 0) up-col txt-col))
+                 (list "近1年炸板" (format "%d 次" zb-1y) (if (> zb-1y 0) dn-col sec-col))
+                 (list "封板成功率" (if (numberp srate) (format "%.1f%%" srate) "—")
+                       (if (and (numberp srate) (>= srate 70.0)) up-col txt-col))
+                 (list "最高连板数" (if (> mstreak 0) (format "%d 连板" mstreak) "首板/无")
+                       (if (>= mstreak 2) up-col txt-col))
+                 (list "最近涨停日" last-zt sec-col)
+                 (list "20日均振幅" (if (numberp amp20) (format "%.2f%%" amp20) "—") txt-col)
+                 (list "20日最大涨" (if (numberp mgain20) (egaf-market-ui--fmt-pct mgain20) "—")
+                       (if (numberp mgain20) (egaf-market-ui--delta-color app st mgain20) txt-col))
+                 (list "换手活跃度" (if (plist-get f5 :turnover_pct)
+                                        (format "%.2f%%" (plist-get f5 :turnover_pct))
+                                      (if f5-loading "同步中" "—"))
+                       txt-col))
+           st nfont)))
 
       ;; 3. Strongest Assisting Theme Boards Today (`最强联动题材助攻')
       (when (consp hot-bds)
@@ -2193,9 +2307,12 @@ into VISIBLE without ever exceeding the single-row width budget."
          (price-line-col (egaf-color-legible "#eab308" (egaf-style-get st :bg) 3.6))
          (raw-br (egaf-get app :stock-brief))
          (br (and (consp raw-br) (equal (plist-get raw-br :symbol) sym) raw-br))
+         (f5-loading (egaf-get app :f5-loading nil))
+         (brief-loading (egaf-get app :brief-loading nil))
          (main-in (plist-get f5 :main_in))
          (main-out (plist-get f5 :main_out))
          (main-net (plist-get f5 :main_inflow))
+         (has-flow (or (numberp main-in) (numberp main-out) (numberp main-net)))
          (main-pct (plist-get f5 :main_net_pct))
          (sup (or (plist-get f5 :super_inflow) 0.0))
          (lrg (or (plist-get f5 :large_inflow) 0.0))
@@ -2211,103 +2328,122 @@ into VISIBLE without ever exceeding the single-row width budget."
          (iflow (plist-get br :intraday_flow))
          (dec (egaf-market-ui--price-decimals (plist-get q :last) (plist-get q :decimals))))
     (egaf-vstack :id 'mkt-f5-flow-root :width 'fill :padding '(8 10) :gap 10.0
-      ;; 1. Today's Main Capital 3-Column Header (`主力流入 | 主力流出 | 主力净流入')
-      (egaf-grid :cols '((:fr 1) (:fr 1) (:fr 1.12)) :gap 4.0 :width 'fill
-                 :padding '(7 8) :radius 4.0
-                 :bg (egaf-style-get st :bg-subtle)
-                 :border (list 1.0 grid-col)
-        (egaf-vstack :gap 2.0 :align 'center
-          (egaf-text "主力流入" :size 9.5 :color muted-col)
-          (egaf-text (egaf-market-ui--fmt-compact main-in)
-                     :size 11.5 :font nfont :weight 'bold :color up-col))
-        (egaf-vstack :gap 2.0 :align 'center
-          (egaf-text "主力流出" :size 9.5 :color muted-col)
-          (egaf-text (egaf-market-ui--fmt-compact main-out)
-                     :size 11.5 :font nfont :weight 'bold :color dn-col))
-        (egaf-vstack :gap 2.0 :align 'center
-          (egaf-text (if (numberp main-pct)
-                         (format "主力净额(%s)" (egaf-market-ui--fmt-pct main-pct))
-                       "主力净流入")
-                     :size 9.5 :color muted-col :ellipsis t)
-          (egaf-text (egaf-market-ui--fmt-signed-compact main-net)
-                     :size 12.0 :font nfont :weight 'bold
-                     :color (egaf-market-ui--delta-color app st (or main-net 0.0)))))
+      (egaf-market-ui--sec-hdr
+       "今日主力与四档资金流向" st
+       (when f5-loading (if has-flow "正在同步最新…" "正在同步…"))
+       f5-loading)
+      (if (not has-flow)
+          (egaf-vstack :width 'fill :padding '(10 10) :radius 4.0
+                       :bg (egaf-style-get st :bg-subtle)
+                       :border (list 1.0 grid-col)
+            (egaf-text (if (or f5-loading brief-loading)
+                           "正在同步今日四档主力资金流入流出…"
+                         "当前标的暂无四档主力资金分档披露")
+                       :size 10.0 :color muted-col))
+        (list
+         ;; 1. Today's Main Capital 3-Column Header (`主力流入 | 主力流出 | 主力净流入')
+         (egaf-grid :cols '((:fr 0.92) (:fr 0.92) (:fr 1.24)) :gap 4.0 :width 'fill
+                    :padding '(7 8) :radius 4.0
+                    :bg (egaf-style-get st :bg-subtle)
+                    :border (list 1.0 grid-col)
+           (egaf-vstack :gap 2.0 :align 'center
+             (egaf-text "主力流入" :size 9.5 :color muted-col)
+             (egaf-text (egaf-market-ui--fmt-compact main-in)
+                        :size 11.5 :font nfont :weight 'bold :color up-col))
+           (egaf-vstack :gap 2.0 :align 'center
+             (egaf-text "主力流出" :size 9.5 :color muted-col)
+             (egaf-text (egaf-market-ui--fmt-compact main-out)
+                        :size 11.5 :font nfont :weight 'bold :color dn-col))
+           (egaf-vstack :gap 2.0 :align 'center
+             (egaf-text (if (numberp main-pct)
+                            (format "净额(%+.1f%%)" main-pct)
+                          "主力净流入")
+                        :size 9.5 :color muted-col :ellipsis t)
+             (egaf-text (egaf-market-ui--fmt-signed-compact main-net)
+                        :size 12.0 :font nfont :weight 'bold
+                        :color (egaf-market-ui--delta-color app st (or main-net 0.0)))))
 
-      ;; 2. 4-Tier Inflow vs Outflow Table (`超大单 / 大单 / 中单 / 小单')
-      (egaf-vstack :width 'fill :gap 3.0 :padding '(6 8) :radius 4.0
-                   :bg (egaf-style-get st :bg-subtle)
-        (egaf-grid :cols '((:fr 0.9) (:fr 1) (:fr 1) (:fr 1.05)) :gap 4.0 :width 'fill
-          (egaf-text "分档" :size 9.5 :color muted-col)
-          (egaf-text "流入" :size 9.5 :color muted-col :align 'right)
-          (egaf-text "流出" :size 9.5 :color muted-col :align 'right)
-          (egaf-text "净流入" :size 9.5 :color muted-col :align 'right))
-        (mapcar
-         (lambda (tr)
-           (let* ((tlbl (nth 0 tr))
-                  (tin (nth 1 tr))
-                  (tout (nth 2 tr))
-                  (tnet (nth 3 tr))
-                  (ncol (egaf-market-ui--delta-color app st tnet)))
-             (egaf-grid :cols '((:fr 0.9) (:fr 1) (:fr 1) (:fr 1.05))
-                        :gap 4.0 :width 'fill :height 20.0 :align 'center
-               (egaf-text tlbl :size 10.0 :color sec-col)
-               (egaf-text (egaf-market-ui--fmt-compact tin)
-                          :size 10.0 :font nfont :color up-col :align 'right)
-               (egaf-text (egaf-market-ui--fmt-compact tout)
-                          :size 10.0 :font nfont :color dn-col :align 'right)
-               (egaf-text (egaf-market-ui--fmt-signed-compact tnet)
-                          :size 10.0 :font nfont :weight 'bold :color ncol :align 'right))))
-         tiers))
+         ;; 2. 4-Tier Inflow vs Outflow Table (`超大单 / 大单 / 中单 / 小单')
+         (egaf-vstack :width 'fill :gap 3.0 :padding '(6 8) :radius 4.0
+                      :bg (egaf-style-get st :bg-subtle)
+           (egaf-grid :cols '((:fr 0.9) (:fr 1) (:fr 1) (:fr 1.05)) :gap 4.0 :width 'fill
+             (egaf-text "分档" :size 9.5 :color muted-col)
+             (egaf-text "流入" :size 9.5 :color muted-col :align 'right)
+             (egaf-text "流出" :size 9.5 :color muted-col :align 'right)
+             (egaf-text "净流入" :size 9.5 :color muted-col :align 'right))
+           (mapcar
+            (lambda (tr)
+              (let* ((tlbl (nth 0 tr))
+                     (tin (nth 1 tr))
+                     (tout (nth 2 tr))
+                     (tnet (nth 3 tr))
+                     (ncol (egaf-market-ui--delta-color app st tnet)))
+                (egaf-grid :cols '((:fr 0.9) (:fr 1) (:fr 1) (:fr 1.05))
+                           :gap 4.0 :width 'fill :height 20.0 :align 'center
+                  (egaf-text tlbl :size 10.0 :color sec-col)
+                  (egaf-text (egaf-market-ui--fmt-compact tin)
+                             :size 10.0 :font nfont :color up-col :align 'right)
+                  (egaf-text (egaf-market-ui--fmt-compact tout)
+                             :size 10.0 :font nfont :color dn-col :align 'right)
+                  (egaf-text (egaf-market-ui--fmt-signed-compact tnet)
+                             :size 10.0 :font nfont :weight 'bold :color ncol :align 'right))))
+            tiers))
 
-      ;; 3. GPU Zero-Baseline Vertical Net Flow Bar Chart (`净超大 / 净大单 / 净中单 / 净小单')
-      (egaf-vector
-       :key 'f5-flow-bars :id 'mkt-f5-flow-bars
-       :width 'fill :height 96.0 :view-box 'pixel
-       :render
-       (lambda (w h)
-         (let* ((mabs (max 1.0 (abs sup) (abs lrg) (abs med) (abs sml)))
-                (zy (* 0.50 h))
-                (max-bh (* 0.32 h))
-                (col-w (/ w 4.0))
-                (cmds (list (list :line :x1 6.0 :y1 zy :x2 (- w 6.0) :y2 zy
-                                  :stroke grid-col :line-width 1.0))))
-           (cl-loop
-            for tr in tiers for i from 0
-            for v = (float (or (nth 3 tr) 0.0))
-            for blbl = (nth 4 tr)
-            for cx = (* (+ i 0.5) col-w)
-            for bw = (min 22.0 (* col-w 0.42))
-            for bh = (max 2.0 (* max-bh (/ (abs v) mabs)))
-            for bcol = (if (>= v 0.0) up-col dn-col)
-            for by = (if (>= v 0.0) (- zy bh) zy)
-            for vy = (if (>= v 0.0) (- by 7.0) (+ by bh 8.0)) do
-            (push (list :rect :x (- cx (* 0.5 bw)) :y by :w bw :h bh :radius 2.0
-                        :fill bcol)
-                  cmds)
-            (push (list :text :x cx :y vy
-                        :text (egaf-market-ui--fmt-signed-compact v)
-                        :size 9.0 :font nfont :weight 'bold :color bcol
-                        :align 'center :valign 'middle)
-                  cmds)
-            (push (list :text :x cx :y (- h 7.0) :text blbl
-                        :size 9.2 :color muted-col :align 'center :valign 'middle)
-                  cmds))
-           (nreverse cmds))))
+         ;; 3. GPU Zero-Baseline Vertical Net Flow Bar Chart (`净超大 / 净大单 / 净中单 / 净小单')
+         (egaf-vector
+          :key 'f5-flow-bars :id 'mkt-f5-flow-bars
+          :width 'fill :height 108.0 :view-box 'pixel
+          :render
+          (lambda (w h)
+            (let* ((mabs (max 1.0 (abs sup) (abs lrg) (abs med) (abs sml)))
+                   (zy (* 0.44 h))
+                   (max-bh (* 0.25 h))
+                   (col-w (/ w 4.0))
+                   (cmds (list (list :line :x1 6.0 :y1 zy :x2 (- w 6.0) :y2 zy
+                                     :stroke grid-col :line-width 1.0))))
+              (cl-loop
+               for tr in tiers for i from 0
+               for v = (float (or (nth 3 tr) 0.0))
+               for blbl = (nth 4 tr)
+               for cx = (* (+ i 0.5) col-w)
+               for bw = (min 22.0 (* col-w 0.42))
+               for bh = (max 2.0 (* max-bh (/ (abs v) mabs)))
+               for bcol = (if (>= v 0.0) up-col dn-col)
+               for by = (if (>= v 0.0) (- zy bh) zy)
+               for vy = (if (>= v 0.0) (- by 7.0) (+ by bh 8.0)) do
+               (push (list :rect :x (- cx (* 0.5 bw)) :y by :w bw :h bh :radius 2.0
+                           :fill bcol)
+                     cmds)
+               (push (list :text :x cx :y vy
+                           :text (egaf-market-ui--fmt-signed-compact v)
+                           :size 9.0 :font nfont :weight 'bold :color bcol
+                           :align 'center :valign 'middle)
+                     cmds)
+               (push (list :text :x cx :y (- h 7.0) :text blbl
+                           :size 9.2 :color muted-col :align 'center :valign 'middle)
+                     cmds))
+              (nreverse cmds))))))
 
       ;; 4. Multi-Horizon Main Capital Trend (`当日 / 5日 / 20日 / 60日' + Intraday Dual-Axis Chart)
       (egaf-vstack :width 'fill :gap 6.0 :padding '(4 0 0 0)
                    :border-top (list 1.0 grid-col)
-        (egaf-market-ui--sec-hdr "主力资金趋势" st "盘中净额 vs 股价")
+        (egaf-market-ui--sec-hdr
+         "主力资金趋势" st
+         (if brief-loading "正在同步趋势…" "盘中净额 vs 股价")
+         brief-loading)
         (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 5.0 :row-gap 5.0 :width 'fill
           (mapcar
            (lambda (item)
-             (let ((lbl (car item))
-                   (val (cdr item)))
+             (let* ((lbl (car item))
+                    (val (cdr item))
+                    (sync-cell-p (and (null val) (or f5-loading brief-loading))))
                (egaf-hstack :padding '(5 7) :radius 3.5 :justify 'between :align 'center
                             :bg (egaf-style-get st :bg-subtle)
                  (egaf-text lbl :size 9.5 :color muted-col)
-                 (egaf-text (egaf-market-ui--fmt-signed-compact val)
-                            :size 10.2 :font nfont :weight 'bold
+                 (egaf-text (if sync-cell-p
+                                "同步中"
+                              (egaf-market-ui--fmt-signed-compact val))
+                            :size 10.2 :font nfont :weight (if sync-cell-p 'normal 'bold)
                             :color (if (numberp val)
                                        (egaf-market-ui--delta-color app st val)
                                      muted-col)))))
@@ -2315,10 +2451,11 @@ into VISIBLE without ever exceeding the single-row width budget."
              ("5日净额"  . ,net-5d)
              ("20日净额" . ,net-20d)
              ("60日净额" . ,net-60d))))
-        (when (>= (length iflow) 2)
+        (cond
+         ((>= (length iflow) 2)
           (egaf-vstack :width 'fill :gap 3.0
             (egaf-hstack :width 'fill :justify 'between :align 'center
-              (egaf-text "● 主力净流入(万)" :size 9.2 :color acc-col)
+              (egaf-text "— 主力净流入(万)" :size 9.2 :color acc-col)
               (egaf-text "— 股价走势" :size 9.2 :color price-line-col))
             (egaf-vector
              :key 'f5-intraday-flow :id 'mkt-f5-intraday-flow
@@ -2388,7 +2525,9 @@ into VISIBLE without ever exceeding the single-row width budget."
                                :text (or (plist-get (car (last iflow)) :time) "15:00")
                                :size 8.8 :font nfont :color muted-col :align 'right)
                          cmds))
-                 (nreverse cmds)))))))
+                 (nreverse cmds))))))
+         (brief-loading
+          (egaf-text "正在同步盘中分时主力资金曲线…" :size 9.8 :color muted-col))))
 
       (egaf-ui-button "查看近 15 日主力资金历史明细 (F9) ›"
                    :variant 'ghost :size 'xs :width 'fill
@@ -2598,9 +2737,19 @@ into VISIBLE without ever exceeding the single-row width budget."
                 (scol (cond (sim-p (egaf-style-get st :warning))
                             ((eq sst 'open) (egaf-style-get st :success))
                             ((eq sst 'pre)  (egaf-style-get st :warning))
-                            (t              mut-col))))
-           (egaf-text slbl :id 'mkt-hero-session :size 10.5 :weight 'medium
-                      :color scol :ellipsis nil)))
+                            (t              mut-col)))
+                (hero-sync-p (or (egaf-get app :loading nil)
+                                 (and (null (plist-get f5 :total_cap))
+                                      (null (plist-get f5 :pe_ttm))
+                                      (egaf-get app :f5-loading nil)))))
+           (list
+            (egaf-text slbl :id 'mkt-hero-session :size 10.5 :weight 'medium
+                       :color scol :ellipsis nil)
+            (when hero-sync-p
+              (list
+               (egaf-market-ui--meta-sep st 10.0)
+               (egaf-text "正在同步…" :id 'mkt-hero-sync :size 10.0
+                          :color (egaf-style-get st :accent) :ellipsis nil))))))
        (egaf-spacer)
        (egaf-hstack :gap 3.5 :align 'center :wrap t
          (when (and (>= cw 480.0) (stringp ind-tag) (not (string-empty-p ind-tag)))

@@ -796,15 +796,17 @@ async function fetchKline(
         lastGoodGet(`q:${sym}`);
       let fastF5 =
         include_f5
-          ? (liveStream.active && liveStream.symbol === sym && liveStream.f5) ||
-            cacheGet(`f5:${sym}`, 5000) ||
-            null
+          ? (liveStream.active && liveStream.symbol === sym && liveStream.f5?._full_f5 === true && liveStream.f5) ||
+            (() => {
+              const cf5 = cacheGet(`f5:${sym}`, 5000);
+              return cf5?._full_f5 === true ? cf5 : null;
+            })()
           : null;
       const upToDate = true;
-      if (!fastQ && include_f5 && isMarketSessionOpenNow(sym)) {
+      if (include_f5 && (!fastF5 || (!fastQ && isMarketSessionOpenNow(sym)))) {
         const [qm, f5Snap] = await Promise.all([
-          fetchQuotesMap([sym]).catch(() => ({})),
-          fetchF5Snapshot(sym).catch(() => null),
+          !fastQ && isMarketSessionOpenNow(sym) ? fetchQuotesMap([sym]).catch(() => ({})) : Promise.resolve({}),
+          !fastF5 ? fetchF5Snapshot(sym, fastQ, state_dir).catch(() => null) : Promise.resolve(null),
         ]);
         if (qm[sym]) fastQ = qm[sym];
         if (f5Snap) fastF5 = f5Snap;

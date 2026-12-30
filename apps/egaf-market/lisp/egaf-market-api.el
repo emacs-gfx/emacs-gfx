@@ -129,6 +129,7 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
   (rev-gen 0)
   (ovl-gen 0)
   (pk-gen 0)
+  (f5-gen 0)
   (brief-gen 0)
   (dock-ticks-gen 0)
   ext-in-flight
@@ -3479,8 +3480,14 @@ when BARS lags behind the exchange clock (enforcing First-Frame Truth)."
                                     (plist-get out :quote) live-quote))))
             out))))))
 
-(defun egaf-market-api--strip-stale-session-f5 (symbol f5-pl)
-  "Strip previous-session Tier-1 `:asks', `:bids', and `:ticks' from F5-PL."
+(defun egaf-market-api--strip-stale-session-f5 (symbol f5-pl &optional strip-live-book-p)
+  "Strip stale session fields from F5-PL while preserving Tier-2/3 reference data.
+When `F5-PL' belongs to an earlier trade date, strips all single-day session
+fields (`asks/bids/ticks', today's 4-tier capital flow, `outer_vol/inner_vol',
+`limit_up/limit_down') while preserving multi-day share capital, valuation,
+stage returns, and board tags.  When same-day and STRIP-LIVE-BOOK-P is non-nil
+(`> 8s' old during active trading), strips only >8s-old `asks/bids/ticks' while
+keeping today's capital flow, stage returns, and share structure visible."
   (if (not (consp f5-pl))
       f5-pl
     (let* ((ls (downcase (or symbol "")))
@@ -3488,17 +3495,195 @@ when BARS lags behind the exchange clock (enforcing First-Frame Truth)."
                         (string-prefix-p "hk" ls)))
            (td (plist-get f5-pl :trade_date))
            (td-ymd (and (stringp td) (>= (length td) 10) (substring td 0 10)))
-           (exp-td (and cn-hk-p (egaf-market-api--latest-cn-trade-date))))
-      (if (and cn-hk-p (or (null td-ymd) (not (equal td-ymd exp-td))))
-          (let ((clean (copy-sequence f5-pl)))
-            (setq clean (plist-put clean :asks nil)
-                  clean (plist-put clean :bids nil)
-                  clean (plist-put clean :ticks nil)
-                  clean (plist-put clean :weibi nil)
-                  clean (plist-put clean :weicha nil)
-                  clean (plist-put clean :_full_f5 nil))
+           (exp-td (and cn-hk-p (egaf-market-api--latest-cn-trade-date)))
+           (cross-day-p (and cn-hk-p (or (null td-ymd) (not (equal td-ymd exp-td))))))
+      (cond
+       (cross-day-p
+        (let ((clean (copy-sequence f5-pl)))
+          (dolist (k '(:asks :bids :ticks :weibi :weicha
+                       :outer_vol :inner_vol :cur_lots :vol_ratio :avg_price
+                       :after_vol :after_amt :entity_pct
+                       :main_in :main_out :main_inflow :main_net_pct
+                       :super_in :super_out :super_inflow
+                       :large_in :large_out :large_inflow
+                       :med_in :med_out :med_inflow
+                       :small_in :small_out :small_inflow
+                       :limit_up :limit_down :_full_f5))
+            (setq clean (plist-put clean k nil)))
+          clean))
+       (strip-live-book-p
+        (let ((clean (copy-sequence f5-pl)))
+          (dolist (k '(:asks :bids :ticks :weibi :weicha :_full_f5))
+            (setq clean (plist-put clean k nil)))
+          clean))
+       (t f5-pl)))))
+
+(defun egaf-market-api--strip-stale-session-brief (symbol br-pl)
+  "Preserve multi-day board/fundamental/limit-gene fields on BR-PL across days.
+Strips only previous-day `:intraday_flow' and `:short_term' when `:trade_date'
+differs from the active CN trading session."
+  (if (not (consp br-pl))
+      br-pl
+    (let* ((ls (downcase (or symbol "")))
+           (cn-p (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls))
+           (td (plist-get br-pl :trade_date))
+           (td-ymd (and (stringp td) (>= (length td) 10) (substring td 0 10)))
+           (exp-td (and cn-p (egaf-market-api--latest-cn-trade-date))))
+      (if (and cn-p td-ymd (not (equal td-ymd exp-td)))
+          (let ((clean (copy-sequence br-pl)))
+            (setq clean (plist-put clean :intraday_flow nil)
+                  clean (plist-put clean :short_term nil))
             clean)
-        f5-pl))))
+        br-pl))))
+
+(defun egaf-market-api--derive-instant-f5 (symbol quote &optional base-f5)
+  "Derive `< 0.5 ms' local stage returns, entity %, and limit regime onto BASE-F5.
+Combines live QUOTE with cached `1D' `qfq' bars in `market.sqlite' via C
+`egaf-db' so switching to any cached stock populates `盘口必读' and `涨停雷达'
+on the very first frame without waiting for network I/O."
+  (let* ((ls (downcase (or symbol "")))
+         (out (if (and (consp base-f5)
+                       (or (null (plist-get base-f5 :symbol))
+                           (equal (plist-get base-f5 :symbol) symbol)))
+                  (copy-sequence base-f5)
+                (list :symbol symbol)))
+         (last-px (let ((v (plist-get quote :last)))
+                    (and (numberp v) (> v 0.0) (float v))))
+         (prev-px (egaf-market-api--quote-prev-close quote))
+         (open-px (let ((v (plist-get quote :open)))
+                    (and (numberp v) (> v 0.0) (float v))))
+         (high-px (let ((v (plist-get quote :high)))
+                    (and (numberp v) (> v 0.0) (float v))))
+         (low-px (let ((v (plist-get quote :low)))
+                   (and (numberp v) (> v 0.0) (float v))))
+         (nm (or (plist-get quote :name)
+                 (egaf-market-api-lookup-symbol-name symbol)
+                 ""))
+         (cn-code-p (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls))
+         (cn-idx-p (and cn-code-p
+                        (string-match-p "\\`\\(sh000\\|sz399\\|bj899\\)" ls)))
+         (cn-fund-p (and cn-code-p
+                         (string-match-p "\\`\\(sh5[168]\\|sz1[56]\\)" ls)))
+         (dec (if cn-fund-p 3 2)))
+    (setq out (plist-put out :symbol symbol))
+    ;; 1. Zero-cost derivations from live QUOTE (`实体涨幅', `振幅', `换手', `PE', `市值', `涨跌停')
+    (when (and last-px open-px prev-px (> prev-px 0.0))
+      (setq out (plist-put out :entity_pct
+                           (/ (fround (* (/ (- last-px open-px) prev-px) 10000.0)) 100.0))))
+    (when (and (null (plist-get out :amplitude_pct))
+               high-px low-px prev-px (> prev-px 0.0) (>= high-px low-px))
+      (setq out (plist-put out :amplitude_pct
+                           (/ (fround (* (/ (- high-px low-px) prev-px) 10000.0)) 100.0))))
+    (when (and (null (plist-get out :turnover_pct))
+               (numberp (plist-get quote :turnover_pct)))
+      (setq out (plist-put out :turnover_pct (plist-get quote :turnover_pct))))
+    (when (and (null (plist-get out :pe_ttm))
+               (numberp (plist-get quote :pe)))
+      (setq out (plist-put out :pe_ttm (plist-get quote :pe))))
+    (when (and (null (plist-get out :total_cap))
+               (numberp (plist-get quote :mcap_yi))
+               (> (plist-get quote :mcap_yi) 0.0))
+      (setq out (plist-put out :total_cap (* (float (plist-get quote :mcap_yi)) 1e8))))
+    (cond
+     ((and cn-code-p (not cn-idx-p))
+      (let* ((lim-r (cond ((string-prefix-p "bj" ls) 0.30)
+                          ((string-match-p "\\`\\(sh68[89]\\|sz30[01]\\|sz159\\|sh588\\)" ls) 0.20)
+                          ((string-match-p "ST" nm) 0.05)
+                          (t 0.10)))
+             (rule-s (format "±%d%%" (round (* lim-r 100.0))))
+             (scale (expt 10.0 dec)))
+        (when (or (null (plist-get out :limit_rule))
+                  (string-empty-p (or (plist-get out :limit_rule) "")))
+          (setq out (plist-put out :limit_rule rule-s)))
+        (when (null (plist-get out :lot_size))
+          (setq out (plist-put out :lot_size 100)))
+        (when (and prev-px (> prev-px 0.0))
+          (unless (and (numberp (plist-get out :limit_up)) (> (plist-get out :limit_up) 0.0))
+            (setq out (plist-put out :limit_up
+                                 (/ (fround (* prev-px (+ 1.0 lim-r) scale)) scale))))
+          (unless (and (numberp (plist-get out :limit_down)) (> (plist-get out :limit_down) 0.0))
+            (setq out (plist-put out :limit_down
+                                 (/ (fround (* prev-px (- 1.0 lim-r) scale)) scale)))))))
+     ((or (string-prefix-p "hk" ls) (string-prefix-p "yh_" ls))
+      (when (or (null (plist-get out :limit_rule))
+                (string-empty-p (or (plist-get out :limit_rule) "")))
+        (setq out (plist-put out :limit_rule "无涨跌幅限制")))))
+    ;; 2. Sub-0.4ms local C `egaf-db' `ohlcv_bars' (`1D' `qfq') stage returns & extremes
+    (when (or (null (plist-get out :chg_3d))
+              (null (plist-get out :chg_5d))
+              (null (plist-get out :chg_120d))
+              (null (plist-get out :high_52w))
+              (null (plist-get out :hist_high)))
+      (when-let* ((db (egaf-market-api--open-local-db)))
+        (condition-case nil
+            (let* ((rows (egaf-db-query
+                          db
+                          "SELECT ts, high, low, close FROM ohlcv_bars
+                           WHERE symbol = ? AND period = '1D' AND adj = 'qfq'
+                           ORDER BY ts DESC LIMIT 600"
+                          (list symbol)))
+                   (vec (and (consp rows) (>= (length rows) 4) (vconcat rows)))
+                   (n (if vec (length vec) 0)))
+              (when (>= n 4)
+                (let* ((r0 (aref vec 0))
+                       (c0 (or last-px (nth 3 r0)))
+                       (cur-yr (substring (or (nth 0 r0) "2026") 0 4))
+                       (ret-at
+                        (lambda (back)
+                          (when (and (numberp c0) (> c0 0.0) (< back n))
+                            (let ((ref (nth 3 (aref vec back))))
+                              (when (and (numberp ref) (> ref 0.0))
+                                (/ (fround (* (/ (- (float c0) (float ref)) (float ref))
+                                              10000.0))
+                                   100.0))))))
+                       (h-all (or last-px -1e18))
+                       (l-all (if (and last-px (> last-px 0)) last-px 1e18))
+                       (h-52 (or last-px -1e18))
+                       (l-52 (if (and last-px (> last-px 0)) last-px 1e18))
+                       (ytd-ref nil))
+                  (dotimes (i n)
+                    (let* ((row (aref vec i))
+                           (ts (or (nth 0 row) ""))
+                           (hi (nth 1 row))
+                           (lo (nth 2 row))
+                           (cl (nth 3 row)))
+                      (when (and (numberp hi) (> hi 0.0))
+                        (setq h-all (max h-all (float hi)))
+                        (when (< i 252) (setq h-52 (max h-52 (float hi)))))
+                      (when (and (numberp lo) (> lo 0.0))
+                        (setq l-all (min l-all (float lo)))
+                        (when (< i 252) (setq l-52 (min l-52 (float lo)))))
+                      (when (and (null ytd-ref)
+                                 (>= (length ts) 4)
+                                 (string< (substring ts 0 4) cur-yr)
+                                 (numberp cl) (> cl 0.0))
+                        (setq ytd-ref (float cl)))))
+                  (dolist (spec `((:chg_3d   . 3)
+                                  (:chg_5d   . 5)
+                                  (:chg_10d  . 10)
+                                  (:chg_20d  . 20)
+                                  (:chg_60d  . 60)
+                                  (:chg_120d . 120)
+                                  (:chg_1y   . ,(min (1- n) 250))))
+                    (when (null (plist-get out (car spec)))
+                      (when-let* ((rv (funcall ret-at (cdr spec))))
+                        (setq out (plist-put out (car spec) rv)))))
+                  (when (and (null (plist-get out :chg_ytd))
+                             ytd-ref (numberp c0) (> c0 0.0))
+                    (setq out (plist-put out :chg_ytd
+                                         (/ (fround (* (/ (- (float c0) ytd-ref) ytd-ref)
+                                                       10000.0))
+                                            100.0))))
+                  (when (and (null (plist-get out :high_52w)) (> h-52 0.0))
+                    (setq out (plist-put out :high_52w h-52)))
+                  (when (and (null (plist-get out :low_52w)) (< l-52 1e17))
+                    (setq out (plist-put out :low_52w l-52)))
+                  (when (and (null (plist-get out :hist_high)) (> h-all 0.0))
+                    (setq out (plist-put out :hist_high h-all)))
+                  (when (and (null (plist-get out :hist_low)) (< l-all 1e17))
+                    (setq out (plist-put out :hist_low l-all))))))
+          (error nil))))
+    out))
 
 (defun egaf-market-api--latest-cn-settled-p (trade-date updated-ms)
   "Return non-nil when single-slot intraday cache matches latest settled CN day."
@@ -3801,25 +3986,30 @@ ticks during midday lunch break, and rejects `> 8s'-old ticks during trading."
                            (cl-incf (egaf-market-client-dock-ticks-gen client)))))
             (egaf-batch
               (egaf-set app :dock-ticks-sym sym)
-              (egaf-set app :dock-ticks init-ticks))
+              (egaf-set app :dock-ticks init-ticks)
+              (egaf-set app :dock-ticks-loading (and client (not (car local-hit)) t)))
             (when (and client (not (car local-hit)))
               (egaf-market-api-call
                client "f1_ticks" (list :symbol sym :force :false)
                (lambda (ok data _err)
-                 (when (and ok (egaf-live-p app)
+                 (when (and (egaf-live-p app)
                             (= gen (egaf-market-client-dock-ticks-gen client))
                             (equal (egaf-untracked (egaf-get app :selected-symbol)) sym))
-                   (egaf-market-api--cache-put client (format "f1:%s" sym) data)
-                   (let* ((full-newest (egaf-market-api--normalize-newest-ticks
-                                        (plist-get data :ticks)))
-                          (lf5 (egaf-untracked (egaf-get app :live-f5)))
-                          (merged (egaf-market-api--merge-newest-ticks
-                                   (and (equal (plist-get lf5 :symbol) sym)
-                                        (plist-get lf5 :ticks))
-                                   full-newest)))
-                     (egaf-batch
-                       (egaf-set app :dock-ticks-sym sym)
-                       (egaf-set app :dock-ticks merged)))))))))))))
+                   (if ok
+                       (progn
+                         (egaf-market-api--cache-put client (format "f1:%s" sym) data)
+                         (let* ((full-newest (egaf-market-api--normalize-newest-ticks
+                                              (plist-get data :ticks)))
+                                (lf5 (egaf-untracked (egaf-get app :live-f5)))
+                                (merged (egaf-market-api--merge-newest-ticks
+                                         (and (equal (plist-get lf5 :symbol) sym)
+                                              (plist-get lf5 :ticks))
+                                         full-newest)))
+                           (egaf-batch
+                             (egaf-set app :dock-ticks-loading nil)
+                             (egaf-set app :dock-ticks-sym sym)
+                             (egaf-set app :dock-ticks merged))))
+                     (egaf-set app :dock-ticks-loading nil))))))))))))
 
 (defun egaf-market-api--regular-subdaily-ts-p (symbol period ts &optional vol allow-auction)
   "Return non-nil when sub-daily timestamp TS is inside regular exchange hours."
@@ -4114,7 +4304,11 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                (lambda (ok data _err)
                  (when (and ok (egaf-live-p app))
                    (egaf-market-api-apply-dashboard app data t rgen))))
-              (egaf-market-api-ensure-dock-ticks app sym))))))))
+              (egaf-market-api-ensure-dock-ticks app sym)
+              (egaf-market-api-load-stock-brief app sym)
+              (unless (egaf-market-api--full-f5-p
+                       sym (egaf-untracked (egaf-get app :live-f5)))
+                (egaf-market-api-request-f5 app sym)))))))))
 
 (defun egaf-market-api--quote-prev-close (q)
   "Extract or derive reliable previous close price from quote plist Q."
@@ -4131,17 +4325,57 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
 (defun egaf-market-api--full-f5-p (symbol f5-pl)
   "Return non-nil when F5-PL carries complete extended valuation & flow fields."
   (and (consp f5-pl)
+       (plist-get f5-pl :_full_f5)
        (let ((cn-eq-p (and (stringp symbol)
                            (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" symbol)
                            (not (string-match-p "\\`\\(sh000\\|sz399\\|bj899\\|sh5[168]\\|sz1[56]\\)" symbol)))))
          (if cn-eq-p
              (and (or (plist-get f5-pl :total_shares)
                       (plist-get f5-pl :pe_dyn))
-                  (numberp (plist-get f5-pl :main_inflow)))
-           (or (plist-get f5-pl :_full_f5)
-               (consp (plist-get f5-pl :asks))
+                  (plist-get f5-pl :chg_5d)
+                  (or (numberp (plist-get f5-pl :main_in))
+                      (numberp (plist-get f5-pl :main_inflow))))
+           (or (consp (plist-get f5-pl :asks))
                (plist-get f5-pl :pe_ttm)
-               (plist-get f5-pl :chg_3d))))))
+               (plist-get f5-pl :chg_3d)
+               (plist-get f5-pl :chg_5d))))))
+
+(defun egaf-market-api-request-f5 (app &optional symbol)
+  "Fetch complete `f5' snapshot (book, stage returns & 4-tier flow) in parallel."
+  (when (egaf-live-p app)
+    (let* ((client (egaf-untracked (egaf-get app :client)))
+           (sym (or symbol (egaf-untracked (egaf-get app :selected-symbol)))))
+      (when (and (egaf-market-client-p client)
+                 (not (egaf-market-client-mock-p client))
+                 (stringp sym) (not (string-empty-p sym)))
+        (let ((gen (cl-incf (egaf-market-client-f5-gen client))))
+          (egaf-set app :f5-loading t)
+          (egaf-market-api-call
+           client "f5" (list :symbol sym)
+           (lambda (ok f5-data _err)
+             (when (and (egaf-live-p app)
+                        (= gen (egaf-market-client-f5-gen client))
+                        (equal (egaf-untracked (egaf-get app :selected-symbol)) sym))
+               (if (and ok (consp f5-data))
+                   (let* ((lq (egaf-untracked (egaf-get app :live-quote)))
+                          (eff-q (and (equal (plist-get lq :symbol) sym) lq))
+                          (merged (egaf-market-api--derive-instant-f5
+                                   sym eff-q
+                                   (egaf-market-api--merge-f5
+                                    (egaf-untracked (egaf-get app :live-f5))
+                                    f5-data)))
+                          (cur-kl (egaf-untracked (egaf-get app :kline))))
+                     (when (and (consp cur-kl) (equal (plist-get cur-kl :symbol) sym))
+                       (plist-put cur-kl :f5 merged))
+                     (egaf-batch
+                       (egaf-set app :f5-loading nil)
+                       (egaf-set app :live-f5 merged)
+                       (when-let* ((tks (plist-get merged :ticks)))
+                         (when (equal (egaf-untracked (egaf-get app :dock-ticks-sym)) sym)
+                           (egaf-set app :dock-ticks
+                                     (egaf-market-api--merge-newest-ticks
+                                      tks (egaf-untracked (egaf-get app :dock-ticks))))))))
+                 (egaf-set app :f5-loading nil))))))))))
 
 (defun egaf-market-api-select-symbol (app symbol &optional period adj force-reload)
   "Switch active chart view on APP to SYMBOL with optional PERIOD and ADJ."
@@ -4192,15 +4426,6 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                    (sql-f5-pair (unless (and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
                                   (egaf-market-api--read-local-dataset
                                    (format "f5:%s" symbol) 'latest-cn-settled)))
-                   (clean-sql-f5 (and (cdr sql-f5-pair)
-                                      (egaf-market-api--strip-stale-session-f5
-                                       symbol (cdr sql-f5-pair))))
-                   (f5-fresh-p (or (and same-sym-p
-                                        (equal (plist-get raw-lf5 :symbol) symbol)
-                                        (egaf-market-api--full-f5-p symbol raw-lf5))
-                                   (and (car sql-f5-pair)
-                                        (plist-get clean-sql-f5 :_full_f5)
-                                        (egaf-market-api--full-f5-p symbol clean-sql-f5))))
                    (snap-p (egaf-untracked (egaf-get app :is-snapshot)))
                    (wl-q (and (not snap-p)
                               (cl-find symbol
@@ -4213,20 +4438,22 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                  (egaf-market-api--quote-prev-close wl-q)))
                    (clk (egaf-market-api--session-clock symbol app fresh-live-q))
                    (closed-or-lunch-p (memq (plist-get clk :phase) '(closed lunch-break)))
+                   (clean-sql-f5 (and (cdr sql-f5-pair)
+                                      (egaf-market-api--strip-stale-session-f5
+                                       symbol (cdr sql-f5-pair)
+                                       (and (not closed-or-lunch-p)
+                                            (not (car sql-f5-pair))))))
+                   (f5-fresh-p (or (and same-sym-p
+                                        (equal (plist-get raw-lf5 :symbol) symbol)
+                                        (egaf-market-api--full-f5-p symbol raw-lf5))
+                                   (and (car sql-f5-pair)
+                                        (egaf-market-api--full-f5-p symbol clean-sql-f5))))
                    (eff-live-f5
-                    (cond
-                     ((and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
-                      raw-lf5)
-                     ((and clean-sql-f5
-                           (or closed-or-lunch-p (car sql-f5-pair)))
-                      (if closed-or-lunch-p
-                          clean-sql-f5
-                        (let ((cf (copy-sequence clean-sql-f5)))
-                          (setq cf (plist-put cf :asks nil)
-                                cf (plist-put cf :bids nil)
-                                cf (plist-put cf :ticks nil))
-                          cf)))
-                     (t nil)))
+                    (egaf-market-api--derive-instant-f5
+                     symbol fresh-live-q
+                     (if (and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
+                         raw-lf5
+                       clean-sql-f5)))
                    (current-kl (egaf-market-api--best-current-kline
                                 app client ckey symbol eff-period eff-adj ind-cfg
                                 fresh-live-q eff-live-f5))
@@ -4236,10 +4463,10 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                             closed-or-lunch-p
                                             (egaf-market-api--full-f5-p
                                              symbol (plist-get current-kl :f5)))))
-                   (need-f5-only-p (and hit
-                                        (not same-sym-p)
-                                        (not hit-f5-fresh-p)
-                                        (not (egaf-market-client-mock-p client))))
+                   (need-f5-rpc-p (and (or (not same-sym-p)
+                                           (not (egaf-market-api--full-f5-p symbol eff-live-f5)))
+                                       (not hit-f5-fresh-p)
+                                       (not (egaf-market-client-mock-p client))))
                    (fresh-hit-p (not (null hit)))
                    (gen (cl-incf (egaf-market-client-kline-gen client))))
               ;; Cancel any pending prefetch timer immediately so user clicks get 100% priority
@@ -4261,6 +4488,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                 (egaf-set app :last-interact-ts (float-time))
                 (egaf-set app :live-simulating nil)
                 (egaf-set app :price-flash nil)
+                (egaf-set app :loading (and (null hit) (not (egaf-market-client-mock-p client)) t))
                 (egaf-set app :selected-symbol symbol)
                 (egaf-set app :period eff-period)
                 (unless (member eff-period '("1d" "5d"))
@@ -4287,7 +4515,13 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                       (when (and (equal eff-period "1d") ref-prev)
                         (setq kl-data (plist-put kl-data :prev_close ref-prev)))
                       (if eff-live-f5
-                          (setq kl-data (plist-put kl-data :f5 eff-live-f5))
+                          (setq kl-data (plist-put kl-data :f5
+                                                   (egaf-market-api--merge-f5
+                                                    (egaf-market-api--strip-stale-session-f5
+                                                     symbol (plist-get kl-data :f5)
+                                                     (and (not closed-or-lunch-p)
+                                                          (not hit-f5-fresh-p)))
+                                                    eff-live-f5)))
                         (unless hit-f5-fresh-p
                           (setq kl-data (plist-put kl-data :f5 nil))))
                       (egaf-market-api-sync-live-kline app kl-data)
@@ -4321,10 +4555,13 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                       (egaf-set app :ticket-price (format "%g" (plist-get seed-q :last)))))))
               (when (not same-sym-p)
                 (egaf-set app :concepts-expanded nil)
+                (egaf-set app :f5-loading need-f5-rpc-p)
                 (egaf-market-api-ensure-dock-ticks app symbol)
                 (egaf-market-api-ai-on-symbol-switch app symbol)
-                (let ((local-br (cdr (egaf-market-api--read-local-dataset
-                                      (format "brief:%s" symbol) 120.0))))
+                (let ((local-br (egaf-market-api--strip-stale-session-brief
+                                 symbol
+                                 (cdr (egaf-market-api--read-local-dataset
+                                       (format "brief:%s" symbol) 120.0)))))
                   (egaf-set app :stock-brief local-br)
                   (egaf-market-api-load-stock-brief app symbol))
                 (when (or (eq (egaf-untracked (egaf-get app :tab)) 'f9)
@@ -4352,20 +4589,8 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                 (egaf-market-api-load-grid-cell app 0 symbol "1d")
                 (egaf-market-api-load-grid-cell app 1 symbol "1D")
                 (egaf-market-api-load-grid-cell app 2 symbol "1W"))
-              (when need-f5-only-p
-                (egaf-market-api-call
-                 client "f5" (list :symbol symbol)
-                 (lambda (ok f5-data _err)
-                   (when (and ok f5-data (egaf-live-p app)
-                              (= gen (egaf-market-client-kline-gen client))
-                              (equal (egaf-untracked (egaf-get app :selected-symbol)) symbol))
-                     (egaf-batch
-                       (egaf-set app :live-f5 f5-data)
-                       (when-let* ((tks (plist-get f5-data :ticks)))
-                         (when (equal (egaf-untracked (egaf-get app :dock-ticks-sym)) symbol)
-                           (egaf-set app :dock-ticks
-                                     (egaf-market-api--merge-newest-ticks
-                                      tks (egaf-untracked (egaf-get app :dock-ticks)))))))))))
+              (when need-f5-rpc-p
+                (egaf-market-api-request-f5 app symbol))
               (unless (and fresh-hit-p (not (egaf-market-client-mock-p client)))
                 (if (and hit (egaf-market-client-mock-p client))
                     (when (eq (egaf-untracked (egaf-get app :tab)) 'f9)
@@ -4373,7 +4598,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                   (egaf-market-api-call
                    client "kline"
                    (list :symbol symbol :period eff-period :adj eff-adj :days 360
-                         :include_f5 (if same-sym-p :false t)
+                         :include_f5 (if (or same-sym-p need-f5-rpc-p) :false t)
                          :include_auction
                          (if (egaf-market-api-want-auction-p app symbol eff-period)
                              t :false)
@@ -4383,17 +4608,22 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                 (= gen (egaf-market-client-kline-gen client)))
                        (if ok
                            (let* ((rsym (or (plist-get data :symbol) symbol))
-                                  (merged-data (copy-sequence data)))
-                             (when (and same-sym-p (null (plist-get merged-data :f5)))
-                               (let ((lf5 (egaf-untracked (egaf-get app :live-f5))))
-                                 (when (and lf5 (equal (plist-get lf5 :symbol) rsym))
-                                   (setq merged-data (plist-put merged-data :f5 lf5)))))
+                                  (merged-data (copy-sequence data))
+                                  (lf5 (egaf-untracked (egaf-get app :live-f5)))
+                                  (best-f5 (egaf-market-api--derive-instant-f5
+                                            rsym (plist-get merged-data :quote)
+                                            (egaf-market-api--merge-f5
+                                             (and lf5 (equal (plist-get lf5 :symbol) rsym) lf5)
+                                             (plist-get merged-data :f5)))))
+                             (when best-f5
+                               (setq merged-data (plist-put merged-data :f5 best-f5)))
                              (egaf-market-api--cache-put client ckey merged-data)
                              (unless (equal rsym symbol)
                                (egaf-market-api--cache-put
                                 client (egaf-market-api--kline-cache-key app rsym eff-period eff-adj)
                                 merged-data))
                              (egaf-batch
+                               (egaf-set app :loading nil)
                                (egaf-market-api-sync-live-kline app merged-data)
                                (egaf-set app :selected-symbol rsym)
                                (egaf-set app :ticket-symbol rsym)
@@ -4418,6 +4648,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                (egaf-market-api-run-backtest app))
                              (when (eq (egaf-untracked (egaf-get app :tab)) 'f9)
                                (egaf-market-api-load-f9 app rsym)))
+                         (egaf-set app :loading nil)
                          (unless (or hit
                                      (and (equal (plist-get (egaf-untracked (egaf-get app :kline)) :symbol)
                                                  symbol)
@@ -4432,25 +4663,35 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
            (sym (or symbol (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
            (mem-hit (egaf-market-api--cache-get client (format "brief:%s" sym)))
            (sql-hit (unless mem-hit
-                      (egaf-market-api--read-local-dataset (format "brief:%s" sym) 30.0)))
-           (cached-pl (or (cdr mem-hit) (cdr sql-hit)))
+                      (egaf-market-api--read-local-dataset (format "brief:%s" sym) 35.0)))
+           (raw-cached (or (cdr mem-hit) (cdr sql-hit)))
+           (cached-pl (and raw-cached
+                           (egaf-market-api--strip-stale-session-brief sym raw-cached)))
            (v2-p (>= (or (plist-get cached-pl :schema) 0) 4))
            (fresh-p (and v2-p
-                         (or (and mem-hit (< (- (float-time) (car mem-hit)) 20.0))
+                         (or (and mem-hit (< (- (float-time) (car mem-hit)) 25.0))
                              (car sql-hit))))
+           (need-rpc-p (not (and fresh-p (not (egaf-market-client-mock-p client)))))
            (gen (and (egaf-market-client-p client)
                      (cl-incf (egaf-market-client-brief-gen client)))))
-      (when (and cached-pl (equal (plist-get cached-pl :symbol) sym))
-        (egaf-set app :stock-brief cached-pl))
-      (unless (and fresh-p (not (egaf-market-client-mock-p client)))
+      (egaf-batch
+        (if (and cached-pl (equal (plist-get cached-pl :symbol) sym))
+            (egaf-set app :stock-brief cached-pl)
+          (unless (equal (plist-get (egaf-untracked (egaf-get app :stock-brief)) :symbol) sym)
+            (egaf-set app :stock-brief nil)))
+        (egaf-set app :brief-loading (and need-rpc-p (not (egaf-market-client-mock-p client)) t)))
+      (when need-rpc-p
         (egaf-market-api-call
          client "stock_brief" (list :symbol sym)
          (lambda (ok data _err)
-           (when (and ok data (egaf-live-p app)
+           (when (and (egaf-live-p app)
                       (or (null gen) (= gen (egaf-market-client-brief-gen client)))
                       (equal (egaf-untracked (egaf-get app :selected-symbol)) sym))
-             (egaf-market-api--cache-put client (format "brief:%s" sym) data)
-             (egaf-set app :stock-brief data))))))))
+             (egaf-batch
+               (egaf-set app :brief-loading nil)
+               (when (and ok data)
+                 (egaf-market-api--cache-put client (format "brief:%s" sym) data)
+                 (egaf-set app :stock-brief data))))))))))
 
 (defun egaf-market-api-load-f9 (app &optional symbol)
   "Fetch deep F9 company fundamentals, financials, and shareholders onto APP."

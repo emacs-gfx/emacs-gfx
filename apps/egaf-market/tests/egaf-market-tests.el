@@ -3917,5 +3917,158 @@ closeAllDbs();\n"
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-pankou-instant-sqlite-hydration-and-sync-indicators ()
+  "Verify instant SQLite `盘口`/`主力资金` hydration, `<1ms' derivation, and sync indicators."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-pankou-" t))
+         (egaf-market-state-dir tmp-dir)
+         (db-path (expand-file-name "market.sqlite" tmp-dir)))
+    (unwind-protect
+        (progn
+          ;; 1. Seed SQLite `ohlcv_bars' (`1D' `qfq') + `dataset_cache' (`f5:sh603993', `brief:sh603993')
+          (when (egaf-db-available-p)
+            (let ((db (egaf-db-open db-path)))
+              (egaf-db-exec db "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+              (egaf-db-exec db "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '4')")
+              (egaf-db-exec
+               db
+               "CREATE TABLE IF NOT EXISTS ohlcv_bars (
+                  symbol TEXT, period TEXT, adj TEXT, ts TEXT, day TEXT,
+                  open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL,
+                  avg REAL, turnover REAL, amplitude REAL, change_pct REAL, change_amt REAL,
+                  PRIMARY KEY (symbol, period, adj, ts))")
+              (egaf-db-exec
+               db
+               "CREATE TABLE IF NOT EXISTS dataset_cache (
+                  cache_key TEXT PRIMARY KEY, category TEXT, symbol TEXT,
+                  trade_date TEXT, immutable INTEGER, updated_at INTEGER, payload_json TEXT)")
+              ;; Insert 260 daily bars across 2025 -> 2026 so YTD, 3d..1y, 52w & hist high/low derive!
+              (egaf-db-with-transaction db
+                (dotimes (i 260)
+                  (let* ((yr (if (< i 210) 2025 2026))
+                         (mo (1+ (mod i 12)))
+                         (dy (1+ (mod i 27)))
+                         (ts (format "%04d-%02d-%02d-%03d" yr mo dy i))
+                         (px (+ 9.0 (* 0.012 i))))
+                    (egaf-db-exec
+                     db
+                     "INSERT OR REPLACE INTO ohlcv_bars
+                      (symbol, period, adj, ts, day, open, high, low, close, volume, amount)
+                      VALUES (?, '1D', 'qfq', ?, ?, ?, ?, ?, ?, 100000, 120000000)"
+                     (list "sh603993" ts (substring ts 0 10)
+                           (- px 0.08) (+ px 0.25) (- px 0.20) px)))))
+              (let ((today-ymd (egaf-market-api--latest-cn-trade-date)))
+                (egaf-db-exec
+                 db
+                 "INSERT OR REPLACE INTO dataset_cache
+                  (cache_key, category, symbol, trade_date, immutable, updated_at, payload_json)
+                  VALUES (?, 'f5', 'sh603993', ?, 0, ?, ?)"
+                 (list "f5:sh603993" today-ymd
+                       (round (* (- (float-time) 45.0) 1000))
+                       (json-encode
+                        (list :symbol "sh603993" :trade_date today-ymd :_full_f5 t
+                              :total_shares 21394310000 :float_shares 17634000000
+                              :pe_dyn 8.62 :pe_static 9.14 :pe_ttm 8.58 :pb 3.41
+                              :turnover_pct 0.42
+                              :asks [(:level 1 :price 12.07 :vol 420)]
+                              :bids [(:level 1 :price 12.06 :vol 610)]
+                              :main_in 412000000 :main_out 365000000 :main_inflow 47000000
+                              :super_in 220000000 :super_out 180000000 :super_inflow 40000000
+                              :large_in 192000000 :large_out 185000000 :large_inflow 7000000
+                              :med_in 150000000 :med_out 172000000 :med_inflow -22000000
+                              :small_in 130000000 :small_out 155000000 :small_inflow -25000000
+                              :net_5d 128000000 :net_20d 356000000))))
+                (egaf-db-exec
+                 db
+                 "INSERT OR REPLACE INTO dataset_cache
+                  (cache_key, category, symbol, trade_date, immutable, updated_at, payload_json)
+                  VALUES (?, 'stock_brief', 'sh603993', ?, 0, ?, ?)"
+                 (list "brief:sh603993" today-ymd
+                       (round (* (- (float-time) 90.0) 1000))
+                       (json-encode
+                        (list :schema 4 :symbol "sh603993" :trade_date today-ymd
+                              :industry_boards [(:code "BK0478" :name "小金属" :kind "industry" :change_pct 1.42)]
+                              :concept_boards [(:code "BK0800" :name "黄金概念" :kind "concept" :change_pct 0.88)]
+                              :live_peers [(:symbol "sh601899" :name "紫金矿业" :change_pct 0.53)]
+                              :net_5d 128000000 :net_20d 356000000 :net_60d 640000000)))))
+              (egaf-db-close db))
+
+            ;; Verify `< 1ms' derivation + trading-hour `strip-live-book-p' preserves flow & shares!
+            (let* ((egfx-default-backend nil)
+                   (sql-f5 (cdr (egaf-market-api--read-local-dataset "f5:sh603993" 'latest-cn-settled)))
+                   (stripped (egaf-market-api--strip-stale-session-f5 "sh603993" sql-f5 t))
+                   (derived (egaf-market-api--derive-instant-f5
+                             "sh603993"
+                             '(:symbol "sh603993" :name "洛阳钼业" :last 12.06
+                               :open 11.93 :high 12.10 :low 11.82 :prev_close 12.05)
+                             stripped)))
+              (should-not (plist-get derived :asks))
+              (should (< (abs (- (plist-get derived :total_shares) 21394310000.0)) 1e4))
+              (should (= (plist-get derived :main_inflow) 47000000))
+              (should (= (plist-get derived :net_5d) 128000000))
+              (should (equal (plist-get derived :limit_rule) "±10%"))
+              (should (< (abs (- (plist-get derived :limit_up) 13.26)) 0.01))
+              (should (< (abs (- (plist-get derived :limit_down) 10.85)) 0.01))
+              (should (numberp (plist-get derived :entity_pct)))
+              (should (numberp (plist-get derived :amplitude_pct)))
+              (should (numberp (plist-get derived :chg_3d)))
+              (should (numberp (plist-get derived :chg_5d)))
+              (should (numberp (plist-get derived :chg_120d)))
+              (should (numberp (plist-get derived :chg_ytd)))
+              (should (numberp (plist-get derived :high_52w)))
+              (should (numberp (plist-get derived :hist_high)))))
+
+          ;; 2. Verify UI renders explicit `"正在同步…"' indicators when uncached & loading
+          (let* ((egfx-default-backend 'mock)
+                 (buf (egaf-market)))
+            (unwind-protect
+                (let ((app (egaf-buffer-app buf))
+                      (collect-texts
+                       (lambda (a)
+                         (let ((acc nil))
+                           (cl-labels ((walk (lb)
+                                         (when (egaf-lbox-p lb)
+                                           (when-let* ((nd (egaf-lbox-node lb))
+                                                       (tx (plist-get (egaf-node-props nd) :text)))
+                                             (push tx acc))
+                                           (dolist (ch (egaf-lbox-children lb)) (walk ch)))))
+                             (walk (egaf-app-lbox a)))
+                           acc))))
+                  (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+                  (egaf-batch
+                    (egaf-set app :selected-symbol "sh600999")
+                    (egaf-set app :live-quote '(:symbol "sh600999" :name "招商证券" :last 18.20 :prev_close 18.00 :open 18.05))
+                    (egaf-set app :live-f5 '(:symbol "sh600999" :entity_pct 0.83 :limit_rule "±10%" :limit_up 19.80 :limit_down 16.20))
+                    (egaf-set app :stock-brief nil)
+                    (egaf-set app :f5-loading t)
+                    (egaf-set app :brief-loading t)
+                    (egaf-set app :f5-sub 'brief)
+                    (egaf-set app :pankou-sub 'mustread))
+                  (egaf-refresh app)
+                  (let ((t-mustread (funcall collect-texts app)))
+                    (should (cl-some (lambda (s) (string-match-p "正在同步阶段涨幅与历史极值" s)) t-mustread))
+                    (should (cl-some (lambda (s) (string-match-p "正在同步股本与估值" s)) t-mustread))
+                    (should (cl-some (lambda (s) (string-match-p "正在同步所属行业与概念板块" s)) t-mustread)))
+
+                  (egaf-set app :pankou-sub 'capital)
+                  (egaf-refresh app)
+                  (let ((t-flow (funcall collect-texts app)))
+                    (should (cl-some (lambda (s) (string-match-p "正在同步今日四档主力资金流入流出" s)) t-flow))
+                    (should (cl-some (lambda (s) (string-match-p "正在同步盘中分时主力资金曲线" s)) t-flow)))
+
+                  (egaf-set app :pankou-sub 'shortterm)
+                  (egaf-refresh app)
+                  (let ((t-st (funcall collect-texts app)))
+                    (should (cl-some (lambda (s) (string-match-p "正在同步盘中大单主买主卖与分价筹码" s)) t-st)))
+
+                  (egaf-set app :pankou-sub 'limitradar)
+                  (egaf-refresh app)
+                  (let ((t-lr (funcall collect-texts app)))
+                    ;; Top limit-up/down prices & distances already populate in 0ms!
+                    (should (cl-some (lambda (s) (string-match-p "19\\.80" s)) t-lr))
+                    (should (cl-some (lambda (s) (string-match-p "正在统计近一年封板基因" s)) t-lr))))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

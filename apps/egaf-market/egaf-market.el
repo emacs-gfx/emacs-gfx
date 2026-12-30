@@ -500,30 +500,36 @@ runtime (`M-x egaf-nodejs-install')."
                     (cdr (egaf-market-api--read-local-f9 init-sym))))
          (init-brief (if mock-p
                          (egaf-market-api--mock-stock-brief init-sym)
-                       (cdr (egaf-market-api--read-local-dataset
-                             (format "brief:%s" init-sym) 120.0))))
+                       (egaf-market-api--strip-stale-session-brief
+                        init-sym
+                        (cdr (egaf-market-api--read-local-dataset
+                              (format "brief:%s" init-sym) 120.0)))))
          (init-scr (unless mock-p
-                     (cdr (egaf-market-api--read-local-dataset "scr:cn_inflow:::all:all:all:all"))))
+                     (or (cdr (egaf-market-api--read-local-dataset "scr2:cn_inflow:::all:all:all:all"))
+                         (cdr (egaf-market-api--read-local-dataset "scr:cn_inflow:::all:all:all:all")))))
          (init-rev (unless mock-p
                      (when-let* ((rd (cdr (egaf-market-api--read-local-dataset "review:telegraph"))))
                        (plist-put (copy-sequence rd) :kind "telegraph"))))
          (init-boards (unless (or mock-p (plist-get init-dash :sectors))
                         (cdr (egaf-market-api--read-local-dataset "boards:industry"))))
-         (raw-init-f5 (or (plist-get (plist-get init-dash :kline) :f5)
-                          (unless mock-p
-                            (cdr (egaf-market-api--read-local-dataset
-                                  (format "f5:%s" init-sym) 'latest-cn-settled)))))
-         (init-f5 (if mock-p
-                      raw-init-f5
-                    (let ((clk (egaf-market-api--session-clock init-sym)))
-                      (if (memq (plist-get clk :phase) '(closed lunch-break))
-                          (egaf-market-api--strip-stale-session-f5 init-sym raw-init-f5)
-                        nil))))
          (snap-kl (plist-get init-dash :kline))
          (seed-q (or (and (equal (plist-get snap-kl :symbol) init-sym)
                           (plist-get snap-kl :quote))
                      (cl-find init-sym (plist-get init-dash :watchlist)
                               :test #'equal :key (lambda (r) (plist-get r :symbol)))))
+         (raw-init-f5-pair (unless mock-p
+                             (egaf-market-api--read-local-dataset
+                              (format "f5:%s" init-sym) 'latest-cn-settled)))
+         (raw-init-f5 (or (plist-get snap-kl :f5) (cdr raw-init-f5-pair)))
+         (init-f5 (if mock-p
+                      raw-init-f5
+                    (let* ((clk (egaf-market-api--session-clock init-sym nil seed-q))
+                           (closed-or-lunch-p (memq (plist-get clk :phase) '(closed lunch-break))))
+                      (egaf-market-api--derive-instant-f5
+                       init-sym seed-q
+                       (egaf-market-api--strip-stale-session-f5
+                        init-sym raw-init-f5
+                        (and (not closed-or-lunch-p) (not (car raw-init-f5-pair))))))))
          ;; First-Frame Truth on startup: hydrate SQLite `ohlcv_bars' ONLY if it is
          ;; already current at the active exchange clock (e.g. settled lunch / post-close),
          ;; never flashing a partial morning or prior-day chart that jumps 200ms later!
@@ -582,6 +588,9 @@ runtime (`M-x egaf-nodejs-install')."
           :data-sync-progress nil
           :f1-loading nil
           :f1-data nil
+          :f5-loading nil
+          :brief-loading nil
+          :dock-ticks-loading nil
           :tick-order tick-ord
           :f5-tick-offset 0
           :dock-ticks-sym init-sym
@@ -768,22 +777,29 @@ runtime (`M-x egaf-nodejs-install')."
             (egaf-market-api-stop client))
           (unless (consp (egaf-untracked (egaf-get app :kline-bars)))
             (egaf-set app :loading t))
-          (let ((boot-gen (egaf-market-client-kline-gen client)))
+          (let ((boot-gen (egaf-market-client-kline-gen client))
+                (bsym (egaf-untracked (egaf-get app :selected-symbol)))
+                (bper (egaf-untracked (egaf-get app :period))))
+            ;; Fire `f5', `stock_brief', and `dock-ticks' in parallel at T=0 alongside
+            ;; `bootstrap' instead of serializing them after `bootstrap' completes!
+            (egaf-market-api-ensure-dock-ticks app bsym)
+            (egaf-market-api-load-stock-brief app bsym)
+            (unless (egaf-market-api--full-f5-p
+                     bsym (egaf-untracked (egaf-get app :live-f5)))
+              (egaf-market-api-request-f5 app bsym))
             (egaf-market-api-call
              client "bootstrap"
-             (let ((bsym (egaf-untracked (egaf-get app :selected-symbol)))
-                   (bper (egaf-untracked (egaf-get app :period))))
-               (list :symbol bsym
-                     :period bper
-                     :adj (egaf-untracked (egaf-get app :adj))
-                     :include_auction
-                     (if (egaf-market-api-want-auction-p app bsym bper) t :false)
-                     :indicator_cfg (egaf-market-api-indicator-cfg app)
-                     :paused (if (egaf-untracked (egaf-get app :paused)) t :false)
-                     :benchmarks (vconcat bms)
-                     :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))
-                     :days 360
-                     :include_sectors t))
+             (list :symbol bsym
+                   :period bper
+                   :adj (egaf-untracked (egaf-get app :adj))
+                   :include_auction
+                   (if (egaf-market-api-want-auction-p app bsym bper) t :false)
+                   :indicator_cfg (egaf-market-api-indicator-cfg app)
+                   :paused (if (egaf-untracked (egaf-get app :paused)) t :false)
+                   :benchmarks (vconcat bms)
+                   :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))
+                   :days 360
+                   :include_sectors t)
              (lambda (ok data err)
                (when (egaf-live-p app)
                  (if ok
@@ -793,22 +809,7 @@ runtime (`M-x egaf-nodejs-install')."
                         (or (/= boot-gen (egaf-market-client-kline-gen client))
                             (egaf-untracked (egaf-get app :live-simulating)))
                         boot-gen)
-                       (egaf-market-api-ensure-dock-ticks app)
-                       (egaf-market-api-load-stock-brief app)
-                       (egaf-market-api-ai-refresh-status app)
-                       (let ((cur-sym (egaf-untracked (egaf-get app :selected-symbol))))
-                         (unless (egaf-market-api--full-f5-p
-                                  cur-sym (egaf-untracked (egaf-get app :live-f5)))
-                           (egaf-market-api-call
-                            client "f5" (list :symbol cur-sym)
-                            (lambda (f5-ok f5-pl _f5-err)
-                              (when (and f5-ok f5-pl (egaf-live-p app)
-                                         (equal (egaf-untracked (egaf-get app :selected-symbol))
-                                                cur-sym))
-                                (egaf-set app :live-f5
-                                          (egaf-market-api--merge-f5
-                                           (egaf-untracked (egaf-get app :live-f5))
-                                           f5-pl))))))))
+                       (egaf-market-api-ai-refresh-status app))
                    (egaf-set app :loading nil)
                    (egaf-ui-notify app (format "行情初始化失败: %s" err)
                                    :variant 'danger :placement 'top-center)))))))))))

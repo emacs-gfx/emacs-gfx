@@ -29,6 +29,20 @@ const sinaBoardCodeMap = new Map();
 const sinaBoardNameByCode = new Map();
 let clistCooldownUntil = 0;
 let klineHisCooldownUntil = 0;
+let push2CooldownUntil = 0;
+const inflightMap = new Map();
+
+function dedupeInflight(key, fn) {
+  const existing = inflightMap.get(key);
+  if (existing) return existing;
+  const p = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      if (inflightMap.get(key) === p) inflightMap.delete(key);
+    });
+  inflightMap.set(key, p);
+  return p;
+}
 
 function cacheGet(key, ttlMs) {
   const hit = memCache.get(key);
@@ -509,18 +523,20 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
   const isPush2His =
     url.includes('://push2his.eastmoney.com/') || url.includes('://82.push2his.eastmoney.com/');
   const isKlineHis = isPush2His && url.includes('/api/qt/stock/kline/get');
-  const isPush2 =
-    isPush2His ||
-    url.includes('://push2.eastmoney.com/') ||
-    url.includes('://82.push2.eastmoney.com/');
+  const isPush2Host =
+    url.includes('://push2.eastmoney.com/') || url.includes('://82.push2.eastmoney.com/');
+  const isPush2 = isPush2His || isPush2Host;
   if (isClist && Date.now() < clistCooldownUntil) {
     throw new Error('clist circuit-breaker active');
   }
   if (isKlineHis && Date.now() < klineHisCooldownUntil) {
     throw new Error('push2his kline circuit-breaker active');
   }
+  if (isPush2Host && Date.now() < push2CooldownUntil) {
+    throw new Error('push2 circuit-breaker active');
+  }
   const effOpts = isPush2
-    ? { timeoutMs: isPush2His ? 2200 : 2400, ...opts, retries: 0 }
+    ? { timeoutMs: isPush2His ? 1500 : 1300, ...opts, retries: 0 }
     : opts;
   try {
     return JSON.parse(await fetchText(url, { headers: EM_HEADERS, ...effOpts }));
@@ -534,11 +550,13 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
       } catch (err2) {
         if (isClist) clistCooldownUntil = Date.now() + 30000;
         if (isKlineHis) klineHisCooldownUntil = Date.now() + 45000;
+        if (isPush2Host && !err2?.status) push2CooldownUntil = Date.now() + 25000;
         throw err2;
       }
     }
     if (isClist) clistCooldownUntil = Date.now() + 30000;
     if (isKlineHis) klineHisCooldownUntil = Date.now() + 45000;
+    if (isPush2Host && !err?.status) push2CooldownUntil = Date.now() + 25000;
     throw err;
   }
 }
@@ -548,7 +566,7 @@ export const emSecidCache = new Map();
 export {
   UA, SINA_HEADERS, EM_HEADERS, SHFE_HEADERS, GB_DECODER,
   memCache, lastGoodCache, industryBoardCodeMap, sinaBoardCodeMap, sinaBoardNameByCode,
-  cacheGet, lastGoodSet, lastGoodGet, cacheSet,
+  cacheGet, lastGoodSet, lastGoodGet, cacheSet, dedupeInflight,
   ensureDir, readJsonSafe, writeJsonAtomic,
   toNum, roundN, nowStamp, sleepMs, fetchText, fetchEmJsonWithMirror,
 };

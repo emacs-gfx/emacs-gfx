@@ -1292,12 +1292,20 @@ unreadable skinny slivers."
                                       (plist-get ov :profile))
                                     :size 10.8 :max-lines 6 :color (egaf-style-get st :text-secondary) :wrap t)))
                       (boards-card
-                       (when has-bds
+                       (cond
+                        (has-bds
                          (egaf-vstack :id 'mkt-f9-boards-card :width 'fill :padding '(10 12) :gap 8.0 :radius 4.0
                                       :bg (egaf-style-get st :surface)
                                       :border (list 1.0 (egaf-style-get st :border))
                            (egaf-market-ui-render-board-hierarchy
-                            app st br f5 (if (>= vw 1360.0) 3 2)))))
+                            app st br f5 (if (>= vw 1360.0) 3 2))))
+                        ((or loading (egaf-get app :brief-loading nil))
+                         (egaf-vstack :id 'mkt-f9-boards-card :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
+                                      :bg (egaf-style-get st :surface)
+                                      :border (list 1.0 (egaf-style-get st :border))
+                           (egaf-text "所属板块" :size 11.5 :weight 'bold :color (egaf-style-get st :text))
+                           (egaf-text "正在同步所属行业、地域、概念与核心指数…"
+                                      :size 10.2 :color (egaf-style-get st :text-muted))))))
                       (segments-card
                        (when segs
                          (egaf-vstack :width 'fill :padding '(10 12) :gap 6.5 :radius 4.0

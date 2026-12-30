@@ -3,7 +3,10 @@ import {
   EM_HEADERS, getDefaultStateDir, memCache, industryBoardCodeMap, cacheGet, cacheSet, toNum, roundN, sleepMs,
 } from './http.mjs';
 import { enrichTechnicalIndicators, ensureIntradayAvg } from './indicators.mjs';
-import { upsertOhlcvBars, canonicalBarTs, isRegularSubdailyTs } from './storage.mjs';
+import {
+  upsertOhlcvBars, canonicalBarTs, isRegularSubdailyTs,
+  queryOhlcvBars, getCachedDataset, latestCnTradeDateYmd,
+} from './storage.mjs';
 import { liveStream, emitEvent, registerSyncLiveStreamBaseline, getBreadthFetcher } from './live-state.mjs';
 import {
   isCnFundSym, isUsSessionSym, convertShanghaiTsToNewYork, convertShanghaiHmsToNewYork,
@@ -303,15 +306,30 @@ function ensureQuotesPulse() {
           }
         }
         Promise.all(
-          batch.map((ws) =>
-            fetchKline(ws, {
+          batch.map(async (ws) => {
+            await fetchKline(ws, {
               period: '1d',
               adj: 'qfq',
               include_f5: false,
               state_dir: effDir,
               background: true,
-            }).catch(() => null)
-          )
+            }).catch(() => null);
+            const has1D = queryOhlcvBars(effDir, ws, '1D', 'qfq', { limit: 30 })?.bars?.length >= 15;
+            if (!has1D) {
+              await fetchKline(ws, {
+                period: '1D',
+                days: 360,
+                adj: 'qfq',
+                include_f5: false,
+                state_dir: effDir,
+                background: true,
+              }).catch(() => null);
+            }
+            const f5Ds = getCachedDataset(effDir, `f5:${ws}`, { maxAgeMs: 90000 });
+            if (!f5Ds?.payload?._full_f5) {
+              await fetchF5Snapshot(ws, qm[ws] || null, effDir).catch(() => null);
+            }
+          })
         ).finally(() => {
           warmInFlight = false;
         });
@@ -715,7 +733,22 @@ function syncLiveBarsToCache() {
     }
   }
   if (liveStream.quote) cacheSet(`q:${liveStream.symbol}`, liveStream.quote);
-  if (liveStream.f5) cacheSet(`f5:${liveStream.symbol}`, liveStream.f5);
+  if (liveStream.f5) {
+    const prevMem = memCache.get(`f5:${liveStream.symbol}`)?.val;
+    if (prevMem && prevMem.symbol === liveStream.symbol) {
+      const mergedF5 = { ...prevMem };
+      for (const [k, val] of Object.entries(liveStream.f5)) {
+        if (val !== null && val !== undefined && val !== '') {
+          mergedF5[k] = val;
+        }
+      }
+      if (prevMem._full_f5 || liveStream.f5._full_f5) mergedF5._full_f5 = true;
+      liveStream.f5 = mergedF5;
+      cacheSet(`f5:${liveStream.symbol}`, mergedF5);
+    } else if (liveStream.f5._full_f5 === true) {
+      cacheSet(`f5:${liveStream.symbol}`, liveStream.f5);
+    }
+  }
 }
 
 function scheduleLiveStreamFlush() {
@@ -916,13 +949,42 @@ function ingestEastmoneyStockFrame(frame, gen) {
     industry: d.f127 && d.f127 !== '-' ? String(d.f127) : prevF5.industry || '',
     industry_code: prevF5.industry_code || '',
     region: d.f128 && d.f128 !== '-' ? String(d.f128) : prevF5.region || '',
-    main_inflow: v('f137') ?? prevF5.main_inflow ?? null,
-    super_inflow: v('f140') ?? prevF5.super_inflow ?? null,
-    large_inflow: v('f143') ?? prevF5.large_inflow ?? null,
-    med_inflow: v('f146') ?? prevF5.med_inflow ?? null,
-    small_inflow: v('f149') ?? prevF5.small_inflow ?? null,
     ticks: liveStream.ticks,
   };
+  // Update all 4-tier capital flow fields atomically so `流入 - 流出 === 净流入'
+  // always holds and Eastmoney SSE net fields never mix with Sina's different-threshold in/out!
+  if (v('f135') !== null && v('f136') !== null) {
+    nextF5.main_in = v('f135');
+    nextF5.main_out = v('f136');
+    nextF5.main_inflow = v('f137') ?? roundN(v('f135') - v('f136'), 0);
+    nextF5.main_net_pct = v('f193') ?? prevF5.main_net_pct ?? null;
+    if (v('f138') !== null && v('f139') !== null) {
+      nextF5.super_in = v('f138');
+      nextF5.super_out = v('f139');
+      nextF5.super_inflow = v('f140') ?? roundN(v('f138') - v('f139'), 0);
+    }
+    if (v('f141') !== null && v('f142') !== null) {
+      nextF5.large_in = v('f141');
+      nextF5.large_out = v('f142');
+      nextF5.large_inflow = v('f143') ?? roundN(v('f141') - v('f142'), 0);
+    }
+    if (v('f144') !== null && v('f145') !== null) {
+      nextF5.med_in = v('f144');
+      nextF5.med_out = v('f145');
+      nextF5.med_inflow = v('f146') ?? roundN(v('f144') - v('f145'), 0);
+    }
+    if (v('f147') !== null && v('f148') !== null) {
+      nextF5.small_in = v('f147');
+      nextF5.small_out = v('f148');
+      nextF5.small_inflow = v('f149') ?? roundN(v('f147') - v('f148'), 0);
+    }
+  } else if (prevF5.main_in == null && prevF5.super_in == null) {
+    nextF5.main_inflow = v('f137') ?? prevF5.main_inflow ?? null;
+    nextF5.super_inflow = v('f140') ?? prevF5.super_inflow ?? null;
+    nextF5.large_inflow = v('f143') ?? prevF5.large_inflow ?? null;
+    nextF5.med_inflow = v('f146') ?? prevF5.med_inflow ?? null;
+    nextF5.small_inflow = v('f149') ?? prevF5.small_inflow ?? null;
+  }
   if (nextF5.industry && !nextF5.industry_code) {
     nextF5.industry_code = industryBoardCodeMap.get(nextF5.industry) || '';
   }
@@ -1394,6 +1456,27 @@ async function subscribeLiveStream(stateDir, params = {}) {
       }
     }
   }
+  const seedStoredF5 = (() => {
+    const memF5 = cacheGet(`f5:${sym}`, 600000);
+    if (memF5?._full_f5) return memF5;
+    const dsF5 = getCachedDataset(liveStream.stateDir, `f5:${sym}`)?.payload;
+    if (!dsF5) return null;
+    const expTd = latestCnTradeDateYmd();
+    const sameTd = !dsF5.trade_date || String(dsF5.trade_date).slice(0, 10) === expTd;
+    if (sameTd) return dsF5;
+    const clean = { ...dsF5 };
+    for (const k of [
+      'asks', 'bids', 'ticks', 'weibi', 'weicha', 'outer_vol', 'inner_vol',
+      'cur_lots', 'vol_ratio', 'avg_price', 'after_vol', 'after_amt',
+      'main_in', 'main_out', 'main_inflow', 'main_net_pct',
+      'super_in', 'super_out', 'super_inflow', 'large_in', 'large_out', 'large_inflow',
+      'med_in', 'med_out', 'med_inflow', 'small_in', 'small_out', 'small_inflow',
+      'limit_up', 'limit_down', '_full_f5',
+    ]) {
+      delete clean[k];
+    }
+    return clean;
+  })();
   if (
     seed &&
     Array.isArray(seed.bars) &&
@@ -1412,13 +1495,17 @@ async function subscribeLiveStream(stateDir, params = {}) {
     liveStream.mode = seed.mode || liveStream.mode;
     liveStream.prevClose = seed.prev_close ?? seed.quote?.prev_close ?? null;
     liveStream.quote = seed.quote ? { ...seed.quote } : null;
-    liveStream.f5 = seed.f5 ? { ...seed.f5 } : null;
+    liveStream.f5 = seed.f5
+      ? { ...(seedStoredF5 || {}), ...seed.f5 }
+      : seedStoredF5
+        ? { ...seedStoredF5 }
+        : null;
     liveStream.ticks = Array.isArray(seed.f5?.ticks) ? seed.f5.ticks.slice(0, 24) : [];
     liveStream.hfqFactor = computeHfqFactor(liveStream.bars, liveStream.quote, adj, sym);
   } else {
     liveStream.bars = [];
     liveStream.quote = null;
-    liveStream.f5 = null;
+    liveStream.f5 = seedStoredF5 ? { ...seedStoredF5, asks: [], bids: [], ticks: [] } : null;
     liveStream.ticks = [];
     fetchKline(sym, {
       period,
@@ -1446,7 +1533,8 @@ async function subscribeLiveStream(stateDir, params = {}) {
     const stockFields =
       'f11,f12,f13,f14,f15,f16,f17,f18,f19,f20,f31,f32,f33,f34,f35,f36,f37,f38,f39,f40,' +
       'f43,f44,f45,f46,f47,f48,f49,f50,f51,f52,f57,f58,f59,f60,f71,f86,f116,f117,f127,f128,' +
-      'f137,f140,f143,f146,f149,f161,f162,f164,f167,f168,f169,f170,f171,f173,f191,f192,f530';
+      'f135,f136,f137,f138,f139,f140,f141,f142,f143,f144,f145,f146,f147,f148,f149,' +
+      'f161,f162,f164,f167,f168,f169,f170,f171,f173,f191,f192,f193,f530';
     // Eastmoney's public `stock/sse' drops US `105/106/107.*' sockets, whereas
     // `details/sse' + `trends2/sse' + `runHybridTick' stream live US ticks & 1m bars cleanly.
     const skipPublicUsStockSse = !sseBase && isUsSessionSym(sym);
@@ -1567,25 +1655,21 @@ async function subscribeLiveStream(stateDir, params = {}) {
             low: posNum(fq.low) ?? (hasActivity ? Math.min(fq.last, posOr(prevQ.low, fq.last)) : null),
             time: newTime || prevQ.time || new Date().toTimeString().slice(0, 8),
           };
+          const mergedFp = {};
+          if (fp) {
+            for (const [k, val] of Object.entries(fp)) {
+              if (val !== null && val !== undefined && val !== '') mergedFp[k] = val;
+            }
+          }
           const nextF5 = {
             ...prevF5,
+            ...mergedFp,
             symbol: sym,
-            asks: fp.asks?.length ? fp.asks : prevF5.asks || [],
-            bids: fp.bids?.length ? fp.bids : prevF5.bids || [],
-            weibi: fp.weibi ?? prevF5.weibi ?? null,
-            weicha: fp.weicha ?? prevF5.weicha ?? null,
-            avg_price: fp.avg_price ?? prevF5.avg_price ?? null,
-            outer_vol: fp.outer_vol ?? prevF5.outer_vol ?? null,
-            inner_vol: fp.inner_vol ?? prevF5.inner_vol ?? null,
-            turnover_pct: fp.turnover_pct ?? prevF5.turnover_pct ?? null,
-            amplitude_pct: fp.amplitude_pct ?? prevF5.amplitude_pct ?? null,
-            vol_ratio: fp.vol_ratio ?? prevF5.vol_ratio ?? null,
-            limit_up: fp.limit_up ?? prevF5.limit_up ?? null,
-            limit_down: fp.limit_down ?? prevF5.limit_down ?? null,
-            pe_ttm: fp.pe_ttm ?? prevF5.pe_ttm ?? null,
-            pb: fp.pb ?? prevF5.pb ?? null,
-            float_cap: fp.float_cap ?? prevF5.float_cap ?? null,
-            total_cap: fp.total_cap ?? prevF5.total_cap ?? null,
+            asks: fp?.asks?.length ? fp.asks : prevF5.asks || [],
+            bids: fp?.bids?.length ? fp.bids : prevF5.bids || [],
+            weibi: fp?.weibi ?? prevF5.weibi ?? null,
+            weicha: fp?.weicha ?? prevF5.weicha ?? null,
+            avg_price: fp?.avg_price ?? prevF5.avg_price ?? null,
             ticks: liveStream.ticks,
           };
           // If details/sse hasn't pushed this exchange tick yet during an active session, prepend live tick

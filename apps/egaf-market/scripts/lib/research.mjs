@@ -2,11 +2,11 @@
 import {
   UA, SINA_HEADERS, EM_HEADERS, getDefaultStateDir,
   industryBoardCodeMap, sinaBoardCodeMap, sinaBoardNameByCode, emSecidCache,
-  cacheGet, cacheSet, lastGoodGet, lastGoodSet, toNum, roundN, nowStamp, fetchText, fetchEmJsonWithMirror,
+  cacheGet, cacheSet, lastGoodGet, lastGoodSet, dedupeInflight, toNum, roundN, nowStamp, fetchText, fetchEmJsonWithMirror,
 } from './http.mjs';
 import {
-  getCachedF9, putCachedF9, getCachedDataset, putCachedDataset, isCnPostCloseSettled, getDbStats,
-  queryOhlcvBars,
+  getCachedF9, putCachedF9, getCachedDataset, putCachedDataset, isCnPostCloseSettled, latestCnTradeDateYmd, getDbStats,
+  queryOhlcvBars, getCachedTicks,
 } from './storage.mjs';
 import { normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
 import { DEFAULT_WATCHLIST, loadWatchlist, loadRealHoldingsRaw, loadAlerts } from './state-files.mjs';
@@ -1833,22 +1833,28 @@ async function fetchAnnouncementDetail(artCode, stateDir = getDefaultStateDir())
 async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
   const sym = await resolveSymbol(rawSymbol);
   const ckey = `brief:${sym}`;
-  const memHit = cacheGet(ckey, 18000);
+  const memHit = cacheGet(ckey, 25000);
   if (memHit) return memHit;
+  return dedupeInflight(`inflight:brief:${sym}`, async () => {
+    const memHit2 = cacheGet(ckey, 25000);
+    if (memHit2) return memHit2;
+    return _fetchStockDeepBriefInner(sym, ckey, stateDir);
+  });
+}
+
+async function _fetchStockDeepBriefInner(sym, ckey, stateDir) {
   const isCnEtf = /^(sh51|sh56|sh58|sz15|sz16)\d{4}$/.test(sym);
   const isCnA = /^(sh|sz|bj)\d{6}$/.test(sym) && !/^sh000|^sz399|^bj899/.test(sym) && !isCnEtf;
+  const expectedTd = latestCnTradeDateYmd();
   const dsHit = getCachedDataset(stateDir, ckey, {
-    maxAgeMs: isCnPostCloseSettled() ? 6 * 3600 * 1000 : 25000,
+    maxAgeMs: isCnPostCloseSettled() ? 6 * 3600 * 1000 : 45000,
   });
   if (
     dsHit?.payload &&
     dsHit.payload.schema >= 4 &&
+    (!dsHit.trade_date || dsHit.trade_date === expectedTd) &&
     Array.isArray(dsHit.payload.boards) &&
-    (!isCnA ||
-      (dsHit.payload.boards.length > 0 &&
-        dsHit.payload.intraday_flow?.length > 0 &&
-        dsHit.payload.net_60d != null &&
-        dsHit.payload.fundamentals != null))
+    (!isCnA || (dsHit.payload.boards.length > 0 && dsHit.payload.limit_radar != null))
   ) {
     return cacheSet(ckey, dsHit.payload);
   }
@@ -1857,29 +1863,29 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
   const emCode = isCnA ? `${sym.slice(0, 2).toUpperCase()}${raw6}` : '';
   const secid = await resolveEmSecid(sym);
 
-  const [bdRes, peerRes, fflow1m, fflow60d, sinaFlow60d, northRes, shRes, coreRes, survRes, finRes, kl1d, f5Snap, fullTicks] = await Promise.all([
+  const [bdRes, peerRes, fflow1m, fflow60d, sinaFlow60d, northRes, shRes, coreRes, survRes, finRes, kl1d, f5Snap] = await Promise.all([
     secid
       ? fetchEmJsonWithMirror(
           `https://push2.eastmoney.com/api/qt/slist/get?spt=3&pi=0&pz=80&po=1&np=1&fltt=2&invt=2&secid=${secid}&fields=f12,f13,f14,f2,f3,f62,f104,f105,f128`,
-          { timeoutMs: 2600 }
+          { timeoutMs: 1400 }
         ).catch(() => null)
       : Promise.resolve(null),
     secid
       ? fetchEmJsonWithMirror(
           `https://push2.eastmoney.com/api/qt/slist/get?spt=2&pi=0&pz=8&po=1&np=1&fltt=2&invt=2&secid=${secid}&fields=f12,f13,f14,f2,f3`,
-          { timeoutMs: 2200 }
+          { timeoutMs: 1400 }
         ).catch(() => null)
       : Promise.resolve(null),
     secid
       ? fetchEmJsonWithMirror(
           `https://push2.eastmoney.com/api/qt/stock/fflow/kline/get?lmt=0&klt=1&secid=${secid}&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56`,
-          { timeoutMs: 1800 }
+          { timeoutMs: 1400 }
         ).catch(() => null)
       : Promise.resolve(null),
     secid
       ? fetchText(
           `https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?secid=${secid}&lmt=60&klt=101&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55,f56`,
-          { headers: EM_HEADERS, timeoutMs: 1800, retries: 0 }
+          { headers: EM_HEADERS, timeoutMs: 1500, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
@@ -1887,7 +1893,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     isCnA
       ? fetchText(
           `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_zjlrqs?page=1&num=60&sort=opendate&asc=0&daima=${sym}`,
-          { headers: SINA_HEADERS, timeoutMs: 2800, retries: 1 }
+          { headers: SINA_HEADERS, timeoutMs: 2200, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
@@ -1895,7 +1901,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     isCnA
       ? fetchText(
           `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_MUTUAL_HOLDSTOCKNORTH_STA&columns=ALL&filter=(SECURITY_CODE%3D%22${raw6}%22)&pageNumber=1&pageSize=2&sortTypes=-1&sortColumns=TRADE_DATE`,
-          { headers: EM_HEADERS, timeoutMs: 2600 }
+          { headers: EM_HEADERS, timeoutMs: 2000, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
@@ -1903,7 +1909,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     isCnA
       ? fetchText(
           `https://emweb.securities.eastmoney.com/PC_HSF10/ShareholderResearch/PageAjax?code=${emCode}`,
-          { headers: EM_HEADERS, timeoutMs: 3200 }
+          { headers: EM_HEADERS, timeoutMs: 2200, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
@@ -1911,7 +1917,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     isCnA
       ? fetchText(
           `https://emweb.securities.eastmoney.com/PC_HSF10/CoreConception/PageAjax?code=${emCode}`,
-          { headers: EM_HEADERS, timeoutMs: 2600 }
+          { headers: EM_HEADERS, timeoutMs: 2000, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
@@ -1919,7 +1925,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     isCnA
       ? fetchText(
           `https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax?code=${emCode}`,
-          { headers: EM_HEADERS, timeoutMs: 2600 }
+          { headers: EM_HEADERS, timeoutMs: 2000, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
@@ -1927,15 +1933,21 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     isCnA
       ? fetchText(
           `https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew?type=0&code=${emCode}`,
-          { headers: EM_HEADERS, timeoutMs: 2800 }
+          { headers: EM_HEADERS, timeoutMs: 2200, retries: 0 }
         )
           .then((t) => JSON.parse(t))
           .catch(() => null)
       : Promise.resolve(null),
     fetchKline(sym, { period: '1d', adj: 'qfq', include_f5: false, state_dir: stateDir }).catch(() => null),
     fetchF5Snapshot(sym, null, stateDir).catch(() => null),
-    isCnA ? fetchFullDayTicks(stateDir, sym).catch(() => null) : Promise.resolve(null),
   ]);
+  const sqlTicksRow = isCnA ? getCachedTicks(stateDir, sym, expectedTd) : null;
+  const fullTicks =
+    sqlTicksRow?.ticks?.length >= 10
+      ? { ticks: sqlTicksRow.ticks, price_levels: [] }
+      : Array.isArray(f5Snap?.ticks) && f5Snap.ticks.length
+        ? { ticks: f5Snap.ticks, price_levels: [] }
+        : null;
 
   // 1. Classify Belongs-To Boards into Strict Hierarchy:
   //    `行业 (一级/二级/三级行业)' · `地域' · `概念' · `所属指数'
@@ -2080,6 +2092,45 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
       for (const b of missingBkBoards) {
         const pct = pctByBk.get(String(b.code || '').toUpperCase());
         if (pct !== null && pct !== undefined) b.change_pct = pct;
+      }
+    } catch { /* optional */ }
+  }
+  const stillMissingPctBoards = allClassified.filter(
+    (b) => b.change_pct === null && (b.kind === 'industry' || b.kind === 'concept')
+  );
+  if (stillMissingPctBoards.length > 0) {
+    try {
+      const [clsInd, clsCon, sinaInd, sinaCon] = await Promise.all([
+        cacheGet('cls_boards:industry', 30000) ||
+          loadClsBoards('industry')
+            .then((arr) => cacheSet('cls_boards:industry', arr))
+            .catch(() => []),
+        cacheGet('cls_boards:concept', 30000) ||
+          loadClsBoards('concept')
+            .then((arr) => cacheSet('cls_boards:concept', arr))
+            .catch(() => []),
+        cacheGet('sina_boards:industry', 30000) ||
+          loadSinaBoardsFallback('industry')
+            .then((arr) => cacheSet('sina_boards:industry', arr))
+            .catch(() => []),
+        cacheGet('sina_boards:concept', 30000) ||
+          loadSinaBoardsFallback('concept')
+            .then((arr) => cacheSet('sina_boards:concept', arr))
+            .catch(() => []),
+      ]);
+      const sinaPctByName = new Map();
+      for (const it of [...(clsInd || []), ...(clsCon || []), ...(sinaInd || []), ...(sinaCon || [])]) {
+        const nm = cleanBoardName(it?.name);
+        if (nm && toNum(it?.change_pct) !== null) {
+          sinaPctByName.set(nm, { pct: toNum(it.change_pct), leader: it.leader || '' });
+        }
+      }
+      for (const b of stillMissingPctBoards) {
+        const hit = sinaPctByName.get(cleanBoardName(b.name));
+        if (hit) {
+          b.change_pct = hit.pct;
+          if (!b.leader && hit.leader) b.leader = hit.leader;
+        }
       }
     } catch { /* optional */ }
   }
@@ -2552,6 +2603,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
   const out = {
     schema: 4,
     symbol: sym,
+    trade_date: expectedTd,
     boards,
     industry_boards: industryBoards,
     region_boards: regionBoards,
@@ -2571,11 +2623,16 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
     limit_radar: limitRadar,
   };
   if (
-    isCnA
-      ? boards.length > 0 && intradayFlow.length > 0 && net60d != null
-      : boards.length > 0 || intradayFlow.length > 0 || northbound || topFunds.length > 0
+    boards.length > 0 ||
+    intradayFlow.length > 0 ||
+    net60d != null ||
+    fundamentals != null ||
+    limitRadar != null ||
+    livePeers.length > 0 ||
+    northbound ||
+    topFunds.length > 0
   ) {
-    putCachedDataset(stateDir, ckey, out, { scope: 'brief' });
+    putCachedDataset(stateDir, ckey, out, { scope: 'brief', tradeDate: expectedTd });
   }
   return cacheSet(ckey, out);
 }
@@ -2585,6 +2642,14 @@ async function fetchF9Profile(rawSymbol, stateDir = getDefaultStateDir()) {
   const ckey = `f9:${sym}`;
   const cached = cacheGet(ckey, 45000);
   if (cached) return cached;
+  return dedupeInflight(`inflight:f9:${sym}`, async () => {
+    const cached2 = cacheGet(ckey, 45000);
+    if (cached2) return cached2;
+    return _fetchF9ProfileInner(sym, ckey, stateDir);
+  });
+}
+
+async function _fetchF9ProfileInner(sym, ckey, stateDir) {
   const sqlF9 =
     getCachedF9(stateDir, sym, isCnPostCloseSettled() ? 18 * 3600 * 1000 : 12 * 60 * 1000) ||
     getCachedDataset(stateDir, ckey, {
