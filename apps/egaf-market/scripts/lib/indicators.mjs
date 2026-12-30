@@ -426,3 +426,226 @@ export function runBacktestOnBars(rawBars, params = {}) {
     },
   };
 }
+
+// ------------------------------------------------------------------ Local SQLite Technical Pattern Scanner
+
+export const PATTERN_PRESETS = {
+  pat_bottom_breakout: { id: 'pat_bottom_breakout', label: '底部放量突破' },
+  pat_platform_breakout: { id: 'pat_platform_breakout', label: '长期平台突破' },
+  pat_ma_convergence: { id: 'pat_ma_convergence', label: '均线多头粘合' },
+  pat_pullback_support: { id: 'pat_pullback_support', label: '上升缩量回踩' },
+};
+
+export function evaluateTechnicalPattern(rawBars, patternId = 'pat_bottom_breakout', opts = {}) {
+  if (!Array.isArray(rawBars) || rawBars.length < 40) return null;
+  const bars = rawBars.slice(-130).map((b) => ({ ...b }));
+  enrichTechnicalIndicators(bars);
+  const n = bars.length;
+  const last = bars[n - 1];
+  const prev = bars[n - 2];
+  const close = toNum(last?.close);
+  const prevClose = toNum(prev?.close);
+  if (!(close > 0) || !(prevClose > 0)) return null;
+
+  const chgPct = toNum(last.change_pct) ?? ((close - prevClose) / prevClose) * 100;
+  const vol = Math.max(0, toNum(last.volume, 0));
+  const vma5 = toNum(last.vol_ma5) || toNum(prev.vol_ma5) || vol;
+  const vma10 = toNum(last.vol_ma10) || toNum(prev.vol_ma10) || vma5 || 1;
+  const volMult = vma10 > 0 ? vol / vma10 : 1.0;
+
+  const win60 = bars.slice(Math.max(0, n - 65), n - 1);
+  let hi60 = -Infinity;
+  let lo60 = Infinity;
+  for (const b of win60) {
+    const h = toNum(b.high, b.close);
+    const l = toNum(b.low, b.close);
+    if (h > hi60) hi60 = h;
+    if (l > 0 && l < lo60) lo60 = l;
+  }
+  if (!(hi60 > lo60 && lo60 > 0)) return null;
+  const preClose = prevClose;
+  const prePos60 = Math.max(0, Math.min(100, ((preClose - lo60) / (hi60 - lo60)) * 100));
+  const curPos60 = Math.max(0, Math.min(100, ((close - lo60) / (hi60 - lo60)) * 100));
+
+  const allowNear = Boolean(opts.allowNear);
+  const pdec = close < 3.0 ? 3 : 2;
+
+  if (patternId === 'pat_bottom_breakout') {
+    const baseSlice = bars.slice(Math.max(0, n - 23), n - 1);
+    if (baseSlice.length < 15) return null;
+    let boxHi = -Infinity;
+    let boxLo = Infinity;
+    for (const b of baseSlice) {
+      const h = toNum(b.high, b.close);
+      const c = toNum(b.close, h);
+      const l = toNum(b.low, c);
+      if (Math.max(h, c) > boxHi) boxHi = Math.max(h, c);
+      if (l > 0 && l < boxLo) boxLo = l;
+    }
+    if (!(boxHi > boxLo && boxLo > 0)) return null;
+    const boxAmpPct = ((boxHi - boxLo) / boxLo) * 100;
+    const ma20 = toNum(last.ma20, boxLo);
+    const brokeOut = close >= boxHi * 0.996 && chgPct >= 1.5 && volMult >= 1.28 && close >= ma20;
+    const nearBreak =
+      allowNear &&
+      !brokeOut &&
+      close >= boxHi * 0.965 &&
+      chgPct >= 0.4 &&
+      volMult >= 1.08 &&
+      close >= ma20 * 0.985;
+    const lowEnough = prePos60 <= 52 || (boxAmpPct <= 20 && prePos60 <= 62);
+    if (!lowEnough || (!brokeOut && !nearBreak)) return null;
+
+    const scoreRaw =
+      56 +
+      Math.min(18, Math.max(0, (volMult - 1.0) * 11)) +
+      Math.min(14, Math.max(0, (55 - prePos60) * 0.34)) +
+      Math.min(8, Math.max(0, (24 - boxAmpPct) * 0.45)) +
+      (toNum(last.macd_hist, 0) > 0 ? 5 : 0) -
+      (nearBreak ? 12 : 0);
+    const score = Math.round(Math.max(50, Math.min(99, scoreRaw)));
+    const stopLv = Math.max(boxLo, Math.min(close * 0.945, ma20));
+    const distPct = ((close - boxHi) / boxHi) * 100;
+    return {
+      matched: brokeOut,
+      near: nearBreak,
+      pattern: patternId,
+      pattern_label: brokeOut ? '底部放量突破' : '底部蓄势临破',
+      score,
+      breakout_level: roundN(boxHi, pdec),
+      stop_level: roundN(stopLv, pdec),
+      vol_mult: roundN(volMult, 2),
+      pos_60d_pct: roundN(curPos60, 1),
+      box_amp_pct: roundN(boxAmpPct, 1),
+      summary: brokeOut
+        ? `放量${roundN(volMult, 1)}x破22日箱顶${roundN(boxHi, pdec)} · 60日低位${Math.round(prePos60)}%`
+        : `距箱顶${roundN(boxHi, pdec)}差${Math.abs(roundN(distPct, 1))}% · 量比${roundN(volMult, 1)}x蓄势`,
+    };
+  }
+
+  if (patternId === 'pat_platform_breakout') {
+    const platSlice = bars.slice(Math.max(0, n - 36), n - 1);
+    if (platSlice.length < 24) return null;
+    let platHi = -Infinity;
+    let platLo = Infinity;
+    for (const b of platSlice) {
+      const h = toNum(b.high, b.close);
+      const l = toNum(b.low, b.close);
+      if (h > platHi) platHi = h;
+      if (l > 0 && l < platLo) platLo = l;
+    }
+    const boxAmpPct = platLo > 0 ? ((platHi - platLo) / platLo) * 100 : 99;
+    const ma20 = toNum(last.ma20, platLo);
+    const ma60 = toNum(last.ma60, ma20);
+    const broke = boxAmpPct <= 28 && close >= platHi * 0.997 && chgPct >= 1.4 && volMult >= 1.22 && ma20 >= ma60 * 0.97;
+    const near =
+      allowNear &&
+      !broke &&
+      boxAmpPct <= 30 &&
+      close >= platHi * 0.972 &&
+      chgPct >= 0.2 &&
+      ma20 >= ma60 * 0.96;
+    if (!broke && !near) return null;
+    const score = Math.round(
+      Math.max(
+        52,
+        Math.min(
+          98,
+          58 +
+            Math.min(16, (volMult - 1.0) * 10) +
+            Math.min(14, Math.max(0, (28 - boxAmpPct) * 0.6)) +
+            (close > ma60 ? 6 : 0) -
+            (near ? 11 : 0)
+        )
+      )
+    );
+    return {
+      matched: broke,
+      near,
+      pattern: patternId,
+      pattern_label: broke ? '长期平台突破' : '平台上沿蓄势',
+      score,
+      breakout_level: roundN(platHi, 2),
+      stop_level: roundN(Math.max(platLo, ma20 * 0.98), 2),
+      vol_mult: roundN(volMult, 2),
+      pos_60d_pct: roundN(curPos60, 1),
+      box_amp_pct: roundN(boxAmpPct, 1),
+      summary: `${platSlice.length}日平台振幅${roundN(boxAmpPct, 1)}% · ${broke ? '突破颈线' : '紧贴上沿'}${roundN(platHi, 2)}`,
+    };
+  }
+
+  if (patternId === 'pat_ma_convergence') {
+    const ma5 = toNum(last.ma5);
+    const ma10 = toNum(last.ma10);
+    const ma20 = toNum(last.ma20);
+    const ma60 = toNum(last.ma60, ma20);
+    if (!(ma5 > 0 && ma10 > 0 && ma20 > 0)) return null;
+    const hiMa = Math.max(ma5, ma10, ma20);
+    const loMa = Math.min(ma5, ma10, ma20);
+    const spreadPct = ((hiMa - loMa) / ma20) * 100;
+    const prevMa5 = toNum(prev.ma5, ma5);
+    const matched = spreadPct <= 2.9 && close >= hiMa && ma5 >= prevMa5 && close >= ma60 * 0.96;
+    const near = allowNear && !matched && spreadPct <= 4.0 && close >= ma20 * 0.99;
+    if (!matched && !near) return null;
+    const score = Math.round(
+      Math.max(
+        52,
+        Math.min(
+          97,
+          62 + Math.max(0, (3.2 - spreadPct) * 8) + Math.min(10, Math.max(0, (volMult - 1) * 7)) - (near ? 10 : 0)
+        )
+      )
+    );
+    return {
+      matched,
+      near,
+      pattern: patternId,
+      pattern_label: matched ? '均线多头粘合' : '均线收敛待发',
+      score,
+      breakout_level: roundN(hiMa, 2),
+      stop_level: roundN(loMa * 0.975, 2),
+      vol_mult: roundN(volMult, 2),
+      pos_60d_pct: roundN(curPos60, 1),
+      box_amp_pct: roundN(spreadPct, 2),
+      summary: `MA5/10/20乖离仅${roundN(spreadPct, 2)}% · 站上多头簇${roundN(hiMa, 2)}`,
+    };
+  }
+
+  if (patternId === 'pat_pullback_support') {
+    if (n < 50) return null;
+    const ma20 = toNum(last.ma20);
+    const ma60 = toNum(last.ma60);
+    const ma20Prev = toNum(bars[n - 8]?.ma20);
+    if (!(ma20 > 0 && ma60 > 0 && ma20Prev > 0)) return null;
+    const distMa20Pct = ((close - ma20) / ma20) * 100;
+    const uptrend = ma20 > ma60 && ma20 > ma20Prev;
+    const shrinkVol = volMult <= 0.92;
+    const matched = uptrend && distMa20Pct >= -1.5 && distMa20Pct <= 2.8 && shrinkVol;
+    const near = allowNear && !matched && uptrend && distMa20Pct >= -2.5 && distMa20Pct <= 3.8 && volMult <= 1.08;
+    if (!matched && !near) return null;
+    const score = Math.round(
+      Math.max(
+        52,
+        Math.min(
+          96,
+          64 + Math.max(0, (1.0 - volMult) * 22) + Math.max(0, (2.8 - Math.abs(distMa20Pct)) * 4.5) - (near ? 10 : 0)
+        )
+      )
+    );
+    return {
+      matched,
+      near,
+      pattern: patternId,
+      pattern_label: matched ? '上升缩量回踩' : '趋势回踩支撑',
+      score,
+      breakout_level: roundN(toNum(last.ma5, close * 1.02), 2),
+      stop_level: roundN(ma20 * 0.975, 2),
+      vol_mult: roundN(volMult, 2),
+      pos_60d_pct: roundN(curPos60, 1),
+      box_amp_pct: roundN(Math.abs(distMa20Pct), 2),
+      summary: `MA20多头上行 · 回踩偏离${distMa20Pct >= 0 ? '+' : ''}${roundN(distMa20Pct, 1)}% · 缩量${roundN(volMult, 2)}x`,
+    };
+  }
+
+  return null;
+}

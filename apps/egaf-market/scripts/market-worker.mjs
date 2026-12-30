@@ -28,7 +28,7 @@ import {
 import { fetchQuotesMap, searchWithLiveQuotes, fetchF5Snapshot, fetchFullDayTicks } from './lib/quotes.mjs';
 import {
   fetchKline, prefetchKlinePeriods, isSeriesAtExchangeWatermark,
-  getMarketDataSyncStatus, syncMarketDataWarehouse,
+  getMarketDataSyncStatus, syncMarketDataWarehouse, cancelMarketDataWarehouseSync,
 } from './lib/kline.mjs';
 import { fetchOptionChainDispatch, fetchOptionContractKline } from './lib/options.mjs';
 import { readBrokerCredentials } from './lib/broker-adapter.mjs';
@@ -257,7 +257,7 @@ async function dispatchRpc(msg) {
     case 'ann_detail':
       return await fetchAnnouncementDetail(p.art_code, stateDir);
     case 'review':
-      return await fetchReviewDispatch(p.kind || 'telegraph', stateDir);
+      return await fetchReviewDispatch(p.kind || 'telegraph', stateDir, p);
     case 'screener':
       return await fetchScreener(stateDir, p);
     case 'watchlist_groups_get':
@@ -502,17 +502,24 @@ async function dispatchRpc(msg) {
     case 'data_sync_run': {
       const bmList =
         Array.isArray(p.benchmarks) && p.benchmarks.length ? p.benchmarks : BENCHMARK_INDICES;
+      const holdingSyms = loadRealHoldingsRaw(stateDir)
+        .map((h) => normalizeSync(h?.symbol))
+        .filter(Boolean);
       const targets =
         Array.isArray(p.symbols) && p.symbols.length
           ? p.symbols
-          : [...new Set([...bmList, ...loadWatchlist(stateDir)])];
+          : [...new Set([...bmList, ...loadWatchlist(stateDir), ...holdingSyms])];
       return await syncMarketDataWarehouse(stateDir, {
+        scope: p.scope || 'watchlist',
         symbols: targets,
-        periods: Array.isArray(p.periods) && p.periods.length ? p.periods : ['1D', '1W', '1M', '60m'],
-        days: Number(p.days) || 750,
+        periods: Array.isArray(p.periods) && p.periods.length ? p.periods : null,
+        days: Number(p.days) || null,
+        force: Boolean(p.force),
         onProgress: (prog) => emitEvent('data_sync_progress', prog),
       });
     }
+    case 'data_sync_cancel':
+      return cancelMarketDataWarehouseSync();
     case 'watchlist_import_preview':
       return await previewWatchlistImport(stateDir, p);
     case 'watchlist_import_commit': {
@@ -559,7 +566,11 @@ async function dispatchRpc(msg) {
     case 'option_kline':
       return await fetchOptionContractKline(p, stateDir);
     case 'market_radar':
-      return await fetchMarketRadar(p.symbol || '');
+      return await fetchMarketRadar(p.symbol || '', {
+        scope: p.scope || 'all',
+        category: p.category || 'all',
+        stateDir,
+      });
     case 'watchlist_set': {
       const resolved = [];
       for (const raw of p.symbols || []) {

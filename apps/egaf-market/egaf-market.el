@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.10
+;; Version: 0.2.11
 ;; URL: https://github.com/emacs-gfx/egaf-market
 ;; Keywords: convenience, tools, financial, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.35") (egaf "0.1.29"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.35") (egaf "0.1.30"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -370,6 +370,32 @@ runtime (`M-x egaf-nodejs-install')."
                       (intern s-fflt))
                      (t 'all)))
          (float-br (egaf-market--saved-bool saved :float_show_breadth nil))
+         (s-fslot (and (stringp (plist-get saved :float_bottom_slot))
+                       (intern (plist-get saved :float_bottom_slot))))
+         (float-slot (cond ((memq s-fslot '(none breadth holdings benchmarks radar)) s-fslot)
+                           (float-br 'breadth)
+                           (t 'none)))
+         (s-fsz (plist-get saved :float_size))
+         (float-sz (when (and (listp s-fsz)
+                              (numberp (nth 0 s-fsz))
+                              (numberp (nth 1 s-fsz))
+                              (>= (nth 0 s-fsz) 260)
+                              (>= (nth 1 s-fsz) 220))
+                     (cons (min 760 (round (nth 0 s-fsz)))
+                           (min 820 (round (nth 1 s-fsz))))))
+         (s-wdock (and (stringp (plist-get saved :watch_dock))
+                       (intern (plist-get saved :watch_dock))))
+         (watch-dock (if (memq s-wdock '(left bottom)) s-wdock 'left))
+         (s-wcols (delq nil
+                        (mapcar (lambda (x)
+                                  (cond ((symbolp x) x)
+                                        ((stringp x) (intern x))))
+                                (plist-get saved :watch_full_cols))))
+         (watch-cols (or s-wcols
+                         '(code name change_pct last change speed_pct
+                           turnover_pct vol_ratio main_inflow amount volume
+                           open high low amplitude_pct pe_dyn float_cap
+                           total_cap chg_5d chg_ytd industry)))
          (auto-sync (egaf-market--saved-bool saved :auto_sync_data t))
          (s-adj (let ((raw (plist-get saved :adj)))
                   (if (equal raw "") "none" raw)))
@@ -588,13 +614,16 @@ runtime (`M-x egaf-nodejs-install')."
           :pulse-position pulse-pos
           :float-placement float-plc
           :float-filter float-flt
-          :float-show-breadth float-br
+          :float-show-breadth (eq float-slot 'breadth)
+          :float-bottom-slot float-slot
+          :float-size float-sz
           :float-open nil
           :view-mode 'workstation
           :auto-sync-data auto-sync
           :data-sync-status nil
           :data-sync-running nil
           :data-sync-progress nil
+          :data-sync-scope "watchlist"
           :f1-loading nil
           :f1-data nil
           :f5-loading nil
@@ -606,6 +635,11 @@ runtime (`M-x egaf-nodejs-install')."
           :dock-ticks init-dticks
           :refresh-interval iv
           :watch-open w-open
+          :watch-dock watch-dock
+          :watch-maximized nil
+          :watch-full-cols watch-cols
+          :radar-scope "all"
+          :radar-category "all"
           :show-auction show-auc
           :pinned-symbols pinned-syms
           :pinned-quotes nil
@@ -1205,6 +1239,8 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
                    (egaf-set a :ruler-a nil)
                    (egaf-set a :ruler-b nil))
                  t)
+                ((egaf-untracked (egaf-get a :watch-maximized))
+                 (egaf-set a :watch-maximized nil) t)
                 ((egaf-untracked (egaf-get a :f5-drawer-open))
                  (egaf-set a :f5-drawer-open nil) t)
                 ((egaf-untracked (egaf-get a :ticket-drawer-open))
@@ -1267,7 +1303,14 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
                                   (egaf-market-ui-toggle-watchlist a sym))
               :doc "Star or unstar current symbol in watchlist" :keys "f")
         (list :toggle-watch-pane (lambda (a) (egaf-update a :watch-open #'not))
-              :doc "Collapse or expand left watchlist dock" :keys "z")
+              :doc "Collapse or expand watchlist dock" :keys "z")
+        (list :toggle-watch-fullscreen
+              (lambda (a)
+                (egaf-batch
+                  (unless (eq (egaf-untracked (egaf-get a :tab)) 'terminal)
+                    (egaf-set a :tab 'terminal))
+                  (egaf-update a :watch-maximized #'not)))
+              :doc "Toggle fullscreen 18-column Tongdaxin watchlist quote grid" :keys "Z")
         (list :toggle-f5-dock (lambda (a) (egaf-update a :f5-dock-open #'not))
               :doc "Collapse or expand right F5 order-book & brief dock" :keys "p")
         (list :cycle-sub-ind #'egaf-market--cycle-sub-indicator

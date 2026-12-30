@@ -1779,62 +1779,213 @@ function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols =
 }
 
 let activeWarehouseSyncPromise = null;
+let cancelWarehouseSyncRequested = false;
+
+function cancelMarketDataWarehouseSync() {
+  if (activeWarehouseSyncPromise) {
+    cancelWarehouseSyncRequested = true;
+    return { cancelling: true, active: true };
+  }
+  return { cancelling: false, active: false };
+}
+
+async function fetchActiveCnUniverseSymbols(limit = 300) {
+  const cap = Math.max(20, Math.min(5600, Number(limit) || 300));
+  const ckey = `cn_universe_syms:${cap <= 320 ? 320 : 'all'}`;
+  const hit = cacheGet(ckey, 10 * 60 * 1000);
+  if (Array.isArray(hit) && hit.length >= Math.min(cap, 40)) {
+    return hit.slice(0, cap);
+  }
+  const syms = [];
+  const seen = new Set();
+  const pushSym = (s) => {
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      syms.push(s);
+    }
+  };
+  const pageSize = 200;
+  const maxPages = Math.ceil(cap / pageSize);
+  try {
+    const fs = 'm:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23';
+    for (let pn = 1; pn <= maxPages && syms.length < cap; pn++) {
+      if (cancelWarehouseSyncRequested) break;
+      const u = `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=${pageSize}&po=1&np=1&fltt=2&invt=2&fid=f6&fs=${fs}&fields=f12,f13,f14,f2`;
+      const d = await fetchEmJsonWithMirror(u, { timeoutMs: 3800 });
+      const arr = d?.data?.diff || [];
+      if (!Array.isArray(arr) || !arr.length) break;
+      for (const it of arr) {
+        const code = String(it?.f12 || '').trim();
+        const m = Number(it?.f13);
+        const px = toNum(it?.f2);
+        if (!/^\d{6}$/.test(code) || px === null || px <= 0) continue;
+        const sym = m === 1 ? `sh${code}` : /^(920|8|4)/.test(code) ? `bj${code}` : `sz${code}`;
+        if (it?.f14) rememberCanonicalName(sym, String(it.f14));
+        pushSym(sym);
+      }
+      if (arr.length < pageSize * 0.7) break;
+    }
+  } catch { /* fallback to Sina paginated universe below */ }
+
+  if (syms.length < Math.min(cap, 60)) {
+    const sPages = Math.min(60, Math.ceil(cap / 100));
+    for (let pn = 1; pn <= sPages && syms.length < cap; pn++) {
+      if (cancelWarehouseSyncRequested) break;
+      try {
+        const su = `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeDataSimple?page=${pn}&num=100&sort=amount&asc=0&node=hs_a`;
+        const arr = JSON.parse(await fetchText(su, { headers: SINA_HEADERS, timeoutMs: 4200 }));
+        if (!Array.isArray(arr) || !arr.length) break;
+        for (const it of arr) {
+          const sym = String(it?.symbol || '').trim().toLowerCase();
+          if (/^(sh|sz|bj)\d{6}$/.test(sym) && toNum(it?.trade, 0) > 0) {
+            if (it?.name) rememberCanonicalName(sym, String(it.name));
+            pushSym(sym);
+          }
+        }
+        if (arr.length < 70) break;
+      } catch {
+        break;
+      }
+    }
+  }
+  if (syms.length >= 20) cacheSet(ckey, syms);
+  return syms.slice(0, cap);
+}
 
 async function syncMarketDataWarehouse(
   stateDir,
-  { symbols = [], periods = ['1D', '1W', '1M', '60m'], days = 750, onProgress = null } = {}
+  {
+    scope = 'watchlist',
+    symbols = [],
+    periods = null,
+    days = null,
+    force = false,
+    onProgress = null,
+  } = {}
 ) {
   if (activeWarehouseSyncPromise) return activeWarehouseSyncPromise;
   const effStateDir = stateDir || getDefaultStateDir();
-  const uniqSyms = [];
-  for (const s of symbols || []) {
-    try {
-      const n = await resolveSymbol(s);
-      if (n && !uniqSyms.includes(n)) uniqSyms.push(n);
-    } catch { /* skip */ }
-  }
-  const effPeriods = Array.isArray(periods) && periods.length ? periods : ['1D', '1W', '1M', '60m'];
+  const effScope = ['watchlist', 'core_indices', 'all_cn'].includes(scope) ? scope : 'watchlist';
+  cancelWarehouseSyncRequested = false;
+
   activeWarehouseSyncPromise = (async () => {
     const t0 = Date.now();
+    const uniqSyms = [];
+    const seen = new Set();
+    for (const s of symbols || []) {
+      try {
+        const n = await resolveSymbol(s);
+        if (n && !seen.has(n)) {
+          seen.add(n);
+          uniqSyms.push(n);
+        }
+      } catch { /* skip */ }
+    }
+    if (effScope === 'core_indices' || effScope === 'all_cn') {
+      const cap = effScope === 'all_cn' ? 5400 : 300;
+      const uni = await fetchActiveCnUniverseSymbols(cap);
+      for (const s of uni) {
+        if (s && !seen.has(s)) {
+          seen.add(s);
+          uniqSyms.push(s);
+        }
+      }
+    }
+
+    const effPeriods =
+      Array.isArray(periods) && periods.length
+        ? periods
+        : effScope === 'watchlist'
+          ? ['1D', '1W', '1M', '60m']
+          : ['1D'];
+    const effDays =
+      Number(days) > 0
+        ? Number(days)
+        : effScope === 'watchlist'
+          ? 750
+          : effScope === 'core_indices'
+            ? 260
+            : 240;
+    const conc = effScope === 'all_cn' ? 6 : effScope === 'core_indices' ? 5 : 3;
+    const dailyOnlyFastSkip = !force && effPeriods.length === 1 && effPeriods[0] === '1D';
+    const watermarks = dailyOnlyFastSkip ? listSymbolDailyWatermarks(effStateDir, uniqSyms) : new Map();
+
     let done = 0;
     let seriesUpdated = 0;
-    const conc = 3;
+    let skippedFresh = 0;
+    let lastEmitMs = 0;
+    const total = uniqSyms.length;
+    const emitProg = (sym, forceEmit = false) => {
+      if (typeof onProgress !== 'function') return;
+      const now = Date.now();
+      if (!forceEmit && now - lastEmitMs < 120) return;
+      lastEmitMs = now;
+      try {
+        onProgress({
+          scope: effScope,
+          done,
+          total,
+          pct: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100,
+          symbol: sym || '',
+          series_updated: seriesUpdated,
+          skipped_fresh: skippedFresh,
+          cancelled: cancelWarehouseSyncRequested,
+        });
+      } catch { /* ignore */ }
+    };
+
     let idx = 0;
     await Promise.all(
-      Array.from({ length: Math.min(conc, uniqSyms.length) }, async () => {
-        while (idx < uniqSyms.length) {
+      Array.from({ length: Math.min(conc, Math.max(1, uniqSyms.length)) }, async () => {
+        while (idx < uniqSyms.length && !cancelWarehouseSyncRequested) {
           const sym = uniqSyms[idx++];
+          if (dailyOnlyFastSkip) {
+            const wm = watermarks.get(sym);
+            const expYmd = latestExpectedTradeDate(sym);
+            if (wm && wm.count >= Math.min(effDays, 90) && wm.last_day && wm.last_day >= expYmd) {
+              skippedFresh += 1;
+              done += 1;
+              emitProg(sym, done === total);
+              continue;
+            }
+          }
           for (const pcode of effPeriods) {
+            if (cancelWarehouseSyncRequested) break;
             try {
               const kl = await fetchKline(sym, {
                 period: pcode,
-                days: pcode === '1D' ? days : 360,
+                days: pcode === '1D' ? effDays : 360,
                 adj: 'qfq',
                 include_f5: false,
                 state_dir: effStateDir,
-                force_network: false,
+                force_network: Boolean(force),
                 background: true,
               });
               if (kl?.bars?.length) seriesUpdated += 1;
             } catch { /* best-effort per symbol */ }
           }
           done += 1;
-          if (typeof onProgress === 'function') {
-            try {
-              onProgress({ done, total: uniqSyms.length, symbol: sym, series_updated: seriesUpdated });
-            } catch { /* ignore */ }
-          }
+          emitProg(sym, done === total || cancelWarehouseSyncRequested);
         }
       })
     );
+
+    const cancelled = cancelWarehouseSyncRequested;
+    emitProg(uniqSyms[Math.min(done, Math.max(0, total - 1))] || '', true);
     const tradeDate = latestExpectedTradeDate();
     const stamp = nowStamp();
-    setMeta(effStateDir, 'last_sync_trade_date', tradeDate);
-    setMeta(effStateDir, 'last_sync_at', stamp);
+    if (!cancelled) {
+      setMeta(effStateDir, 'last_sync_trade_date', tradeDate);
+      setMeta(effStateDir, 'last_sync_at', stamp);
+      setMeta(effStateDir, 'last_sync_scope', effScope);
+    }
     return {
+      scope: effScope,
+      cancelled,
       synced_symbols: done,
-      total_symbols: uniqSyms.length,
+      total_symbols: total,
       series_updated: seriesUpdated,
+      skipped_fresh: skippedFresh,
       trade_date: tradeDate,
       synced_at: stamp,
       elapsed_ms: Date.now() - t0,
@@ -1842,6 +1993,7 @@ async function syncMarketDataWarehouse(
     };
   })().finally(() => {
     activeWarehouseSyncPromise = null;
+    cancelWarehouseSyncRequested = false;
   });
   return activeWarehouseSyncPromise;
 }
@@ -1906,5 +2058,6 @@ export {
   fetchKline, prefetchKlinePeriods, isMarketSessionOpenNow,
   getExchangeSessionClock, isSeriesAtExchangeWatermark,
   writeThroughLiveDailyBars, recentlyHadForegroundKline,
-  latestExpectedTradeDate, getMarketDataSyncStatus, syncMarketDataWarehouse,
+  latestExpectedTradeDate, getMarketDataSyncStatus,
+  syncMarketDataWarehouse, cancelMarketDataWarehouseSync, fetchActiveCnUniverseSymbols,
 };

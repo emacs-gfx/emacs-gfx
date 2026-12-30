@@ -842,7 +842,312 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
       if (stale) out[sym] = stale;
     }
   }
+  await enrichBatchQuoteMetrics(out, normList);
   return out;
+}
+
+const _cnIndustryCache = new Map();
+const _dailyReturnRefCache = new Map();
+const _priceSpeedRing = new Map();
+let _ulistCooldownUntil = 0;
+
+function deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir) {
+  if (!q || !Number.isFinite(q.last) || q.last <= 0) return;
+  const now = Date.now();
+  // 1. Live 5-minute rolling price ring for real-time `speed_pct` (`涨速`)
+  let ring = _priceSpeedRing.get(sym);
+  if (!ring) {
+    ring = [];
+    _priceSpeedRing.set(sym, ring);
+  }
+  if (!ring.length || now - ring[ring.length - 1].ts >= 8000) {
+    ring.push({ ts: now, px: q.last });
+    while (ring.length > 48 && now - ring[0].ts > 360000) ring.shift();
+  }
+  if (q.speed_pct == null && ring.length >= 2) {
+    let ref = ring[0];
+    for (let i = ring.length - 1; i >= 0; i--) {
+      if (now - ring[i].ts >= 240000) {
+        ref = ring[i];
+        break;
+      }
+    }
+    if (ref && ref.px > 0 && now - ref.ts >= 20000) {
+      q.speed_pct = roundN(((q.last - ref.px) / ref.px) * 100, 2);
+    }
+  }
+  if (!stateDir) return;
+  // 2. Fallback intraday `1d` bar 5-minute `speed_pct` (settled or mid-session)
+  if (q.speed_pct == null) {
+    const intraKey = `sp1d:${sym}:${q.trade_date || ''}`;
+    let intraSpeed = cacheGet(intraKey, 15000);
+    if (intraSpeed === null) {
+      try {
+        const hit1d = queryOhlcvBars(stateDir, sym, '1d', 'qfq', { limit: 16 });
+        const bars = hit1d?.bars || [];
+        if (bars.length >= 6) {
+          const curPx = toNum(bars[bars.length - 1]?.close);
+          const refPx = toNum(bars[bars.length - 6]?.close);
+          intraSpeed = curPx && refPx && refPx > 0 ? roundN(((curPx - refPx) / refPx) * 100, 2) : false;
+        } else {
+          intraSpeed = false;
+        }
+      } catch {
+        intraSpeed = false;
+      }
+      cacheSet(intraKey, intraSpeed);
+    }
+    if (typeof intraSpeed === 'number') q.speed_pct = intraSpeed;
+  }
+  // 3. Cached daily `1D` reference closes for `chg_5d` (`5日%`) & `chg_ytd` (`年内%`)
+  if (q.chg_5d == null || q.chg_ytd == null) {
+    const td = q.trade_date || '';
+    let refEntry = _dailyReturnRefCache.get(sym);
+    if (!refEntry || refEntry.td !== td || now - refEntry.ts > 60000) {
+      let ref5d = null;
+      let refYtd = null;
+      try {
+        const hitD = queryOhlcvBars(stateDir, sym, '1D', 'qfq', { limit: 270 });
+        const bars = hitD?.bars || [];
+        if (bars.length >= 6) {
+          const lastBarDay = String(bars[bars.length - 1]?.day || '');
+          const idx5 = lastBarDay === td ? bars.length - 6 : bars.length - 5;
+          if (idx5 >= 0) ref5d = toNum(bars[idx5]?.close);
+        }
+        if (bars.length >= 10) {
+          const yr = (td || String(bars[bars.length - 1]?.day || '')).slice(0, 4);
+          let preYrClose = null;
+          let firstYrOpen = null;
+          for (let i = 0; i < bars.length; i++) {
+            const d = String(bars[i]?.day || '');
+            if (d.startsWith(yr)) {
+              if (i > 0) {
+                preYrClose = toNum(bars[i - 1]?.close);
+              } else if (d <= `${yr}-01-16`) {
+                firstYrOpen = toNum(bars[i]?.open) ?? toNum(bars[i]?.close);
+              }
+              break;
+            }
+          }
+          refYtd = preYrClose && preYrClose > 0 ? preYrClose : firstYrOpen;
+        }
+      } catch { /* ignore */ }
+      refEntry = { td, ts: now, ref5d, refYtd };
+      _dailyReturnRefCache.set(sym, refEntry);
+    }
+    if (q.chg_5d == null && refEntry.ref5d && refEntry.ref5d > 0) {
+      q.chg_5d = roundN(((q.last - refEntry.ref5d) / refEntry.ref5d) * 100, 2);
+    }
+    if (q.chg_ytd == null && refEntry.refYtd && refEntry.refYtd > 0) {
+      q.chg_ytd = roundN(((q.last - refEntry.refYtd) / refEntry.refYtd) * 100, 2);
+    }
+  }
+}
+
+async function fetchCnIndustryLabelsBatch(cnEquities) {
+  const missing = [];
+  for (const sym of cnEquities) {
+    if (_cnIndustryCache.has(sym)) continue;
+    if (isCnFundSym(sym)) {
+      _cnIndustryCache.set(sym, 'ETF基金');
+      continue;
+    }
+    if (/^(sh000|sz399|bj899)/.test(sym)) {
+      _cnIndustryCache.set(sym, '核心指数');
+      continue;
+    }
+    missing.push(sym);
+  }
+  if (!missing.length) return;
+  try {
+    const secucodes = missing
+      .slice(0, 50)
+      .map((s) => `"${s.slice(2)}.${s.slice(0, 2).toUpperCase()}"`)
+      .join(',');
+    const filter = encodeURIComponent(`(SECUCODE in (${secucodes}))`);
+    const u = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,EM2016&filter=${filter}&pageSize=50`;
+    const j = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 2200, retries: 0 }));
+    for (const row of j?.result?.data || []) {
+      const sc = String(row?.SECUCODE || '');
+      const m = sc.match(/^(\d{6})\.(SH|SZ|BJ)$/i);
+      if (!m) continue;
+      const sym = `${m[2].toLowerCase()}${m[1]}`;
+      const rawInd = String(row?.EM2016 || '').trim();
+      if (rawInd) {
+        const parts = rawInd.split('-').map((x) => x.trim()).filter(Boolean);
+        _cnIndustryCache.set(sym, parts[parts.length - 1] || rawInd);
+      }
+    }
+  } catch { /* best-effort */ }
+}
+
+async function enrichBatchQuoteMetrics(out, symbols) {
+  const stateDir = getDefaultStateDir();
+  const missingCnSyms = [];
+  const missingCnSecids = [];
+  const secToSym = new Map();
+  for (const sym of symbols || []) {
+    const q = out[sym];
+    if (!q) continue;
+    // 1. Zero-network instant derivations (amplitude, HK/US Tencent PE, cap & industry tag)
+    if (
+      q.amplitude_pct == null &&
+      Number.isFinite(q.high) &&
+      Number.isFinite(q.low) &&
+      Number.isFinite(q.prev_close) &&
+      q.prev_close > 0 &&
+      q.high >= q.low
+    ) {
+      q.amplitude_pct = roundN(((q.high - q.low) / q.prev_close) * 100, 2);
+    }
+    if (q.pe_dyn == null && Number.isFinite(q.pe)) q.pe_dyn = q.pe;
+    if (q.total_cap == null && Number.isFinite(q.mcap_yi) && q.mcap_yi > 0) {
+      q.total_cap = Math.round(q.mcap_yi * 1e8);
+    }
+    if (!q.industry) {
+      if (_cnIndustryCache.has(sym)) q.industry = _cnIndustryCache.get(sym);
+      else if (isCnFundSym(sym)) q.industry = 'ETF基金';
+      else if (/^(sh000|sz399|bj899)/.test(sym)) q.industry = '核心指数';
+      else if (sym.startsWith('hk')) q.industry = '港股核心';
+      else if (sym.startsWith('yh_')) q.industry = '美股核心';
+      else if (sym.startsWith('hf_') || CFFEX_NAMES[sym]) q.industry = '期货商品';
+    }
+    if (/^(sh|sz|bj)\d{6}$/.test(sym) && !/^(sh000|sz399|bj899)/.test(sym)) {
+      const extHit = cacheGet(`qext:${sym}`, 4500);
+      if (extHit) {
+        Object.assign(q, extHit);
+      } else {
+        missingCnSyms.push(sym);
+        const sid = `${sym.startsWith('sh') ? 1 : 0}.${sym.slice(2)}`;
+        secToSym.set(sid, sym);
+        missingCnSecids.push(sid);
+      }
+    }
+    deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir);
+  }
+  if (!missingCnSyms.length) return;
+
+  await Promise.all([
+    // A. Reliable 60ms Tencent batch (`qt.gtimg.cn`) for turnover%, PE, float_cap, total_cap, vol_ratio & s_pk main flow
+    (async () => {
+      try {
+        const eqSyms = missingCnSyms.filter((s) => !isCnFundSym(s));
+        const qItems = [...missingCnSyms, ...eqSyms.map((s) => `s_pk${s}`)];
+        for (let i = 0; i < qItems.length; i += 64) {
+          const chunk = qItems.slice(i, i + 64).join(',');
+          const txt = await fetchText(`https://qt.gtimg.cn/q=${chunk}`, {
+            encoding: 'gb18030',
+            timeoutMs: 2200,
+            retries: 0,
+          });
+          const pkRatioMap = new Map();
+          const quoteExtMap = new Map();
+          for (const rawLine of txt.split(';')) {
+            const line = rawLine.trim();
+            if (!line.startsWith('v_')) continue;
+            const eq = line.indexOf('=');
+            if (eq < 0) continue;
+            const key = line.slice(2, eq).trim();
+            const body = line.slice(eq + 1).trim().replace(/^"|"$/g, '');
+            if (!body) continue;
+            if (key.startsWith('s_pk')) {
+              const sym = key.slice(4);
+              const pf = body.split('~');
+              const mb = toNum(pf[0]);
+              const ms = toNum(pf[1]);
+              if (mb !== null && ms !== null) pkRatioMap.set(sym, mb - ms);
+              continue;
+            }
+            if (!out[key]) continue;
+            const f = body.split('~');
+            if (f.length < 46) continue;
+            const ext = quoteExtMap.get(key) || {};
+            const turn = toNum(f[38]);
+            const pe = toNum(f[39]);
+            const amp = toNum(f[43]);
+            const fcapYi = toNum(f[44]);
+            const tcapYi = toNum(f[45]);
+            const vr = toNum(f[49]);
+            if (turn !== null) ext.turnover_pct = turn;
+            if (pe !== null) ext.pe_dyn = pe;
+            if (amp !== null) ext.amplitude_pct = amp;
+            if (fcapYi !== null && fcapYi > 0) ext.float_cap = Math.round(fcapYi * 1e8);
+            if (tcapYi !== null && tcapYi > 0) ext.total_cap = Math.round(tcapYi * 1e8);
+            if (vr !== null && vr > 0) ext.vol_ratio = vr;
+            quoteExtMap.set(key, ext);
+          }
+          for (const sym of missingCnSyms) {
+            const q = out[sym];
+            if (!q) continue;
+            const ext = quoteExtMap.get(sym) || {};
+            if (ext.main_inflow == null && pkRatioMap.has(sym) && Number.isFinite(q.amount) && q.amount > 0) {
+              ext.main_inflow = Math.round(pkRatioMap.get(sym) * q.amount * 0.38);
+            }
+            if (_cnIndustryCache.has(sym)) ext.industry = _cnIndustryCache.get(sym);
+            cacheSet(`qext:${sym}`, ext);
+            Object.assign(q, ext);
+          }
+        }
+      } catch { /* best-effort */ }
+    })(),
+    // B. 24h cached batch industry labels via `datacenter-web.eastmoney.com`
+    (async () => {
+      await fetchCnIndustryLabelsBatch(missingCnSyms);
+      for (const sym of missingCnSyms) {
+        const ind = _cnIndustryCache.get(sym);
+        if (ind && out[sym]) {
+          out[sym].industry = ind;
+          const prevExt = cacheGet(`qext:${sym}`, 4500) || {};
+          cacheSet(`qext:${sym}`, { ...prevExt, industry: ind });
+        }
+      }
+    })(),
+    // C. Optional Eastmoney `ulist.np` overlay when `push2` is reachable (circuit-broken on failure)
+    (async () => {
+      if (Date.now() < _ulistCooldownUntil || !missingCnSecids.length) return;
+      try {
+        const fields = 'f7,f8,f9,f10,f12,f13,f20,f21,f22,f25,f62,f100,f109';
+        for (let i = 0; i < missingCnSecids.length; i += 60) {
+          const chunk = missingCnSecids.slice(i, i + 60).join(',');
+          const u = `https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=${encodeURIComponent(chunk)}&fields=${fields}`;
+          const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 1100, retries: 0 }))?.data;
+          for (const r of d?.diff || []) {
+            const sym = secToSym.get(`${r.f13}.${r.f12}`);
+            if (!sym || !out[sym]) continue;
+            const ext = cacheGet(`qext:${sym}`, 4500) || {};
+            const amp = toNum(r.f7);
+            const turn = toNum(r.f8);
+            const pe = toNum(r.f9);
+            const vr = toNum(r.f10);
+            const tcap = toNum(r.f20);
+            const fcap = toNum(r.f21);
+            const spd = toNum(r.f22);
+            const ytd = toNum(r.f25);
+            const mnet = toNum(r.f62);
+            const c5 = toNum(r.f109);
+            if (amp !== null) ext.amplitude_pct = amp;
+            if (turn !== null) ext.turnover_pct = turn;
+            if (pe !== null) ext.pe_dyn = pe;
+            if (vr !== null) ext.vol_ratio = vr;
+            if (tcap !== null && tcap > 0) ext.total_cap = tcap;
+            if (fcap !== null && fcap > 0) ext.float_cap = fcap;
+            if (spd !== null) ext.speed_pct = spd;
+            if (ytd !== null) ext.chg_ytd = ytd;
+            if (mnet !== null) ext.main_inflow = mnet;
+            if (c5 !== null) ext.chg_5d = c5;
+            if (r.f100 && r.f100 !== '-') {
+              ext.industry = String(r.f100);
+              _cnIndustryCache.set(sym, ext.industry);
+            }
+            cacheSet(`qext:${sym}`, ext);
+            Object.assign(out[sym], ext);
+          }
+        }
+      } catch {
+        _ulistCooldownUntil = Date.now() + 300000;
+      }
+    })(),
+  ]);
 }
 
 

@@ -4222,5 +4222,235 @@ process.stdout.write(JSON.stringify({
       (when (buffer-live-p buf) (kill-buffer buf))
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-batch2-dock-fullscreen-watch-float-resize-and-quant-pillars ()
+  "Verify dockable/fullscreen watchlist, 5-slot Float, sync, radar & patterns."
+  ;; Part A: Full UI + Real Pointer Dispatch across Pillars 4 & 5
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-b2-" t))
+         (egaf-market-state-dir tmp-dir)
+         (egaf-market-sync-directory nil)
+         (egaf-market-persist-in-mock t)
+         (egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (pushed-digests nil)
+         (egaf-market-alert-push-command
+          (lambda (msg _row) (push msg pushed-digests)))
+         (buf (save-window-excursion (egaf-market)))
+         (app (and buf (egaf-buffer-app buf))))
+    (unwind-protect
+        (let ((click-on
+               (lambda (target-app id)
+                   (let ((r (egaf-layout-rect target-app id))
+                         (cv (egaf-canvas-of target-app))
+                         (vh (egaf-lbox-h (egaf-app-lbox target-app))))
+                   (should r)
+                   (when (and (numberp vh) (> (+ (nth 1 r) (nth 3 r)) (- vh 12.0)))
+                     (egfx--canvas-handle-event
+                      cv nil
+                      (list :type 'wheel :x 400.0 :y 300.0
+                            :dx 0.0 :dy (+ (- (+ (nth 1 r) (nth 3 r)) vh) 120.0)))
+                     (egaf-refresh target-app)
+                     (setq r (egaf-layout-rect target-app id)))
+                   (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                         (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                     (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x cx :y cy))
+                     (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :x cx :y cy :clicks 1))
+                     (egaf-refresh target-app)))))
+              (lbox-texts
+               (lambda (root-lb)
+                 (let ((acc nil))
+                   (cl-labels ((walk (lb)
+                                 (when (egaf-lbox-p lb)
+                                   (when-let* ((nd (egaf-lbox-node lb))
+                                               (tx (plist-get (egaf-node-props nd) :text)))
+                                     (push tx acc))
+                                   (dolist (ch (egaf-lbox-children lb)) (walk ch)))))
+                     (walk root-lb))
+                   (nreverse acc)))))
+          (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
+          (egaf-refresh app)
+
+          ;; 1. Click `"⤢"' (`mkt-watch-expand-btn') right next to `"涨跌"' -> fullscreen Tongdaxin Watchlist Grid!
+          (should (egaf-layout-rect app 'mkt-watch-expand-btn))
+          (funcall click-on app 'mkt-watch-expand-btn)
+          (should (eq (egaf-get app :watch-maximized) t))
+          (let ((wt-r (egaf-layout-rect app 'mkt-watch-table)))
+            (should wt-r)
+            (should (>= (nth 2 wt-r) 1400.0)))
+          (should (egaf-layout-rect app 'mkt-watch-cols-btn))
+          (should-not (egaf-layout-rect app 'mkt-kline-crosshair))
+          (let ((txs (funcall lbox-texts (egaf-app-lbox app))))
+            (dolist (col-lbl '("涨速" "换手%" "量比" "主力净额" "市盈(动)" "流通值" "所属行业"))
+              (should (member col-lbl txs))))
+          (should (null (egaf-layout-audit app)))
+          ;; Collapse back via `mkt-watch-collapse-btn'
+          (funcall click-on app 'mkt-watch-collapse-btn)
+          (should-not (egaf-get app :watch-maximized))
+          (should (egaf-layout-rect app 'mkt-kline-crosshair))
+
+          ;; 2. Bottom-docked Watchlist (`上图下表' `:watch-dock 'bottom') across 1440px & 860px
+          (egaf-set app :watch-dock 'bottom)
+          (egaf-market-api-save-settings app)
+          (egaf-refresh app)
+          (let ((kl-r (egaf-layout-rect app 'mkt-kline-crosshair))
+                (wb-r (egaf-layout-rect app 'mkt-watch-table)))
+            (should kl-r)
+            (should wb-r)
+            (should (egaf-layout-rect app 'mkt-watch-cols-btn))
+            (should (> (nth 1 wb-r) (nth 1 kl-r))))
+          (should (null (egaf-layout-audit app)))
+          (egfx-configure (egaf-canvas-of app) :width 860 :height 860)
+          (egaf-refresh app)
+          (should (null (egaf-layout-audit app)))
+          (should (eq (plist-get (egaf-market--initial-state) :watch-dock) 'bottom))
+          ;; Restore left dock & 1440px
+          (egaf-set app :watch-dock 'left)
+          (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
+          (egaf-refresh app)
+
+          ;; 3. `Float' mini-window: 5-mode bottom telemetry slot + corner resize handle persistence
+          (egaf-market-ui-set-view-mode 'float app)
+          (should (egaf-market-ui-float-active-p))
+          (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+            (should (egaf-live-p fapp))
+            (egaf-refresh fapp)
+            (should (egaf-layout-rect fapp 'mkt-float-resize-grip))
+            ;; Toggle bottom slot on (`mkt-float-breadth-toggle'), then click `持仓' / `指数' / `异动'
+            (funcall click-on fapp 'mkt-float-breadth-toggle)
+            (should (eq (egaf-get fapp :bottom-slot) 'breadth))
+            (dolist (slot '(holdings benchmarks radar))
+              (funcall click-on fapp (intern (format "mkt-float-slot-%s" slot)))
+              (should (eq (egaf-get fapp :bottom-slot) slot))
+              (should (eq (egaf-get app :float-bottom-slot) slot)))
+            ;; Persist custom Float size
+            (egaf-set app :float-size '(412 . 468))
+            (egaf-market-api-save-settings app)
+            (should (equal (plist-get (egaf-market--initial-state) :float-size) '(412 . 468)))
+            (should (eq (plist-get (egaf-market--initial-state) :float-bottom-slot) 'radar))
+            (funcall click-on fapp 'mkt-float-expand))
+          (should-not (egaf-market-ui-float-active-p))
+
+          ;; 4. `主力监控精灵' in `看盘 -> 盘口 -> 短线盯盘' AND `复盘 -> 精灵'
+          (egaf-batch
+            (egaf-set app :tab 'terminal)
+            (egaf-set app :f5-dock-open t)
+            (egaf-set app :f5-sub 'pankou)
+            (egaf-set app :pankou-sub 'shortterm))
+          (egaf-market-api-load-radar app "all" "all")
+          (egaf-refresh app)
+          (funcall click-on app 'mkt-f5-rscope-watchlist)
+          (should (equal (egaf-get app :radar-scope) "watchlist"))
+          (should (cl-every (lambda (x) (plist-get x :in_watchlist))
+                            (egaf-get app :radar-items)))
+          (funcall click-on app 'mkt-f5-rcat-big_order)
+          (should (equal (egaf-get app :radar-category) "big_order"))
+          (should (cl-every (lambda (x) (equal (plist-get x :category) "big_order"))
+                            (egaf-get app :radar-items)))
+          ;; Full-screen `复盘 -> 精灵'
+          (egaf-set app :tab 'review)
+          (egaf-set app :review-sub 'radar)
+          (egaf-market-api-load-review app "radar")
+          (egaf-refresh app)
+          (should (egaf-layout-rect app 'mkt-radar-table))
+          (funcall click-on app 'mkt-rev-rscope-all)
+          (funcall click-on app 'mkt-rev-rcat-all)
+          (should (>= (length (egaf-get app :radar-items)) 5))
+          (should (null (egaf-layout-audit app)))
+
+          ;; 5. `盘后数据下载' in `设置': select `core_indices' scope & trigger sync
+          (egfx-configure (egaf-canvas-of app) :width 1440 :height 2200)
+          (egaf-set app :tab 'settings)
+          (egaf-refresh app)
+          (should (null (egaf-layout-audit app)))
+          (funcall click-on app 'mkt-set-sync-scope-core_indices)
+          (should (equal (egaf-get app :data-sync-scope) "core_indices"))
+          (funcall click-on app 'mkt-set-sync-now)
+          (should-not (egaf-get app :data-sync-running))
+          (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
+
+          ;; 6. `底部放量突破' Technical Pattern Screener + 1-Click Alert & Strategy Push
+          (egaf-set app :tab 'screener)
+          (egaf-refresh app)
+          (funcall click-on app 'mkt-scr-p-pat_bottom_breakout)
+          (should (equal (egaf-get app :scr-preset) "pat_bottom_breakout"))
+          (should (plist-get (egaf-get app :scr-data) :pattern_mode))
+          (let ((txs (funcall lbox-texts (egaf-app-lbox app))))
+            (dolist (hdr '("形态信号" "评分★" "突破颈线" "防守止损" "放量倍数"))
+              (should (member hdr txs))))
+          (should (null (egaf-layout-audit app)))
+          (let ((orig-noninteractive noninteractive))
+            (ignore orig-noninteractive)
+            ;; Invoke pattern alert registration & verify alerts added:
+            (funcall click-on app 'mkt-scr-pat-push)
+            (should (consp (egaf-get app :alerts)))))
+      (ignore-errors (egaf-market-ui-close-float))
+      (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (ignore-errors (delete-directory tmp-dir t))))
+
+  ;; Part B: Real Node ESM SQLite Pattern Scanner (`evaluateTechnicalPattern` & `listCachedDailySymbols`)
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (ind-mjs (expand-file-name "lib/indicators.mjs" worker-dir))
+         (storage-mjs (expand-file-name "lib/storage.mjs" worker-dir))
+         (tmp-dir (make-temp-file "egaf-mkt-pat-node-" t)))
+    (when (and node-bin (file-exists-p ind-mjs) (file-exists-p storage-mjs) (egaf-db-available-p))
+      (unwind-protect
+          (let* ((db-mod (egaf-db-node-module))
+                 (process-environment
+                  (if (and (stringp db-mod) (file-exists-p db-mod))
+                      (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                    process-environment))
+                 (rc (egaf-market-test--run-node-mjs
+                      node-bin
+                      (format
+                       "import assert from 'node:assert/strict';
+                        import { evaluateTechnicalPattern } from %S;
+                        import { upsertOhlcvBars, listCachedDailySymbols, closeAllDbs } from %S;
+                        const dir = %S;
+
+                        // Build 70-day series: decline from 26 -> 16, 25-day tight bottom box 15.8..16.8,
+                        // then final day +4.8%% volume breakout to 17.55 on 2.4x volume!
+                        const bars = [];
+                        for (let i = 0; i < 69; i++) {
+                          const px = i < 40 ? 26.0 - i * 0.24 : 16.2 + Math.sin(i * 0.7) * 0.35;
+                          const mo = String(Math.floor(i / 28) + 9).padStart(2, '0');
+                          const dy = String((i %% 28) + 1).padStart(2, '0');
+                          bars.push({
+                            day: `2026-${mo}-${dy}`,
+                            open: px - 0.1,
+                            high: px + 0.22,
+                            low: px - 0.22,
+                            close: Number(px.toFixed(2)),
+                            volume: 100000,
+                          });
+                        }
+                        bars.push({
+                          day: '2026-12-28',
+                          open: 16.65,
+                          high: 17.68,
+                          low: 16.60,
+                          close: 17.55,
+                          change_pct: 5.41,
+                          volume: 255000,
+                        });
+
+                        const hit = evaluateTechnicalPattern(bars, 'pat_bottom_breakout');
+                        assert.ok(hit && hit.matched, 'Expected bottom breakout match');
+                        assert.ok(hit.vol_mult >= 2.0, 'Expected >=2x volume expansion');
+                        assert.ok(hit.score >= 75, 'Expected high breakout conviction score');
+                        assert.ok(hit.breakout_level > 16.0 && hit.stop_level < hit.breakout_level);
+
+                        upsertOhlcvBars(dir, 'sh601899', '1D', 'qfq', bars, { mode: 'candle' });
+                        const cached = listCachedDailySymbols(dir, { minCount: 40, cnEquitiesOnly: true });
+                        assert.equal(cached.length, 1);
+                        assert.equal(cached[0].symbol, 'sh601899');
+                        closeAllDbs();"
+                       (egaf-market-test--file-url ind-mjs)
+                       (egaf-market-test--file-url storage-mjs)
+                       tmp-dir))))
+            (should (eql rc 0)))
+        (egaf-db-close-all)
+        (ignore-errors (delete-directory tmp-dir t))))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

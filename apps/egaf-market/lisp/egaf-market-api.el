@@ -614,6 +614,14 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
                                               (egaf-untracked (egaf-get app :chart-count))
                                               90))
                       :watch_open (if (egaf-untracked (egaf-get app :watch-open t)) t :false)
+                      :watch_dock (symbol-name (or (egaf-untracked (egaf-get app :watch-dock)) 'left))
+                      :watch_full_cols (vconcat
+                                        (mapcar #'symbol-name
+                                                (or (egaf-untracked (egaf-get app :watch-full-cols))
+                                                    '(code name change_pct last change speed_pct
+                                                      turnover_pct vol_ratio main_inflow amount volume
+                                                      open high low amplitude_pct pe_dyn float_cap
+                                                      total_cap chg_5d chg_ytd industry))))
                       :f5_dock_open (if (egaf-untracked (egaf-get app :f5-dock-open t)) t :false)
                       :pulse_position (symbol-name (or (egaf-untracked (egaf-get app :pulse-position)) 'top))
                       :float_placement (let ((fp (egaf-untracked (egaf-get app :float-placement))))
@@ -624,11 +632,21 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
                                    (if (and (consp fp) (numberp (car fp)) (numberp (cdr fp)))
                                        (vector (round (car fp)) (round (cdr fp)))
                                      []))
+                      :float_size (let ((fsz (egaf-untracked (egaf-get app :float-size))))
+                                    (if (and (consp fsz) (numberp (car fsz)) (numberp (cdr fsz)))
+                                        (vector (round (car fsz)) (round (cdr fsz)))
+                                      []))
                       :float_filter (let ((ff (egaf-untracked (egaf-get app :float-filter))))
                                       (cond ((stringp ff) (concat "grp:" ff))
                                             ((symbolp ff) (symbol-name ff))
                                             (t "all")))
-                      :float_show_breadth (if (egaf-untracked (egaf-get app :float-show-breadth nil))
+                      :float_bottom_slot (symbol-name
+                                          (or (egaf-untracked (egaf-get app :float-bottom-slot))
+                                              (if (egaf-untracked (egaf-get app :float-show-breadth nil))
+                                                  'breadth
+                                                'none)))
+                      :float_show_breadth (if (or (eq (egaf-untracked (egaf-get app :float-bottom-slot)) 'breadth)
+                                                  (egaf-untracked (egaf-get app :float-show-breadth nil)))
                                               t :false)
                       :auto_sync_data (if (egaf-untracked (egaf-get app :auto-sync-data t)) t :false)
                       :alert_sound (if (egaf-untracked (egaf-get app :alert-sound nil)) t :false)
@@ -1076,15 +1094,15 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
          (sym-lo (downcase sym))
          (watch
           (list
-           '(:symbol "sh000300" :name "沪深300" :market "CN-IDX" :last 3986.42 :prev_close 3948.10 :open 3952.00 :high 3995.20 :low 3945.80 :change 38.32 :change_pct 0.97 :volume 182000000 :amount 386000000000 :bid 3986.20 :ask 3986.50)
-           '(:symbol "sh601899" :name "紫金矿业" :market "CN" :last 17.86 :prev_close 17.32 :open 17.40 :high 18.02 :low 17.35 :change 0.54 :change_pct 3.12 :volume 196400000 :amount 3480000000 :bid 17.85 :ask 17.86)
-           '(:symbol "sh600030" :name "中信证券" :market "CN" :last 29.45 :prev_close 28.90 :open 29.02 :high 29.78 :low 28.85 :change 0.55 :change_pct 1.90 :volume 142000000 :amount 4180000000 :bid 29.44 :ask 29.45)
-           '(:symbol "sh601857" :name "中国石油" :market "CN" :last 8.42 :prev_close 8.51 :open 8.50 :high 8.54 :low 8.38 :change -0.09 :change_pct -1.06 :volume 98000000 :amount 825000000 :bid 8.41 :ask 8.42)
-           '(:symbol "hk00700" :name "腾讯控股" :market "HK" :last 426.80 :prev_close 419.20 :open 421.00 :high 429.40 :low 420.00 :change 7.60 :change_pct 1.81 :volume 18500000 :amount 7860000000 :bid 426.60 :ask 426.80)
-           '(:symbol "hk01810" :name "小米集团-W" :market "HK" :last 32.65 :prev_close 31.80 :open 31.95 :high 32.90 :low 31.85 :change 0.85 :change_pct 2.67 :volume 92000000 :amount 2980000000 :bid 32.60 :ask 32.65)
-           '(:symbol "yh_NVDA" :name "英伟达" :market "US" :last 141.83 :prev_close 140.81 :open 140.02 :high 143.57 :low 139.88 :change 1.02 :change_pct 0.72 :volume 116820000 :amount 16620000000 :bid 141.81 :ask 141.84)
-           '(:symbol "yh_AAPL" :name "苹果" :market "US" :last 258.40 :prev_close 255.10 :open 255.80 :high 259.20 :low 254.90 :change 3.30 :change_pct 1.29 :volume 41200000 :amount 10640000000 :bid 258.38 :ask 258.42)
-           '(:symbol "hf_GC" :name "COMEX黄金" :market "FUT" :last 2654.20 :prev_close 2638.50 :open 2640.00 :high 2661.80 :low 2637.10 :change 15.70 :change_pct 0.60 :volume 142000 :amount nil :bid 2654.10 :ask 2654.30)))
+           '(:symbol "sh000300" :name "沪深300" :market "CN-IDX" :last 3986.42 :prev_close 3948.10 :open 3952.00 :high 3995.20 :low 3945.80 :change 38.32 :change_pct 0.97 :speed_pct 0.12 :turnover_pct 0.85 :vol_ratio 1.18 :amplitude_pct 1.25 :volume 182000000 :amount 386000000000 :bid 3986.20 :ask 3986.50 :industry "宽基指数")
+           '(:symbol "sh601899" :name "紫金矿业" :market "CN" :last 17.86 :prev_close 17.32 :open 17.40 :high 18.02 :low 17.35 :change 0.54 :change_pct 3.12 :speed_pct 0.45 :turnover_pct 2.16 :vol_ratio 1.38 :amplitude_pct 3.87 :pe_dyn 14.20 :float_cap 382120000000 :total_cap 468892000000 :main_inflow 248600000 :chg_5d 6.42 :chg_ytd 36.20 :industry "有色金属" :volume 196400000 :amount 3480000000 :bid 17.85 :ask 17.86)
+           '(:symbol "sh600030" :name "中信证券" :market "CN" :last 29.45 :prev_close 28.90 :open 29.02 :high 29.78 :low 28.85 :change 0.55 :change_pct 1.90 :speed_pct 0.22 :turnover_pct 1.84 :vol_ratio 1.25 :amplitude_pct 3.22 :pe_dyn 18.60 :float_cap 364000000000 :total_cap 436000000000 :main_inflow 184200000 :chg_5d 4.15 :chg_ytd 21.80 :industry "证券" :volume 142000000 :amount 4180000000 :bid 29.44 :ask 29.45)
+           '(:symbol "sh601857" :name "中国石油" :market "CN" :last 8.42 :prev_close 8.51 :open 8.50 :high 8.54 :low 8.38 :change -0.09 :change_pct -1.06 :speed_pct -0.15 :turnover_pct 0.42 :vol_ratio 0.91 :amplitude_pct 1.88 :pe_dyn 9.15 :float_cap 1362000000000 :total_cap 1541000000000 :main_inflow -86400000 :chg_5d -1.85 :chg_ytd 14.50 :industry "油气开采" :volume 98000000 :amount 825000000 :bid 8.41 :ask 8.42)
+           '(:symbol "hk00700" :name "腾讯控股" :market "HK" :last 426.80 :prev_close 419.20 :open 421.00 :high 429.40 :low 420.00 :change 7.60 :change_pct 1.81 :speed_pct 0.18 :turnover_pct 0.36 :vol_ratio 1.14 :amplitude_pct 2.24 :pe_dyn 19.40 :total_cap 3960000000000 :chg_5d 3.80 :chg_ytd 42.10 :industry "互联网" :volume 18500000 :amount 7860000000 :bid 426.60 :ask 426.80)
+           '(:symbol "hk01810" :name "小米集团-W" :market "HK" :last 32.65 :prev_close 31.80 :open 31.95 :high 32.90 :low 31.85 :change 0.85 :change_pct 2.67 :speed_pct 0.31 :turnover_pct 0.68 :vol_ratio 1.42 :amplitude_pct 3.30 :pe_dyn 28.50 :total_cap 818000000000 :chg_5d 7.20 :chg_ytd 96.40 :industry "消费电子" :volume 92000000 :amount 2980000000 :bid 32.60 :ask 32.65)
+           '(:symbol "yh_NVDA" :name "英伟达" :market "US" :last 141.83 :prev_close 140.81 :open 140.02 :high 143.57 :low 139.88 :change 1.02 :change_pct 0.72 :amplitude_pct 2.62 :pe_dyn 44.20 :total_cap 3470000000000 :industry "半导体" :volume 116820000 :amount 16620000000 :bid 141.81 :ask 141.84)
+           '(:symbol "yh_AAPL" :name "苹果" :market "US" :last 258.40 :prev_close 255.10 :open 255.80 :high 259.20 :low 254.90 :change 3.30 :change_pct 1.29 :amplitude_pct 1.69 :pe_dyn 36.80 :total_cap 3890000000000 :industry "消费电子" :volume 41200000 :amount 10640000000 :bid 258.38 :ask 258.42)
+           '(:symbol "hf_GC" :name "COMEX黄金" :market "FUT" :last 2654.20 :prev_close 2638.50 :open 2640.00 :high 2661.80 :low 2637.10 :change 15.70 :change_pct 0.60 :amplitude_pct 0.94 :industry "贵金属期货" :volume 142000 :amount nil :bid 2654.10 :ask 2654.30)))
          (universe (append watch egaf-market-api--mock-extra-stocks))
          (q (or (cl-find-if
                  (lambda (r)
@@ -1510,6 +1528,58 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
             proc))
       (setf (egaf-market-client-starting-proc client) nil)))))
 
+(defun egaf-market-api--mock-radar-data (&optional params)
+  "Build deterministic mock `主力监控精灵' radar response for PARAMS."
+  (let* ((scope (or (plist-get params :scope) "all"))
+         (cat (or (plist-get params :category) "all"))
+         (sym (downcase (or (plist-get params :symbol) "")))
+         (wl '("sh601899" "sh600030" "sh601857" "hk00700" "hk01810"))
+         (all-items
+          (list '(:id "r1" :time "14:58:21" :symbol "sh601899" :code "601899" :name "紫金矿业"
+                  :tag "大笔买入" :category "big_order" :bull t :detail "6820手 · 价17.86" :in_watchlist t)
+                '(:id "r2" :time "14:55:10" :symbol "sz002101" :code "002101" :name "广东鸿图"
+                  :tag "封涨停板" :category "limit" :bull t :detail "+10.01%" :in_watchlist nil)
+                '(:id "r3" :time "14:52:44" :symbol "sh600030" :code "600030" :name "中信证券"
+                  :tag "火箭发射" :category "surge" :bull t :detail "+2.45%" :in_watchlist t)
+                '(:id "r4" :time "14:49:03" :symbol "sh601857" :code "601857" :name "中国石油"
+                  :tag "大笔卖出" :category "big_order" :bull nil :detail "4200手 · 价8.42" :in_watchlist t)
+                '(:id "r5" :time "14:44:18" :symbol "sh688981" :code "688981" :name "中芯国际"
+                  :tag "60日新高" :category "surge" :bull t :detail "+6.80%" :in_watchlist nil)
+                '(:id "r6" :time "14:38:09" :symbol "sz002439" :code "002439" :name "启明星辰"
+                  :tag "打开涨停" :category "limit" :bull nil :detail "+8.65%" :in_watchlist nil)))
+         (scoped
+          (cond
+           ((and (equal scope "symbol") (not (string-empty-p sym)))
+            (cl-remove-if-not
+             (lambda (x) (equal (downcase (or (plist-get x :symbol) "")) sym))
+             all-items))
+           ((equal scope "watchlist")
+            (cl-remove-if-not
+             (lambda (x) (member (plist-get x :symbol) wl))
+             all-items))
+           (t all-items)))
+         (filtered
+          (if (equal cat "all")
+              scoped
+            (cl-remove-if-not
+             (lambda (x) (equal (plist-get x :category) cat))
+             scoped)))
+         (bull-n (cl-count-if (lambda (x) (plist-get x :bull)) filtered))
+         (big-n (cl-count-if (lambda (x) (equal (plist-get x :category) "big_order")) filtered)))
+    (list :kind "radar"
+          :scope scope
+          :category cat
+          :count (length filtered)
+          :bull_count bull-n
+          :bear_count (- (length filtered) bull-n)
+          :big_order_count big-n
+          :items filtered
+          :symbol_items
+          (when (not (string-empty-p sym))
+            (cl-remove-if-not
+             (lambda (x) (equal (downcase (or (plist-get x :symbol) "")) sym))
+             all-items)))))
+
 (defun egaf-market-api-call (client op params callback)
   "Send async RPC OP with PARAMS to CLIENT; invoke CALLBACK `(OK DATA ERR)'."
   (if (egaf-market-client-mock-p client)
@@ -1573,12 +1643,7 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                                        '(:symbol "sh600392" :code "600392" :name "盛和资源" :date "2026-12-25" :last 15.65 :change_pct 9.98 :net_wan 18420 :buy_wan 31200 :sell_wan 12780 :net_ratio_pct 12.32 :reason "1家机构买入，主升突破" :has_inst t)))
                      nil))
            ("radar"
-            (funcall callback t
-                     (list :kind "radar" :count 3
-                           :items (list '(:id "r1" :time "14:58:21" :symbol "sh601899" :code "601899" :name "紫金矿业" :tag "大笔买入" :bull t :detail "6820手 · 价17.86")
-                                        '(:id "r2" :time "14:55:10" :symbol "sz002101" :code "002101" :name "广东鸿图" :tag "封涨停板" :bull t :detail "+10.01%")
-                                        '(:id "r3" :time "14:49:03" :symbol "sh601857" :code "601857" :name "中国石油" :tag "大笔卖出" :bull nil :detail "4200手 · 价8.42")))
-                     nil))
+            (funcall callback t (egaf-market-api--mock-radar-data params) nil))
            ("margin"
             (funcall callback t
                      (list :kind "margin" :date "2026-12-24" :total_yi 22137.4 :rz_yi 22015.2 :rq_yi 122.2 :net_buy_yi 48.6
@@ -1833,11 +1898,31 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                                :coverage_from "2023-01-03" :coverage_to "2026-12-28"))
                   nil))
         ("data_sync_run"
-         (funcall callback t
-                  '(:synced_symbols 16 :total_symbols 16 :series_updated 64
-                    :trade_date "2026-12-28" :synced_at "2026-12-28 11:35:00"
-                    :elapsed_ms 142)
-                  nil))
+         (let* ((sc (or (plist-get params :scope) "watchlist"))
+                (tot (pcase sc
+                       ("all_cn" 5120)
+                       ("core_indices" 300)
+                       (_ 16)))
+                (ser (pcase sc
+                       ("all_cn" 4980)
+                       ("core_indices" 284)
+                       (_ 64))))
+           (egaf-market-api--handle-push-event
+            client
+            (list :event "data_sync_progress"
+                  :data (list :scope sc :done tot :total tot :pct 100
+                              :symbol "sh601899" :series_updated ser
+                              :skipped_fresh (- tot (min tot ser))
+                              :cancelled nil)))
+           (funcall callback t
+                    (list :scope sc :cancelled nil
+                          :synced_symbols tot :total_symbols tot
+                          :series_updated ser :skipped_fresh 0
+                          :trade_date "2026-12-28" :synced_at "2026-12-28 11:35:00"
+                          :elapsed_ms 142)
+                    nil)))
+        ("data_sync_cancel"
+         (funcall callback t '(:cancelling t :active t) nil))
         ("watchlist_import_preview"
          (let* ((fp (or (plist-get params :file_path) ""))
                 (txt (concat (or (plist-get params :text) "")
@@ -2150,6 +2235,34 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                         :in_watchlist t)))
                 (mkt-rows
                  (cond
+                  ((string-prefix-p "pat_" preset)
+                   (let ((plbl (pcase preset
+                                 ("pat_platform_breakout" "长期平台突破")
+                                 ("pat_ma_convergence" "均线多头粘合")
+                                 ("pat_pullback_support" "上升缩量回踩")
+                                 (_ "底部放量突破"))))
+                     (list
+                      (list :symbol "sh601899" :code "601899" :name "紫金矿业" :market "CN"
+                            :industry "有色金属" :last 17.86 :change_pct 3.12 :amount_yi 34.80
+                            :turnover_pct 2.16 :vol_ratio 2.14 :inflow_wan 24860 :mcap_yi 4688.9
+                            :pe_ttm 14.20 :pattern_id preset :pattern_label plbl :pattern_matched t
+                            :score 91 :breakout_level 17.65 :stop_level 16.95 :vol_mult 2.14
+                            :pos_60d_pct 28.5 :box_amp_pct 14.2
+                            :summary "放量2.1x破22日箱顶17.65 · 60日低位28%" :in_watchlist t)
+                      (list :symbol "sh600030" :code "600030" :name "中信证券" :market "CN"
+                            :industry "证券" :last 29.45 :change_pct 1.90 :amount_yi 41.80
+                            :turnover_pct 1.84 :vol_ratio 1.76 :inflow_wan 18420 :mcap_yi 4360.0
+                            :pe_ttm 18.60 :pattern_id preset :pattern_label plbl :pattern_matched t
+                            :score 86 :breakout_level 29.10 :stop_level 28.15 :vol_mult 1.76
+                            :pos_60d_pct 34.0 :box_amp_pct 16.8
+                            :summary "放量1.8x站上颈线29.10 · 60日低位34%" :in_watchlist t)
+                      (list :symbol "sz002594" :code "002594" :name "比亚迪" :market "CN"
+                            :industry "汽车整车" :last 286.20 :change_pct 1.92 :amount_yi 52.60
+                            :turnover_pct 1.95 :vol_ratio 1.62 :inflow_wan 15200 :mcap_yi 8320.0
+                            :pe_ttm 21.40 :pattern_id preset :pattern_label plbl :pattern_matched t
+                            :score 82 :breakout_level 283.50 :stop_level 274.00 :vol_mult 1.62
+                            :pos_60d_pct 39.2 :box_amp_pct 15.4
+                            :summary "平台收敛15.4%放量突破283.50" :in_watchlist nil))))
                   ((equal preset "cbond")
                    (list '(:symbol "sh113691" :code "113691" :name "和邦转债" :market "CBOND"
                            :industry "和邦生物 (+1.4%)" :stock_symbol "sh603077" :stock_name "和邦生物"
@@ -2176,11 +2289,14 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                               (or (plist-get b :amount_yi) 0.0)))))
                   (t base-rows))))
            (funcall callback t
-                    (list :preset preset
-                          :board_code bcode
-                          :board_name bname
-                          :total (length mkt-rows)
-                          :rows mkt-rows)
+                    (append
+                     (list :preset preset
+                           :board_code bcode
+                           :board_name bname
+                           :total (length mkt-rows)
+                           :rows mkt-rows)
+                     (when (string-prefix-p "pat_" preset)
+                       (list :pattern_mode t :scanned_count 128 :strict_count (length mkt-rows))))
                     nil)))
         ("breadth"
          (let ((d (egaf-market-api--mock-dashboard)))
@@ -2204,12 +2320,7 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                         :bars (egaf-market-api--mock-bars 0.142 nil 45))
                   nil))
         ("market_radar"
-         (funcall callback t
-                  (list :kind "radar" :count 3
-                        :items (list '(:id "r1" :time "14:58:21" :symbol "sh601899" :code "601899" :name "紫金矿业" :tag "大笔买入" :bull t :detail "6820手 · 价17.86")
-                                     '(:id "r2" :time "14:55:10" :symbol "sz002101" :code "002101" :name "广东鸿图" :tag "封涨停板" :bull t :detail "+10.01%")
-                                     '(:id "r3" :time "14:49:03" :symbol "sh601857" :code "601857" :name "中国石油" :tag "大笔卖出" :bull nil :detail "4200手 · 价8.42")))
-                  nil))
+         (funcall callback t (egaf-market-api--mock-radar-data params) nil))
         ("search_quotes"
          (let* ((d (egaf-market-api--mock-dashboard))
                 (q (downcase (string-trim (or (plist-get params :query) ""))))
@@ -4960,7 +5071,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
            (old-preset (or (egaf-untracked (egaf-get app :scr-preset)) "cn_inflow"))
            (old-bcode (or (egaf-untracked (egaf-get app :scr-board-code)) ""))
            (old-bname (or (egaf-untracked (egaf-get app :scr-board-name)) ""))
+           (old-data-preset (plist-get (egaf-untracked (egaf-get app :scr-data)) :preset))
            (scope-changed-p (or (not (equal preset old-preset))
+                                (and old-data-preset (not (equal preset old-data-preset)))
                                 (not (equal (or bcode "") old-bcode))
                                 (not (equal (or bname "") old-bname))))
            (gen (cl-incf (egaf-market-client-scr-gen client))))
@@ -5136,19 +5249,32 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                  (egaf-market-api--cache-put client ckey data)
                  (egaf-set app :opt-contract-kline data))))))))))
 
-(defun egaf-market-api-load-radar (app)
-  "Fetch live intraday stock anomaly radar stream onto APP."
+(defun egaf-market-api-load-radar (app &optional scope category)
+  "Fetch live `主力监控精灵' stock anomaly radar stream onto APP.
+Optional SCOPE (`\"all\"', `\"watchlist\"', `\"symbol\"') and CATEGORY
+\(`\"all\"', `\"big_order\"', `\"surge\"', `\"limit\"') refine filtering."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (sym (egaf-untracked (egaf-get app :selected-symbol)))
-           (sql-hit (egaf-market-api--read-local-dataset "review:radar" 10.0)))
-      (when (and sql-hit (null (egaf-untracked (egaf-get app :radar-items))))
-        (egaf-set app :radar-items (plist-get (cdr sql-hit) :items)))
+           (eff-scope (or scope (egaf-untracked (egaf-get app :radar-scope)) "all"))
+           (eff-cat (or category (egaf-untracked (egaf-get app :radar-category)) "all"))
+           (ds-key (format "review:radar:%s:%s" eff-scope eff-cat))
+           (sql-hit (egaf-market-api--read-local-dataset ds-key 10.0)))
+      (egaf-batch
+        (when scope (egaf-set app :radar-scope eff-scope))
+        (when category (egaf-set app :radar-category eff-cat))
+        (when (and sql-hit (null (egaf-untracked (egaf-get app :radar-items))))
+          (egaf-set app :radar-items (plist-get (cdr sql-hit) :items))))
       (egaf-market-api-call
-       client "market_radar" (list :symbol (or sym ""))
+       client "market_radar"
+       (list :symbol (or sym "") :scope eff-scope :category eff-cat)
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
-           (egaf-set app :radar-items (plist-get data :items))))))))
+           (egaf-batch
+             (egaf-set app :radar-items (plist-get data :items))
+             (when (eq (egaf-untracked (egaf-get app :review-sub)) 'radar)
+               (egaf-set app :review-data
+                         (plist-put (copy-sequence data) :kind "radar"))))))))))
 
 (defun egaf-market-api-refresh-benchmarks (app &optional symbols)
   "Immediately refresh top ticker bar benchmarks for SYMBOLS on APP."
@@ -5356,12 +5482,16 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                (funcall put-cell data)))))))))
 
 (defun egaf-market-api-load-review (app &optional kind)
-  "Fetch `复盘/快讯' workspace data for KIND (`\"telegraph\"', `\"limitup\"', `\"lhb\"')."
+  "Fetch `复盘/快讯' workspace data for KIND (`\"telegraph\"', `\"radar\"', etc.)."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (eff-k (or kind
                       (symbol-name (or (egaf-untracked (egaf-get app :review-sub)) 'telegraph))))
-           (ckey (format "review:%s" eff-k))
+           (rscope (or (egaf-untracked (egaf-get app :radar-scope)) "all"))
+           (rcat (or (egaf-untracked (egaf-get app :radar-category)) "all"))
+           (ckey (if (equal eff-k "radar")
+                     (format "review:radar:%s:%s" rscope rcat)
+                   (format "review:%s" eff-k)))
            (mem-hit (egaf-market-api--cache-get client ckey))
            (settled-kind-p (member eff-k '("limitup" "lhb" "margin" "capital" "calendar")))
            (sql-hit (unless mem-hit
@@ -5382,9 +5512,13 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
           (unless (equal (plist-get cur-rev :kind) eff-k)
             (egaf-set app :review-data nil))
           (egaf-set app :review-loading t)))
-      (unless (and hit (< (- (float-time) (car hit)) 12.0))
+      (unless (and hit (< (- (float-time) (car hit)) (if (equal eff-k "radar") 5.0 12.0)))
         (egaf-market-api-call
-         client "review" (list :kind eff-k)
+         client "review"
+         (if (equal eff-k "radar")
+             (list :kind eff-k :scope rscope :category rcat
+                   :symbol (or (egaf-untracked (egaf-get app :selected-symbol)) ""))
+           (list :kind eff-k))
          (lambda (ok data err)
            (when (and (egaf-live-p app)
                       (= gen (egaf-market-client-rev-gen client)))
@@ -5393,7 +5527,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                (if ok
                    (let ((tagged (plist-put (copy-sequence data) :kind eff-k)))
                      (egaf-market-api--cache-put client ckey tagged)
-                     (egaf-set app :review-data tagged))
+                     (egaf-set app :review-data tagged)
+                     (when (equal eff-k "radar")
+                       (egaf-set app :radar-items (plist-get data :items))))
                  (unless hit
                    (egaf-ui-notify app (format "复盘快讯暂未就绪: %s" err)
                                 :variant 'warning :placement 'top-center)))))))))))
@@ -6005,40 +6141,126 @@ When FORCE-P is non-nil, bypasses cache; passes result to CALLBACK."
                (egaf-set app :db-stats dbs)))
            (when (functionp callback) (funcall callback data))))))))
 
-(defun egaf-market-api-data-sync-run (app &optional callback quiet-p)
-  "Run incremental OHLCV warehouse sync on APP, then invoke CALLBACK.
-Suppresses toast notifications when QUIET-P is non-nil."
+(defun egaf-market-api-data-sync-run (app &optional scope-or-callback quiet-p callback)
+  "Run incremental or post-market batch OHLCV download on APP.
+SCOPE-OR-CALLBACK may be a scope (`\"watchlist\"', `\"core_indices\"',
+`\"all_cn\"') or a completion CALLBACK; QUIET-P suppresses notifications."
   (when (egaf-live-p app)
-    (let ((bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
-                   egaf-market-api-default-benchmarks)))
+    (let* ((has-scope-p (and scope-or-callback (not (functionp scope-or-callback))))
+           (eff-scope (cond
+                       ((stringp scope-or-callback) scope-or-callback)
+                       ((symbolp scope-or-callback) (symbol-name scope-or-callback))
+                       (t (or (egaf-untracked (egaf-get app :data-sync-scope)) "watchlist"))))
+           (eff-cb (if has-scope-p callback scope-or-callback))
+           (scope-lbl (pcase eff-scope
+                        ("all_cn" "全市场 A 股日线")
+                        ("core_indices" "核心 300 股日线")
+                        (_ "自选与持仓多周期")))
+           (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                    egaf-market-api-default-benchmarks)))
       (egaf-batch
+        (egaf-set app :data-sync-scope eff-scope)
         (egaf-set app :data-sync-running t)
         (egaf-set app :data-sync-progress nil))
       (unless quiet-p
-        (egaf-ui-notify app "正在后台增量补全本地 SQLite 行情数据仓…"
-                        :variant 'info :duration 2.2 :placement 'top-center))
+        (egaf-ui-notify
+         app (format "正在后台执行盘后数据下载 (%s)…" scope-lbl)
+         :variant 'info :duration 2.2 :placement 'top-center))
       (egaf-market-api-call
        (egaf-untracked (egaf-get app :client))
-       "data_sync_run" (list :benchmarks (vconcat bms))
+       "data_sync_run" (list :scope eff-scope :benchmarks (vconcat bms))
        (lambda (ok data err)
          (when (egaf-live-p app)
-           (egaf-batch
-             (egaf-set app :data-sync-running nil)
-             (egaf-set app :data-sync-progress nil)
-             (when-let* ((dbs (plist-get data :db_stats)))
-               (egaf-set app :db-stats dbs)))
-           (egaf-market-api-data-sync-status app callback)
-           (if ok
+           (let ((cancelled-p (plist-get data :cancelled)))
+             (egaf-batch
+               (egaf-set app :data-sync-running nil)
+               (egaf-set app :data-sync-progress nil)
+               (when-let* ((dbs (plist-get data :db_stats)))
+                 (egaf-set app :db-stats dbs)))
+             (egaf-market-api-data-sync-status app eff-cb)
+             (cond
+              ((and ok cancelled-p)
                (unless quiet-p
                  (egaf-ui-notify
-                  app (format "增量同步完成: %d 只标的 · %d 条周期序列 (耗时 %.1fs)"
+                  app (format "已停止盘后数据下载 (已完成 %d/%d 只标的)"
+                              (or (plist-get data :synced_symbols) 0)
+                              (or (plist-get data :total_symbols) 0))
+                  :variant 'info :duration 2.6 :placement 'top-center)))
+              (ok
+               (unless quiet-p
+                 (egaf-ui-notify
+                  app (format "盘后下载完成 (%s): %d 只标的 · 更新 %d 条序列 (耗时 %.1fs)"
+                              scope-lbl
                               (or (plist-get data :synced_symbols) 0)
                               (or (plist-get data :series_updated) 0)
                               (/ (float (or (plist-get data :elapsed_ms) 0)) 1000.0))
-                  :variant 'success :duration 3.2 :placement 'top-center))
-             (unless quiet-p
-               (egaf-ui-notify app (format "增量同步失败: %s" err)
-                               :variant 'warning :placement 'top-center)))))))))
+                  :variant 'success :duration 3.2 :placement 'top-center)))
+              (t
+               (unless quiet-p
+                 (egaf-ui-notify app (format "盘后数据下载失败: %s" err)
+                                 :variant 'warning :placement 'top-center)))))))))))
+
+(defun egaf-market-api-data-sync-cancel (app)
+  "Cancel an in-flight post-market batch OHLCV download on APP."
+  (when (egaf-live-p app)
+    (egaf-market-api-call
+     (egaf-untracked (egaf-get app :client))
+     "data_sync_cancel" nil
+     (lambda (_ok _data _err)
+       (when (egaf-live-p app)
+         (egaf-ui-notify app "正在安全停止盘后数据下载…"
+                         :variant 'info :duration 1.8 :placement 'top-center))))))
+
+(defun egaf-market-api-push-pattern-alerts (app &optional max-count)
+  "Register breakout price alerts & push strategy digest for top pattern picks.
+Processes up to MAX-COUNT (default 5) top-scoring rows in active `:scr-data'."
+  (when (egaf-live-p app)
+    (let* ((data (egaf-untracked (egaf-get app :scr-data)))
+           (rows (seq-take (plist-get data :rows) (or max-count 5)))
+           (client (egaf-untracked (egaf-get app :client))))
+      (if (null rows)
+          (egaf-ui-notify app "当前形态选股结果为空，请先筛选或运行盘后下载"
+                          :variant 'warning :placement 'top-center)
+        (let ((lines nil)
+              (latest-alerts nil))
+          (dolist (r rows)
+            (let* ((sym (plist-get r :symbol))
+                   (nm (or (plist-get r :name) sym))
+                   (plbl (or (plist-get r :pattern_label) "形态突破"))
+                   (blv (or (plist-get r :breakout_level) (plist-get r :last) 0.0))
+                   (slv (or (plist-get r :stop_level) 0.0))
+                   (last-px (or (plist-get r :last) blv))
+                   (th (if (and (numberp blv) (> blv last-px))
+                           blv
+                         (string-to-number (format "%.2f" (* (float last-px) 1.01)))))
+                   (note (format "%s · 颈线%g / 防守%g" plbl blv slv)))
+              (push (format "• %s(%s) %s 现价%g 突破位%g 防守%g"
+                            nm (or (plist-get r :code) sym) plbl last-px blv slv)
+                    lines)
+              (egaf-market-api-call
+               client "alert_add"
+               (list :symbol sym :name nm :kind "price_above"
+                     :threshold th :note note)
+               (lambda (ok adata _err)
+                 (when (and ok (egaf-live-p app))
+                   (setq latest-alerts (plist-get adata :alerts))
+                   (egaf-set app :alerts latest-alerts))))))
+          (let* ((digest (format "【EGAF 量化形态选股策略推送】\n%s"
+                                 (string-join (nreverse lines) "\n")))
+                 (cmd (bound-and-true-p egaf-market-alert-push-command)))
+            (when (and cmd (not (eq egfx-default-backend 'mock)))
+              (cond
+               ((functionp cmd)
+                (ignore-errors (funcall cmd digest (car rows))))
+               ((and (consp cmd) (stringp (car cmd)) (executable-find (car cmd)))
+                (ignore-errors
+                  (apply #'start-process "egaf-market-pattern-push" nil
+                         (append cmd (list digest)))))))
+            (egaf-ui-notify
+             app (format "⚡ 已为前 %d 只形态标的布设突破预警%s"
+                         (length rows)
+                         (if cmd "并外推策略清单" "（可在预警中心查看）"))
+             :variant 'success :duration 3.2 :placement 'top-center)))))))
 
 (defun egaf-market-api-watchlist-import-preview (app params callback)
   "Preview `.dat'/`.blk'/`.ebk'/`.csv' watchlist import PARAMS on APP.

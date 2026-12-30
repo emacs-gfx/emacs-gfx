@@ -1610,6 +1610,44 @@ export function listSymbolDailyWatermarks(stateDir, symbols) {
   return out;
 }
 
+export function listCachedDailySymbols(stateDir, { minCount = 30, cnEquitiesOnly = false } = {}) {
+  const db = openMarketDb(stateDir);
+  if (!db) return [];
+  const minN = Math.max(1, Number(minCount) || 30);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT series_key, min_cursor, max_cursor, item_count, updated_at
+           FROM _egaf_watermarks
+          WHERE scope = 'ohlcv'
+            AND series_key GLOB '*:1D:qfq'
+            AND item_count >= ?
+          ORDER BY updated_at DESC`
+      )
+      .all(minN);
+    const out = [];
+    for (const r of rows) {
+      const sk = String(r.series_key || '');
+      const sym = sk.endsWith(':1D:qfq') ? sk.slice(0, -7) : sk.split(':')[0];
+      if (!sym) continue;
+      if (cnEquitiesOnly) {
+        if (!/^(sh6|sz0|sz3|bj[489])\d{5}$/i.test(sym)) continue;
+        if (/^(sh000|sz399|bj899)/i.test(sym)) continue;
+      }
+      out.push({
+        symbol: sym,
+        min_day: String(r.min_cursor || '').slice(0, 10),
+        last_day: String(r.max_cursor || '').slice(0, 10),
+        count: Number(r.item_count) || 0,
+        updated_at: Number(r.updated_at) || 0,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function pruneBarsCache(stateDir, maxAgeDays = 30, protectedSymbols = []) {
   const db = openMarketDb(stateDir);
   if (!db) return { deleted: 0 };

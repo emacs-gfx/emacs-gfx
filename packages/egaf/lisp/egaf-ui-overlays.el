@@ -305,13 +305,188 @@
                          :bg (if hov (egaf-ui--tok st :accent) (egaf-ui--tok st :border-strong)))))))
       (if (eq orientation 'vertical)
           (egaf-vstack :key key :id id :width 'fill :height 'fill
-            (egaf-box :flex r :width 'fill left)
+            (egaf-zstack :flex r :width 'fill :clip t left)
             (egaf-divider :orientation 'horizontal :color (egaf-ui--tok st :border))
-            (egaf-box :flex (- 1.0 r) :width 'fill right))
+            (egaf-zstack :flex (- 1.0 r) :width 'fill :clip t right))
         (egaf-hstack :key key :id id :width 'fill :height 'fill
-          (egaf-box :flex r :height 'fill left)
+          (egaf-zstack :flex r :height 'fill :clip t left)
           (egaf-divider :orientation 'vertical :color (egaf-ui--tok st :border))
-          (egaf-box :flex (- 1.0 r) :height 'fill right))))))
+          (egaf-zstack :flex (- 1.0 r) :height 'fill :clip t right))))))
+
+(defun egaf-ui--dock-lookup-slot (slot-map panel-id default-slot)
+  "Resolve effective dock slot for PANEL-ID from plist SLOT-MAP or DEFAULT-SLOT."
+  (let* ((kw (cond ((keywordp panel-id) panel-id)
+                   ((symbolp panel-id) (intern (concat ":" (symbol-name panel-id))))
+                   ((stringp panel-id) (intern (concat ":" panel-id)))
+                   (t nil)))
+         (raw (or (and (consp slot-map) (plist-get slot-map panel-id))
+                  (and kw (consp slot-map) (plist-get slot-map kw))
+                  default-slot
+                  'left)))
+    (if (stringp raw) (intern raw) raw)))
+
+(cl-defun egaf-ui-dock-layout (center &key panels layout bind
+                                      (left-ratio 0.20) (right-ratio 0.22)
+                                      (bottom-ratio 0.36) (resizable t)
+                                      key id style)
+  "Arrange CENTER and dockable PANELS across `left', `right', `bottom', etc.
+Each item in PANELS is a plist `(:id ID :slot DEFAULT-SLOT :node NODE-OR-FN
+:resizable BOOL :width FIXED-DP)'.  LAYOUT (or reactive BIND) maps panel IDs to
+slot symbols (`left', `right', `bottom', `maximized', `hidden')."
+  (let* ((st (egaf-ui--st style))
+         (eff-bind (egaf-ui--resolve-bind bind))
+         (slot-map (egaf-ui--bind-read eff-bind layout))
+         (base-k (format "%s" (or key id "egaf-dock")))
+         (eval-panel
+          (lambda (p slot)
+            (let ((nd (plist-get p :node)))
+              (if (functionp nd) (funcall nd slot) nd))))
+         (resolved
+          (delq nil
+                (mapcar
+                 (lambda (p)
+                   (let* ((pid (plist-get p :id))
+                          (slot (egaf-ui--dock-lookup-slot
+                                 slot-map pid (plist-get p :slot))))
+                     (unless (memq slot '(hidden nil))
+                       (list :id pid :slot slot :spec p))))
+                 panels)))
+         (max-ent (cl-find 'maximized resolved :key (lambda (e) (plist-get e :slot)))))
+    (if max-ent
+        (egaf-zstack :key (intern (format "%s-max-%s" base-k (plist-get max-ent :id)))
+                     :id id :width 'fill :height 'fill :flex 1.0 :clip t
+          (funcall eval-panel (plist-get max-ent :spec) 'maximized))
+      (let* ((eff-center (if (functionp center) (funcall center slot-map) center))
+             (left-ents (cl-remove-if-not (lambda (e) (eq (plist-get e :slot) 'left)) resolved))
+             (right-ents (cl-remove-if-not (lambda (e) (eq (plist-get e :slot) 'right)) resolved))
+             (bot-ents (cl-remove-if-not (lambda (e) (eq (plist-get e :slot) 'bottom)) resolved))
+             (pack-group
+              (lambda (ents orient)
+                (let ((nodes (delq nil
+                                   (mapcar (lambda (e)
+                                             (funcall eval-panel
+                                                      (plist-get e :spec)
+                                                      (plist-get e :slot)))
+                                           ents))))
+                  (cond
+                   ((null nodes) nil)
+                   ((null (cdr nodes)) (car nodes))
+                   ((eq orient 'row)
+                    (egaf-hstack :width 'fill :height 'fill :flex 1.0
+                      (cl-loop for nd in nodes for idx from 0
+                               collect (egaf-zstack :flex 1.0 :height 'fill :clip t
+                                                    :border-left (when (> idx 0)
+                                                                   (list 1.0 (egaf-ui--tok st :border)))
+                                         nd))))
+                   (t
+                    (egaf-vstack :width 'fill :height 'fill :flex 1.0
+                      (cl-loop for nd in nodes for idx from 0
+                               collect (egaf-zstack :flex 1.0 :width 'fill :clip t
+                                                    :border-top (when (> idx 0)
+                                                                  (list 1.0 (egaf-ui--tok st :border)))
+                                         nd))))))))
+             (left-node (funcall pack-group left-ents 'column))
+             (right-node (funcall pack-group right-ents 'column))
+             (bot-node (funcall pack-group bot-ents 'row))
+             (lr (max 0.12 (min 0.48 (float left-ratio))))
+             (rr (max 0.12 (min 0.48 (float right-ratio))))
+             (br (max 0.16 (min 0.65 (float bottom-ratio))))
+             (left-fixed-w (and (= (length left-ents) 1)
+                                (let ((sp (plist-get (car left-ents) :spec)))
+                                  (and (plist-member sp :resizable)
+                                       (null (plist-get sp :resizable))
+                                       (numberp (plist-get sp :width))
+                                       (float (plist-get sp :width))))))
+             (right-fixed-w (and (= (length right-ents) 1)
+                                 (let ((sp (plist-get (car right-ents) :spec)))
+                                   (and (plist-member sp :resizable)
+                                        (null (plist-get sp :resizable))
+                                        (numberp (plist-get sp :width))
+                                        (float (plist-get sp :width))))))
+             (mid-stage
+              (if bot-node
+                  (egaf-ui-split-pane
+                   eff-center bot-node
+                   :key (intern (format "%s-vsplit" base-k))
+                   :id (when (and id (symbolp id)) (intern (format "%s-vsplit" id)))
+                   :orientation 'vertical
+                   :ratio (- 1.0 br)
+                   :resizable resizable
+                   :style st)
+                eff-center))
+             (stage-with-right
+              (cond
+               ((null right-node) mid-stage)
+               (right-fixed-w
+                (egaf-hstack :key (intern (format "%s-rhbox" base-k))
+                             :width 'fill :height 'fill :flex 1.0
+                  (egaf-zstack :key 'dock-mid :width 'fill :height 'fill :flex 1.0 :clip t
+                    mid-stage)
+                  (egaf-zstack :key 'dock-right-fixed :width right-fixed-w :height 'fill
+                               :flex-shrink 0.0 :clip t
+                               :border-left (list 1.0 (egaf-ui--tok st :border))
+                    right-node)))
+               (t
+                (let ((eff-rr (if (and left-node (not left-fixed-w))
+                                  (/ (max 0.24 (- 1.0 lr rr)) (max 0.30 (- 1.0 lr)))
+                                (- 1.0 rr))))
+                  (egaf-ui-split-pane
+                   mid-stage right-node
+                   :key (intern (format "%s-rsplit" base-k))
+                   :id (when (and id (symbolp id)) (intern (format "%s-rsplit" id)))
+                   :orientation 'horizontal
+                   :ratio eff-rr
+                   :resizable resizable
+                   :style st))))))
+        (cond
+         ((null left-node)
+          (egaf-zstack :key (intern (format "%s-root" base-k)) :id id
+                       :width 'fill :height 'fill :flex 1.0 :clip t
+            stage-with-right))
+         (left-fixed-w
+          (egaf-hstack :key (intern (format "%s-lhbox" base-k)) :id id
+                       :width 'fill :height 'fill :flex 1.0
+            (egaf-zstack :key 'dock-left-fixed :width left-fixed-w :height 'fill
+                         :flex-shrink 0.0 :clip t
+                         :border-right (list 1.0 (egaf-ui--tok st :border))
+              left-node)
+            (egaf-zstack :key 'dock-rest :width 'fill :height 'fill :flex 1.0 :clip t
+              stage-with-right)))
+         (t
+          (egaf-ui-split-pane
+           left-node stage-with-right
+           :key (intern (format "%s-lsplit" base-k))
+           :id id
+           :orientation 'horizontal
+           :ratio lr
+           :resizable resizable
+           :style st)))))))
+
+(cl-defun egaf-ui-dock-slot-menu (app event-or-xy current-slot on-pick
+                                      &key (slots '(left bottom right maximized hidden))
+                                      extra-items)
+  "Open a Portal context menu on APP switching a dock panel's slot."
+  (let* ((catalog '((left      . "◧ 停靠在左侧边栏")
+                    (bottom    . "⬓ 停靠在主区下方 (上图下表)")
+                    (right     . "◨ 停靠在右侧边栏")
+                    (maximized . "⤢ 全屏展开面板")
+                    (hidden    . "× 隐藏此面板")))
+         (slot-items
+          (delq nil
+                (mapcar
+                 (lambda (s)
+                   (when-let* ((lbl (cdr (assq s catalog))))
+                     (let ((target s)
+                           (act (eq s current-slot)))
+                       (list (if act (concat "✓ " lbl) (concat "   " lbl))
+                             (lambda (_e)
+                               (when (functionp on-pick)
+                                 (funcall on-pick target)))))))
+                 slots)))
+         (items (if extra-items
+                    (append slot-items (cons 'separator extra-items))
+                  slot-items)))
+    (egaf-ui-popup-menu app event-or-xy items)))
 
 ;;;; Dropdowns, Popovers, Menus & Typography Switcher
 

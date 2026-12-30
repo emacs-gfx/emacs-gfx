@@ -896,7 +896,9 @@ modes, and numeric values (including formatted strings) sort numerically."
                        :align align :ellipsis t)
             (when (and this-active (not (eq align 'right)))
               (egaf-text (if eff-sort-asc "▲" "▼")
-                         :size 8.5 :color (egaf-ui--tok st :accent) :ellipsis nil)))
+                         :size 8.5 :color (egaf-ui--tok st :accent) :ellipsis nil))
+            (when-let* ((hsuf (plist-get col :header-suffix)))
+              (if (functionp hsuf) (funcall hsuf st) hsuf)))
            (when can-resize
              (egaf-box
               :key (format "dth-rsz-%s" this-ck)

@@ -6,12 +6,13 @@ import {
 } from './http.mjs';
 import {
   getCachedF9, putCachedF9, getCachedDataset, putCachedDataset, isCnPostCloseSettled, latestCnTradeDateYmd, getDbStats,
-  queryOhlcvBars, getCachedTicks,
+  queryOhlcvBars, getCachedTicks, listCachedDailySymbols, loadAllSymbolMeta,
 } from './storage.mjs';
-import { normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
+import { PATTERN_PRESETS, evaluateTechnicalPattern } from './indicators.mjs';
+import { isCnFundSym, normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
 import { DEFAULT_WATCHLIST, loadWatchlist, loadRealHoldingsRaw, loadAlerts } from './state-files.mjs';
 import { fetchSinaBatch, fetchTencentHkBatch, fetchQuotesMap, fetchF5Snapshot, fetchFullDayTicks } from './quotes.mjs';
-import { fetchKline } from './kline.mjs';
+import { fetchKline, fetchActiveCnUniverseSymbols } from './kline.mjs';
 import { readBrokerCredentials } from './broker-adapter.mjs';
 
 // ------------------------------------------------------------------ Eastmoney Boards, Screener & F9 Research
@@ -1166,9 +1167,213 @@ async function fetchConvertibleBondScreener(stateDir) {
   };
 }
 
+async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
+  const effStateDir = stateDir || getDefaultStateDir();
+  const wl = loadWatchlist(effStateDir);
+  const holdings = loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean);
+  let cachedList = listCachedDailySymbols(effStateDir, { minCount: 40 });
+
+  // Zero-friction bootstrap: if local SQLite has < 24 equities with >= 40 daily bars,
+  // warm up top 36 active A-shares + user's watchlist into `ohlcv_bars` on the spot!
+  const cnCachedCount = cachedList.filter(
+    (x) => /^(sh6|sz0|sz3|bj[489])\d{5}$/i.test(x.symbol)
+  ).length;
+  if (cnCachedCount < 24) {
+    const seedTargets = [
+      ...new Set([
+        ...wl.filter((s) => /^(sh|sz|bj)\d{6}$/i.test(s) && !/^(sh000|sz399|bj899)/i.test(s)),
+        ...holdings.filter((s) => /^(sh|sz|bj)\d{6}$/i.test(s)),
+        ...(await fetchActiveCnUniverseSymbols(36).catch(() => [])),
+      ]),
+    ].slice(0, 40);
+    let idx = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(6, Math.max(1, seedTargets.length)) }, async () => {
+        while (idx < seedTargets.length) {
+          const sym = seedTargets[idx++];
+          try {
+            await fetchKline(sym, {
+              period: '1D',
+              days: 140,
+              adj: 'qfq',
+              include_f5: false,
+              state_dir: effStateDir,
+              background: true,
+            });
+          } catch { /* best-effort seed */ }
+        }
+      })
+    );
+    cachedList = listCachedDailySymbols(effStateDir, { minCount: 40 });
+  }
+
+  const metaNameMap = new Map(
+    (loadAllSymbolMeta(effStateDir) || []).map((m) => [m.symbol, m.name])
+  );
+  const wlSet = new Set(wl);
+  // Compute freshness floor (10 calendar days before newest cached daily bar)
+  // so stale multi-week-old cached symbols without recent bars never produce ghost signals.
+  let maxLastDay = '';
+  for (const it of cachedList) {
+    const ld = String(it?.last_day || '');
+    if (ld > maxLastDay) maxLastDay = ld;
+  }
+  let minFreshDay = '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(maxLastDay)) {
+    const d0 = new Date(`${maxLastDay}T00:00:00Z`);
+    d0.setUTCDate(d0.getUTCDate() - 10);
+    minFreshDay = d0.toISOString().slice(0, 10);
+  }
+
+  const candidateBarsMap = new Map();
+  const prelimHits = [];
+  let scannedCount = 0;
+
+  for (const item of cachedList) {
+    const sym = item.symbol;
+    if (/^(sh000|sz399|bj899|fx_|hf_|nf_|yh_\^)/i.test(sym)) continue;
+    if (minFreshDay && item.last_day && String(item.last_day) < minFreshDay) continue;
+    const series = queryOhlcvBars(effStateDir, sym, '1D', 'qfq', { limit: 130 });
+    if (!series?.bars || series.bars.length < 40) continue;
+    scannedCount += 1;
+    const ev = evaluateTechnicalPattern(series.bars, presetKey, { allowNear: true });
+    if (!ev) continue;
+    candidateBarsMap.set(sym, series.bars);
+    prelimHits.push({ symbol: sym, ...ev });
+  }
+
+  prelimHits.sort((a, b) => (b.matched ? 1 : 0) - (a.matched ? 1 : 0) || b.score - a.score);
+  const preCandidates = prelimHits.slice(0, 75);
+  const qmap = preCandidates.length
+    ? await fetchQuotesMap(preCandidates.map((x) => x.symbol)).catch(() => ({}))
+    : {};
+
+  // Re-verify against today's live quote candle so `最新价 / 涨跌幅 / 突破颈线` are 100% consistent!
+  const strictHits = [];
+  const nearHits = [];
+  for (const pre of preCandidates) {
+    const sym = pre.symbol;
+    const baseBars = candidateBarsMap.get(sym);
+    if (!baseBars?.length) continue;
+    const q = qmap[sym];
+    let evalBars = baseBars;
+    if (q && toNum(q.last) > 0) {
+      const lastB = baseBars[baseBars.length - 1];
+      const lastDay = String(lastB?.day || '');
+      const qtd = String(q.trade_date || '');
+      const liveCandle = {
+        day: qtd || lastDay,
+        open: toNum(q.open) ?? toNum(q.last),
+        high: Math.max(toNum(q.high) ?? toNum(q.last), toNum(q.last)),
+        low: Math.min(toNum(q.low) ?? toNum(q.last), toNum(q.last)),
+        close: toNum(q.last),
+        volume: toNum(q.volume) > 0 ? toNum(q.volume) : toNum(lastB?.volume, 0),
+        change_pct: toNum(q.change_pct),
+      };
+      if (qtd && qtd > lastDay) {
+        evalBars = [...baseBars, liveCandle];
+      } else {
+        evalBars = [...baseBars.slice(0, -1), { ...lastB, ...liveCandle, day: lastDay }];
+      }
+    }
+    const ev = evaluateTechnicalPattern(evalBars, presetKey, { allowNear: true });
+    if (!ev) continue;
+    const finB = evalBars[evalBars.length - 1];
+    const rec = {
+      symbol: sym,
+      last_bar_close: toNum(finB?.close),
+      last_bar_chg: toNum(finB?.change_pct, 0),
+      ...ev,
+    };
+    if (ev.matched) strictHits.push(rec);
+    else if (ev.near) nearHits.push(rec);
+  }
+
+  strictHits.sort((a, b) => b.score - a.score || (b.vol_mult || 0) - (a.vol_mult || 0));
+  nearHits.sort((a, b) => b.score - a.score || (b.vol_mult || 0) - (a.vol_mult || 0));
+  const combined =
+    strictHits.length >= 6
+      ? strictHits.slice(0, 65)
+      : [...strictHits, ...nearHits.slice(0, Math.max(0, 20 - strictHits.length))].slice(0, 65);
+
+  const mcapFilter = String(params.mcap || 'all');
+  const peFilter = String(params.pe || 'all');
+  const chgFilter = String(params.chg || 'all');
+  const turnFilter = String(params.turn || 'all');
+
+  const rows = [];
+  for (const hit of combined) {
+    const sym = hit.symbol;
+    const q = qmap[sym] || {};
+    const last = toNum(q.last) ?? hit.last_bar_close;
+    if (!(last > 0)) continue;
+    const pct = toNum(q.change_pct) ?? hit.last_bar_chg ?? 0;
+    const mcapYi = q.total_cap ? roundN(toNum(q.total_cap, 0) / 1e8, 1) : toNum(q.mcap_yi);
+    const pe = toNum(q.pe_dyn) ?? toNum(q.pe);
+    const turn = toNum(q.turnover_pct);
+    if (mcapFilter === 'mid' && (mcapYi === null || mcapYi < 100 || mcapYi > 500)) continue;
+    if (mcapFilter === 'large' && (mcapYi === null || mcapYi < 500)) continue;
+    if (mcapFilter === 'mega' && (mcapYi === null || mcapYi < 1000)) continue;
+    if (peFilter === 'low' && (pe === null || pe <= 0 || pe > 20)) continue;
+    if (peFilter === 'mid' && (pe === null || pe <= 20 || pe > 45)) continue;
+    if (chgFilter === 'strong' && pct <= 3.0) continue;
+    if (chgFilter === 'up' && pct <= 0) continue;
+    if (chgFilter === 'down' && pct >= 0) continue;
+    if (turnFilter === 'active' && (turn === null || turn <= 3.0)) continue;
+    if (turnFilter === 'hot' && (turn === null || turn <= 8.0)) continue;
+
+    rows.push({
+      symbol: sym,
+      code: sym.replace(/^(sh|sz|bj|hk|yh_)/i, ''),
+      name: String(q.name || metaNameMap.get(sym) || sym),
+      market: q.market || marketTagOf(sym),
+      decimals: q.decimals ?? (isCnFundSym(sym) ? 3 : 2),
+      industry: q.industry || '—',
+      last,
+      change_pct: roundN(pct, 2),
+      change: toNum(q.change, 0),
+      amount_yi: q.amount ? roundN(toNum(q.amount, 0) / 1e8, 2) : null,
+      turnover_pct: turn,
+      vol_ratio: toNum(q.vol_ratio) ?? hit.vol_mult,
+      inflow_wan: q.main_inflow != null ? roundN(toNum(q.main_inflow, 0) / 1e4, 0) : null,
+      mcap_yi: mcapYi,
+      pe_ttm: pe,
+      pb: null,
+      roe: null,
+      ytd_pct: toNum(q.chg_ytd),
+      pattern_id: presetKey,
+      pattern_label: hit.pattern_label,
+      pattern_matched: Boolean(hit.matched),
+      score: hit.score,
+      breakout_level: hit.breakout_level,
+      stop_level: hit.stop_level,
+      vol_mult: hit.vol_mult,
+      pos_60d_pct: hit.pos_60d_pct,
+      box_amp_pct: hit.box_amp_pct,
+      summary: hit.summary,
+      in_watchlist: wlSet.has(sym),
+    });
+  }
+
+  return {
+    preset: presetKey,
+    pattern_mode: true,
+    pattern_title: PATTERN_PRESETS[presetKey]?.label || '形态选股',
+    scanned_count: scannedCount,
+    strict_count: strictHits.length,
+    board_code: null,
+    board_name: null,
+    total: rows.length,
+    rows,
+  };
+}
+
 async function fetchScreener(stateDir, params = {}) {
   const effStateDir = stateDir || getDefaultStateDir();
   const presetKey = typeof params.preset === 'string' ? params.preset : 'cn_inflow';
+  if (presetKey.startsWith('pat_') && !params.board_code && !params.board_name) {
+    return await fetchTechnicalPatternScreener(effStateDir, presetKey, params);
+  }
   if (presetKey === 'cbond' && !params.board_code && !params.board_name) {
     const ckey = 'scr:cbond_double_low';
     const dsKey = 'scr2:cbond::::all:all:all:all';
@@ -3519,73 +3724,179 @@ async function fetchLhbReview() {
 }
 
 const RADAR_TYPE_MAP = {
-  8201: { label: '火箭发射', bull: true },
-  8202: { label: '快速反弹', bull: true },
-  8193: { label: '大笔买入', bull: true },
-  4:    { label: '封涨停板', bull: true },
-  32:   { label: '打开跌停', bull: true },
-  64:   { label: '有大买盘', bull: true },
-  8207: { label: '竞价上涨', bull: true },
-  8209: { label: '高开5日线', bull: true },
-  8211: { label: '向上缺口', bull: true },
-  8213: { label: '60日新高', bull: true },
-  8215: { label: '60日大幅上涨', bull: true },
-  8204: { label: '加速下跌', bull: false },
-  8203: { label: '高台跳水', bull: false },
-  8194: { label: '大笔卖出', bull: false },
-  8:    { label: '封跌停板', bull: false },
-  16:   { label: '打开涨停', bull: false },
-  128:  { label: '有大卖盘', bull: false },
-  8208: { label: '竞价下跌', bull: false },
-  8212: { label: '向下缺口', bull: false },
-  8214: { label: '60日新低', bull: false },
+  8201: { label: '火箭发射', bull: true,  cat: 'surge' },
+  8202: { label: '快速反弹', bull: true,  cat: 'surge' },
+  8193: { label: '大笔买入', bull: true,  cat: 'big_order' },
+  4:    { label: '封涨停板', bull: true,  cat: 'limit' },
+  32:   { label: '打开跌停', bull: true,  cat: 'limit' },
+  64:   { label: '有大买盘', bull: true,  cat: 'big_order' },
+  8207: { label: '竞价上涨', bull: true,  cat: 'surge' },
+  8209: { label: '高开5日线', bull: true, cat: 'surge' },
+  8211: { label: '向上缺口', bull: true,  cat: 'surge' },
+  8213: { label: '60日新高', bull: true,  cat: 'surge' },
+  8215: { label: '60日大幅上涨', bull: true, cat: 'surge' },
+  8204: { label: '加速下跌', bull: false, cat: 'surge' },
+  8203: { label: '高台跳水', bull: false, cat: 'surge' },
+  8194: { label: '大笔卖出', bull: false, cat: 'big_order' },
+  8:    { label: '封跌停板', bull: false, cat: 'limit' },
+  16:   { label: '打开涨停', bull: false, cat: 'limit' },
+  128:  { label: '有大卖盘', bull: false, cat: 'big_order' },
+  8208: { label: '竞价下跌', bull: false, cat: 'surge' },
+  8212: { label: '向下缺口', bull: false, cat: 'surge' },
+  8214: { label: '60日新低', bull: false, cat: 'surge' },
 };
 
-async function fetchMarketRadar(filterSym = '') {
-  const ckey = 'review:radar';
-  let base = cacheGet(ckey, 6000);
+async function fetchMarketRadar(filterSym = '', opts = {}) {
+  const effStateDir = opts.stateDir || getDefaultStateDir();
+  const scope = ['all', 'watchlist', 'symbol'].includes(opts.scope) ? opts.scope : 'all';
+  const category = ['all', 'big_order', 'surge', 'limit'].includes(opts.category)
+    ? opts.category
+    : 'all';
+  const ckey = 'review:radar_v2';
+  let base = cacheGet(ckey, 5000);
   if (!base) {
-    const types = Object.keys(RADAR_TYPE_MAP).join(',');
-    const u = `https://push2ex.eastmoney.com/getAllStockChanges?type=${types}&ut=7eea3edcaed734bea9cbfc24409ed989&pageindex=0&pagesize=64&dpt=wzchanges`;
-    const j = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 4000 }));
-    const items = (j?.data?.allstock || []).map((it, idx) => {
-      const code = String(it.c || '');
-      const m = Number(it.m);
-      const sym = m === 1 ? `sh${code}` : /^(920|8|4)/.test(code) ? `bj${code}` : `sz${code}`;
-      const meta = RADAR_TYPE_MAP[Number(it.t)] || { label: '盘口异动', bull: true };
-      const parts = String(it.i || '').split(',');
-      const v0 = toNum(parts[0]);
-      const v1 = toNum(parts[1]);
-      const v2 = toNum(parts[2]);
-      let detail = '';
-      if (Number(it.t) === 8193 || Number(it.t) === 8194 || Number(it.t) === 64 || Number(it.t) === 128) {
-        const hands = v0 ? Math.round(v0 / 100) : null;
-        detail = hands ? `${hands}手 · 价${v1 ?? ''}` : '';
-      } else if (v1 !== null && Math.abs(v1) < 1.0) {
-        detail = `${v1 >= 0 ? '+' : ''}${roundN(v1 * 100, 2)}%`;
-      } else if (v0 !== null) {
-        detail = `${roundN(v0, 2)}`;
-      }
-      if (v2 !== null && !detail) detail = `${roundN(v2, 2)}`;
-      return {
-        id: `${code}-${it.tm}-${idx}`,
-        time: formatIntTime(it.tm),
-        symbol: sym,
-        code,
-        name: String(it.n || code),
-        tag: meta.label,
-        bull: meta.bull,
-        detail,
-      };
-    });
+    let items = [];
+    try {
+      const types = Object.keys(RADAR_TYPE_MAP).join(',');
+      const u = `https://push2ex.eastmoney.com/getAllStockChanges?type=${types}&ut=7eea3edcaed734bea9cbfc24409ed989&pageindex=0&pagesize=140&dpt=wzchanges`;
+      const j = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 4000 }));
+      items = (j?.data?.allstock || []).map((it, idx) => {
+        const code = String(it.c || '');
+        const m = Number(it.m);
+        const sym = m === 1 ? `sh${code}` : /^(920|8|4)/.test(code) ? `bj${code}` : `sz${code}`;
+        const meta = RADAR_TYPE_MAP[Number(it.t)] || { label: '盘口异动', bull: true, cat: 'surge' };
+        const parts = String(it.i || '').split(',');
+        const v0 = toNum(parts[0]);
+        const v1 = toNum(parts[1]);
+        const v2 = toNum(parts[2]);
+        let detail = '';
+        if (Number(it.t) === 8193 || Number(it.t) === 8194 || Number(it.t) === 64 || Number(it.t) === 128) {
+          const hands = v0 ? Math.round(v0 / 100) : null;
+          detail = hands ? `${hands}手 · 价${v1 ?? ''}` : '';
+        } else if (v1 !== null && Math.abs(v1) < 1.0) {
+          detail = `${v1 >= 0 ? '+' : ''}${roundN(v1 * 100, 2)}%`;
+        } else if (v0 !== null) {
+          detail = `${roundN(v0, 2)}`;
+        }
+        if (v2 !== null && !detail) detail = `${roundN(v2, 2)}`;
+        return {
+          id: `${code}-${it.tm}-${idx}`,
+          time: formatIntTime(it.tm),
+          symbol: sym,
+          code,
+          name: String(it.n || code),
+          tag: meta.label,
+          category: meta.cat,
+          bull: meta.bull,
+          detail,
+        };
+      });
+    } catch {
+      items = lastGoodGet(ckey)?.items || [];
+    }
     base = cacheSet(ckey, { kind: 'radar', count: items.length, items });
+    if (items.length) lastGoodSet(ckey, base);
   }
-  if (filterSym) {
+
+  let scopedItems = base.items || [];
+  const wlList = Array.isArray(opts.watchSymbols) && opts.watchSymbols.length
+    ? opts.watchSymbols
+    : [
+        ...new Set([
+          ...loadWatchlist(effStateDir),
+          ...loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean),
+        ]),
+      ];
+  const wlSet = new Set(wlList.map((s) => String(s || '').toLowerCase()));
+
+  if (scope === 'symbol' && filterSym) {
     const clean = String(filterSym).toLowerCase();
-    const matched = base.items.filter((x) => x.symbol.toLowerCase() === clean);
-    return { ...base, symbol_items: matched };
+    scopedItems = scopedItems.filter((x) => x.symbol.toLowerCase() === clean);
+  } else if (scope === 'watchlist') {
+    scopedItems = scopedItems.filter((x) => wlSet.has(x.symbol.toLowerCase()));
+    if (scopedItems.length < 3 && wlList.length > 0) {
+      const qm = await fetchQuotesMap(wlList).catch(() => ({}));
+      const seenSyms = new Set(scopedItems.map((x) => x.symbol));
+      const derived = [];
+      for (const sym of wlList) {
+        if (seenSyms.has(sym)) continue;
+        const q = qm[sym];
+        if (!q || !(toNum(q.last) > 0)) continue;
+        const pct = toNum(q.change_pct, 0);
+        const spd = toNum(q.speed_pct, 0);
+        const vr = toNum(q.vol_ratio, 0);
+        const flow = toNum(q.main_inflow, 0);
+        let tag = '';
+        let cat = 'surge';
+        let bull = pct >= 0;
+        let detail = `${pct >= 0 ? '+' : ''}${roundN(pct, 2)}%`;
+        if (Math.abs(pct) >= 9.6) {
+          tag = pct > 0 ? '冲击涨停' : '触及跌停';
+          cat = 'limit';
+          bull = pct > 0;
+        } else if (Math.abs(flow) >= 5e7) {
+          tag = flow > 0 ? '主力净买' : '主力净卖';
+          cat = 'big_order';
+          bull = flow > 0;
+          detail = `${flow > 0 ? '+' : ''}${roundN(flow / 1e8, 2)}亿 · ${pct >= 0 ? '+' : ''}${roundN(pct, 2)}%`;
+        } else if (Math.abs(spd) >= 0.35) {
+          tag = spd > 0 ? '盘中急拉' : '盘中急挫';
+          cat = 'surge';
+          bull = spd > 0;
+          detail = `涨速${spd >= 0 ? '+' : ''}${roundN(spd, 2)}%`;
+        } else if (vr >= 1.45 || Math.abs(pct) >= 2.2) {
+          tag = pct >= 0 ? '放量异动' : '放量承压';
+          cat = vr >= 1.6 ? 'big_order' : 'surge';
+          bull = pct >= 0;
+          detail = vr > 0 ? `量比${roundN(vr, 2)} · ${detail}` : detail;
+        }
+        if (tag) {
+          derived.push({
+            id: `wl-${sym}-${q.time || 'now'}`,
+            time: String(q.time || new Date().toTimeString().slice(0, 8)),
+            symbol: sym,
+            code: sym.replace(/^(sh|sz|bj|hk|yh_|hf_)/i, ''),
+            name: String(q.name || sym),
+            tag,
+            category: cat,
+            bull,
+            detail,
+            in_watchlist: true,
+          });
+        }
+      }
+      scopedItems = [...scopedItems, ...derived];
+    }
   }
-  return base;
+
+  for (const it of scopedItems) {
+    if (it.in_watchlist === undefined) {
+      it.in_watchlist = wlSet.has(String(it.symbol || '').toLowerCase());
+    }
+  }
+
+  const filtered =
+    category === 'all'
+      ? scopedItems
+      : scopedItems.filter((x) => (x.category || 'surge') === category);
+  const bullCount = filtered.filter((x) => x.bull).length;
+  const bearCount = filtered.length - bullCount;
+  const bigCount = filtered.filter((x) => x.category === 'big_order').length;
+  const cleanSym = filterSym ? String(filterSym).toLowerCase() : '';
+
+  return {
+    kind: 'radar',
+    scope,
+    category,
+    count: filtered.length,
+    bull_count: bullCount,
+    bear_count: bearCount,
+    big_order_count: bigCount,
+    items: filtered,
+    symbol_items: cleanSym
+      ? (base.items || []).filter((x) => x.symbol.toLowerCase() === cleanSym)
+      : [],
+  };
 }
 
 async function fetchMarginReview() {
@@ -3851,8 +4162,10 @@ async function fetchMacroReview() {
   });
 }
 
-async function fetchReviewDispatch(kind = 'telegraph', stateDir = getDefaultStateDir()) {
-  const dsKey = `review:${kind}`;
+async function fetchReviewDispatch(kind = 'telegraph', stateDir = getDefaultStateDir(), opts = {}) {
+  const dsKey = kind === 'radar'
+    ? `review:radar:${opts.scope || 'all'}:${opts.category || 'all'}`
+    : `review:${kind}`;
   const dailySettledKind = ['limitup', 'lhb', 'margin', 'capital', 'calendar'].includes(kind);
   if (dailySettledKind && isCnPostCloseSettled()) {
     const sqlHit = getCachedDataset(stateDir, dsKey, { maxAgeMs: 4 * 3600 * 1000 });
@@ -3866,7 +4179,7 @@ async function fetchReviewDispatch(kind = 'telegraph', stateDir = getDefaultStat
     let res;
     if (kind === 'limitup') res = await fetchLimitUpReview();
     else if (kind === 'lhb') res = await fetchLhbReview();
-    else if (kind === 'radar') res = await fetchMarketRadar();
+    else if (kind === 'radar') res = await fetchMarketRadar(opts.symbol || '', { ...opts, stateDir });
     else if (kind === 'margin') res = await fetchMarginReview();
     else if (kind === 'capital') res = await fetchCapitalReview();
     else if (kind === 'calendar') res = await fetchCalendarReview();

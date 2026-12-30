@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.29
+;; Version: 0.1.30
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.35"))
@@ -1344,6 +1344,14 @@
 ;; Function: egaf-ui-split-pane (left right &key (ratio 0.25) ratio-model (orientation 'horizontal) (resizable t) key id style)
 ;; Create a live mouse-draggable two-pane split container separating LEFT and RIGHT.
 ;;;###autoload (autoload 'egaf-ui-split-pane "egaf" nil nil)
+;;
+;; Function: egaf-ui-dock-layout (center &key panels layout bind (left-ratio 0.20) (right-ratio 0.22) (bottom-ratio 0.36) (resizable t) key id style)
+;; Arrange CENTER and dockable PANELS across `left', `right', `bottom', `maximized', or `hidden'.
+;;;###autoload (autoload 'egaf-ui-dock-layout "egaf" nil nil)
+;;
+;; Function: egaf-ui-dock-slot-menu (app event-or-xy current-slot on-pick &key (slots '(left bottom right maximized hidden)) extra-items)
+;; Open a Portal context menu on APP switching a dock panel across SLOTS.
+;;;###autoload (autoload 'egaf-ui-dock-slot-menu "egaf" nil nil)
 ;;
 ;; Function: egaf-ui-dropdown (&rest args)
 ;; Stateful Portal dropdown component (`:items', `:value', `:width', `:on-change', `:key').

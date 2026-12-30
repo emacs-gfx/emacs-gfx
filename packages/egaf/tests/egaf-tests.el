@@ -5738,5 +5738,101 @@ and restores seamlessly on exit (without flashing if closed before exit)."
       (when (egaf-live-p app) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-dock-layout-slots-and-data-table-header-suffix ()
+  "Verify `egaf-ui-dock-layout' slot transitions and `:header-suffix' action click."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-test-dock*"))
+         (sort-calls 0)
+         (picked-slot nil)
+         (app (egaf-mount
+               :buffer buf :backend 'mock :width 1000 :height 640
+               :state (list :layout '(:watch left) :sel nil)
+               :render
+               (lambda (a st _vw _vh)
+                 (egaf-ui-dock-layout
+                  (egaf-box :id 'dock-center :width 'fill :height 'fill
+                    (egaf-text "Main Chart"))
+                  :id 'dock-root :bind :layout :resizable nil :style st
+                  :panels
+                  (list
+                   (list :id 'watch :slot 'left :width 240.0
+                         :node
+                         (lambda (slot)
+                           (egaf-vstack :id 'dock-watch :width 'fill :height 'fill
+                             (egaf-ui-data-table
+                              :key (format "w-%s" slot) :id 'dock-dt
+                              :rows '((:id 1 :name "Alpha" :pct 2.5)
+                                      (:id 2 :name "Beta"  :pct -1.2))
+                              :row-id :id :bind :sel
+                              :on-sort (lambda (&rest _) (cl-incf sort-calls))
+                              :columns
+                              `((:key :name :title "Name" :width (:fr 1))
+                                (:key :pct :sort-key pct :title "Chg" :width 96.0
+                                 :align right
+                                 :header-suffix
+                                 ,(egaf-box :id 'hdr-expand-btn
+                                            :width 18.0 :height 18.0 :cursor 'hand
+                                            :on-click
+                                            (lambda (ev)
+                                              (egaf-stop-propagation ev)
+                                              (egaf-set a :layout '(:watch maximized)))
+                                    (egaf-text "⤢" :size 11.0))))))))))))))
+    (unwind-protect
+        (let ((click-id
+               (lambda (id)
+                 (let ((r (egaf-layout-rect app id))
+                       (cv (egaf-app-canvas app)))
+                   (should r)
+                   (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                         (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                     (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x cx :y cy))
+                     (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :x cx :y cy :clicks 1))
+                     (egaf-refresh app))))))
+          (egaf-refresh app)
+          ;; 1. `:watch 'left' -> `dock-watch' sits strictly left of `dock-center'
+          (let ((wr (egaf-layout-rect app 'dock-watch))
+                (cr (egaf-layout-rect app 'dock-center)))
+            (should wr)
+            (should cr)
+            (should (< (nth 0 wr) (nth 0 cr))))
+          ;; 2. Click `:header-suffix' `hdr-expand-btn' -> maximizes `dock-watch' WITHOUT sorting!
+          (funcall click-id 'hdr-expand-btn)
+          (should (= sort-calls 0))
+          (should-not (egaf-layout-rect app 'dock-center))
+          (let ((wr (egaf-layout-rect app 'dock-watch)))
+            (should wr)
+            (should (>= (nth 2 wr) 990.0)))
+          ;; 3. `:watch 'bottom' -> `dock-watch' sits strictly below `dock-center'
+          (egaf-set app :layout '(:watch bottom))
+          (egaf-refresh app)
+          (let ((wr (egaf-layout-rect app 'dock-watch))
+                (cr (egaf-layout-rect app 'dock-center)))
+            (should wr)
+            (should cr)
+            (should (> (nth 1 wr) (nth 1 cr))))
+          ;; 4. `:watch 'right' -> `dock-watch' sits strictly right of `dock-center'
+          (egaf-set app :layout '(:watch right))
+          (egaf-refresh app)
+          (let ((wr (egaf-layout-rect app 'dock-watch))
+                (cr (egaf-layout-rect app 'dock-center)))
+            (should wr)
+            (should cr)
+            (should (> (nth 0 wr) (nth 0 cr))))
+          ;; 5. `:watch 'hidden' -> `dock-watch' unmounted, `dock-center' fills viewport
+          (egaf-set app :layout '(:watch hidden))
+          (egaf-refresh app)
+          (should-not (egaf-layout-rect app 'dock-watch))
+          (should (>= (nth 2 (egaf-layout-rect app 'dock-center)) 990.0))
+          ;; 6. `egaf-ui-dock-slot-menu' opens Portal menu and selects slot
+          (egaf-ui-dock-slot-menu app '(:x 80 :y 40) 'left
+                                  (lambda (s) (setq picked-slot s)))
+          (egaf-refresh app)
+          (should (assq :popup (egaf-app-overlays app)))
+          (funcall click-id 'egaf-popup-item-1)
+          (should (eq picked-slot 'bottom)))
+      (when (egaf-live-p app) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

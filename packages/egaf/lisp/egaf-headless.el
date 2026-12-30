@@ -315,13 +315,17 @@ RENDER-OPTION."
      :key (or key id 'hl-split) :id split-id
      :direction (if horiz 'row 'column)
      :flex flex :width width :height height
-     (egaf-box :key 'pane-a :flex (if right f1 1.0)
+     (egaf-box :key 'pane-a
+               :direction (if (egaf-node-p left) 'z 'column)
+               :flex (if right f1 1.0)
                :width (if horiz nil 'fill) :height (if horiz 'fill nil)
                :clip t
                left)
      (when right handle-node)
      (when right
-       (egaf-box :key 'pane-b :flex f2
+       (egaf-box :key 'pane-b
+                 :direction (if (egaf-node-p right) 'z 'column)
+                 :flex f2
                  :width (if horiz nil 'fill) :height (if horiz 'fill nil)
                  :clip t
                  right)))))
