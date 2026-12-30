@@ -5434,5 +5434,231 @@ explicitly toggled, across headless->GUI promotion, popup close, and unmount."
         (ignore-errors (call-interactively cmd))))
     (should-not popup-ran)))
 
+(ert-deftest egaf-test-popup-suspends-child-frame-and-scrim-during-minibuffer ()
+  "Verify modal `egaf-popup' auto-hides child-frame & scrim during minibuffer prompts
+and restores seamlessly on exit (without flashing if closed before exit)."
+  (let* ((egfx-default-backend 'mock)
+         (parent (selected-frame))
+         (win (selected-window))
+         (fake-cframe (make-symbol "fake-mb-popup-frame"))
+         (fake-float-frame (make-symbol "fake-mb-float-frame"))
+         (cframe-vis nil)
+         (float-vis nil)
+         (cframe-pos '(0 . 0))
+         (float-pos '(0 . 0))
+         (cframe-w 760)
+         (cframe-h 560)
+         (float-w 340)
+         (float-h 260)
+         (mb-active nil)
+         (mb-height 22)
+         (host-buf (generate-new-buffer " *egaf-mb-popup-host*"))
+         (host-app nil)
+         (modal-pop nil)
+         (float-pop nil))
+    (unwind-protect
+        (let ((noninteractive nil))
+          (setq host-app
+                (egaf-mount
+                 :name 'egaf-test-mb-host
+                 :buffer host-buf
+                 :in 'detached
+                 :backend 'mock
+                 :headless nil
+                 :width 1200 :height 800
+                 :render (lambda (_a _s vw vh)
+                           (egaf-box :width vw :height vh))))
+          (cl-letf (((symbol-function 'display-graphic-p)
+                     (lambda (&optional _f) t))
+                    ((symbol-function 'egaf--popup-minibuffer-active-p)
+                     (lambda () mb-active))
+                    ((symbol-function 'egaf--popup-make-child-frame)
+                     (let ((n 0))
+                       (lambda (_p w h &rest _)
+                         (cl-incf n)
+                         (if (= n 1)
+                             (progn (setq cframe-w w cframe-h h cframe-vis nil)
+                                    fake-cframe)
+                           (setq float-w w float-h h float-vis nil)
+                           fake-float-frame))))
+                    ((symbol-function 'egaf--popup-apply-frame-theme) #'ignore)
+                    ((symbol-function 'framep)
+                     (let ((orig (symbol-function 'framep)))
+                       (lambda (x)
+                         (or (memq x (list fake-cframe fake-float-frame))
+                             (funcall orig x)))))
+                    ((symbol-function 'frame-live-p)
+                     (let ((orig (symbol-function 'frame-live-p)))
+                       (lambda (x)
+                         (or (memq x (list fake-cframe fake-float-frame))
+                             (funcall orig x)))))
+                    ((symbol-function 'frame-parent)
+                     (let ((orig (symbol-function 'frame-parent)))
+                       (lambda (x)
+                         (if (memq x (list fake-cframe fake-float-frame))
+                             parent
+                           (funcall orig x)))))
+                    ((symbol-function 'frame-visible-p)
+                     (let ((orig (symbol-function 'frame-visible-p)))
+                       (lambda (x)
+                         (cond ((eq x fake-cframe) cframe-vis)
+                               ((eq x fake-float-frame) float-vis)
+                               (t (funcall orig x))))))
+                    ((symbol-function 'frame-root-window)
+                     (let ((orig (symbol-function 'frame-root-window)))
+                       (lambda (x)
+                         (if (memq x (list fake-cframe fake-float-frame))
+                             win
+                           (funcall orig x)))))
+                    ((symbol-function 'set-window-buffer)
+                     (let ((orig (symbol-function 'set-window-buffer)))
+                       (lambda (w b &optional keep)
+                         (unless (eq w win)
+                           (funcall orig w b keep)))))
+                    ((symbol-function 'frame-pixel-width)
+                     (let ((orig (symbol-function 'frame-pixel-width)))
+                       (lambda (&optional x)
+                         (cond ((eq x fake-cframe) cframe-w)
+                               ((eq x fake-float-frame) float-w)
+                               ((or (null x) (eq x parent)) 1200)
+                               (t (funcall orig x))))))
+                    ((symbol-function 'frame-pixel-height)
+                     (let ((orig (symbol-function 'frame-pixel-height)))
+                       (lambda (&optional x)
+                         (cond ((eq x fake-cframe) cframe-h)
+                               ((eq x fake-float-frame) float-h)
+                               ((or (null x) (eq x parent)) 800)
+                               (t (funcall orig x))))))
+                    ((symbol-function 'window-pixel-height)
+                     (let ((orig (symbol-function 'window-pixel-height)))
+                       (lambda (&optional w)
+                         (if (eq w (minibuffer-window parent))
+                             mb-height
+                           (funcall orig w)))))
+                    ((symbol-function 'frame-position)
+                     (let ((orig (symbol-function 'frame-position)))
+                       (lambda (&optional x)
+                         (cond ((eq x fake-cframe) cframe-pos)
+                               ((eq x fake-float-frame) float-pos)
+                               (t (funcall orig x))))))
+                    ((symbol-function 'frame-parameter)
+                     (let ((orig (symbol-function 'frame-parameter)))
+                       (lambda (x p)
+                         (funcall orig
+                                  (if (memq x (list fake-cframe fake-float-frame))
+                                      parent
+                                    x)
+                                  p))))
+                    ((symbol-function 'frame-char-width)
+                     (let ((orig (symbol-function 'frame-char-width)))
+                       (lambda (&optional x)
+                         (funcall orig
+                                  (if (memq x (list fake-cframe fake-float-frame))
+                                      parent
+                                    x)))))
+                    ((symbol-function 'frame-char-height)
+                     (let ((orig (symbol-function 'frame-char-height)))
+                       (lambda (&optional x)
+                         (funcall orig
+                                  (if (memq x (list fake-cframe fake-float-frame))
+                                      parent
+                                    x)))))
+                    ((symbol-function 'delete-frame)
+                     (let ((orig (symbol-function 'delete-frame)))
+                       (lambda (&optional x force)
+                         (unless (memq x (list fake-cframe fake-float-frame))
+                           (funcall orig x force)))))
+                    ((symbol-function 'redisplay) #'ignore)
+                    ((symbol-function 'set-frame-size)
+                     (lambda (f w h &optional _px)
+                       (cond ((eq f fake-cframe) (setq cframe-w w cframe-h h))
+                             ((eq f fake-float-frame) (setq float-w w float-h h)))))
+                    ((symbol-function 'set-frame-position)
+                     (lambda (f x y)
+                       (cond ((eq f fake-cframe) (setq cframe-pos (cons x y)))
+                             ((eq f fake-float-frame) (setq float-pos (cons x y))))))
+                    ((symbol-function 'make-frame-visible)
+                     (lambda (f)
+                       (cond ((eq f fake-cframe) (setq cframe-vis t))
+                             ((eq f fake-float-frame) (setq float-vis t)))))
+                    ((symbol-function 'make-frame-invisible)
+                     (lambda (f &optional _force)
+                       (cond ((eq f fake-cframe) (setq cframe-vis nil))
+                             ((eq f fake-float-frame) (setq float-vis nil)))))
+                    ((symbol-function 'select-frame) #'ignore)
+                    ((symbol-function 'select-window) #'ignore))
+            ;; 1. Open modal popup + bottom-right modeless companion float.
+            (setq modal-pop
+                  (egaf-popup-open
+                   :name 'mb-test-modal
+                   :parent-frame parent
+                   :anchor-window win
+                   :scrim-app host-app
+                   :width 760 :height 560
+                   :state '(:file "")
+                   :render (lambda (a _s vw vh)
+                             (egaf-box :id 'mb-modal-card :width vw :height vh
+                               (egaf-text (or (egaf-get a :file) ""))))))
+            (setq float-pop
+                  (egaf-popup-open
+                   :name 'mb-test-float
+                   :parent-frame parent
+                   :placement 'bottom-right
+                   :modeless t
+                   :width 340 :height 260
+                   :render (lambda (_a _s vw vh)
+                             (egaf-box :id 'mb-float-card :width vw :height vh))))
+            (let ((base-float-y (cdr float-pos)))
+              (should cframe-vis)
+              (should float-vis)
+              (should egaf--popup-active-p)
+              (should (eq (egaf-popup-active) modal-pop))
+              (should (or (assq :popup-scrim (egaf-app-overlays host-app))
+                          (timerp (gethash modal-pop egaf--popup-scrim-timers))))
+              ;; 2. Minibuffer opens (e.g. `read-file-name' with 240px Vertico/Ivy):
+              ;;    modal child-frame & pending/live scrim hide immediately, emulation
+              ;;    keymap yields, while modeless float shifts above expanded minibuffer!
+              (setq mb-active t
+                    mb-height 240)
+              (egaf--popup-on-minibuffer-setup)
+              (should-not cframe-vis)
+              (should (egaf-popup-suspended-p modal-pop))
+              (should (egaf-popup-live-p modal-pop))
+              (should (eq (egaf-popup-active) modal-pop))
+              (should-not egaf--popup-active-p)
+              (should-not (gethash modal-pop egaf--popup-scrim-timers))
+              (should-not (assq :popup-scrim (egaf-app-overlays host-app)))
+              (should float-vis)
+              (should (< (cdr float-pos) (- base-float-y 180)))
+              ;; 3. File picked -> state updated before minibuffer restore completes:
+              (egaf-set (egaf-popup-app modal-pop) :file "/tmp/stocks.ebk")
+              (setq mb-active nil
+                    mb-height 22)
+              (egaf--popup-restore-after-minibuffer)
+              (should cframe-vis)
+              (should-not (egaf-popup-suspended-p modal-pop))
+              (should egaf--popup-active-p)
+              (should (assq :popup-scrim (egaf-app-overlays host-app)))
+              (should (= (cdr float-pos) base-float-y))
+              (should (equal (egaf-get (egaf-popup-app modal-pop) :file)
+                             "/tmp/stocks.ebk"))
+              ;; 4. If callback closes modal popup while suspended, restore never re-shows it.
+              (setq mb-active t)
+              (egaf--popup-on-minibuffer-setup)
+              (should-not cframe-vis)
+              (egaf-popup-close modal-pop)
+              (setq mb-active nil)
+              (egaf--popup-restore-after-minibuffer)
+              (should-not cframe-vis)
+              (should-not (egaf-popup-live-p modal-pop))
+              (should-not egaf--popup-active-p))))
+      (when (timerp egaf--popup-minibuffer-restore-timer)
+        (cancel-timer egaf--popup-minibuffer-restore-timer)
+        (setq egaf--popup-minibuffer-restore-timer nil))
+      (when modal-pop (ignore-errors (egaf-popup-destroy modal-pop)))
+      (when float-pop (ignore-errors (egaf-popup-destroy float-pop)))
+      (when (and host-app (egaf-live-p host-app)) (egaf-unmount host-app))
+      (when (buffer-live-p host-buf) (kill-buffer host-buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

@@ -37,6 +37,7 @@
   buffer
   app
   open-p
+  suspended-p
   width
   height
   placement
@@ -74,6 +75,9 @@
 
 (defvar egaf--popup-prewarm-timer nil
   "Idle timer pre-allocating one hidden spare `child-frame' popup on GUI frames.")
+
+(defvar egaf--popup-minibuffer-restore-timer nil
+  "Zero-delay timer restoring modal `egaf-popup' frames after minibuffer exit.")
 
 (defconst egaf--popup-default-edit-keys
   '(("DEL" . "DEL")
@@ -128,6 +132,7 @@ the outside click EVENT, so underlying canvas widgets do not misfire."
   (when-let* ((top (egaf-popup-active)))
     (when (and (not (eq (egaf-popup-app top) target-app))
                (not (active-minibuffer-window))
+               (not (egaf-popup-suspended-p top))
                (egaf-popup-close-on-outside-click top))
       (let ((cb (egaf-popup-on-outside-click top)))
         (if (functionp cb)
@@ -168,14 +173,21 @@ queued `HELP_EVENT' left in `kbd_buffer' right before hiding a child frame."
                          (setq egaf--popup-tooltip-timer nil)
                          (egaf--popup-dismiss-tooltip nil))))))
 
+(defun egaf--popup-minibuffer-active-p ()
+  "Return non-nil when an interactive minibuffer prompt is currently active."
+  (or (> (minibuffer-depth) 0)
+      (not (null (active-minibuffer-window)))))
+
 (defun egaf--popup-sync-emulation ()
   "Install or remove top-priority emulation keymap for `egaf--popup-stack'."
   (setq egaf--popup-stack (cl-remove-if-not #'egaf-popup-live-p egaf--popup-stack))
-  (let ((top (cl-find-if (lambda (p)
-                           (and (egaf-popup-live-p p)
-                                (not (egaf-popup-modeless p))
-                                (keymapp (egaf-popup-emulation-map p))))
-                         egaf--popup-stack)))
+  (let ((top (and (not (egaf--popup-minibuffer-active-p))
+                  (cl-find-if (lambda (p)
+                                (and (egaf-popup-live-p p)
+                                     (not (egaf-popup-modeless p))
+                                     (not (egaf-popup-suspended-p p))
+                                     (keymapp (egaf-popup-emulation-map p))))
+                              egaf--popup-stack))))
     (if top
         (progn
           (setq egaf--popup-active-p t
@@ -345,11 +357,23 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
          (setq raw-x (+ wl pad)
                raw-y (+ wt hl-h pad))))
       ('bottom-right
-       (let ((mb-reserve (if anchored 0 (max 22 (+ (or (frame-char-height parent) 18) 6)))))
+       (let ((mb-reserve (if anchored 0
+                           (max 22
+                                (+ (or (frame-char-height parent) 18) 6)
+                                (let ((mw (minibuffer-window parent)))
+                                  (if (window-live-p mw)
+                                      (+ (window-pixel-height mw) 4)
+                                    0))))))
          (setq raw-x (- wr w pad)
                raw-y (- wb h pad mb-reserve))))
       ('bottom-left
-       (let ((mb-reserve (if anchored 0 (max 22 (+ (or (frame-char-height parent) 18) 6)))))
+       (let ((mb-reserve (if anchored 0
+                           (max 22
+                                (+ (or (frame-char-height parent) 18) 6)
+                                (let ((mw (minibuffer-window parent)))
+                                  (if (window-live-p mw)
+                                      (+ (window-pixel-height mw) 4)
+                                    0))))))
          (setq raw-x (+ wl pad)
                raw-y (- wb h pad mb-reserve))))
       ('at-point
@@ -665,6 +689,157 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
 (defvar egaf--popup-scrim-timers (make-hash-table :test #'eq :weakness 'key)
   "Pending next-frame `:popup-scrim' mount timers keyed by `egaf-popup'.")
 
+(defun egaf--popup-cancel-scrim-timer (popup)
+  "Cancel any pending deferred `:popup-scrim' timer for POPUP."
+  (when-let* ((old-stm (gethash popup egaf--popup-scrim-timers)))
+    (when (timerp old-stm)
+      (ignore-errors (cancel-timer old-stm)))
+    (remhash popup egaf--popup-scrim-timers)))
+
+(defun egaf--popup-mount-scrim (popup &optional immediate)
+  "Mount `:popup-scrim' backdrop on POPUP's `:scrim-app' when eligible.
+When IMMEDIATE is non-nil (or POPUP has no OS child frame), mount synchronously."
+  (egaf--popup-cancel-scrim-timer popup)
+  (let ((eff-scrim (egaf-popup-scrim-app popup))
+        (eff-close-outside (egaf-popup-close-on-outside-click popup)))
+    (when (and (egaf-live-p eff-scrim)
+               (not (egaf-popup-modeless popup))
+               (not (egaf-popup-suspended-p popup)))
+      (let ((mount-fn
+             (lambda ()
+               (when (and (egaf-popup-open-p popup)
+                          (not (egaf-popup-suspended-p popup))
+                          (egaf-live-p eff-scrim))
+                 (egaf-overlay-set
+                  eff-scrim :popup-scrim
+                  (lambda (st _vw _vh)
+                    (let ((bd (if (plist-member (egaf-app-style-overrides eff-scrim) :scrim)
+                                  (plist-get st :scrim)
+                                (egaf--resolve-scrim (plist-get st :scrim)
+                                                     (plist-get st :dark)))))
+                      (egaf-portal
+                       :key "egaf-rt-popup-scrim" :placement 'center :z 228
+                       :backdrop bd
+                       :on-dismiss (when eff-close-outside
+                                     (lambda (_ev) (egaf-popup-abort popup)))
+                       (egaf-box :width 1.0 :height 1.0)))))))))
+        (if (or immediate noninteractive (not (egaf-popup-frame popup)))
+            (funcall mount-fn)
+          ;; Defer host-app scrim backdrop by 1 frame so opening the native
+          ;; child-frame popup never couples with a full host-app relayout!
+          (puthash popup
+                   (run-at-time 0.016 nil
+                                (lambda ()
+                                  (remhash popup egaf--popup-scrim-timers)
+                                  (funcall mount-fn)))
+                   egaf--popup-scrim-timers))))))
+
+(defun egaf--popup-on-minibuffer-setup ()
+  "Suspend open modal `egaf-popup' child-frames so minibuffer UIs are unoccluded.
+Yields both the `(z-group . above)' child-frame and `:popup-scrim' backdrop
+across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
+`*Completions*' buffers, and Posframe completion child-frames."
+  (when (timerp egaf--popup-minibuffer-restore-timer)
+    (cancel-timer egaf--popup-minibuffer-restore-timer)
+    (setq egaf--popup-minibuffer-restore-timer nil))
+  (setq egaf--popup-stack (cl-remove-if-not #'egaf-popup-live-p egaf--popup-stack))
+  (when egaf--popup-stack
+    (let (touched)
+      (egfx-with-sync-inhibited
+        (dolist (pop egaf--popup-stack)
+          (cond
+           ((not (egaf-popup-modeless pop))
+            (egaf--popup-cancel-scrim-timer pop)
+            (unless (egaf-popup-suspended-p pop)
+              (setf (egaf-popup-suspended-p pop) t)
+              (setq touched t))
+            (let ((frame (egaf-popup-frame pop))
+                  (scrim (egaf-popup-scrim-app pop)))
+              (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
+                (make-frame-invisible frame t)
+                (setq touched t))
+              (when (egaf-live-p scrim)
+                (ignore-errors (egaf-overlay-clear scrim :popup-scrim))
+                (setq touched t))))
+           ((and (egaf-popup-frame pop)
+                 (frame-live-p (egaf-popup-frame pop))
+                 (memq (egaf-popup-placement pop) '(bottom-left bottom-right)))
+            (egaf--popup-position-frame pop (egaf-popup-source-window pop))
+            (setq touched t))))
+        (when touched
+          (egaf--popup-dismiss-tooltip nil)
+          (when (fboundp 'egfx-refresh)
+            (egfx-refresh))))
+      (egaf--popup-sync-emulation))))
+
+(defun egaf--popup-restore-after-minibuffer ()
+  "Restore modal `egaf-popup' frames that remain open after minibuffer exit."
+  (setq egaf--popup-minibuffer-restore-timer nil)
+  (unless (egaf--popup-minibuffer-active-p)
+    (setq egaf--popup-stack (cl-remove-if-not #'egaf-popup-live-p egaf--popup-stack))
+    (let (touched)
+      (egfx-with-sync-inhibited
+        (dolist (pop (reverse egaf--popup-stack))
+          (cond
+           ((egaf-popup-suspended-p pop)
+            (setf (egaf-popup-suspended-p pop) nil)
+            (setq touched t)
+            (let ((app (egaf-popup-app pop))
+                  (cframe (egaf-popup-frame pop))
+                  (parent (egaf-popup-parent-frame pop))
+                  (win (egaf-popup-source-window pop)))
+              (egaf--popup-mount-scrim pop t)
+              (if (and (framep cframe) (frame-live-p cframe))
+                  (progn
+                    (egaf--popup-position-frame pop win)
+                    (egaf-refresh app)
+                    (unless (frame-visible-p cframe)
+                      (make-frame-visible cframe))
+                    (unless (eq window-system 'ns)
+                      (ignore-errors (raise-frame cframe)))
+                    (when (and (framep parent) (frame-live-p parent)
+                               (not (eq (selected-frame) parent)))
+                      (select-frame parent))
+                    (when (and (window-live-p win)
+                               (eq (window-frame win) (selected-frame))
+                               (not (eq (selected-window) win)))
+                      (select-window win)))
+                (egaf-refresh app))
+              (when (and (egaf-popup-input-id pop) (not (egaf-popup-modeless pop)))
+                (egaf--sync-emulation-keymaps app))))
+           ((and (egaf-popup-modeless pop)
+                 (egaf-popup-frame pop)
+                 (frame-live-p (egaf-popup-frame pop))
+                 (memq (egaf-popup-placement pop) '(bottom-left bottom-right)))
+            (egaf--popup-position-frame pop (egaf-popup-source-window pop))
+            (setq touched t))))
+        (when (and touched (fboundp 'egfx-refresh))
+          (egfx-refresh)))
+      (egaf--popup-sync-emulation))))
+
+(defun egaf--popup-on-minibuffer-exit ()
+  "Schedule modal `egaf-popup' restoration once `read_minibuf' finishes unwinding."
+  (if (and noninteractive (not (egaf--popup-minibuffer-active-p)))
+      (egaf--popup-restore-after-minibuffer)
+    (unless (timerp egaf--popup-minibuffer-restore-timer)
+      (setq egaf--popup-minibuffer-restore-timer
+            (run-at-time 0 nil #'egaf--popup-restore-after-minibuffer)))))
+
+(defun egaf--popup-around-file-dialog (orig-fn &rest args)
+  "Suspend open modal `egaf-popup' child-frames across native OS file dialogs."
+  (let ((had-modal (and (egaf-popup-active) t)))
+    (when had-modal
+      (egaf--popup-on-minibuffer-setup))
+    (unwind-protect
+        (apply orig-fn args)
+      (when had-modal
+        (egaf--popup-on-minibuffer-exit)))))
+
+(add-hook 'minibuffer-setup-hook #'egaf--popup-on-minibuffer-setup)
+(add-hook 'minibuffer-exit-hook #'egaf--popup-on-minibuffer-exit)
+(when (fboundp 'x-file-dialog)
+  (advice-add 'x-file-dialog :around #'egaf--popup-around-file-dialog))
+
 (defun egaf--popup-prewarm (&optional parent-frame)
   "Pre-allocate up to two hidden spare `child-frame' popups on PARENT-FRAME."
   (let ((parent (or parent-frame (selected-frame))))
@@ -914,7 +1089,8 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                            (egaf-live-p scrim-app)
                            (not (egaf-headless-p scrim-app))
                            scrim-app))
-           (prev-scrim (egaf-popup-scrim-app popup)))
+           (prev-scrim (egaf-popup-scrim-app popup))
+           (suspend-now (and (not modeless) (egaf--popup-minibuffer-active-p))))
       (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
         (ignore-errors (egaf-overlay-clear prev-scrim :popup-scrim)))
       (setf (egaf-popup-parent-frame popup) parent
@@ -935,37 +1111,12 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
             (egaf-popup-scrim-app popup) eff-scrim
             (egaf-popup-on-close popup) on-close
             (egaf-popup-read-aborted popup) nil
+            (egaf-popup-suspended-p popup) suspend-now
             (egaf-popup-open-p popup) t)
-      (when-let* ((old-stm (gethash popup egaf--popup-scrim-timers)))
-        (when (timerp old-stm) (ignore-errors (cancel-timer old-stm)))
-        (remhash popup egaf--popup-scrim-timers))
-      (when eff-scrim
-        (let ((mount-scrim
-               (lambda ()
-                 (when (and (egaf-popup-open-p popup) (egaf-live-p eff-scrim))
-                   (egaf-overlay-set
-                    eff-scrim :popup-scrim
-                    (lambda (st _vw _vh)
-                      (let ((bd (if (plist-member (egaf-app-style-overrides eff-scrim) :scrim)
-                                    (plist-get st :scrim)
-                                  (egaf--resolve-scrim (plist-get st :scrim)
-                                                       (plist-get st :dark)))))
-                        (egaf-portal
-                         :key "egaf-rt-popup-scrim" :placement 'center :z 228
-                         :backdrop bd
-                         :on-dismiss (when eff-close-outside
-                                       (lambda (_ev) (egaf-popup-abort popup)))
-                         (egaf-box :width 1.0 :height 1.0)))))))))
-          (if (or mock-p (not (egaf-popup-frame popup)))
-              (funcall mount-scrim)
-            ;; Defer host-app scrim backdrop by 1 frame so opening the native
-            ;; child-frame popup never couples with a full host-app relayout!
-            (puthash popup
-                     (run-at-time 0.016 nil
-                                  (lambda ()
-                                    (remhash popup egaf--popup-scrim-timers)
-                                    (funcall mount-scrim)))
-                     egaf--popup-scrim-timers))))
+      (egaf--popup-mount-scrim popup mock-p)
+      (when (and suspend-now (not (timerp egaf--popup-minibuffer-restore-timer)))
+        (setq egaf--popup-minibuffer-restore-timer
+              (run-at-time 0 nil #'egaf--popup-restore-after-minibuffer)))
       (unless (eq (egaf-app-render-fn app) render)
         (clrhash (egaf-app-instances app))
         (clrhash (egaf-app-scroll-offsets app))
@@ -1016,14 +1167,17 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
             (egfx-with-sync-inhibited
               (egaf--popup-position-frame popup win)
               (egaf-refresh app)
-              (unless (frame-visible-p cframe)
-                (make-frame-visible cframe))
-              (unless (eq window-system 'ns)
-                (ignore-errors (raise-frame cframe)))
-              (unless (eq (selected-frame) parent)
-                (select-frame parent))
-              (when (and (window-live-p win) (not (eq (selected-window) win)))
-                (select-window win))
+              (if suspend-now
+                  (when (frame-visible-p cframe)
+                    (make-frame-invisible cframe t))
+                (unless (frame-visible-p cframe)
+                  (make-frame-visible cframe))
+                (unless (eq window-system 'ns)
+                  (ignore-errors (raise-frame cframe)))
+                (unless (eq (selected-frame) parent)
+                  (select-frame parent))
+                (when (and (window-live-p win) (not (eq (selected-window) win)))
+                  (select-window win)))
               (when (fboundp 'egfx-refresh)
                 (egfx-refresh (frame-root-window cframe))
                 (when (window-live-p win)
@@ -1116,10 +1270,9 @@ When ABORT is non-nil, pass non-nil ABORT to POPUP's `:on-close' callback."
           (sw (egaf-popup-source-window popup))
           (scrim (egaf-popup-scrim-app popup))
           (cb (egaf-popup-on-close popup)))
-      (when-let* ((old-stm (gethash popup egaf--popup-scrim-timers)))
-        (when (timerp old-stm) (ignore-errors (cancel-timer old-stm)))
-        (remhash popup egaf--popup-scrim-timers))
+      (egaf--popup-cancel-scrim-timer popup)
       (setf (egaf-popup-open-p popup) nil
+            (egaf-popup-suspended-p popup) nil
             (egaf-popup-scrim-app popup) nil
             (egaf-popup-emulation-map popup) nil)
       (setq egaf--popup-stack (delq popup egaf--popup-stack))

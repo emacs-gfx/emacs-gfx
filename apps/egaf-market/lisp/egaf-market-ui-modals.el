@@ -2993,15 +2993,32 @@ INITIAL-MODE selects `import' (default) or `export'."
                           (run-at-time
                            0 nil
                            (lambda ()
-                             (let ((f (ignore-errors
-                                        (read-file-name
-                                         "选择通达信(.ebk/.blk) / 东财(.dat) / CSV 自选文件: "
-                                         nil nil t))))
+                             (let* ((cur (string-trim
+                                          (or (egaf-untracked (egaf-get papp :file-path)) "")))
+                                    (init-dir
+                                     (cond
+                                      ((and (not (string-empty-p cur))
+                                            (file-directory-p cur))
+                                       (file-name-as-directory cur))
+                                      ((and (not (string-empty-p cur))
+                                            (file-name-directory cur)
+                                            (file-directory-p (file-name-directory cur)))
+                                       (file-name-directory cur))
+                                      (t nil)))
+                                    (f (ignore-errors
+                                         (read-file-name
+                                          "选择通达信(.ebk/.blk) / 东财(.dat) / CSV 自选文件: "
+                                          init-dir nil t))))
                                (when (and (stringp f)
                                           (not (string-empty-p (string-trim f)))
                                           (egaf-live-p papp))
-                                 (egaf-set papp :file-path (expand-file-name (string-trim f)))
-                                 (funcall run-preview))))))))
+                                 (let ((ef (expand-file-name (string-trim f))))
+                                   (if (file-directory-p ef)
+                                       (egaf-ui-notify
+                                        app "请选择具体自选文件 (.ebk/.blk/.dat/.csv) 而非目录"
+                                        :variant 'warning :placement 'top-center)
+                                     (egaf-set papp :file-path ef)
+                                     (funcall run-preview))))))))))
                      (egaf-ui-button
                       "读剪贴板" :id 'mkt-wlio-paste-clip :variant 'secondary :size 'xs
                       :on-click
