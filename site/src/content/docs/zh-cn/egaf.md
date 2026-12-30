@@ -52,7 +52,7 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 
 ## 四、生产级应用生态矩阵
 
-围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、金融看盘与期权投研、分布式工作区、桌面音乐多媒体、游戏交互大厅的五款正式应用：
+围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、金融看盘与期权投研、分布式工作区、桌面音乐与开放协议播客媒体、游戏交互大厅的六款正式应用：
 
 ### 1. `egaf-monitor`：跨主机原生 GPU 活动监视器
 提供全窗工作台（`M-x egaf-monitor`）与紧凑停靠侧栏（`M-x egaf-monitor-sidebar`），统一观测本机与 [`egfx-mesh`](/zh-cn/egfx-mesh/) 已连接远程 Linux 主机的五大运行时维度：
@@ -73,7 +73,12 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 - **F5 看盘画线、F9 多股 PK 与全市场期权台**：覆盖沪深港美 10 档周期 K 线、CYQ 筹码分布峰、趋势射线与斐波那契黄金分割画线、居中 GPU 盘面随手记、10 预设多因子与可转债双低选股、2 至 4 股同屏收益率与 13 项财务 PK、24+ 标的全市场期权 T 链（全 Greeks、IV 微笑、Max Pain 持仓墙、8 预设多腿损益图）与中美国债利差/全球汇率宏观复盘。
 - **独立实盘记账与 Emacs 文本同构**：`real_holdings.json` 真实券商组合多币种汇率折算记账与独立百万模拟盘严格隔离，支持 `C-x C-q` 原位批量文本编辑自选与实盘持仓、`0 ms` 本地快照瞬时冷启动与 `M-x egaf-market-check-env` 多源延迟诊断。
 
-### 4. `egaf-mesh` 与 `egfx-arcade`
+### 4. `egaf-podcast`：免登录开放协议原生 GPU 播客客户端
+提供开放协议桌面播客客户端（`M-x egaf-podcast`）、迷你播放侧栏（`M-x egaf-podcast-sidebar`）、全局居中 GPU 控制面板（`M-x egaf-podcast-dispatch`）与 `mode-line` 播放进度（`M-x egaf-podcast-mode-line-mode`）：
+- **开放协议媒体库、双端 SQLite WAL 存储与 `mpv` 声学增强**：内置 `中文 / Global` 双语公开播客目录，原生解析标准 RSS / Atom 源、Podcasting 2.0 字幕与 Podlove 章节，支持 OPML 2.0 导入导出及 Apple Podcasts、小宇宙公开分享链接免登录直解；通过 `podcast.sqlite` 双端共享 WAL 库毫秒级直读订阅、单集、收听统计、跨集书签与离线下载，配备无框对称矢量声波进度条与 `mpv` 静音跳过、人声增强滤镜。
+- **深度 Emacs 笔记协同**：支持居中 GPU Omnibox 全局检索跳播（`J`）、正文 `[MM:SS]` 时间戳点击直达与逐字稿自动跟随、`[[podcast:episode:<eid>@<sec>]]` Org 链接（`O`）、一键 ±20 秒文稿摘录（`C`）、整集章节与文稿导出 Org（`X`）及 `C-x C-q` 原位编辑待播队列与订阅列表。
+
+### 5. `egaf-mesh` 与 `egfx-arcade`
 - **[`egaf-mesh`](/zh-cn/egfx-mesh/)**：多机持久工作区可翻转停靠侧边栏与全窗工作台，统一调度本机与远程 120 FPS 持久终端、`/mesh:` 原生 `Dired` 与远端 Web 服务。
 - **[`EGFX ARCADE`](/zh-cn/game-ecosystem/)**：26 款双语精选作品的 GPU 封面墙游戏大厅。
 
@@ -86,6 +91,7 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 M-x package-install RET egaf-monitor RET   ;; 自动安装 egfx + egaf + egaf-monitor
 M-x package-install RET egaf-market RET    ;; 自动安装 egfx + egaf + egaf-market
 M-x package-install RET egaf-ncm RET       ;; 自动安装 egfx + egaf + egaf-ncm
+M-x package-install RET egaf-podcast RET   ;; 自动安装 egfx + egaf + egaf-podcast
 M-x egfx-install-all-native RET            ;; 一键下载预编译 egfx GPU 引擎
 ```
 

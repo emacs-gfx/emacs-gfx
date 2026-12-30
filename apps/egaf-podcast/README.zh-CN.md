@@ -4,6 +4,8 @@
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/egaf/">参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">主仓 Monorepo</a>
 </p>
 
+> **只读投影仓。** 本仓库自动镜像自 **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)** 的 `apps/egaf-podcast/` 目录。欢迎直接在本仓提交 Issue，Pull Request 请统一提交到 **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**。
+
 **`egaf-podcast`** 是基于 [`egaf`](https://github.com/emacs-gfx/egaf) 与 [`egfx`](https://github.com/emacs-gfx/egfx) 构建的免登录开放协议原生 GPU 桌面播客客户端（`M-x egaf-podcast`）、侧边迷你播放器（`M-x egaf-podcast-sidebar`）与无头 Elisp 播客引擎，支持原版 **GNU Emacs 29.1+** 在 macOS、Linux 与 Windows 上开箱运行。
 
 ## 1. 核心特性
@@ -29,7 +31,19 @@
 - **Linux**：`sudo apt install mpv`（或对应发行版包管理器）
 - **Windows**：`winget install mpv`（或 `scoop install mpv`）
 
-### 从源码加载
+### 方式一：egfx 归档源一键安装（推荐）
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egaf-podcast RET     ;; 自动安装 egfx / egaf / egaf-podcast
+;; M-x egfx-install-all-native RET              ;; 一键下载预编译 egfx GPU 引擎
+```
+
+### 方式二：从源码加载
 
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git

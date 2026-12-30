@@ -22,7 +22,7 @@ The ecosystem is organized from the bottom up around one unifying principle: **d
 | --- | --- | --- | --- |
 | **1. Native Hardware Microkernel** | `egfx`, `egfx-audio`, `egfx-wgpu` | Provide zero-copy cross-platform GPU composition, OS child-view hosting, and low-latency audio inside stock Emacs windows | Retained Metal / Direct3D 11 / Vulkan SDF scene graph, `< 1 ms` pipe input wakeup, cursor-anchored OS IME, child-frame occlusion hole-punching, 0% idle CPU with on-demand 60/120 FPS pacing |
 | **2. Core Runtime Frameworks** | `egaf`, `egfx-mesh` | Turn raw GPU surfaces into Emacs-native declarative desktop GUIs and unify local/remote compute into persistent sessions | **Spatial Text-Canvas Isomorphism (`egaf-dom`)** for zero-adapter text-ecosystem compatibility; **Headless Programmability (`egaf-emacs`)** decoupling state from views; **Persistent Session Kernel (`egfx-meshd`)** unifying multi-host terminals, files, and services |
-| **3. Native Applications & Games** | `apps/*`, `games/*` | Ship production daily-driver workspaces, system tools, media apps, and 60 FPS games on one shared foundation | Multi-host workbench `egaf-mesh`, cross-host Activity Monitor `egaf-monitor`, native WebView browser `egfx-browser`, desktop music client `egaf-ncm`, and 26-title GPU game hub `egfx-arcade` |
+| **3. Native Applications & Games** | `apps/*`, `games/*` | Ship production daily-driver workspaces, system tools, media apps, and 60 FPS games on one shared foundation | Multi-host workbench `egaf-mesh`, cross-host Activity Monitor `egaf-monitor`, native WebView browser `egfx-browser`, desktop music client `egaf-ncm`, open-protocol podcast client `egaf-podcast`, and 26-title GPU game hub `egfx-arcade` |
 
 Every platform talks directly to modern OS-native graphics, typography, container, and audio APIs:
 
@@ -63,7 +63,7 @@ Every platform talks directly to modern OS-native graphics, typography, containe
 
 ## Repository Layout & Projected Repositories
 
-Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs-gfx`). Stable installation surfaces are projected automatically to ten read-only GitHub repositories:
+Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs-gfx`). Stable installation surfaces are projected automatically to standalone read-only GitHub repositories:
 
 ### Core Infrastructure (`packages/`)
 
@@ -82,6 +82,7 @@ Development, issues, and pull requests happen in this monorepo (`emacs-gfx/emacs
 | **`egaf-mesh`** | [`apps/egaf-mesh`](apps/egaf-mesh) | [emacs-gfx/egaf-mesh](https://github.com/emacs-gfx/egaf-mesh) | Dockable Left/Right multi-host workspace sidebar (`M-x egaf-mesh-sidebar`) and full workbench (`M-x egaf-mesh`) built on `egaf` and `egfx-mesh`: one-click SSH/P2P host onboarding, live persistent terminals, `/mesh:` remote Dired, verified remote Web services with local forwarding, and `egfx-browser` page sync |
 | **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | [emacs-gfx/egaf-monitor](https://github.com/emacs-gfx/egaf-monitor) | Cross-host adaptive desktop Activity Monitor (`M-x egaf-monitor`) and docked sidebar (`M-x egaf-monitor-sidebar`) for local and remote OS processes, memory, disk volumes, network throughput, and Emacs internals, with `C-s` virtual search and `C-x C-q` live process/buffer editing |
 | **`egaf-ncm`** | [`apps/egaf-ncm`](apps/egaf-ncm) | [emacs-gfx/egaf-ncm](https://github.com/emacs-gfx/egaf-ncm) | NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), mini-player sidebar (`M-x egaf-ncm-sidebar`), headless Elisp API, Magit-style `transient` panel, `mode-line` live lyrics, Org timestamp links, and lossless `mpv` playback |
+| **`egaf-podcast`** | [`apps/egaf-podcast`](apps/egaf-podcast) | [emacs-gfx/egaf-podcast](https://github.com/emacs-gfx/egaf-podcast) | Account-free open-protocol native GPU podcast client (`M-x egaf-podcast`) and docked mini-player sidebar (`M-x egaf-podcast-sidebar`): bilingual `中文 / Global` directory, RSS / Podcasting 2.0 / OPML 2.0, public Apple Podcasts & Xiaoyuzhou share-link resolution, SQLite WAL library & listening stats, symmetric soundwave scrubber, `mpv` Trim Silence & Voice Boost DSP, Shownotes & searchable transcripts, and Org clip capture |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | Cross-platform native OS WebView browser (`WKWebView` / `WebKitGTK` / `WebView2`) mounted inside Emacs windows with compact tab chrome, Link Hints, Edit with Emacs, Reader mode, SQLite history & bookmarks, adblock, and multi-profile isolation |
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
@@ -114,6 +115,7 @@ Install any package directly with Emacs's built-in `package.el` from **`https://
 ;; M-x package-install RET egaf-mesh RET      ;; multi-host workspace (+ egfx, egaf, egfx-mesh)
 ;; M-x package-install RET egaf-monitor RET   ;; native GPU Activity Monitor (+ egfx, egaf)
 ;; M-x package-install RET egaf-ncm RET       ;; NetEase Cloud Music GPU client (+ egfx, egaf)
+;; M-x package-install RET egaf-podcast RET   ;; open-protocol GPU podcast client (+ egfx, egaf)
 ;; M-x package-install RET egfx-browser RET   ;; native OS WebView browser (+ egfx)
 ;; M-x package-install RET egfx-arcade RET    ;; full 60 FPS game suite
 ;; M-x egfx-install-all-native RET            ;; 1-click install all SHA-256 verified prebuilt binaries
@@ -136,6 +138,7 @@ make check
 ;; M-x egaf-mesh-sidebar  ;; multi-host persistent workspace sidebar
 ;; M-x egaf-monitor       ;; cross-host Activity Monitor
 ;; M-x egaf-ncm           ;; NetEase Cloud Music GPU client
+;; M-x egaf-podcast       ;; open-protocol GPU podcast client
 ;; M-x egfx-browser-open  ;; native OS WebView browser
 ;; M-x egfx-arcade        ;; 26-title GPU game launcher
 ```

@@ -52,7 +52,7 @@ In EGAF, a GPU window is an optional view projection over a reactive state machi
 
 ## 4. Production Application Matrix
 
-Five production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, distributed workspaces, desktop music media, and high-concurrency visual catalogs:
+Six production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, distributed workspaces, desktop music & open-protocol podcast media, and high-concurrency visual catalogs:
 
 ### 1. `egaf-monitor` — Cross-Host Native GPU Activity Monitor
 Provides both a full desktop monitor (`M-x egaf-monitor`) and a compact docked strip (`M-x egaf-monitor-sidebar`) unifying telemetry across your local workstation and connected [`egfx-mesh`](/egfx-mesh/) remote Linux hosts:
@@ -73,7 +73,12 @@ Delivers a 7-workspace CN/HK/US & Options research terminal (`M-x egaf-market`),
 - **Charting, Screening, F9 PK & Full Options Desk**: 10-timeframe candlestick & intraday charts with CYQ chip distribution profiles, trendline/Fibonacci drawing tools, centered GPU research memos, multi-factor & convertible-bond double-low screener, 2–4 stock side-by-side F9 PK, 24+ underlying CN/US Options T-Matrix (Greeks, IV Smile, OI Wall & Max Pain, 8-preset multi-leg Payoff), and CN/US Treasury yield & global FX macro review.
 - **Isolated Real Holdings & Emacs Synergy**: Separate `real_holdings.json` multi-currency CNY valuation ledger alongside an isolated `1,000,000` paper/plan desk, `C-x C-q` live portfolio & watchlist buffer editing, `0 ms` `snapshot.json` cold boot, and centered GPU environment latency diagnostics (`M-x egaf-market-check-env`).
 
-### 4. `egaf-mesh` & `egfx-arcade`
+### 4. `egaf-podcast` — Account-Free Open-Protocol Native GPU Podcast Client
+Delivers an open-protocol desktop podcast client (`M-x egaf-podcast`), docked mini-player sidebar (`M-x egaf-podcast-sidebar`), global GPU control panel (`M-x egaf-podcast-dispatch`), and `mode-line` progress indicator (`M-x egaf-podcast-mode-line-mode`):
+- **100% Open Protocols, SQLite WAL Store & Native `mpv` DSP**: Bilingual `中文 / Global` public podcast directory, standard RSS / Atom XML feeds, Podcasting 2.0 `<podcast:transcript>` & Podlove chapters, OPML 2.0 import/export, account-free Apple Podcasts & Xiaoyuzhou share-link playback, dual-runtime SQLite WAL store (`podcast.sqlite` with local listening stats, bookmarks hub, and download manager), frameless symmetric soundwave scrubber, and `mpv` Trim Silence & Voice Boost filters.
+- **Emacs Workflow Synergy**: Centered GPU Omnibox (`J`), clickable `[MM:SS]` Shownotes & windowed auto-follow transcripts, `[[podcast:episode:<eid>@<sec>]]` Org links (`O`), 1-key ±20s Org clip capture (`C`), full episode Org note export (`X`), and `C-x C-q` live queue/subscriptions/favorites editing.
+
+### 5. `egaf-mesh` & `egfx-arcade`
 - **[`egaf-mesh`](/egfx-mesh/)**: Dockable multi-host persistent workspace sidebar and workbench orchestrating 120 FPS persistent GPU terminals, `/mesh:` native `Dired`, and remote Web services.
 - **[`EGFX ARCADE`](/game-ecosystem/)**: 26-title bilingual GPU cover-wall game launcher.
 
@@ -86,6 +91,7 @@ Install directly from the [`egfx` package archive](/introduction/#option-1-egfx-
 M-x package-install RET egaf-monitor RET   ;; installs egfx + egaf + egaf-monitor
 M-x package-install RET egaf-market RET    ;; installs egfx + egaf + egaf-market
 M-x package-install RET egaf-ncm RET       ;; installs egfx + egaf + egaf-ncm
+M-x package-install RET egaf-podcast RET   ;; installs egfx + egaf + egaf-podcast
 M-x egfx-install-all-native RET            ;; downloads prebuilt egfx GPU engine
 ```
 

@@ -4,6 +4,8 @@
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
 </p>
 
+> **Read-only projection.** This repository mirrors `apps/egaf-podcast/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
+
 **`egaf-podcast`** is an account-free, open-protocol native GPU desktop podcast client (`M-x egaf-podcast`), docked mini-player sidebar (`M-x egaf-podcast-sidebar`), and headless Elisp podcast engine built declaratively on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx) for stock **GNU Emacs 29.1+** across macOS, Linux, and Windows.
 
 ## 1. Highlights
@@ -28,7 +30,19 @@ Background audio streaming and DSP filters require **`mpv`**; **Node.js 18+** is
 - **Linux**: `sudo apt install mpv` (or your distribution's package manager)
 - **Windows**: `winget install mpv` (or `scoop install mpv`)
 
-### From Source (Monorepo)
+### Option 1: egfx Package Archive (Recommended)
+
+```elisp
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egaf-podcast RET     ;; installs egfx, egaf, egaf-podcast
+;; M-x egfx-install-all-native RET              ;; downloads SHA-256 verified egfx GPU engine
+```
+
+### Option 2: From Source (Monorepo)
 
 ```sh
 git clone https://github.com/emacs-gfx/emacs-gfx.git

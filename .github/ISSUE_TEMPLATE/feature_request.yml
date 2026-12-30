@@ -14,7 +14,7 @@ body:
         - "egfx-audio (streaming PCM / mixer)"
         - "egfx-wgpu (Rust wgpu GPU provider / WGSL)"
         - "egfx-browser (native OS WebView browser)"
-        - "egaf apps (egaf-monitor / egaf-ncm / egaf-market / egaf-mesh)"
+        - "egaf apps (egaf-monitor / egaf-ncm / egaf-podcast / egaf-market / egaf-mesh)"
         - "egfx-games (egfx-game / egfx-retro / egfx-doom / egfx-bevy / egfx-arcade)"
         - "egfx_abi.h (C / Rust native provider ABI)"
         - "egfx package archive / prebuilt native binaries"

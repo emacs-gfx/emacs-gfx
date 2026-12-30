@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.1
-;; URL: https://github.com/emacs-gfx/emacs-gfx
+;; Version: 0.1.2
+;; URL: https://github.com/emacs-gfx/egaf-podcast
 ;; Package-Requires: ((emacs "29.1") (egfx "0.2.33") (egaf "0.1.27"))
 ;; Keywords: multimedia, applications, podcast, rss, ui, egaf
 ;; SPDX-License-Identifier: GPL-3.0-or-later

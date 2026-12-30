@@ -1319,16 +1319,21 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
         byte-compile-error-on-warn nil)
   (package-initialize)
   (package-refresh-contents)
-  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-market egaf-telegram egfx-arcade egfx-bevy))
+  (dolist (pkg '(egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-podcast egaf-market egaf-telegram egfx-arcade egfx-bevy))
     (package-install pkg))
-  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-market egaf-telegram egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
+  (dolist (feat '(egfx egaf egfx-mesh egfx-audio egfx-wgpu egfx-browser egaf-monitor egaf-mesh egaf-ncm egaf-podcast egaf-market egaf-telegram egfx-game egfx-retro egfx-doom egfx-tyrian egfx-bevy egfx-arcade))
     (require feat))
-  ;; Verify packaged runtime workers exist inside installed `egaf-ncm', `egaf-market' & `egaf-telegram' tarballs
+  ;; Verify packaged runtime workers exist inside installed `egaf-ncm', `egaf-podcast', `egaf-market' & `egaf-telegram' tarballs
   (let* ((ncm-lib (locate-library "egaf-ncm"))
          (ncm-dir (and ncm-lib (file-name-directory (file-truename ncm-lib))))
          (worker (and ncm-dir (expand-file-name "scripts/netease-worker.mjs" ncm-dir))))
     (unless (and worker (file-readable-p worker))
       (error "Installed egaf-ncm tarball missing scripts/netease-worker.mjs: %S" worker)))
+  (let* ((pod-lib (locate-library "egaf-podcast"))
+         (pod-dir (and pod-lib (file-name-directory (file-truename pod-lib))))
+         (pod-worker (and pod-dir (expand-file-name "scripts/podcast-worker.mjs" pod-dir))))
+    (unless (and pod-worker (file-readable-p pod-worker))
+      (error "Installed egaf-podcast tarball missing scripts/podcast-worker.mjs: %S" pod-worker)))
   (let* ((mkt-lib (locate-library "egaf-market"))
          (mkt-dir (and mkt-lib (file-name-directory (file-truename mkt-lib))))
          (mkt-worker (and mkt-dir (expand-file-name "scripts/market-worker.mjs" mkt-dir))))
@@ -1342,7 +1347,7 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
   ;; Verify first-run mock mount & mode-line preservation of every EGAF app & arcade inside empty HOME
   (let ((egfx-default-backend 'mock)
         (egaf-motion-enabled nil))
-    (dolist (fn '(egaf-ncm egaf-market egaf-telegram egaf-monitor egaf-mesh egfx-arcade))
+    (dolist (fn '(egaf-ncm egaf-podcast egaf-market egaf-telegram egaf-monitor egaf-mesh egfx-arcade))
       (let ((buf (funcall fn)))
         (unless (buffer-live-p buf)
           (error "First-run mount failed for %S in clean HOME" fn))
@@ -1390,6 +1395,21 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
             if wproc.returncode != 0 or '"ok":true' not in wproc.stdout:
                 raise RuntimeError(
                     f"Installed netease-worker.mjs handshake failed: rc={wproc.returncode} out={wproc.stdout!r} err={wproc.stderr!r}"
+                )
+            pod_workers = list(elpa_dir.glob("egaf-podcast-*/scripts/podcast-worker.mjs"))
+            if not pod_workers:
+                raise RuntimeError("Installed elpa/egaf-podcast-*/scripts/podcast-worker.mjs not found")
+            pproc = subprocess.run(
+                [node_bin, str(pod_workers[0]), "--state-dir", str(clean_home / ".emacs.d" / "egaf-podcast")],
+                input=json.dumps({"id": 1, "args": ["downloads-list"]}) + "\n",
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=15,
+            )
+            if pproc.returncode != 0 or '"ok":true' not in pproc.stdout:
+                raise RuntimeError(
+                    f"Installed podcast-worker.mjs handshake failed: rc={pproc.returncode} out={pproc.stdout!r} err={pproc.stderr!r}"
                 )
             mkt_workers = list(elpa_dir.glob("egaf-market-*/scripts/market-worker.mjs"))
             if not mkt_workers:
