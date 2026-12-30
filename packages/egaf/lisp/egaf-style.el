@@ -449,6 +449,23 @@ a completely transparent backdrop."
   :type 'number
   :group 'egaf)
 
+(defcustom egaf-tooltip-style 'echo
+  "How EGAF presents `:tooltip' hints on hovered UI elements.
+- `echo' (default): route full hover hints unobtrusively to the active app's
+  `egaf-ui-statusbar' (or Emacs echo area without logging to `*Messages*'),
+  and show a concise `<= 8'-character micro-label only on unlabeled icon or
+  single-glyph buttons (dismissed immediately on scroll, click, drag, or key).
+- `statusbar': display hover hints exclusively in `egaf-ui-statusbar' or the
+  Emacs echo area, never rendering floating tooltip pills over the canvas.
+- `floating': render compact floating tooltip pills near hovered elements
+  (dismissed immediately on scroll, click, drag, or key).
+- `nil': disable hover tooltips."
+  :type '(choice (const :tag "Statusbar / Echo Area + Icon Micro-Tags" echo)
+                 (const :tag "Statusbar / Echo Area Only (Zero Floating Boxes)" statusbar)
+                 (const :tag "Compact Floating Pills" floating)
+                 (const :tag "Disabled" nil))
+  :group 'egaf)
+
 (defun egaf-typography-preset (spec)
   "Resolve typography SPEC (preset symbol, stack string, or plist) to a plist."
   (cond

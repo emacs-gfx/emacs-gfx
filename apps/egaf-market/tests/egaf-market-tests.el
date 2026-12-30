@@ -2592,13 +2592,13 @@ process.stdout.write(JSON.stringify({
               (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
                 (should-not (egaf-headless-p fapp))
                 (egaf-refresh fapp)
-                (let ((pad-r (egaf-layout-rect fapp 'mkt-float-bottom-pad))
+                (let ((bar-r (egaf-layout-rect fapp 'mkt-float-bottom-bar))
                       (bdr-r (egaf-layout-rect fapp 'mkt-float-border))
                       (tbl-r (egaf-layout-rect fapp 'mkt-float-table)))
-                  (should pad-r)
+                  (should bar-r)
                   (should bdr-r)
                   (should tbl-r)
-                  (should (= (round (nth 3 pad-r)) 7))
+                  (should (= (round (nth 3 bar-r)) 24))
                   ;; Content strips inset by 1.5dp inside outer elevation border
                   (should (> (nth 0 tbl-r) 1.0))))
               ;; Second `egaf-market-float' toggles cleanly to `'closed'
@@ -3906,10 +3906,11 @@ closeAllDbs();\n"
                     (egaf-market-ui-open-float app)
                     (should (egaf-market-ui-float-active-p))
                     (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
-                      (should-not (egaf-get fapp :show-breadth))
-                      (egaf-app-click fapp 'mkt-float-breadth-toggle)
-                      (should (egaf-get fapp :show-breadth))
-                      (should (egaf-get app :float-show-breadth))
+                      (should (egaf-layout-rect fapp 'mkt-float-bottom-bar))
+                      (should-not (egaf-layout-rect fapp 'mkt-float-resize-grip))
+                      ;; 8-direction invisible edge/corner resize handles exist on popup frame
+                      (dolist (dir '(n s w e nw ne sw se))
+                        (should (egaf-layout-rect fapp (intern (format "egaf-popup-resize-%s" dir)))))
                       (should (null (egaf-layout-audit fapp)))
                       (egaf-market-ui-close-float app))))
               (egaf-market-ui-close-float)
@@ -3985,7 +3986,7 @@ closeAllDbs();\n"
                  (list "brief:sh603993" today-ymd
                        (round (* (- (float-time) 90.0) 1000))
                        (json-encode
-                        (list :schema 4 :symbol "sh603993" :trade_date today-ymd
+                        (list :schema 5 :symbol "sh603993" :trade_date today-ymd
                               :industry_boards [(:code "BK0478" :name "小金属" :kind "industry" :change_pct 1.42)]
                               :concept_boards [(:code "BK0800" :name "黄金概念" :kind "concept" :change_pct 0.88)]
                               :live_peers [(:symbol "sh601899" :name "紫金矿业" :change_pct 0.53)]
@@ -4269,8 +4270,20 @@ process.stdout.write(JSON.stringify({
           (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
           (egaf-refresh app)
 
-          ;; 1. Click `"⤢"' (`mkt-watch-expand-btn') right next to `"涨跌"' -> fullscreen Tongdaxin Watchlist Grid!
-          (should (egaf-layout-rect app 'mkt-watch-expand-btn))
+          ;; 1. Watchlist filter bar: all 6 group tabs + `+' fit without folding; dock/expand buttons sit beside left-aligned `"标的"' (leaving right-aligned `"涨跌"' unpolluted!)
+          (let ((grp-r (or (egaf-layout-rect app 'mkt-wf-grp-global)
+                           (egaf-layout-rect app 'mkt-wf-fut)))
+                (add-r (egaf-layout-rect app 'mkt-wf-add-group))
+                (dock-r (egaf-layout-rect app 'mkt-watch-dock-btn))
+                (exp-r (egaf-layout-rect app 'mkt-watch-expand-btn))
+                (hdr-last-r (egaf-layout-rect app 'mkt-watch-table-sort-last))
+                (hdr-pct-r (egaf-layout-rect app 'mkt-watch-table-sort-pct)))
+            (should (and grp-r add-r dock-r exp-r hdr-last-r hdr-pct-r))
+            ;; `+' sits immediately after rightmost visible group tab
+            (should (< (- (nth 0 add-r) (+ (nth 0 grp-r) (nth 2 grp-r))) 12.0))
+            ;; `mkt-watch-dock-btn' & `mkt-watch-expand-btn' sit in the left `"标的"' column, well to the left of `"最新"' and `"涨跌"'!
+            (should (< (+ (nth 0 exp-r) (nth 2 exp-r)) (nth 0 hdr-last-r)))
+            (should (< (+ (nth 0 exp-r) (nth 2 exp-r)) (nth 0 hdr-pct-r))))
           (funcall click-on app 'mkt-watch-expand-btn)
           (should (eq (egaf-get app :watch-maximized) t))
           (let ((wt-r (egaf-layout-rect app 'mkt-watch-table)))
@@ -4287,15 +4300,21 @@ process.stdout.write(JSON.stringify({
           (should-not (egaf-get app :watch-maximized))
           (should (egaf-layout-rect app 'mkt-kline-crosshair))
 
-          ;; 2. Bottom-docked Watchlist (`上图下表' `:watch-dock 'bottom') across 1440px & 860px
-          (egaf-set app :watch-dock 'bottom)
+          ;; 2. Bottom-docked Watchlist (`上图下表' `:watch-dock 'bottom') via left sidebar `mkt-watch-dock-btn'
+          (funcall click-on app 'mkt-watch-dock-btn)
+          (should (eq (egaf-get app :watch-dock) 'bottom))
           (egaf-market-api-save-settings app)
           (egaf-refresh app)
           (let ((kl-r (egaf-layout-rect app 'mkt-kline-crosshair))
-                (wb-r (egaf-layout-rect app 'mkt-watch-table)))
+                (wb-r (egaf-layout-rect app 'mkt-watch-table))
+                (add-r (egaf-layout-rect app 'mkt-wf-add-group))
+                (cols-r (egaf-layout-rect app 'mkt-watch-cols-btn)))
             (should kl-r)
             (should wb-r)
-            (should (egaf-layout-rect app 'mkt-watch-cols-btn))
+            (should (and add-r cols-r))
+            ;; Even at 1440px wide, `+' hugs the left group tabs (< 340px), never pushed to far right!
+            (should (< (nth 0 add-r) 340.0))
+            (should (> (nth 0 cols-r) 900.0))
             (should (> (nth 1 wb-r) (nth 1 kl-r))))
           (should (null (egaf-layout-audit app)))
           (egfx-configure (egaf-canvas-of app) :width 860 :height 860)
@@ -4307,22 +4326,20 @@ process.stdout.write(JSON.stringify({
           (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
           (egaf-refresh app)
 
-          ;; 3. `Float' mini-window: 5-mode bottom telemetry slot + corner resize handle persistence
+          ;; 3. Streamlined `Float' mini-window: 8-way invisible frame resize + single-line 24dp bottom bar
           (egaf-market-ui-set-view-mode 'float app)
           (should (egaf-market-ui-float-active-p))
           (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
             (should (egaf-live-p fapp))
             (egaf-refresh fapp)
-            (should (egaf-layout-rect fapp 'mkt-float-resize-grip))
-            ;; Toggle bottom slot on (`mkt-float-breadth-toggle'), then click `持仓' / `指数' / `异动'
-            (funcall click-on fapp 'mkt-float-breadth-toggle)
-            (should (eq (egaf-get fapp :bottom-slot) 'breadth))
-            (dolist (slot '(holdings benchmarks radar))
-              (funcall click-on fapp (intern (format "mkt-float-slot-%s" slot)))
-              (should (eq (egaf-get fapp :bottom-slot) slot))
-              (should (eq (egaf-get app :float-bottom-slot) slot)))
-            ;; Persist custom Float size
+            (should-not (egaf-layout-rect fapp 'mkt-float-resize-grip))
+            (should-not (egaf-layout-rect fapp 'mkt-float-breadth-card))
+            (should (egaf-layout-rect fapp 'mkt-float-bottom-bar))
+            (dolist (dir '(n s w e nw ne sw se))
+              (should (egaf-layout-rect fapp (intern (format "egaf-popup-resize-%s" dir)))))
+            ;; Persist custom Float size & bottom slot mode
             (egaf-set app :float-size '(412 . 468))
+            (egaf-set app :float-bottom-slot 'radar)
             (egaf-market-api-save-settings app)
             (should (equal (plist-get (egaf-market--initial-state) :float-size) '(412 . 468)))
             (should (eq (plist-get (egaf-market--initial-state) :float-bottom-slot) 'radar))
@@ -4356,25 +4373,69 @@ process.stdout.write(JSON.stringify({
           (should (>= (length (egaf-get app :radar-items)) 5))
           (should (null (egaf-layout-audit app)))
 
-          ;; 5. `盘后数据下载' in `设置': select `core_indices' scope & trigger sync
+          ;; 5. First-Class `盘后数据下载中心' Modal (top toolbar `下载' + `选股' `盘后下载' + atomic scrim)
+          (should (egaf-layout-rect app 'mkt-btn-download))
+          (funcall click-on app 'mkt-btn-download)
+          ;; Scrim MUST be mounted & flushed synchronously on the exact same turn (0ms lag)!
+          (should (assq :popup-scrim (egaf-app-overlays app)))
+          (should-not (egaf-app-dirty app))
+          (let ((dl-pop (egaf-popup-active)))
+            (should dl-pop)
+            (let ((papp (egaf-popup-app dl-pop)))
+              (should (egaf-live-p papp))
+              (egaf-refresh papp)
+              (should (null (egaf-layout-audit papp)))
+              (funcall click-on papp 'mkt-dl-scope-core_indices)
+              (should (equal (egaf-get app :data-sync-scope) "core_indices"))
+              (funcall click-on papp 'mkt-dl-start-btn)
+              (should-not (egaf-get app :data-sync-running))
+              (funcall click-on papp 'mkt-dl-close)))
+          (should-not (egaf-popup-active))
+          (should-not (assq :popup-scrim (egaf-app-overlays app)))
+          (should-not (egaf-app-dirty app))
+          ;; Also verify `设置' page layout audit
           (egfx-configure (egaf-canvas-of app) :width 1440 :height 2200)
           (egaf-set app :tab 'settings)
           (egaf-refresh app)
           (should (null (egaf-layout-audit app)))
-          (funcall click-on app 'mkt-set-sync-scope-core_indices)
-          (should (equal (egaf-get app :data-sync-scope) "core_indices"))
-          (funcall click-on app 'mkt-set-sync-now)
-          (should-not (egaf-get app :data-sync-running))
           (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
 
-          ;; 6. `底部放量突破' Technical Pattern Screener + 1-Click Alert & Strategy Push
+          ;; 5b. `F9 -> 公司资料' symmetric zero-notch layout across 500..1560px
+          (egaf-set app :tab 'f9)
+          (egaf-set app :f9-mode 'single)
+          (egaf-set app :f9-sub 'profile)
+          (dolist (vw '(1560 1280 960 720 500))
+            (egfx-configure (egaf-canvas-of app) :width vw :height 960)
+            (egaf-refresh app)
+            (should (null (egaf-layout-audit app))))
+
+          ;; 6. Tongdaxin 25-Column `选股' Grid (`cn_inflow' + `盘后下载' + `列定制 ▾') & `底部放量突破'
+          (egfx-configure (egaf-canvas-of app) :width 1560 :height 860)
           (egaf-set app :tab 'screener)
+          (egaf-market-api-load-screener app '(:preset "cn_inflow"))
           (egaf-refresh app)
+          (should (egaf-layout-rect app 'mkt-scr-download-btn))
+          (should (egaf-layout-rect app 'mkt-scr-cols-btn))
+          (let ((txs (funcall lbox-texts (egaf-app-lbox app))))
+            (dolist (hdr '("代码" "名称" "涨幅" "现价" "涨跌" "换手%" "量比"
+                           "主力净额" "成交额" "振幅%" "今开" "最高" "最低"
+                           "市盈(动)" "市净PB" "ROE%" "流通值" "总市值" "所属行业"))
+              (should (member hdr txs))))
+          (should (null (egaf-layout-audit app)))
+          (dolist (vw '(860 500 1860 1440))
+            (egfx-configure (egaf-canvas-of app) :width vw :height 860)
+            (egaf-refresh app)
+            (should (null (egaf-layout-audit app))))
+          (egaf-set app :scr-cols '(code name change_pct last turnover_pct main_inflow total_cap industry in_watchlist))
+          (egaf-market-api-save-settings app)
+          (should (equal (plist-get (egaf-market--initial-state) :scr-cols)
+                         '(code name change_pct last turnover_pct main_inflow total_cap industry in_watchlist)))
+
           (funcall click-on app 'mkt-scr-p-pat_bottom_breakout)
           (should (equal (egaf-get app :scr-preset) "pat_bottom_breakout"))
           (should (plist-get (egaf-get app :scr-data) :pattern_mode))
           (let ((txs (funcall lbox-texts (egaf-app-lbox app))))
-            (dolist (hdr '("形态信号" "评分★" "突破颈线" "防守止损" "放量倍数"))
+            (dolist (hdr '("形态信号" "评分★" "突破颈线" "防守止损" "放量倍数" "换手%" "主力净额"))
               (should (member hdr txs))))
           (should (null (egaf-layout-audit app)))
           (let ((orig-noninteractive noninteractive))

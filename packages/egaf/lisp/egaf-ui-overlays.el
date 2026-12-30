@@ -84,12 +84,26 @@
      (when right
        (egaf-hstack :key 'sb-r :wrap t :gap 10.0 :row-gap 4.0 :align 'center :flex-shrink 0.0 right)))))
 
+(egaf-defcomponent egaf-ui--statusbar-left-slot (&key content)
+  "Isolated left statusbar slot echoing active `:tooltip' hover hints."
+  (let* ((app (egaf-use-app))
+         (st (egaf-use-style))
+         (hint (when (egaf-app-p app)
+                 (let ((cell (egaf--app-hover-hint-cell app)))
+                   (setcar cell t)
+                   (egaf-sig-get (cdr cell))))))
+    (egaf-hstack :key 'stb-l :flex 1.0 :gap 10.0 :align 'center :overflow 'hidden
+      (if (and (stringp hint) (not (string-empty-p hint)))
+          (egaf-text hint :size 10.8 :color (egaf-ui--tok st :text-secondary) :ellipsis t)
+        content))))
+
 (cl-defun egaf-ui-statusbar (&key left right (height 26.0) (padding '(0 14))
                                   key id style)
   "Create a compact bottom desktop status bar and register bottom safe inset."
   (let ((st (egaf-ui--st style))
         (app (egaf-use-app)))
     (when (egaf-app-p app)
+      (setcar (egaf--app-hover-hint-cell app) t)
       (setf (egaf-app-bottom-inset app)
             (max (float (or (egaf-app-bottom-inset app) 0.0))
                  (float height))))
@@ -99,7 +113,7 @@
      :align 'center :justify 'between :overflow 'hidden
      :bg (egaf-ui--tok st :surface)
      :border-top (list 1.0 (egaf-ui--tok st :border))
-     (egaf-hstack :key 'stb-l :flex 1.0 :gap 10.0 :align 'center :overflow 'hidden left)
+     (egaf-ui--statusbar-left-slot :key 'stb-l-comp :content left)
      (egaf-hstack :key 'stb-r :gap 10.0 :align 'center :flex-shrink 0.0 right))))
 
 (cl-defun egaf-ui-sidebar-nav (&key brand groups bind value on-change
@@ -631,32 +645,34 @@ slot symbols (`left', `right', `bottom', `maximized', `hidden')."
 ;;;; `egaf-ui-confirm', `egaf-ui-popup-menu')
 
 (defun egaf-ui--render-styled-tooltip (txt rect style vw vh)
-  "Render styled hover tooltip pill for TXT near RECT using STYLE."
+  "Render compact hover tooltip pill for TXT near RECT using STYLE."
   (let* ((rad (float (or (plist-get style :radius-control) 8.0)))
          (bw (float (or (plist-get style :border-width) 1.0)))
-         (tw (+ 18.0 (float (or (plist-get (egfx-measure-text
-                                            txt :size 11.5
-                                            :font (plist-get style :font-sans)
-                                            :weight 'medium)
-                                           :width)
-                                80.0))))
-         (th 24.0)
+         (max-tw (min 260.0 (max 96.0 (- vw 16.0))))
+         (raw-tw (+ 16.0 (float (or (plist-get (egfx-measure-text
+                                                txt :size 11.0
+                                                :font (plist-get style :font-sans)
+                                                :weight 'medium)
+                                               :width)
+                                    64.0))))
+         (tw (min max-tw raw-tw))
+         (th 22.0)
          (tx (max 8.0 (min (- vw tw 8.0)
                            (+ (nth 0 rect) (* 0.5 (- (nth 2 rect) tw))))))
-         (below-y (+ (nth 1 rect) (nth 3 rect) 6.0))
+         (below-y (+ (nth 1 rect) (nth 3 rect) 5.0))
          (ty (if (> (+ below-y th 8.0) vh)
-                 (max 8.0 (- (nth 1 rect) th 6.0))
+                 (max 8.0 (- (nth 1 rect) th 5.0))
                below-y)))
     (egaf-portal
      :key "egaf-rt-tooltip" :x tx :y ty :z 285 :pointer-events 'none
-     (egaf-box :width tw :height th :padding '(0 9)
+     (egaf-box :width tw :height th :padding '(0 8)
                :align 'center :justify 'center
                :bg (plist-get style :surface-elevated)
                :border (plist-get style :border-strong) :border-width bw
-               :radius (min 6.0 rad)
-               :shadow (list :blur 10.0 :dy 3.0 :color (plist-get style :shadow-md))
-       (egaf-text txt :size 11.5 :weight 'medium
-                  :color (plist-get style :text) :ellipsis nil)))))
+               :radius (min 5.0 rad)
+               :shadow (list :blur 8.0 :dy 2.0 :color (plist-get style :shadow-md))
+       (egaf-text txt :size 11.0 :weight 'medium
+                  :color (plist-get style :text) :ellipsis t)))))
 
 (setq egaf-tooltip-render-function #'egaf-ui--render-styled-tooltip)
 

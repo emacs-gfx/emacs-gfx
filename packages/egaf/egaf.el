@@ -581,6 +581,9 @@
 ;; Variable: egaf-scrim-opacity
 ;; Backdrop scrim opacity (`0.0' to `1.0', default `0.22') behind modal popups.
 ;;
+;; Variable: egaf-tooltip-style
+;; Hover `:tooltip' display policy (`echo', `statusbar', `floating', or nil).
+;;
 ;; Function: egaf-typography-preset (spec)
 ;; Resolve typography SPEC (preset symbol, stack string, or plist) to a token plist.
 ;;;###autoload (autoload 'egaf-typography-preset "egaf" nil nil)
@@ -1660,7 +1663,7 @@
 ;; Return the Emacs window that was active when `egaf-popup' CL-X opened.
 ;;;###autoload (autoload 'egaf-popup-source-window "egaf" nil nil)
 ;;
-;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles palette aesthetic typography style-overrides scale (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) modeless scrim-app backend headless parent-frame)
+;; Function: egaf-popup-open (&key (name 'egaf-popup) render state store styles palette aesthetic typography style-overrides scale (width 780) (height 496) (placement 'center) anchor-window (margin 12) (top-ratio 0.16) input-id keymap on-self-insert on-edit-key on-outside-click on-close (close-on-outside-click t) modeless resizable (min-width 240) (min-height 180) (max-width 1400) (max-height 1200) on-resize scrim-app backend headless parent-frame)
 ;; Open or reuse a pooled floating `child-frame' EGAF popup surface.
 ;;;###autoload (autoload 'egaf-popup-open "egaf" nil nil)
 ;;

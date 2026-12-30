@@ -152,6 +152,10 @@
 ;; Open the centered EGAF GPU Real-Time Price & %Chg Alert Manager popup.
 ;;;###autoload (autoload 'egaf-market-open-alerts "egaf-market" nil t)
 ;;
+;; Function: egaf-market-open-data-download ()
+;; Open the centered EGAF GPU Post-Market Data Download & SQLite Warehouse modal.
+;;;###autoload (autoload 'egaf-market-open-data-download "egaf-market" nil t)
+;;
 ;; Function: egaf-market-check-env ()
 ;; Open the centered EGAF GPU runtime & multi-source latency diagnostics modal.
 ;;;###autoload (autoload 'egaf-market-check-env "egaf-market" nil t)
@@ -372,9 +376,10 @@ runtime (`M-x egaf-nodejs-install')."
          (float-br (egaf-market--saved-bool saved :float_show_breadth nil))
          (s-fslot (and (stringp (plist-get saved :float_bottom_slot))
                        (intern (plist-get saved :float_bottom_slot))))
-         (float-slot (cond ((memq s-fslot '(none breadth holdings benchmarks radar)) s-fslot)
+         (float-slot (cond ((memq s-fslot '(pinned radar breadth none)) s-fslot)
+                           ((memq s-fslot '(holdings benchmarks)) 'pinned)
                            (float-br 'breadth)
-                           (t 'none)))
+                           (t 'pinned)))
          (s-fsz (plist-get saved :float_size))
          (float-sz (when (and (listp s-fsz)
                               (numberp (nth 0 s-fsz))
@@ -396,6 +401,17 @@ runtime (`M-x egaf-nodejs-install')."
                            turnover_pct vol_ratio main_inflow amount volume
                            open high low amplitude_pct pe_dyn float_cap
                            total_cap chg_5d chg_ytd industry)))
+         (s-scols (delq nil
+                        (mapcar (lambda (x)
+                                  (cond ((symbolp x) x)
+                                        ((stringp x) (intern x))))
+                                (plist-get saved :scr_cols))))
+         (scr-cols (or s-scols
+                       '(code name change_pct last change speed_pct
+                         turnover_pct vol_ratio main_inflow amount volume
+                         amplitude_pct open high low prev_close
+                         pe_ttm pb roe float_cap total_cap
+                         chg_5d ytd_pct industry in_watchlist)))
          (auto-sync (egaf-market--saved-bool saved :auto_sync_data t))
          (s-adj (let ((raw (plist-get saved :adj)))
                   (if (equal raw "") "none" raw)))
@@ -539,8 +555,7 @@ runtime (`M-x egaf-nodejs-install')."
                         (cdr (egaf-market-api--read-local-dataset
                               (format "brief:%s" init-sym) 120.0)))))
          (init-scr (unless mock-p
-                     (or (cdr (egaf-market-api--read-local-dataset "scr2:cn_inflow:::all:all:all:all"))
-                         (cdr (egaf-market-api--read-local-dataset "scr:cn_inflow:::all:all:all:all")))))
+                     (cdr (egaf-market-api--read-local-dataset "scr3:cn_inflow:::all:all:all:all"))))
          (init-rev (unless mock-p
                      (when-let* ((rd (cdr (egaf-market-api--read-local-dataset "review:telegraph"))))
                        (plist-put (copy-sequence rd) :kind "telegraph"))))
@@ -638,6 +653,7 @@ runtime (`M-x egaf-nodejs-install')."
           :watch-dock watch-dock
           :watch-maximized nil
           :watch-full-cols watch-cols
+          :scr-cols scr-cols
           :radar-scope "all"
           :radar-category "all"
           :show-auction show-auc
@@ -1089,6 +1105,16 @@ runtime (`M-x egaf-nodejs-install')."
   (when-let* ((app (egaf-app-find 'egaf-market)))
     (egaf-market-ui-open-alerts app)))
 
+(defun egaf-market-open-data-download ()
+  "Open centered EGAF GPU Post-Market Data Download & SQLite Warehouse modal."
+  (interactive)
+  (when (egaf-market-ui-float-active-p)
+    (egaf-market-ui-close-float (egaf-app-find 'egaf-market)))
+  (unless (egaf-app-find 'egaf-market)
+    (egaf-market))
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (egaf-market-ui-open-data-download app)))
+
 (defun egaf-market-open-ticks (&optional initial-tab)
   "Open centered EGAF GPU full-day `F1' ticks and `F2' price-levels modal.
 INITIAL-TAB selects `ticks' (default) or `levels'."
@@ -1272,6 +1298,8 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
               :doc "Open zero-login Eastmoney/Tongdaxin watchlist import & export modal" :keys "I")
         (list :toggle-float #'egaf-market-ui-toggle-float
               :doc "Toggle modeless EGAF GPU corner companion mini-monitor" :keys "M")
+        (list :open-data-download #'egaf-market-ui-open-data-download
+              :doc "Open centered GPU Post-Market Data Download & SQLite Warehouse modal" :keys "b")
         (list :sync-data (lambda (a) (egaf-market-api-data-sync-run a))
               :doc "Incrementally sync local egaf-db SQLite OHLCV warehouse")
         (list :toggle-cyq (lambda (a) (egaf-update a :show-cyq #'not))
@@ -1477,6 +1505,7 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
    ("预警、自选迁移、浮窗与环境工具"
     ("<f1>" "当日全量逐笔成交明细 (F1)"    (lambda () (interactive) (egaf-market-open-ticks 'ticks)))
     ("<f2>" "当日分价成交分布表 (F2)"      (lambda () (interactive) (egaf-market-open-ticks 'levels)))
+    ("b"   "盘后数据下载中心 (自选/核心300/全市场)" :action :open-data-download)
     ("I"   "导入/导出东财·通达信自选 (.dat/.blk)" :action :import-watchlist)
     ("M"   "开启/关闭无模态角落盯盘浮窗"  :action :toggle-float)
     ("A"   "AI 投研副驾面板 (诊股/PK/选股/复盘)" :action :toggle-ai)

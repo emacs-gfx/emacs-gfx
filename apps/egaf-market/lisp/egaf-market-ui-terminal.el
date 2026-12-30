@@ -23,6 +23,7 @@
 (declare-function egaf-market-open-note "egaf-market-emacs" (&optional symbol date-anchor))
 (declare-function egaf-market-export-report "egaf-market-emacs" (&optional buffer))
 (declare-function egaf-market-ui-open-breadth-popover "egaf-market-ui-modals" (app))
+(declare-function egaf-market-ui-open-data-download "egaf-market-ui-modals" (app))
 (declare-function egaf-market-f9-val-band-chart "egaf-market-ui-research" (&rest args))
 (declare-function egaf-market-f9-bar-chart "egaf-market-ui-research" (&rest args))
 
@@ -377,14 +378,18 @@ native GPU and `'mock' modes) with memoization."
          "自选" :id 'mkt-btn-watch :st st
          :active watch-open :dot t
          :height 26.0 :pad-x 8.5 :radius 5.0 :font-size 11.0
-         :tooltip "折叠或展开左侧自选列表 (z)"
+         :tooltip "左键折叠/展开自选列表 (z) · 右键切换停靠位置（靠左 / K线下方 / 全屏多列）"
          :on-click (lambda (_e)
                      (let ((nxt (not (egaf-untracked (egaf-get app :watch-open t)))))
                        (egaf-batch
                          (egaf-set app :watch-open nxt)
                          (when (and nxt (< vw 740.0))
                            (egaf-set app :narrow-bottom-tab 'watch))))
-                     (egaf-market-api-save-settings app)))
+                     (egaf-market-api-save-settings app))
+         :on-context-menu
+         (lambda (ev)
+           (egaf-stop-propagation ev)
+           (egaf-market-ui--open-watch-dock-menu app ev)))
         (egaf-market-ui--chip
          "盘口F5" :id 'mkt-btn-f5dock :st st
          :active f5-open :dot t
@@ -461,6 +466,19 @@ native GPU and `'mock' modes) with memoization."
        :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
        :tooltip "管理实时到价突破与涨跌幅异动预警 (a)"
        :on-click (lambda (_e) (egaf-market-ui-open-alerts app)))
+      (when (>= vw 560.0)
+        (let* ((dl-run (egaf-get app :data-sync-running nil))
+               (dl-prog (egaf-get app :data-sync-progress))
+               (dl-pct (and dl-run dl-prog
+                            (min 100 (max 0 (or (plist-get dl-prog :pct) 0))))))
+          (egaf-market-ui--chip
+           (if (numberp dl-pct) (format "下载 %d%%" dl-pct) "下载")
+           :id 'mkt-btn-download :st st
+           :active dl-run
+           :dot dl-run :dot-color (egaf-style-get st :accent)
+           :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
+           :tooltip "打开盘后数据下载中心（同步自选多周期 / 核心300 / 全市场A股日线至本地 SQLite · 快捷键 b）"
+           :on-click (lambda (_e) (egaf-market-ui-open-data-download app)))))
       (let ((ai-on (egaf-market-ui-ai-visible-p app vw))
             (ai-run (egaf-get app :ai-streaming nil)))
         (egaf-market-ui--chip
@@ -861,7 +879,7 @@ into VISIBLE without ever exceeding the single-row width budget."
                            :group g))
                    groups)))
          (tab-budget (if wide-grid-p
-                         (max 220.0 (- (float watch-w) (if full-p 250.0 165.0)))
+                         (max 220.0 (- (float watch-w) (if full-p 250.0 175.0)))
                        watch-w))
          (part (egaf-market-ui--partition-watch-tabs all-tabs mkt-filter tab-budget st))
          (vis-tabs (car part))
@@ -935,13 +953,12 @@ into VISIBLE without ever exceeding the single-row width budget."
                        ,(lambda (_e) (egaf-market-api-group-delete app tid))
                        :icon close :danger t))))))))
           vis-tabs)
-         (list (egaf-spacer))
          (when ovf-tabs
            (list
             (egaf-box :key "wf-more" :id 'mkt-wf-more
-                      :width 20.0 :height 20.0 :radius 3.5 :flex-shrink 0.0
+                      :width 19.0 :height 20.0 :radius 3.5 :flex-shrink 0.0
                       :align 'center :justify 'center :cursor 'hand
-                      :tooltip (format "展开其余 %d 个分组" (length ovf-tabs))
+                      :tooltip (format "更多分组 (%d)" (length ovf-tabs))
                       :hover (list :bg (egaf-style-get st :surface-hover))
                       :on-click
                       (lambda (ev)
@@ -958,12 +975,13 @@ into VISIBLE without ever exceeding the single-row width budget."
                           ovf-tabs)))
               (egaf-text "⋯" :size 11.0 :color (egaf-style-get st :text-secondary)
                          :ellipsis nil))))
+         ;; Keep `+' immediately adjacent to the rightmost group tab (never pushed to far right!)
          (list
           (egaf-box :key "wf-add-g" :id 'mkt-wf-add-group
-                    :width 21.0 :height 21.0 :radius 4.0 :flex-shrink 0.0
+                    :width 20.0 :height 20.0 :radius 4.0 :flex-shrink 0.0
                     :align 'center :justify 'center :cursor 'hand
                     :hover (list :bg (egaf-style-get st :surface-hover))
-                    :tooltip "新建自选分组 · 导入东财/通达信自选 (.dat/.blk/.ebk/.csv) · 导出备份"
+                    :tooltip "新建分组 · 导入/导出自选 (.dat/.blk/.ebk/.csv)"
                     :on-click
                     (lambda (ev)
                       (egaf-ui-popup-menu
@@ -988,37 +1006,44 @@ into VISIBLE without ever exceeding the single-row width budget."
                          ("↑ 导出自选股备份 (.blk/.ebk/.csv/.txt)…"
                           ,(lambda (_e) (egaf-market-ui-open-watchlist-io app 'export))))))
             (egaf-text "+" :size 12.0 :weight 'bold
-                       :color (egaf-style-get st :text-secondary) :ellipsis nil)))
+                       :color (egaf-style-get st :text-secondary) :ellipsis nil))
+          (egaf-spacer))
+         ;; Right-side dock & fullscreen controls on wide bottom/fullscreen bar
+         ;; (in narrow left-sidebar mode, these sit beside left-aligned `"标的"' so all 6 group tabs fit!)
          (when wide-grid-p
            (append
             (list
              (egaf-market-ui--chip
               "列定制 ▾" :id 'mkt-watch-cols-btn :st st
               :height 21.0 :pad-x 7.0 :radius 3.5 :font-size 10.0
-              :tooltip "自定义自选多列表显示字段（涨速/换手/量比/主力净额/振幅/市盈/市值/5日/年内/行业）"
+              :tooltip "自定义自选多列表显示字段"
               :on-click (lambda (ev) (egaf-market-ui--open-watch-columns-menu app ev)))
              (egaf-market-ui--chip
-              (if full-p "停靠 ▾" "◧ 靠左")
+              (if full-p "停靠 ▾" "靠左")
               :id 'mkt-watch-dock-btn :st st
               :height 21.0 :pad-x 7.0 :radius 3.5 :font-size 10.0
-              :tooltip "切换自选面板位置：左侧边栏 / K线图下方（通达信上图下表）/ 全屏展开"
+              :tooltip "切换自选栏停靠位置（左侧边栏 / K 线下方 / 全屏）"
               :on-click (lambda (ev)
                           (if full-p
                               (egaf-market-ui--open-watch-dock-menu app ev)
                             (egaf-set app :watch-dock 'left)
-                            (egaf-market-api-save-settings-async app)))))
+                            (egaf-market-api-save-settings-async app)))
+              :on-context-menu
+              (lambda (ev)
+                (egaf-stop-propagation ev)
+                (egaf-market-ui--open-watch-dock-menu app ev))))
             (if full-p
                 (list
                  (egaf-market-ui--chip
-                  "↙ 返回看盘 (Z)" :id 'mkt-watch-collapse-btn :st st :active t
+                  "返回看盘 (Z)" :id 'mkt-watch-collapse-btn :st st :active t
                   :height 21.0 :pad-x 8.5 :radius 3.5 :font-size 10.0
-                  :tooltip "收起全屏自选表回到 K 线看盘视图 (Z / ESC · 双击或回车任意行直达其 K 线)"
+                  :tooltip "收起全屏自选表回到 K 线看盘视图 (Z / ESC)"
                   :on-click (lambda (_e) (egaf-set app :watch-maximized nil))))
               (list
                (egaf-market-ui--chip
-                "⤢ 全屏" :id 'mkt-watch-expand-btn :st st
+                "全屏" :id 'mkt-watch-expand-btn :st st
                 :height 21.0 :pad-x 7.0 :radius 3.5 :font-size 10.0
-                :tooltip "全屏展开 18 列通达信自选行情表 (快捷键 Z)"
+                :tooltip "全屏展开通达信多列自选行情表 (快捷键 Z)"
                 :on-click (lambda (_e) (egaf-set app :watch-maximized t)))))))))
       (egaf-ui-data-table
        :key (if full-p 'watch-dt-full (if wide-grid-p 'watch-dt-wide 'watch-dt))
@@ -1123,6 +1148,54 @@ into VISIBLE without ever exceeding the single-row width budget."
        (if wide-grid-p
            (egaf-market-ui--build-wide-watch-columns app st watch-w up-col dn-col)
          `((:key :name :title "标的" :width (:minmax ,name-min-w (:fr 1))
+            :header-suffix
+            ,(let ((ic-col (egaf-style-get st :text-muted)))
+               (egaf-hstack :gap 2.0 :align 'center
+                 (egaf-box
+                  :id 'mkt-watch-dock-btn
+                  :width 16.0 :height 16.0 :radius 3.0 :cursor 'hand :flex-shrink 0.0
+                  :align 'center :justify 'center
+                  :hover (list :bg (egaf-style-get st :surface-hover))
+                  :tooltip "移至底部 · 左键将自选栏停靠到 K 线下方，右键更多停靠选项"
+                  :on-click (lambda (ev)
+                              (egaf-stop-propagation ev)
+                              (egaf-set app :watch-dock 'bottom)
+                              (egaf-market-api-save-settings-async app))
+                  :on-context-menu
+                  (lambda (ev)
+                    (egaf-stop-propagation ev)
+                    (egaf-market-ui--open-watch-dock-menu app ev))
+                  (egaf-vector
+                   :width 11.0 :height 11.0 :view-box 'pixel :pointer-events 'none
+                   :render
+                   (lambda (_w _h)
+                     (list (list :rect :x 1.0 :y 1.2 :w 9.0 :h 8.6 :radius 1.4
+                                 :stroke ic-col :line-width 1.1)
+                           (list :rect :x 2.0 :y 6.0 :w 7.0 :h 2.8 :radius 0.6
+                                 :fill ic-col)))))
+                 (egaf-box
+                  :id 'mkt-watch-expand-btn
+                  :width 16.0 :height 16.0 :radius 3.0 :cursor 'hand :flex-shrink 0.0
+                  :align 'center :justify 'center
+                  :hover (list :bg (egaf-style-get st :surface-hover))
+                  :tooltip "全屏多列 · 左键全屏展开通达信多列行情 (Z)，右键停靠菜单"
+                  :on-click (lambda (ev)
+                              (egaf-stop-propagation ev)
+                              (egaf-set app :watch-maximized t))
+                  :on-context-menu
+                  (lambda (ev)
+                    (egaf-stop-propagation ev)
+                    (egaf-market-ui--open-watch-dock-menu app ev))
+                  (egaf-vector
+                   :width 11.0 :height 11.0 :view-box 'pixel :pointer-events 'none
+                   :render
+                   (lambda (_w _h)
+                     (list (list :line :x1 6.6 :y1 1.6 :x2 9.4 :y2 1.6 :stroke ic-col :line-width 1.2)
+                           (list :line :x1 9.4 :y1 1.6 :x2 9.4 :y2 4.4 :stroke ic-col :line-width 1.2)
+                           (list :line :x1 9.2 :y1 1.8 :x2 6.1 :y2 4.9 :stroke ic-col :line-width 1.2)
+                           (list :line :x1 4.4 :y1 9.4 :x2 1.6 :y2 9.4 :stroke ic-col :line-width 1.2)
+                           (list :line :x1 1.6 :y1 9.4 :x2 1.6 :y2 6.6 :stroke ic-col :line-width 1.2)
+                           (list :line :x1 1.8 :y1 9.2 :x2 4.9 :y2 6.1 :stroke ic-col :line-width 1.2)))))))
             :render
             ,(lambda (_v row is-sel s)
                (let* ((sym (plist-get row :symbol))
@@ -1146,22 +1219,6 @@ into VISIBLE without ever exceeding the single-row width budget."
                             :color (egaf-market-ui--delta-color app st (plist-get row :change_pct))
                             :ellipsis nil))))
            (:key :change_pct :sort-key pct :title "涨跌" :width ,pct-col-w :align right :mono t
-            :header-suffix
-            ,(egaf-box
-              :id 'mkt-watch-expand-btn
-              :width 16.0 :height 16.0 :radius 3.0 :cursor 'hand :flex-shrink 0.0
-              :align 'center :justify 'center
-              :hover (list :bg (egaf-style-get st :surface-hover))
-              :tooltip "全屏展开通达信多列自选行情表 (快捷键 Z) · 右键切换自选停靠位置（靠左 / K线下方）"
-              :on-click (lambda (ev)
-                          (egaf-stop-propagation ev)
-                          (egaf-set app :watch-maximized t))
-              :on-context-menu
-              (lambda (ev)
-                (egaf-stop-propagation ev)
-                (egaf-market-ui--open-watch-dock-menu app ev))
-              (egaf-text "⤢" :size 10.0 :weight 'bold
-                         :color (egaf-style-get st :text-secondary) :ellipsis nil))
             :render
             ,(lambda (v _row _sel s)
                (let ((col (cond ((not (numberp v)) (egaf-style-get s :text-muted))
@@ -1992,11 +2049,10 @@ into VISIBLE without ever exceeding the single-row width budget."
                 :flex-shrink 0.0 :align 'right :ellipsis nil))))
 
 (defun egaf-market-ui-render-board-hierarchy (app st br f5 &optional cols)
-  "Render flush-aligned `所属板块' (`行业 一二三级 / 地域 / 概念') + `所属指数'."
+  "Render zero-notch flush `所属板块' (`行业 / 地域 / 概念') + `所属指数'."
   (let* ((nfont (egaf-market-ui--num-font st))
          (muted-col (egaf-style-get st :text-muted))
          (ncols (max 2 (or cols 2)))
-         (tracks (make-list ncols '(:fr 1)))
          (all-bds (plist-get br :boards))
          (ind-bds (or (plist-get br :industry_boards)
                       (cl-remove-if-not (lambda (b) (equal (plist-get b :kind) "industry")) all-bds)
@@ -2021,39 +2077,67 @@ into VISIBLE without ever exceeding the single-row width budget."
                       (mapcar (lambda (c) (list :code "" :name c :kind "concept"))
                               (plist-get f5 :concepts))))
          (con-exp (egaf-get app :concepts-expanded nil))
-         (con-cap (* ncols 4))
+         (con-cap (* ncols 3))
          (vis-cons (if con-exp con-bds (seq-take con-bds con-cap)))
-         (has-more-cons (> (length con-bds) con-cap)))
+         (has-more-cons (> (length con-bds) con-cap))
+         (render-flush-rows
+          (lambda (items show-sub id-prefix &optional row-cols)
+            (let* ((ecols (max 1 (or row-cols ncols)))
+                   (rest items)
+                   (idx 0)
+                   (rows-acc nil))
+              (while rest
+                (let* ((chunk (seq-take rest ecols))
+                       (cn (length chunk)))
+                  (setq rest (nthcdr ecols rest))
+                  (push
+                   (egaf-grid :cols (make-list cn '(:fr 1)) :gap 6.0 :width 'fill
+                     (mapcar (lambda (bd)
+                               (prog1
+                                   (egaf-market-ui--board-grid-card
+                                    app st nfont bd show-sub
+                                    (when id-prefix
+                                      (intern (format "%s-%d" id-prefix idx))))
+                                 (setq idx (1+ idx))))
+                             chunk))
+                   rows-acc)))
+              (egaf-vstack :width 'fill :gap 5.0 (nreverse rows-acc)))))
+         (inline-ind-reg-p
+          (and (>= ncols 3)
+               (consp ind-bds)
+               (consp reg-bds)
+               (<= (+ (length ind-bds) (length reg-bds)) ncols))))
     (egaf-vstack :width 'fill :gap 10.0
-      ;; Block A: `所属板块` (`行业` -> `地域` -> `概念`, each strictly aligned in equal-width grid)
+      ;; Block A: `所属板块` (`行业` + `地域` + `概念` with 0 orphan half-row notches!)
       (when (or (consp ind-bds) (consp reg-bds) (consp con-bds))
         (egaf-vstack :width 'fill :gap 7.0 :padding '(0 0 8 0)
                      :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
           (egaf-market-ui--sec-hdr "所属板块" st "点击卡片穿透成分股")
-          (when (consp ind-bds)
-            (egaf-vstack :width 'fill :gap 4.0
-              (egaf-text "行业" :size 9.5 :color muted-col)
-              (egaf-grid :cols tracks :gap 6.0 :row-gap 5.0 :width 'fill
-                (cl-loop for bd in ind-bds for i from 0
-                         collect (egaf-market-ui--board-grid-card
-                                  app st nfont bd t
-                                  (intern (format "mkt-f9-board-%d" i)))))))
-          (when (consp reg-bds)
-            (egaf-vstack :width 'fill :gap 4.0
-              (egaf-text "地域" :size 9.5 :color muted-col)
-              (egaf-grid :cols tracks :gap 6.0 :row-gap 5.0 :width 'fill
-                (mapcar (lambda (bd)
-                          (egaf-market-ui--board-grid-card app st nfont bd nil))
-                        reg-bds))))
+          (if inline-ind-reg-p
+              (egaf-grid :cols (list (list :fr (float (length ind-bds)))
+                                     (list :fr (float (length reg-bds))))
+                         :gap 6.0 :width 'fill
+                (egaf-vstack :width 'fill :gap 4.0
+                  (egaf-text "行业" :size 9.5 :color muted-col)
+                  (funcall render-flush-rows ind-bds t "mkt-f9-board" (length ind-bds)))
+                (egaf-vstack :width 'fill :gap 4.0
+                  (egaf-text "地域" :size 9.5 :color muted-col)
+                  (funcall render-flush-rows reg-bds t nil (length reg-bds))))
+            (egaf-vstack :width 'fill :gap 7.0
+              (when (consp ind-bds)
+                (egaf-vstack :width 'fill :gap 4.0
+                  (egaf-text "行业" :size 9.5 :color muted-col)
+                  (funcall render-flush-rows ind-bds t "mkt-f9-board")))
+              (when (consp reg-bds)
+                (egaf-vstack :width 'fill :gap 4.0
+                  (egaf-text "地域" :size 9.5 :color muted-col)
+                  (funcall render-flush-rows reg-bds nil nil)))))
           (when (consp vis-cons)
             (egaf-vstack :width 'fill :gap 4.0
               (egaf-hstack :width 'fill :justify 'between :align 'center
                 (egaf-text "概念" :size 9.5 :color muted-col)
                 (egaf-text (format "共 %d 项" (length con-bds)) :size 9.0 :color muted-col))
-              (egaf-grid :cols tracks :gap 6.0 :row-gap 5.0 :width 'fill
-                (mapcar (lambda (bd)
-                          (egaf-market-ui--board-grid-card app st nfont bd nil))
-                        vis-cons))
+              (funcall render-flush-rows vis-cons nil nil)
               (when has-more-cons
                 (egaf-box :id 'mkt-concepts-toggle
                           :width 'fill :height 22.0 :radius 3.5 :cursor 'hand
@@ -2064,15 +2148,11 @@ into VISIBLE without ever exceeding the single-row width budget."
                                  "收起更多概念 ▴"
                                (format "展开全部 %d 个概念 ▾" (length con-bds)))
                              :size 9.5 :color (egaf-style-get st :accent))))))))
-      ;; Block B: `所属指数` (Separate clean section with equal-width aligned cards!)
+      ;; Block B: `所属指数` (Flush equal-width rows with zero empty notches!)
       (when (consp idx-bds)
-        (egaf-vstack :width 'fill :gap 5.0 :padding '(0 0 8 0)
-                     :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+        (egaf-vstack :width 'fill :gap 5.0
           (egaf-market-ui--sec-hdr "所属指数" st (format "%d 个核心指数成分" (length idx-bds)))
-          (egaf-grid :cols tracks :gap 6.0 :row-gap 5.0 :width 'fill
-            (mapcar (lambda (bd)
-                      (egaf-market-ui--board-grid-card app st nfont bd nil))
-                    (seq-take idx-bds (* ncols 4)))))))))
+          (funcall render-flush-rows (seq-take idx-bds (* ncols 4)) nil nil))))))
 
 (defun egaf-market-ui--render-f5-brief-sub (app st sym q f5)
   "Render real-time `盘口必读' (0 duplication with Quote Hero or F9)."

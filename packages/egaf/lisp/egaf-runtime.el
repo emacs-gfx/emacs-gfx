@@ -2069,9 +2069,11 @@ viewport updates `scroll-y' atomically inside `egaf-layout' before GPU paint."
        ((and slb (< (abs (- tx cur-sx)) 0.5) (< (abs (- ty cur-sy)) 0.5))
         (puthash scroll-id (cons tx ty) (egaf-app-scroll-offsets app)))
        ((and (not animate) (> egaf--batch-depth 0))
+        (egaf--clear-tooltip app nil t)
         (puthash scroll-id (cons tx ty) (egaf-app-scroll-offsets app))
         (egaf--enqueue-app-commit app nil))
        ((and animate egaf-motion-enabled (> (abs (- ty cur-sy)) 1.0))
+        (egaf--clear-tooltip app t t)
         (egaf--motion-spring
          (egaf-app-motion app)
          (cons 'scroll-y scroll-id)
@@ -2082,6 +2084,7 @@ viewport updates `scroll-y' atomically inside `egaf-layout' before GPU paint."
                        app (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id)
                        scroll-id tx val))))
        (t
+        (egaf--clear-tooltip app t t)
         (egaf--apply-scroll-step app slb scroll-id tx ty)))
       (cons tx ty)))))
 
@@ -2786,6 +2789,7 @@ silently dropping the user's click."
                           (egaf-app-press-target-key app) nil)))
               (pcase ty
                 ('drag-start
+                 (egaf--clear-tooltip app t t)
                  (let* ((chain (egaf--hit-chain (egaf-app-lbox app) x y))
                         (target (cl-find-if
                                  (lambda (lb)
@@ -2872,6 +2876,7 @@ silently dropping the user's click."
     (let ((buf (egaf-app-buffer app)))
       (when (buffer-live-p buf)
         (with-current-buffer buf
+          (egaf--clear-tooltip app t t)
           (let* ((x (float (or (plist-get ev :x) (* 0.5 (egaf-app-width app)))))
                  (y (float (or (plist-get ev :y) (* 0.5 (egaf-app-height app)))))
                  (raw-dx (float (or (plist-get ev :dx) 0.0)))
@@ -2974,8 +2979,77 @@ silently dropping the user's click."
   "Close any active popup, modal, or tooltip overlays on APP."
   (egaf-overlay-clear app nil))
 
-(defun egaf--clear-tooltip (app &optional flush)
-  "Cancel pending tooltip timer and clear visible `:tooltip' slot on APP."
+(defvar egaf--app-hover-hints (make-hash-table :test #'eq :weakness 'key)
+  "Weak per-app `(HAS-STATUSBAR . HINT-SIGNAL)' pair for non-occluding hints.")
+
+(defvar egaf--echo-area-hint-active nil
+  "Non-nil while EGAF currently owns the Emacs echo area for a hover hint.")
+
+(defun egaf--app-hover-hint-cell (app)
+  "Return `(HAS-STATUSBAR . HINT-SIGNAL)' cons cell for APP."
+  (or (gethash app egaf--app-hover-hints)
+      (puthash app (cons nil (egaf-signal nil)) egaf--app-hover-hints)))
+
+(defun egaf--set-hover-hint (app txt)
+  "Route hover hint TXT to APP's `egaf-ui-statusbar' or Emacs echo area."
+  (when (egaf-app-p app)
+    (let* ((cell (egaf--app-hover-hint-cell app))
+           (has-sb (car cell))
+           (sig (cdr cell))
+           (clean (and egaf-tooltip-style
+                       (stringp txt)
+                       (let ((s (string-trim txt)))
+                         (and (not (string-empty-p s)) s)))))
+      (unless (equal (egaf-sig-peek sig) clean)
+        (egaf-sig-set sig clean))
+      (when (and (not has-sb)
+                 (not noninteractive)
+                 (null (active-minibuffer-window))
+                 (not (minibufferp)))
+        (cond
+         (clean
+          (setq egaf--echo-area-hint-active t)
+          (let ((message-log-max nil))
+            (message "%s" clean)))
+         (egaf--echo-area-hint-active
+          (setq egaf--echo-area-hint-active nil)
+          (let ((message-log-max nil))
+            (message nil))))))))
+
+(defun egaf--lbox-icon-only-p (lb)
+  "Return non-nil when LB has no readable text label (`<= 2' display columns)."
+  (let ((acc nil))
+    (cl-labels
+        ((walk (cur)
+           (when (egaf-lbox-p cur)
+             (when-let* ((nd (egaf-lbox-node cur))
+                         (props (egaf-node-props nd)))
+               (when-let* ((tx (plist-get props :text)))
+                 (when (stringp tx)
+                   (let ((s (string-trim tx)))
+                     (unless (string-empty-p s)
+                       (push s acc))))))
+             (dolist (ch (egaf-lbox-children cur))
+               (walk ch)))))
+      (walk lb))
+    (<= (string-width (string-join (nreverse acc) "")) 2)))
+
+(defun egaf--compact-micro-tooltip (txt)
+  "Extract a crisp `<= 8'-character micro-label from tooltip TXT."
+  (let* ((s0 (replace-regexp-in-string "[ \t\r\n]+" " " (string-trim (or txt ""))))
+         (s1 (replace-regexp-in-string " ?[（(][^）)]*[）)]" "" s0))
+         (seg (car (split-string s1 "\\(?:[·｜|：:—;；]\\| / \\)" t "[ \t]+")))
+         (s2 (replace-regexp-in-string "\\`[+×✓▶■⚡✦✎📌←→↑↓⤢⬓◧ ]+" "" (or seg s1)))
+         (clean (string-trim (if (string-empty-p s2) (or seg s0) s2))))
+    (if (> (string-width clean) 16)
+        (concat (truncate-string-to-width clean 14) "…")
+      clean)))
+
+(defun egaf--clear-tooltip (app &optional flush keep-hint)
+  "Cancel pending tooltip timer and clear visible `:tooltip' slot on APP.
+Unless KEEP-HINT is non-nil, also clears the active statusbar / echo hint."
+  (unless keep-hint
+    (egaf--set-hover-hint app nil))
   (when (timerp (egaf-app-tooltip-timer app))
     (cancel-timer (egaf-app-tooltip-timer app))
     (setf (egaf-app-tooltip-timer app) nil))
@@ -2987,42 +3061,52 @@ silently dropping the user's click."
       (egaf--enqueue-app-commit app nil))))
 
 (defun egaf--schedule-tooltip (app chain)
-  "Arm or clear `:tooltip' hover overlay from hovered hit CHAIN on APP."
-  (let* ((tip-lb (cl-find-if
-                  (lambda (lb)
-                    (let ((tp (plist-get (egaf-node-props (egaf-lbox-node lb)) :tooltip)))
-                      (and (stringp tp) (not (string-empty-p tp)))))
-                  chain))
-         (tkey (and tip-lb (egaf-lbox-key tip-lb))))
+  "Route `:tooltip' from CHAIN to statusbar/echo and optional micro-pill."
+  (let* ((tip-lb (and egaf-tooltip-style
+                      (cl-find-if
+                       (lambda (lb)
+                         (let ((tp (plist-get (egaf-node-props (egaf-lbox-node lb)) :tooltip)))
+                           (and (stringp tp) (not (string-empty-p tp)))))
+                       chain)))
+         (tkey (and tip-lb (egaf-lbox-key tip-lb)))
+         (full-txt (and tip-lb (plist-get (egaf-node-props (egaf-lbox-node tip-lb)) :tooltip))))
     (cond
      ((null tip-lb)
       (egaf--clear-tooltip app t))
      ((not (equal tkey (egaf-app-tooltip-target-key app)))
-      (egaf--clear-tooltip app t)
-      (setf (egaf-app-tooltip-target-key app) tkey
-            (egaf-app-tooltip-timer app)
-            (run-at-time
-             0.42 nil
-             (lambda ()
-               (setf (egaf-app-tooltip-timer app) nil)
-               (when (and (egaf-live-p app)
-                          (equal tkey (egaf-app-tooltip-target-key app))
-                          (null (assq :popup (egaf-app-overlays app))))
-                 (when-let* ((cur-lb (egaf--find-lbox-by-key (egaf-app-lbox app) tkey))
-                             (txt (plist-get (egaf-node-props (egaf-lbox-node cur-lb)) :tooltip)))
-                   (let ((rect (list (egaf-lbox-abs-x cur-lb)
-                                     (egaf-lbox-abs-y cur-lb)
-                                     (egaf-lbox-w cur-lb)
-                                     (egaf-lbox-h cur-lb))))
-                     (egaf-overlay-set
-                      app :tooltip
-                      (lambda (style vw vh)
-                        (if (functionp egaf-tooltip-render-function)
-                            (funcall egaf-tooltip-render-function txt rect style vw vh)
-                          (egaf-portal :key "egaf-rt-tooltip"
-                                       :x (nth 0 rect) :y (+ (nth 1 rect) (nth 3 rect) 6.0)
-                                       :z 260 :pointer-events 'none
-                            (egaf-text txt :size 11.5)))))))))))))))
+      (egaf--clear-tooltip app t t)
+      (egaf--set-hover-hint app full-txt)
+      (setf (egaf-app-tooltip-target-key app) tkey)
+      (let* ((float-all (eq egaf-tooltip-style 'floating))
+             (icon-micro (and (eq egaf-tooltip-style 'echo)
+                              (egaf--lbox-icon-only-p tip-lb)))
+             (pill-txt (cond (float-all full-txt)
+                             (icon-micro (egaf--compact-micro-tooltip full-txt))
+                             (t nil))))
+        (when (and pill-txt (not (string-empty-p pill-txt)))
+          (setf (egaf-app-tooltip-timer app)
+                (run-at-time
+                 (if icon-micro 0.58 0.48) nil
+                 (lambda ()
+                   (setf (egaf-app-tooltip-timer app) nil)
+                   (when (and (egaf-live-p app)
+                              (equal tkey (egaf-app-tooltip-target-key app))
+                              (null (assq :popup (egaf-app-overlays app))))
+                     (when-let* ((cur-lb (egaf--find-lbox-by-key (egaf-app-lbox app) tkey)))
+                       (let ((rect (list (egaf-lbox-abs-x cur-lb)
+                                         (egaf-lbox-abs-y cur-lb)
+                                         (egaf-lbox-w cur-lb)
+                                         (egaf-lbox-h cur-lb))))
+                         (egaf-overlay-set
+                          app :tooltip
+                          (lambda (style vw vh)
+                            (if (functionp egaf-tooltip-render-function)
+                                (funcall egaf-tooltip-render-function pill-txt rect style vw vh)
+                              (egaf-portal :key "egaf-rt-tooltip"
+                                           :x (nth 0 rect) :y (+ (nth 1 rect) (nth 3 rect) 6.0)
+                                           :z 260 :pointer-events 'none
+                                (egaf-text pill-txt :size 11.0))))
+                          :duration 2.2)))))))))))))
 
 (defun egaf--build-runtime-overlay-nodes (app style vw vh)
   "Evaluate active overlay slot entries on APP into concrete `egaf-node's.

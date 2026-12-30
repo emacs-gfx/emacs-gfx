@@ -622,6 +622,14 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
                                                       turnover_pct vol_ratio main_inflow amount volume
                                                       open high low amplitude_pct pe_dyn float_cap
                                                       total_cap chg_5d chg_ytd industry))))
+                      :scr_cols (vconcat
+                                 (mapcar #'symbol-name
+                                         (or (egaf-untracked (egaf-get app :scr-cols))
+                                             '(code name change_pct last change speed_pct
+                                               turnover_pct vol_ratio main_inflow amount volume
+                                               amplitude_pct open high low prev_close
+                                               pe_ttm pb roe float_cap total_cap
+                                               chg_5d ytd_pct industry in_watchlist))))
                       :f5_dock_open (if (egaf-untracked (egaf-get app :f5-dock-open t)) t :false)
                       :pulse_position (symbol-name (or (egaf-untracked (egaf-get app :pulse-position)) 'top))
                       :float_placement (let ((fp (egaf-untracked (egaf-get app :float-placement))))
@@ -943,7 +951,7 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
          (idx-bds (list '(:code "BK0500" :name "沪深300"  :kind "index" :change_pct 0.97 :leader "紫金矿业")
                         '(:code "BK0611" :name "上证50"   :kind "index" :change_pct 0.42 :leader "贵州茅台")
                         '(:code "BK0821" :name "MSCI中国" :kind "index" :change_pct 0.35 :leader "招商银行"))))
-    (list :schema 4
+    (list :schema 5
           :symbol sym
           :boards (append ind-bds reg-bds con-bds idx-bds)
           :industry_boards ind-bds
@@ -2216,23 +2224,43 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                   for idx from 0
                   for r in (append (plist-get d :watchlist) egaf-market-api--mock-extra-stocks)
                   collect
-                  (list :symbol (plist-get r :symbol)
-                        :code (replace-regexp-in-string "\\`[a-z]+_?" "" (plist-get r :symbol))
-                        :name (plist-get r :name)
-                        :market (plist-get r :market)
-                        :industry (or bname "有色/金融/科技")
-                        :last (plist-get r :last)
-                        :change_pct (plist-get r :change_pct)
-                        :amount_yi (+ 18.0 (* idx 6.5))
-                        :turnover_pct (+ 1.2 (* (mod idx 5) 2.1))
-                        :vol_ratio 1.36
-                        :inflow_wan (* (- 10 idx) 3400)
-                        :mcap_yi (+ 120.0 (* idx 380.0))
-                        :pe_ttm (+ 11.0 (* (mod idx 6) 5.5))
-                        :pb 2.85
-                        :roe (+ 12.0 (* (mod idx 5) 3.2))
-                        :ytd_pct 24.5
-                        :in_watchlist t)))
+                  (let* ((amt-yi (+ 18.0 (* idx 6.5)))
+                         (flow-w (* (- 10 idx) 3400))
+                         (mcap-y (+ 120.0 (* idx 380.0)))
+                         (pe-v (+ 11.0 (* (mod idx 6) 5.5))))
+                    (list :symbol (plist-get r :symbol)
+                          :code (replace-regexp-in-string "\\`[a-z]+_?" "" (plist-get r :symbol))
+                          :name (plist-get r :name)
+                          :market (plist-get r :market)
+                          :decimals (plist-get r :decimals)
+                          :industry (or bname (plist-get r :industry) "有色/金融/科技")
+                          :last (plist-get r :last)
+                          :prev_close (plist-get r :prev_close)
+                          :open (plist-get r :open)
+                          :high (plist-get r :high)
+                          :low (plist-get r :low)
+                          :change (plist-get r :change)
+                          :change_pct (plist-get r :change_pct)
+                          :speed_pct (or (plist-get r :speed_pct) 0.18)
+                          :amplitude_pct (or (plist-get r :amplitude_pct) 2.64)
+                          :volume (or (plist-get r :volume) 14200000)
+                          :amount (or (plist-get r :amount) (round (* amt-yi 1e8)))
+                          :amount_yi amt-yi
+                          :turnover_pct (+ 1.2 (* (mod idx 5) 2.1))
+                          :vol_ratio 1.36
+                          :main_inflow (or (plist-get r :main_inflow) (* flow-w 10000))
+                          :inflow_wan flow-w
+                          :float_cap (or (plist-get r :float_cap) (round (* mcap-y 0.82 1e8)))
+                          :total_cap (or (plist-get r :total_cap) (round (* mcap-y 1e8)))
+                          :mcap_yi mcap-y
+                          :pe_ttm pe-v
+                          :pe_dyn pe-v
+                          :pb 2.85
+                          :roe (+ 12.0 (* (mod idx 5) 3.2))
+                          :chg_5d (or (plist-get r :chg_5d) 3.45)
+                          :chg_ytd 24.5
+                          :ytd_pct 24.5
+                          :in_watchlist t))))
                 (mkt-rows
                  (cond
                   ((string-prefix-p "pat_" preset)
@@ -4965,7 +4993,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
            (raw-cached (or (cdr mem-hit) (cdr sql-hit)))
            (cached-pl (and raw-cached
                            (egaf-market-api--strip-stale-session-brief sym raw-cached)))
-           (v2-p (>= (or (plist-get cached-pl :schema) 0) 4))
+           (v2-p (>= (or (plist-get cached-pl :schema) 0) 5))
            (fresh-p (and v2-p
                          (or (and mem-hit (< (- (float-time) (car mem-hit)) 25.0))
                              (car sql-hit))))
@@ -5054,7 +5082,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                     (egaf-untracked (egaf-get app :scr-chg)) "all"))
            (turn (or (plist-get overrides :turn)
                      (egaf-untracked (egaf-get app :scr-turn)) "all"))
-           (ckey (format "scr2:%s:%s:%s:%s:%s:%s:%s"
+           (ckey (format "scr3:%s:%s:%s:%s:%s:%s:%s"
                          preset (or bcode "") (or bname "") mcap pe chg turn))
            (ds-key (if (and (equal preset "cbond")
                             (string-empty-p (or bcode ""))

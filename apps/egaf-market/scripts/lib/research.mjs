@@ -10,8 +10,9 @@ import {
 } from './storage.mjs';
 import { PATTERN_PRESETS, evaluateTechnicalPattern } from './indicators.mjs';
 import { isCnFundSym, normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
+import { normalizeProviderVolume, normalizeProviderAmount } from './units.mjs';
 import { DEFAULT_WATCHLIST, loadWatchlist, loadRealHoldingsRaw, loadAlerts } from './state-files.mjs';
-import { fetchSinaBatch, fetchTencentHkBatch, fetchQuotesMap, fetchF5Snapshot, fetchFullDayTicks } from './quotes.mjs';
+import { fetchSinaBatch, fetchTencentHkBatch, fetchQuotesMap, enrichBatchQuoteMetrics, fetchF5Snapshot, fetchFullDayTicks } from './quotes.mjs';
 import { fetchKline, fetchActiveCnUniverseSymbols } from './kline.mjs';
 import { readBrokerCredentials } from './broker-adapter.mjs';
 
@@ -83,6 +84,153 @@ async function getSinaBoardFlowMap(kind = 'industry') {
     }
   } catch { /* optional */ }
   return cacheSet(ckey, map);
+}
+
+function normalizeRegionBoardStem(raw) {
+  return String(raw || '')
+    .replace(/(?:板块|省|市|壮族自治区|回族自治区|维吾尔自治区|特别行政区|自治区)$/u, '')
+    .trim();
+}
+
+function normalizeThemeBoardStem(raw) {
+  return cleanBoardName(raw)
+    .replace(/(?:概念股|概念|行业|板块|产业)$/u, '')
+    .trim();
+}
+
+const INDEX_BOARD_SYMBOL_MAP = {
+  '沪深300': 'sh000300',
+  '上证50': 'sh000016',
+  '上证180': 'sh000010',
+  '上证380': 'sh000009',
+  '上证指数': 'sh000001',
+  '中证100': 'sh000903',
+  '中证500': 'sh000905',
+  '中证800': 'sh000906',
+  '中证1000': 'sh000852',
+  '中证2000': 'sz399303',
+  '国证2000': 'sz399303',
+  '中证全指': 'sh000985',
+  '科创50': 'sh000688',
+  '科创100': 'sh000698',
+  '深证成指': 'sz399001',
+  '深证100': 'sz399004',
+  '深证100R': 'sz399004',
+  '深证300': 'sz399007',
+  '深成500': 'sz399001',
+  '深证综指': 'sz399106',
+  '创业板指': 'sz399006',
+  '创业成份': 'sz399006',
+  '创业板综': 'sz399102',
+  '创业300': 'sz399012',
+  '创业板50': 'sz399673',
+  '央视50': 'sz399550',
+  '北证50': 'bj899050',
+};
+
+async function loadSinaAreaBoards() {
+  const hit = cacheGet('sina_boards:area', 30000);
+  if (hit) return hit;
+  try {
+    const txt = await fetchText('https://money.finance.sina.com.cn/q/view/newFLJK.php?param=area', {
+      headers: SINA_HEADERS,
+      encoding: 'gbk',
+      timeoutMs: 3600,
+    });
+    const m = txt.match(/=\s*(\{[\s\S]*\})/);
+    if (!m) return [];
+    const raw = JSON.parse(m[1]);
+    const list = [];
+    for (const [code, val] of Object.entries(raw)) {
+      const f = String(val).split(',');
+      if (f.length < 6) continue;
+      const rawName = String(f[1] || '').trim();
+      const pct = toNum(f[5]);
+      if (!rawName || pct === null) continue;
+      const stem = normalizeRegionBoardStem(rawName);
+      list.push({
+        code,
+        name: rawName,
+        stem,
+        change_pct: roundN(pct, 2),
+        leader: f[12] ? String(f[12]).trim() : '',
+      });
+    }
+    return cacheSet('sina_boards:area', list);
+  } catch {
+    return [];
+  }
+}
+
+async function resolveCoreThemeBoardPcts(boardCodeList) {
+  const out = new Map();
+  const pending = [];
+  for (const rawCode of boardCodeList) {
+    const bc = String(rawCode || '').replace(/^f10:/i, '').trim();
+    if (!bc) continue;
+    const hit = cacheGet(`f10_bd_pct:${bc}`, 60000);
+    if (hit !== null && hit !== undefined) out.set(bc, hit);
+    else if (!pending.includes(bc)) pending.push(bc);
+  }
+  if (!pending.length) return out;
+  const chunks = [];
+  for (let i = 0; i < pending.length; i += 6) {
+    chunks.push(pending.slice(i, i + 6));
+  }
+  const symsByBc = new Map();
+  const uniqueSyms = new Set();
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const inExpr = chunk
+          .map((c) => (/^\d+$/.test(c) ? c : `"${c.replace(/"/g, '')}"`))
+          .join(',');
+        const filter = encodeURIComponent(`(BOARD_CODE in (${inExpr}))`);
+        const url = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_CORETHEME_BOARDTYPE&columns=SECURITY_CODE,SECUCODE,BOARD_CODE&filter=${filter}&pageNumber=1&pageSize=200`;
+        const json = JSON.parse(await fetchText(url, { headers: EM_HEADERS, timeoutMs: 2200, retries: 0 }));
+        for (const r of json?.result?.data || []) {
+          const bc = String(r.BOARD_CODE ?? '').trim();
+          const sec = String(r.SECUCODE || '').trim().toUpperCase();
+          const c6 = String(r.SECURITY_CODE || '').trim();
+          let sym = '';
+          if (/^\d{6}\.SH$/.test(sec)) sym = `sh${sec.slice(0, 6)}`;
+          else if (/^\d{6}\.SZ$/.test(sec)) sym = `sz${sec.slice(0, 6)}`;
+          else if (/^\d{6}\.BJ$/.test(sec)) sym = `bj${sec.slice(0, 6)}`;
+          else if (/^\d{6}$/.test(c6)) sym = normalizeSync(c6);
+          if (!bc || !sym) continue;
+          let arr = symsByBc.get(bc);
+          if (!arr) {
+            arr = [];
+            symsByBc.set(bc, arr);
+          }
+          if (arr.length < 18 && !arr.includes(sym)) {
+            arr.push(sym);
+            uniqueSyms.add(sym);
+          }
+        }
+      } catch { /* optional */ }
+    })
+  );
+  if (uniqueSyms.size > 0) {
+    const qmap = await fetchQuotesMap([...uniqueSyms]).catch(() => ({}));
+    for (const [bc, arr] of symsByBc.entries()) {
+      let sum = 0;
+      let cnt = 0;
+      for (const s of arr) {
+        const p = toNum(qmap[s]?.change_pct);
+        if (p !== null) {
+          sum += p;
+          cnt++;
+        }
+      }
+      if (cnt > 0) {
+        const avg = roundN(sum / cnt, 2);
+        cacheSet(`f10_bd_pct:${bc}`, avg);
+        out.set(bc, avg);
+      }
+    }
+  }
+  return out;
 }
 
 async function loadSinaBoardsFallback(kind = 'industry') {
@@ -647,15 +795,30 @@ async function fetchTencentCnQuotesMap(symbols) {
           const f = line.slice(eq + 1).trim().replace(/^"|"$/g, '').split('~');
           if (f.length < 47) continue;
           const pe = toNum(f[39]);
-          const pb = toNum(f[46]);
+          const rawPb = toNum(f[46]);
+          const pb = rawPb !== null && rawPb !== 0 && !isCnFundSym(sym) ? rawPb : null;
+          const amtNorm = normalizeProviderAmount(sym, f[37], 'tencent-quote');
+          const volNorm = normalizeProviderVolume(sym, f[6], 'tencent-quote');
+          const fcapYi = toNum(f[44]);
+          const tcapYi = toNum(f[45]);
           out[sym] = {
             last: toNum(f[3]),
+            prev_close: toNum(f[4]),
+            open: toNum(f[5]),
+            high: toNum(f[33]),
+            low: toNum(f[34]),
             change: toNum(f[31]),
             change_pct: toNum(f[32]),
-            amount_yi: toNum(f[37]) ? roundN(toNum(f[37]) / 1e4, 2) : null,
+            volume: volNorm > 0 ? volNorm : null,
+            amount: amtNorm !== null && amtNorm > 0 ? amtNorm : null,
+            amount_yi: amtNorm !== null && amtNorm > 0 ? roundN(amtNorm / 1e8, 2) : null,
             turnover_pct: toNum(f[38]),
+            amplitude_pct: toNum(f[43]),
             pe_ttm: pe,
-            mcap_yi: toNum(f[45]),
+            pe_dyn: pe,
+            float_cap: fcapYi && fcapYi > 0 ? Math.round(fcapYi * 1e8) : null,
+            total_cap: tcapYi && tcapYi > 0 ? Math.round(tcapYi * 1e8) : null,
+            mcap_yi: tcapYi,
             pb,
             vol_ratio: toNum(f[49]),
             roe: pe && pe > 0 && pb && pb > 0 ? roundN((pb / pe) * 100, 1) : null,
@@ -731,8 +894,11 @@ async function fetchSinaMarketCenterRows(node, sort, num = 80, industryLabel = '
   if (!Array.isArray(arr) || !arr.length) return [];
   const syms = arr.map((it) => normalizeSync(it.symbol || it.code)).filter(Boolean);
   const [tcMap, flowMap] =
-    marketTag === 'CN'
-      ? await Promise.all([fetchTencentCnQuotesMap(syms), getSinaMoneyFlowMap()])
+    marketTag === 'CN' || marketTag === 'ETF'
+      ? await Promise.all([
+          fetchTencentCnQuotesMap(syms),
+          marketTag === 'CN' ? getSinaMoneyFlowMap() : Promise.resolve({}),
+        ])
       : [{}, {}];
   return arr
     .map((it) => {
@@ -744,8 +910,13 @@ async function fetchSinaMarketCenterRows(node, sort, num = 80, industryLabel = '
       const pb = tc.pb ?? toNum(it.pb);
       const mcapYi =
         tc.mcap_yi ?? (toNum(it.mktcap) ? roundN(toNum(it.mktcap, 0) / 1e4, 1) : null);
+      const nmcYi = toNum(it.nmc) ? roundN(toNum(it.nmc, 0) / 1e4, 1) : null;
       const roe =
         tc.roe ?? (pe && pe > 0 && pb && pb > 0 ? roundN((pb / pe) * 100, 1) : null);
+      const amt = tc.amount ?? (toNum(it.amount) > 0 ? toNum(it.amount) : null);
+      const vol =
+        tc.volume ??
+        (toNum(it.volume) > 0 ? normalizeProviderVolume(sym, it.volume, 'sina-quote') : null);
       return {
         symbol: sym,
         code: String(it.code || sym.replace(/^[a-z]+/i, '')),
@@ -753,14 +924,24 @@ async function fetchSinaMarketCenterRows(node, sort, num = 80, industryLabel = '
         market: marketTag,
         industry: industryLabel,
         last,
+        prev_close: tc.prev_close ?? (toNum(it.settlement) > 0 ? toNum(it.settlement) : null),
+        open: tc.open ?? (toNum(it.open) > 0 ? toNum(it.open) : null),
+        high: tc.high ?? (toNum(it.high) > 0 ? toNum(it.high) : null),
+        low: tc.low ?? (toNum(it.low) > 0 ? toNum(it.low) : null),
         change_pct: tc.change_pct ?? roundN(toNum(it.changepercent, 0), 2),
         change: tc.change ?? roundN(toNum(it.pricechange, 0), 3),
-        amount_yi: toNum(it.amount) ? roundN(toNum(it.amount, 0) / 1e8, 2) : null,
+        volume: vol,
+        amount: amt,
+        amount_yi: amt ? roundN(amt / 1e8, 2) : null,
+        amplitude_pct: tc.amplitude_pct ?? null,
         turnover_pct: tc.turnover_pct ?? roundN(toNum(it.turnoverratio), 2),
         vol_ratio: tc.vol_ratio ?? null,
         inflow_wan: flowMap[sym] ?? null,
+        float_cap: tc.float_cap ?? (nmcYi && nmcYi > 0 ? Math.round(nmcYi * 1e8) : null),
+        total_cap: tc.total_cap ?? (mcapYi && mcapYi > 0 ? Math.round(mcapYi * 1e8) : null),
         mcap_yi: mcapYi,
         pe_ttm: pe,
+        pe_dyn: pe,
         pb,
         roe,
         ytd_pct: null,
@@ -1167,6 +1348,103 @@ async function fetchConvertibleBondScreener(stateDir) {
   };
 }
 
+async function finalizeScreenerRowsTongdaxin(rawRows, wlSet) {
+  if (!Array.isArray(rawRows) || !rawRows.length) return [];
+  const rows = rawRows.map((r) => ({ ...r }));
+  // Pull base live quote for any HK/US/fallback row still missing intraday OHLC
+  const needQuoteSyms = [];
+  for (const r of rows) {
+    if (
+      r.symbol &&
+      (r.open == null || r.high == null || r.low == null || r.prev_close == null) &&
+      (r.symbol.startsWith('hk') || r.symbol.startsWith('yh_'))
+    ) {
+      needQuoteSyms.push(r.symbol);
+    }
+  }
+  if (needQuoteSyms.length) {
+    const qmap = await fetchQuotesMap(needQuoteSyms).catch(() => ({}));
+    for (const r of rows) {
+      const q = qmap[r.symbol];
+      if (!q) continue;
+      if (r.prev_close == null && q.prev_close != null) r.prev_close = q.prev_close;
+      if (r.open == null && q.open != null) r.open = q.open;
+      if (r.high == null && q.high != null) r.high = q.high;
+      if (r.low == null && q.low != null) r.low = q.low;
+      if (r.volume == null && q.volume != null) r.volume = q.volume;
+      if (r.amount == null && q.amount != null) r.amount = q.amount;
+      if (r.pe_ttm == null && (q.pe_dyn ?? q.pe) != null) r.pe_ttm = q.pe_dyn ?? q.pe;
+      if (r.mcap_yi == null && q.mcap_yi != null) r.mcap_yi = q.mcap_yi;
+      if (r.total_cap == null && q.total_cap != null) r.total_cap = q.total_cap;
+      if (r.speed_pct == null && q.speed_pct != null) r.speed_pct = q.speed_pct;
+      if (r.chg_5d == null && q.chg_5d != null) r.chg_5d = q.chg_5d;
+      if (r.ytd_pct == null && q.chg_ytd != null) r.ytd_pct = q.chg_ytd;
+      if ((!r.industry || /^(?:—|CN|HK|US|ETF)$/.test(r.industry)) && q.industry) {
+        r.industry = q.industry;
+      }
+    }
+  }
+
+  // Run shared Tongdaxin batch enrichment (`qt.gtimg.cn` + `s_pk` + `datacenter-web` industry + SQLite 5d/YTD/speed)
+  const bySym = {};
+  const syms = [];
+  for (const r of rows) {
+    if (!r.symbol) continue;
+    // Clear placeholder industry tag (`CN`/`ETF`) before enrichment so real sector fills in
+    if (/^(?:CN|HK|US|ETF)$/.test(String(r.industry || '').trim())) {
+      r._fallbackIndustry = r.industry;
+      r.industry = '';
+    }
+    bySym[r.symbol] = r;
+    syms.push(r.symbol);
+  }
+  await enrichBatchQuoteMetrics(bySym, syms);
+
+  for (const r of rows) {
+    const sym = r.symbol || '';
+    r.decimals = r.decimals ?? (isCnFundSym(sym) ? 3 : sym.startsWith('hk') ? 3 : 2);
+    if (r.amount == null && Number.isFinite(r.amount_yi) && r.amount_yi > 0) {
+      r.amount = Math.round(r.amount_yi * 1e8);
+    }
+    if (r.amount_yi == null && Number.isFinite(r.amount) && r.amount > 0) {
+      r.amount_yi = roundN(r.amount / 1e8, 2);
+    }
+    if (r.main_inflow == null && Number.isFinite(r.inflow_wan)) {
+      r.main_inflow = Math.round(r.inflow_wan * 1e4);
+    }
+    if (r.inflow_wan == null && Number.isFinite(r.main_inflow)) {
+      r.inflow_wan = roundN(r.main_inflow / 1e4, 0);
+    }
+    if (r.total_cap == null && Number.isFinite(r.mcap_yi) && r.mcap_yi > 0) {
+      r.total_cap = Math.round(r.mcap_yi * 1e8);
+    }
+    if (r.mcap_yi == null && Number.isFinite(r.total_cap) && r.total_cap > 0) {
+      r.mcap_yi = roundN(r.total_cap / 1e8, 1);
+    }
+    if (r.pe_ttm == null && Number.isFinite(r.pe_dyn)) r.pe_ttm = r.pe_dyn;
+    if (r.pe_dyn == null && Number.isFinite(r.pe_ttm)) r.pe_dyn = r.pe_ttm;
+    if (r.roe == null && Number.isFinite(r.pe_ttm) && r.pe_ttm > 0 && Number.isFinite(r.pb) && r.pb > 0) {
+      r.roe = roundN((r.pb / r.pe_ttm) * 100, 1);
+    }
+    if (r.ytd_pct == null && Number.isFinite(r.chg_ytd)) r.ytd_pct = r.chg_ytd;
+    if (r.chg_ytd == null && Number.isFinite(r.ytd_pct)) r.chg_ytd = r.ytd_pct;
+    if (
+      r.amplitude_pct == null &&
+      Number.isFinite(r.high) &&
+      Number.isFinite(r.low) &&
+      Number.isFinite(r.prev_close) &&
+      r.prev_close > 0 &&
+      r.high >= r.low
+    ) {
+      r.amplitude_pct = roundN(((r.high - r.low) / r.prev_close) * 100, 2);
+    }
+    if (!r.industry) r.industry = r._fallbackIndustry || '—';
+    delete r._fallbackIndustry;
+    if (wlSet) r.in_watchlist = wlSet.has(sym);
+  }
+  return rows;
+}
+
 async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
   const effStateDir = stateDir || getDefaultStateDir();
   const wl = loadWatchlist(effStateDir);
@@ -1330,16 +1608,30 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
       decimals: q.decimals ?? (isCnFundSym(sym) ? 3 : 2),
       industry: q.industry || '—',
       last,
+      prev_close: toNum(q.prev_close),
+      open: toNum(q.open),
+      high: toNum(q.high),
+      low: toNum(q.low),
       change_pct: roundN(pct, 2),
       change: toNum(q.change, 0),
+      speed_pct: toNum(q.speed_pct),
+      volume: toNum(q.volume),
+      amount: toNum(q.amount),
       amount_yi: q.amount ? roundN(toNum(q.amount, 0) / 1e8, 2) : null,
+      amplitude_pct: toNum(q.amplitude_pct),
       turnover_pct: turn,
       vol_ratio: toNum(q.vol_ratio) ?? hit.vol_mult,
+      main_inflow: toNum(q.main_inflow),
       inflow_wan: q.main_inflow != null ? roundN(toNum(q.main_inflow, 0) / 1e4, 0) : null,
+      float_cap: toNum(q.float_cap),
+      total_cap: toNum(q.total_cap),
       mcap_yi: mcapYi,
       pe_ttm: pe,
-      pb: null,
-      roe: null,
+      pe_dyn: pe,
+      pb: toNum(q.pb),
+      roe: toNum(q.roe),
+      chg_5d: toNum(q.chg_5d),
+      chg_ytd: toNum(q.chg_ytd),
       ytd_pct: toNum(q.chg_ytd),
       pattern_id: presetKey,
       pattern_label: hit.pattern_label,
@@ -1355,6 +1647,7 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
     });
   }
 
+  const enrichedRows = await finalizeScreenerRowsTongdaxin(rows, wlSet);
   return {
     preset: presetKey,
     pattern_mode: true,
@@ -1363,8 +1656,8 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
     strict_count: strictHits.length,
     board_code: null,
     board_name: null,
-    total: rows.length,
-    rows,
+    total: enrichedRows.length,
+    rows: enrichedRows,
   };
 }
 
@@ -1480,7 +1773,7 @@ async function fetchScreener(stateDir, params = {}) {
       ? 180
       : 80;
   const multiPage = Boolean(hasQuantFilters && !isBkBoard && cfg.market === 'CN');
-  const ckey = `scr2:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${cfg.fid}:${pz}:${multiPage ? 2 : 1}`;
+  const ckey = `scr3:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${cfg.fid}:${pz}:${multiPage ? 2 : 1}`;
   let rawRows = cacheGet(ckey, 10000);
   if (!rawRows) {
     if (isF10Board) {
@@ -1512,7 +1805,7 @@ async function fetchScreener(stateDir, params = {}) {
       }
     } else {
       try {
-        const fields = 'f12,f13,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f20,f21,f23,f24,f25,f37,f62,f100,f115';
+        const fields = 'f12,f13,f14,f2,f3,f4,f5,f6,f7,f8,f9,f10,f15,f16,f17,f18,f20,f21,f22,f23,f24,f25,f37,f62,f100,f109,f115';
         const mkUrl = (pn) =>
           `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=${pz}&po=${cfg.po}&np=1&fltt=2&invt=2&fid=${cfg.fid}&fs=${cfg.fs}&fields=${fields}`;
         const pages = await Promise.all(
@@ -1532,6 +1825,11 @@ async function fetchScreener(stateDir, params = {}) {
             const last = v(it.f2);
             if (!sym || last === null || seenSyms.has(sym)) continue;
             seenSyms.add(sym);
+            const amtRaw = v(it.f6);
+            const flowRaw = v(it.f62);
+            const fcapRaw = v(it.f21);
+            const tcapRaw = v(it.f20);
+            const peVal = v(it.f115) ?? v(it.f9);
             rawRows.push({
               symbol: sym,
               code: String(it.f12 || ''),
@@ -1539,16 +1837,30 @@ async function fetchScreener(stateDir, params = {}) {
               market: cfg.market,
               industry: it.f100 && it.f100 !== '-' ? cleanBoardName(it.f100) : boardName || cfg.market,
               last,
+              prev_close: v(it.f18),
+              open: v(it.f17),
+              high: v(it.f15),
+              low: v(it.f16),
               change_pct: v(it.f3) ?? 0,
               change: v(it.f4) ?? 0,
-              amount_yi: it.f6 && it.f6 !== '-' ? roundN(toNum(it.f6, 0) / 1e8, 2) : null,
+              speed_pct: v(it.f22),
+              volume: v(it.f5),
+              amount: amtRaw,
+              amount_yi: amtRaw !== null ? roundN(amtRaw / 1e8, 2) : null,
+              amplitude_pct: v(it.f7),
               turnover_pct: v(it.f8),
               vol_ratio: v(it.f10),
-              inflow_wan: it.f62 && it.f62 !== '-' ? roundN(toNum(it.f62, 0) / 1e4, 0) : null,
-              mcap_yi: it.f20 && it.f20 !== '-' ? roundN(toNum(it.f20, 0) / 1e8, 1) : null,
-              pe_ttm: v(it.f115) ?? v(it.f9),
+              main_inflow: flowRaw,
+              inflow_wan: flowRaw !== null ? roundN(flowRaw / 1e4, 0) : null,
+              float_cap: fcapRaw,
+              total_cap: tcapRaw,
+              mcap_yi: tcapRaw !== null ? roundN(tcapRaw / 1e8, 1) : null,
+              pe_ttm: peVal,
+              pe_dyn: peVal,
               pb: v(it.f23),
               roe: v(it.f37),
+              chg_5d: v(it.f109),
+              chg_ytd: v(it.f25),
               ytd_pct: v(it.f25),
             });
           }
@@ -1667,7 +1979,7 @@ async function fetchScreener(stateDir, params = {}) {
     filtered = [...filtered].sort((a, b) => (b.roe || 0) - (a.roe || 0));
   }
 
-  const rows = filtered.slice(0, 70).map((r) => ({ ...r, in_watchlist: wlSet.has(r.symbol) }));
+  const rows = await finalizeScreenerRowsTongdaxin(filtered.slice(0, 70), wlSet);
   const scrOut = {
     preset: presetKey,
     board_code: boardCode || (boardName ? boardName : null),
@@ -1677,10 +1989,10 @@ async function fetchScreener(stateDir, params = {}) {
     rows,
   };
   if (rows.length && !hasQuantFilters) {
-    const dsKey = `scr2:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
+    const dsKey = `scr3:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
     putCachedDataset(effStateDir, dsKey, scrOut, { scope: 'screener' });
     if (boardCode || boardName) {
-      const resolvedKey = `scr2:${presetKey}:${boardCode}:${boardName}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
+      const resolvedKey = `scr3:${presetKey}:${boardCode}:${boardName}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
       if (resolvedKey !== dsKey) {
         putCachedDataset(effStateDir, resolvedKey, scrOut, { scope: 'screener' });
       }
@@ -2056,7 +2368,7 @@ async function _fetchStockDeepBriefInner(sym, ckey, stateDir) {
   });
   if (
     dsHit?.payload &&
-    dsHit.payload.schema >= 4 &&
+    dsHit.payload.schema >= 5 &&
     (!dsHit.trade_date || dsHit.trade_date === expectedTd) &&
     Array.isArray(dsHit.payload.boards) &&
     (!isCnA || (dsHit.payload.boards.length > 0 && dsHit.payload.limit_radar != null))
@@ -2300,41 +2612,106 @@ async function _fetchStockDeepBriefInner(sym, ckey, stateDir) {
       }
     } catch { /* optional */ }
   }
-  const stillMissingPctBoards = allClassified.filter(
-    (b) => b.change_pct === null && (b.kind === 'industry' || b.kind === 'concept')
-  );
-  if (stillMissingPctBoards.length > 0) {
+  // Fill live `change_pct' across ALL 4 board categories (`industry', `region', `concept', `index')
+  // even when `push2.eastmoney.com' is unreachable on domestic ISP!
+  const missingAnyBoards = allClassified.filter((b) => b.change_pct === null);
+  if (missingAnyBoards.length > 0) {
     try {
-      const [clsInd, clsCon, sinaInd, sinaCon] = await Promise.all([
-        cacheGet('cls_boards:industry', 30000) ||
-          loadClsBoards('industry')
-            .then((arr) => cacheSet('cls_boards:industry', arr))
-            .catch(() => []),
-        cacheGet('cls_boards:concept', 30000) ||
-          loadClsBoards('concept')
-            .then((arr) => cacheSet('cls_boards:concept', arr))
-            .catch(() => []),
-        cacheGet('sina_boards:industry', 30000) ||
-          loadSinaBoardsFallback('industry')
-            .then((arr) => cacheSet('sina_boards:industry', arr))
-            .catch(() => []),
-        cacheGet('sina_boards:concept', 30000) ||
-          loadSinaBoardsFallback('concept')
-            .then((arr) => cacheSet('sina_boards:concept', arr))
-            .catch(() => []),
+      const needIndCon = missingAnyBoards.some((b) => b.kind === 'industry' || b.kind === 'concept');
+      const needArea = missingAnyBoards.some((b) => b.kind === 'region');
+      const idxSymsToFetch = [
+        ...new Set(
+          missingAnyBoards
+            .filter((b) => b.kind === 'index')
+            .map((b) => INDEX_BOARD_SYMBOL_MAP[cleanBoardName(b.name)] || INDEX_BOARD_SYMBOL_MAP[b.name])
+            .filter(Boolean)
+        ),
+      ];
+      const [clsInd, clsCon, sinaInd, sinaCon, areaList, idxQuoteMap] = await Promise.all([
+        needIndCon
+          ? cacheGet('cls_boards:industry', 30000) ||
+            loadClsBoards('industry').then((arr) => cacheSet('cls_boards:industry', arr)).catch(() => [])
+          : Promise.resolve([]),
+        needIndCon
+          ? cacheGet('cls_boards:concept', 30000) ||
+            loadClsBoards('concept').then((arr) => cacheSet('cls_boards:concept', arr)).catch(() => [])
+          : Promise.resolve([]),
+        needIndCon
+          ? cacheGet('sina_boards:industry', 30000) ||
+            loadSinaBoardsFallback('industry').then((arr) => cacheSet('sina_boards:industry', arr)).catch(() => [])
+          : Promise.resolve([]),
+        needIndCon
+          ? cacheGet('sina_boards:concept', 30000) ||
+            loadSinaBoardsFallback('concept').then((arr) => cacheSet('sina_boards:concept', arr)).catch(() => [])
+          : Promise.resolve([]),
+        needArea ? loadSinaAreaBoards() : Promise.resolve([]),
+        idxSymsToFetch.length ? fetchQuotesMap(idxSymsToFetch).catch(() => ({})) : Promise.resolve({}),
       ]);
-      const sinaPctByName = new Map();
+      const pctByExact = new Map();
+      const pctByStem = new Map();
       for (const it of [...(clsInd || []), ...(clsCon || []), ...(sinaInd || []), ...(sinaCon || [])]) {
         const nm = cleanBoardName(it?.name);
-        if (nm && toNum(it?.change_pct) !== null) {
-          sinaPctByName.set(nm, { pct: toNum(it.change_pct), leader: it.leader || '' });
+        const pct = toNum(it?.change_pct);
+        if (nm && pct !== null) {
+          if (!pctByExact.has(nm)) pctByExact.set(nm, { pct, leader: it.leader || '' });
+          const st = normalizeThemeBoardStem(nm);
+          if (st && st.length >= 2 && !pctByStem.has(st)) {
+            pctByStem.set(st, { pct, leader: it.leader || '' });
+          }
         }
       }
-      for (const b of stillMissingPctBoards) {
-        const hit = sinaPctByName.get(cleanBoardName(b.name));
-        if (hit) {
-          b.change_pct = hit.pct;
-          if (!b.leader && hit.leader) b.leader = hit.leader;
+      const areaByStem = new Map();
+      for (const ar of areaList || []) {
+        if (ar.stem && toNum(ar.change_pct) !== null) {
+          areaByStem.set(ar.stem, { pct: toNum(ar.change_pct), leader: ar.leader || '' });
+        }
+      }
+      for (const b of missingAnyBoards) {
+        const cnm = cleanBoardName(b.name);
+        if (b.kind === 'region') {
+          const hit = areaByStem.get(normalizeRegionBoardStem(cnm));
+          if (hit) {
+            b.change_pct = hit.pct;
+            if (!b.leader && hit.leader) b.leader = hit.leader;
+          }
+        } else if (b.kind === 'index') {
+          const isym = INDEX_BOARD_SYMBOL_MAP[cnm] || INDEX_BOARD_SYMBOL_MAP[b.name];
+          const iq = isym ? idxQuoteMap[isym] : null;
+          if (iq && toNum(iq.change_pct) !== null) {
+            b.change_pct = roundN(toNum(iq.change_pct), 2);
+          }
+        } else {
+          const hit = pctByExact.get(cnm) || pctByStem.get(normalizeThemeBoardStem(cnm));
+          if (hit) {
+            b.change_pct = hit.pct;
+            if (!b.leader && hit.leader) b.leader = hit.leader;
+          }
+        }
+      }
+      // Constituent-quote fallback via Eastmoney DataCenter `RPT_F10_CORETHEME_BOARDTYPE'
+      // for any visible board/concept/style-index (e.g. `电池', `小米汽车', `茅指数', `富时罗素', `MSCI中国')
+      // still lacking an upstream index quote!
+      const priorityTargets = [
+        ...industryBoards,
+        ...regionBoards,
+        ...indexBoards,
+        ...conceptBoards.slice(0, 36),
+      ].filter((b) => b.change_pct === null);
+      if (priorityTargets.length > 0) {
+        const bcPairs = [];
+        for (const b of priorityTargets) {
+          const sb = ssbkByName.get(cleanBoardName(b.name)) || ssbkByName.get(b.name);
+          const bc = String(
+            sb?.BOARD_CODE || (/^f10:(.+)$/i.test(String(b.code || '')) ? String(b.code).slice(4) : '')
+          ).trim();
+          if (bc) bcPairs.push([b, bc]);
+        }
+        if (bcPairs.length > 0) {
+          const bcMap = await resolveCoreThemeBoardPcts(bcPairs.map((p) => p[1]));
+          for (const [b, bc] of bcPairs) {
+            const p = bcMap.get(bc);
+            if (p !== undefined && p !== null) b.change_pct = p;
+          }
         }
       }
     } catch { /* optional */ }
@@ -2806,7 +3183,7 @@ async function _fetchStockDeepBriefInner(sym, ckey, stateDir) {
   }
 
   const out = {
-    schema: 4,
+    schema: 5,
     symbol: sym,
     trade_date: expectedTd,
     boards,
@@ -3450,7 +3827,7 @@ async function _fetchF9ProfileInner(sym, ckey, stateDir) {
   ]);
 
   const out = {
-    schema: 4,
+    schema: 5,
     symbol: sym,
     quote,
     f5,

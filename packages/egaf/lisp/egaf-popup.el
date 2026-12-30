@@ -687,52 +687,157 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
   "Two warm hidden child-frame popup slots per parent frame.")
 
 (defvar egaf--popup-scrim-timers (make-hash-table :test #'eq :weakness 'key)
-  "Pending next-frame `:popup-scrim' mount timers keyed by `egaf-popup'.")
+  "Legacy weak table retained for cleanup compatibility.")
+
+(defvar egaf--popup-resize-specs (make-hash-table :test #'eq :weakness 'key)
+  "Weak table mapping resizable `egaf-popup' handles to perimeter resize specs.")
+
+(defun egaf--popup-flush-scrim-now (scrim)
+  "Flush SCRIM app's GPU scene synchronously inside an active sync batch."
+  (when (and (egaf-live-p scrim)
+             (not (egaf-app-headless scrim))
+             (egaf-app-dirty scrim))
+    (egaf--flush-app scrim)))
+
+(defun egaf--popup-wrap-resizable-render (popup inner-render)
+  "Wrap INNER-RENDER with 8 invisible OS-frame perimeter resize hit zones."
+  (let ((drag-state (list nil)))
+    (lambda (papp st vw vh)
+      (let* ((spec (gethash popup egaf--popup-resize-specs))
+             (en (plist-get spec :enabled))
+             (body (funcall inner-render papp st vw vh)))
+        (if (not en)
+            body
+          (let* ((edge-t 5.5)
+                 (cor-t 11.0)
+                 (mk-zone
+                  (lambda (dir cur &rest pos-props)
+                    (let ((west-p (memq dir '(w nw sw)))
+                          (east-p (memq dir '(e ne se)))
+                          (north-p (memq dir '(n nw ne)))
+                          (south-p (memq dir '(s sw se))))
+                      (apply
+                       #'egaf-box
+                       :key (format "egaf-pop-rz-%s" dir)
+                       :id (intern (format "egaf-popup-resize-%s" dir))
+                       :position 'absolute
+                       :cursor cur
+                       :on-drag
+                       (lambda (ev)
+                         (when (egaf-popup-live-p popup)
+                           (let* ((sp (gethash popup egaf--popup-resize-specs))
+                                  (min-w (max 160 (round (or (plist-get sp :min-width) 240))))
+                                  (min-h (max 120 (round (or (plist-get sp :min-height) 180))))
+                                  (max-w (max min-w (round (or (plist-get sp :max-width) 1400))))
+                                  (max-h (max min-h (round (or (plist-get sp :max-height) 1200))))
+                                  (on-rz (plist-get sp :on-resize))
+                                  (phase (plist-get ev :phase))
+                                  (cframe (egaf-popup-frame popup))
+                                  (parent (egaf-popup-parent-frame popup))
+                                  (sc (max 0.5 (egaf-scale parent (egaf-app-scale-spec papp)))))
+                             (pcase phase
+                               ('start
+                                (let* ((mpos (ignore-errors (mouse-absolute-pixel-position)))
+                                       (fpos (if (and (framep cframe) (frame-live-p cframe))
+                                                 (frame-position cframe)
+                                               '(0 . 0)))
+                                       (w0 (float (egaf-popup-width popup)))
+                                       (h0 (float (egaf-popup-height popup)))
+                                       (pw0 (if (and (framep cframe) (frame-live-p cframe))
+                                                (frame-pixel-width cframe)
+                                              (round (* w0 sc))))
+                                       (ph0 (if (and (framep cframe) (frame-live-p cframe))
+                                                (frame-pixel-height cframe)
+                                              (round (* h0 sc)))))
+                                  (setcar drag-state
+                                          (list w0 h0 (car fpos) (cdr fpos) pw0 ph0
+                                                (car-safe mpos) (cdr-safe mpos)))))
+                               ((or 'move 'end)
+                                (let* ((anc (or (car drag-state)
+                                                (list (float (egaf-popup-width popup))
+                                                      (float (egaf-popup-height popup))
+                                                      0 0
+                                                      (round (* (egaf-popup-width popup) sc))
+                                                      (round (* (egaf-popup-height popup) sc))
+                                                      nil nil)))
+                                       (w0 (nth 0 anc)) (h0 (nth 1 anc))
+                                       (fx0 (nth 2 anc)) (fy0 (nth 3 anc))
+                                       (pw0 (nth 4 anc)) (ph0 (nth 5 anc))
+                                       (sx0 (nth 6 anc)) (sy0 (nth 7 anc))
+                                       (mpos (ignore-errors (mouse-absolute-pixel-position)))
+                                       (use-abs (and (numberp sx0) (numberp sy0)
+                                                     (numberp (car-safe mpos))
+                                                     (numberp (cdr-safe mpos))
+                                                     (or (/= (car mpos) sx0)
+                                                         (/= (cdr mpos) sy0))))
+                                       (dw (if use-abs
+                                               (/ (float (- (car mpos) sx0)) sc)
+                                             (float (or (plist-get ev :dx) 0.0))))
+                                       (dh (if use-abs
+                                               (/ (float (- (cdr mpos) sy0)) sc)
+                                             (float (or (plist-get ev :dy) 0.0))))
+                                       (raw-w (cond (east-p (+ w0 dw))
+                                                    (west-p (- w0 dw))
+                                                    (t w0)))
+                                       (raw-h (cond (south-p (+ h0 dh))
+                                                    (north-p (- h0 dh))
+                                                    (t h0)))
+                                       (nw (max min-w (min max-w (round raw-w))))
+                                       (nh (max min-h (min max-h (round raw-h))))
+                                       (npw (round (* (float nw) sc)))
+                                       (nph (round (* (float nh) sc)))
+                                       (nx (if west-p (- (+ fx0 pw0) npw) fx0))
+                                       (ny (if north-p (- (+ fy0 ph0) nph) fy0))
+                                       (next-plc (if (and (framep cframe) (frame-live-p cframe))
+                                                     (cons nx ny)
+                                                   (egaf-popup-placement popup))))
+                                  (egaf-popup-resize popup nw nh next-plc)
+                                  (when (eq phase 'end)
+                                    (setcar drag-state nil))
+                                  (when (functionp on-rz)
+                                    (funcall on-rz popup nw nh
+                                             (egaf-popup-placement popup) phase))))))))
+                       pos-props)))))
+            (egaf-zstack :key 'egaf-popup-rz-host :width 'fill :height 'fill
+              body
+              (funcall mk-zone 'n 'ns-resize :top 0.0 :left cor-t :right cor-t :height edge-t)
+              (funcall mk-zone 's 'ns-resize :bottom 0.0 :left cor-t :right cor-t :height edge-t)
+              (funcall mk-zone 'w 'ew-resize :left 0.0 :top cor-t :bottom cor-t :width edge-t)
+              (funcall mk-zone 'e 'ew-resize :right 0.0 :top cor-t :bottom cor-t :width edge-t)
+              (funcall mk-zone 'nw 'move :top 0.0 :left 0.0 :width cor-t :height cor-t)
+              (funcall mk-zone 'ne 'move :top 0.0 :right 0.0 :width cor-t :height cor-t)
+              (funcall mk-zone 'sw 'move :bottom 0.0 :left 0.0 :width cor-t :height cor-t)
+              (funcall mk-zone 'se 'move :bottom 0.0 :right 0.0 :width cor-t :height cor-t))))))))
 
 (defun egaf--popup-cancel-scrim-timer (popup)
-  "Cancel any pending deferred `:popup-scrim' timer for POPUP."
+  "Cancel any pending `:popup-scrim' timer for POPUP."
   (when-let* ((old-stm (gethash popup egaf--popup-scrim-timers)))
     (when (timerp old-stm)
       (ignore-errors (cancel-timer old-stm)))
     (remhash popup egaf--popup-scrim-timers)))
 
-(defun egaf--popup-mount-scrim (popup &optional immediate)
-  "Mount `:popup-scrim' backdrop on POPUP's `:scrim-app' when eligible.
-When IMMEDIATE is non-nil (or POPUP has no OS child frame), mount synchronously."
+(defun egaf--popup-mount-scrim (popup &optional _immediate)
+  "Mount `:popup-scrim' backdrop synchronously on POPUP's `:scrim-app'."
   (egaf--popup-cancel-scrim-timer popup)
   (let ((eff-scrim (egaf-popup-scrim-app popup))
         (eff-close-outside (egaf-popup-close-on-outside-click popup)))
     (when (and (egaf-live-p eff-scrim)
                (not (egaf-popup-modeless popup))
-               (not (egaf-popup-suspended-p popup)))
-      (let ((mount-fn
-             (lambda ()
-               (when (and (egaf-popup-open-p popup)
-                          (not (egaf-popup-suspended-p popup))
-                          (egaf-live-p eff-scrim))
-                 (egaf-overlay-set
-                  eff-scrim :popup-scrim
-                  (lambda (st _vw _vh)
-                    (let ((bd (if (plist-member (egaf-app-style-overrides eff-scrim) :scrim)
-                                  (plist-get st :scrim)
-                                (egaf--resolve-scrim (plist-get st :scrim)
-                                                     (plist-get st :dark)))))
-                      (egaf-portal
-                       :key "egaf-rt-popup-scrim" :placement 'center :z 228
-                       :backdrop bd
-                       :on-dismiss (when eff-close-outside
-                                     (lambda (_ev) (egaf-popup-abort popup)))
-                       (egaf-box :width 1.0 :height 1.0)))))))))
-        (if (or immediate noninteractive (not (egaf-popup-frame popup)))
-            (funcall mount-fn)
-          ;; Defer host-app scrim backdrop by 1 frame so opening the native
-          ;; child-frame popup never couples with a full host-app relayout!
-          (puthash popup
-                   (run-at-time 0.016 nil
-                                (lambda ()
-                                  (remhash popup egaf--popup-scrim-timers)
-                                  (funcall mount-fn)))
-                   egaf--popup-scrim-timers))))))
+               (not (egaf-popup-suspended-p popup))
+               (egaf-popup-open-p popup))
+      (egaf-overlay-set
+       eff-scrim :popup-scrim
+       (lambda (st _vw _vh)
+         (let ((bd (if (plist-member (egaf-app-style-overrides eff-scrim) :scrim)
+                       (plist-get st :scrim)
+                     (egaf--resolve-scrim (plist-get st :scrim)
+                                          (plist-get st :dark)))))
+           (egaf-portal
+            :key "egaf-rt-popup-scrim" :placement 'center :z 228
+            :backdrop bd
+            :on-dismiss (when eff-close-outside
+                          (lambda (_ev) (egaf-popup-abort popup)))
+            (egaf-box :width 1.0 :height 1.0))))))))
 
 (defun egaf--popup-on-minibuffer-setup ()
   "Suspend open modal `egaf-popup' child-frames so minibuffer UIs are unoccluded.
@@ -760,6 +865,7 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
                 (setq touched t))
               (when (egaf-live-p scrim)
                 (ignore-errors (egaf-overlay-clear scrim :popup-scrim))
+                (egaf--popup-flush-scrim-now scrim)
                 (setq touched t))))
            ((and (egaf-popup-frame pop)
                  (frame-live-p (egaf-popup-frame pop))
@@ -789,6 +895,7 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
                   (parent (egaf-popup-parent-frame pop))
                   (win (egaf-popup-source-window pop)))
               (egaf--popup-mount-scrim pop t)
+              (egaf--popup-flush-scrim-now (egaf-popup-scrim-app pop))
               (if (and (framep cframe) (frame-live-p cframe))
                   (progn
                     (egaf--popup-position-frame pop win)
@@ -936,6 +1043,8 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
                                 on-outside-click on-close
                                 (close-on-outside-click t)
                                 modeless
+                                resizable (min-width 240) (min-height 180)
+                                (max-width 1400) (max-height 1200) on-resize
                                 scrim-app backend headless parent-frame)
   "Open or reuse a floating `child-frame' EGAF popup named NAME.
 RENDER is `(lambda (app style width height) -> egaf-node)'.
@@ -1113,30 +1222,41 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
             (egaf-popup-read-aborted popup) nil
             (egaf-popup-suspended-p popup) suspend-now
             (egaf-popup-open-p popup) t)
-      (egaf--popup-mount-scrim popup mock-p)
-      (when (and suspend-now (not (timerp egaf--popup-minibuffer-restore-timer)))
-        (setq egaf--popup-minibuffer-restore-timer
-              (run-at-time 0 nil #'egaf--popup-restore-after-minibuffer)))
-      (unless (eq (egaf-app-render-fn app) render)
-        (clrhash (egaf-app-instances app))
-        (clrhash (egaf-app-scroll-offsets app))
-        (clrhash (egaf-app-editable-map app))
-        (setf (egaf-app-focused-id app) nil
-              (egaf-app-hovered-key app) nil
-              (egaf-app-hovered-keys app) nil
-              (egaf-app-hovered-id app) nil
-              (egaf-app-hovered-lbox app) nil
-              (egaf-app-active-key app) nil))
-      (setf (egaf-app-render-fn app) render
-            (egaf-app-scale-spec app) eff-scale
-            (egaf-app-width app) (float width)
-            (egaf-app-height app) (float height)
-            (egaf-app-palette-spec app) eff-pal
-            (egaf-app-aesthetic-spec app) eff-aes
-            (egaf-app-typography-spec app) eff-typo
-            (egaf-app-style-overrides app) eff-ovr
-            (egaf-app-style app) resolved-style
-            (egaf-app-root-dirty app) t)
+      (egaf--popup-mount-scrim popup t)
+      (if resizable
+          (puthash popup
+                   (list :enabled t
+                         :min-width min-width :min-height min-height
+                         :max-width max-width :max-height max-height
+                         :on-resize on-resize)
+                   egaf--popup-resize-specs)
+        (remhash popup egaf--popup-resize-specs))
+      (let ((eff-render (if resizable
+                            (egaf--popup-wrap-resizable-render popup render)
+                          render)))
+        (when (and suspend-now (not (timerp egaf--popup-minibuffer-restore-timer)))
+          (setq egaf--popup-minibuffer-restore-timer
+                (run-at-time 0 nil #'egaf--popup-restore-after-minibuffer)))
+        (unless (eq (egaf-app-render-fn app) eff-render)
+          (clrhash (egaf-app-instances app))
+          (clrhash (egaf-app-scroll-offsets app))
+          (clrhash (egaf-app-editable-map app))
+          (setf (egaf-app-focused-id app) nil
+                (egaf-app-hovered-key app) nil
+                (egaf-app-hovered-keys app) nil
+                (egaf-app-hovered-id app) nil
+                (egaf-app-hovered-lbox app) nil
+                (egaf-app-active-key app) nil))
+        (setf (egaf-app-render-fn app) eff-render
+              (egaf-app-scale-spec app) eff-scale
+              (egaf-app-width app) (float width)
+              (egaf-app-height app) (float height)
+              (egaf-app-palette-spec app) eff-pal
+              (egaf-app-aesthetic-spec app) eff-aes
+              (egaf-app-typography-spec app) eff-typo
+              (egaf-app-style-overrides app) eff-ovr
+              (egaf-app-style app) resolved-style
+              (egaf-app-root-dirty app) t))
       (when (and (egaf-app-canvas app)
                  (egfx-live-p (egaf-app-canvas app))
                  canvas-bg)
@@ -1165,6 +1285,9 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
       (if (and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
           (let ((cframe (egaf-popup-frame popup)))
             (egfx-with-sync-inhibited
+              (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
+                (egaf--popup-flush-scrim-now prev-scrim))
+              (egaf--popup-flush-scrim-now eff-scrim)
               (egaf--popup-position-frame popup win)
               (egaf-refresh app)
               (if suspend-now
@@ -1180,9 +1303,16 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                   (select-window win)))
               (when (fboundp 'egfx-refresh)
                 (egfx-refresh (frame-root-window cframe))
+                (when (and (egaf-live-p eff-scrim)
+                           (window-live-p (egaf-app-window eff-scrim))
+                           (not (eq (egaf-app-window eff-scrim) win)))
+                  (egfx-refresh (egaf-app-window eff-scrim)))
                 (when (window-live-p win)
                   (egfx-refresh win)))))
         ;; Mock / headless resize synchronization.
+        (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
+          (egaf--popup-flush-scrim-now prev-scrim))
+        (egaf--popup-flush-scrim-now eff-scrim)
         (let ((cv (egaf-canvas-of app))
               (sc (egaf-scale parent eff-scale)))
           (setf (egaf-app-cached-scale app) sc)
@@ -1281,7 +1411,8 @@ When ABORT is non-nil, pass non-nil ABORT to POPUP's `:on-close' callback."
         (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
           (make-frame-invisible frame t))
         (when (egaf-live-p scrim)
-          (ignore-errors (egaf-overlay-clear scrim :popup-scrim)))
+          (ignore-errors (egaf-overlay-clear scrim :popup-scrim))
+          (egaf--popup-flush-scrim-now scrim))
         (when was-open
           (egaf--popup-dismiss-tooltip t)
           (when (and (null egaf--popup-stack) (framep parent) (frame-live-p parent))

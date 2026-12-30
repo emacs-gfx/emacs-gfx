@@ -960,22 +960,24 @@ async function fetchCnIndustryLabelsBatch(cnEquities) {
   }
   if (!missing.length) return;
   try {
-    const secucodes = missing
-      .slice(0, 50)
-      .map((s) => `"${s.slice(2)}.${s.slice(0, 2).toUpperCase()}"`)
-      .join(',');
-    const filter = encodeURIComponent(`(SECUCODE in (${secucodes}))`);
-    const u = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,EM2016&filter=${filter}&pageSize=50`;
-    const j = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 2200, retries: 0 }));
-    for (const row of j?.result?.data || []) {
-      const sc = String(row?.SECUCODE || '');
-      const m = sc.match(/^(\d{6})\.(SH|SZ|BJ)$/i);
-      if (!m) continue;
-      const sym = `${m[2].toLowerCase()}${m[1]}`;
-      const rawInd = String(row?.EM2016 || '').trim();
-      if (rawInd) {
-        const parts = rawInd.split('-').map((x) => x.trim()).filter(Boolean);
-        _cnIndustryCache.set(sym, parts[parts.length - 1] || rawInd);
+    for (let i = 0; i < missing.length; i += 50) {
+      const batch = missing.slice(i, i + 50);
+      const secucodes = batch
+        .map((s) => `"${s.slice(2)}.${s.slice(0, 2).toUpperCase()}"`)
+        .join(',');
+      const filter = encodeURIComponent(`(SECUCODE in (${secucodes}))`);
+      const u = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_BASIC_ORGINFO&columns=SECUCODE,EM2016&filter=${filter}&pageSize=50`;
+      const j = JSON.parse(await fetchText(u, { headers: EM_HEADERS, timeoutMs: 2200, retries: 0 }));
+      for (const row of j?.result?.data || []) {
+        const sc = String(row?.SECUCODE || '');
+        const m = sc.match(/^(\d{6})\.(SH|SZ|BJ)$/i);
+        if (!m) continue;
+        const sym = `${m[2].toLowerCase()}${m[1]}`;
+        const rawInd = String(row?.EM2016 || '').trim();
+        if (rawInd) {
+          const parts = rawInd.split('-').map((x) => x.trim()).filter(Boolean);
+          _cnIndustryCache.set(sym, parts[parts.length - 1] || rawInd);
+        }
       }
     }
   } catch { /* best-effort */ }
@@ -1067,9 +1069,27 @@ async function enrichBatchQuoteMetrics(out, symbols) {
             const amp = toNum(f[43]);
             const fcapYi = toNum(f[44]);
             const tcapYi = toNum(f[45]);
+            const rawPb = toNum(f[46]);
+            const pb = rawPb !== null && rawPb !== 0 && !isCnFundSym(key) ? rawPb : null;
             const vr = toNum(f[49]);
+            const prev = toNum(f[4]);
+            const openPx = toNum(f[5]);
+            const highPx = toNum(f[33]);
+            const lowPx = toNum(f[34]);
+            const volNorm = normalizeProviderVolume(key, f[6], 'tencent-quote');
+            const amtNorm = normalizeProviderAmount(key, f[37], 'tencent-quote');
+            if (prev !== null && prev > 0) ext.prev_close = prev;
+            if (openPx !== null && openPx > 0) ext.open = openPx;
+            if (highPx !== null && highPx > 0) ext.high = highPx;
+            if (lowPx !== null && lowPx > 0) ext.low = lowPx;
+            if (volNorm > 0) ext.volume = volNorm;
+            if (amtNorm !== null && amtNorm > 0) ext.amount = amtNorm;
             if (turn !== null) ext.turnover_pct = turn;
             if (pe !== null) ext.pe_dyn = pe;
+            if (pb !== null) ext.pb = pb;
+            if (pe !== null && pe > 0 && pb !== null && pb > 0) {
+              ext.roe = roundN((pb / pe) * 100, 1);
+            }
             if (amp !== null) ext.amplitude_pct = amp;
             if (fcapYi !== null && fcapYi > 0) ext.float_cap = Math.round(fcapYi * 1e8);
             if (tcapYi !== null && tcapYi > 0) ext.total_cap = Math.round(tcapYi * 1e8);
@@ -2123,6 +2143,6 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
 
 export {
   isCnEquityLotHands, parseSinaRow, parseSinaOrderBook, guardFreshQuote, fetchSinaBatch, fetchTencentHkBatch, fetchYahooSingle,
-  fetchTencentUsBatch, fetchSinaFxQuote, fetchQuotesMap, searchWithLiveQuotes, fetchF5Snapshot,
+  fetchTencentUsBatch, fetchSinaFxQuote, fetchQuotesMap, enrichBatchQuoteMetrics, searchWithLiveQuotes, fetchF5Snapshot,
   fetchFastQuoteAndBook, fetchFullDayTicks,
 };

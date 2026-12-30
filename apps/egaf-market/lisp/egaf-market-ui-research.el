@@ -515,7 +515,443 @@ unreadable skinny slivers."
          (nreverse cmds))))))
 
 
-;;;; Workspace 2 (`screener'): Eastmoney Market Browser & Multi-Factor Screener
+;;;; Workspace 2 (`screener'): Eastmoney & Tongdaxin 25-Column Screener
+
+(defconst egaf-market-ui--screener-column-catalog
+  '((code          :title "代码"     :w (:minmax 64.0 (:fr 0.74)) :align left   :prio 4  :sort code)
+    (name          :title "名称"     :w (:minmax 88.0 (:fr 1.12)) :align left   :prio 1  :sort name)
+    (change_pct    :title "涨幅"     :w (:minmax 70.0 (:fr 0.86)) :align right  :prio 2  :sort pct)
+    (last          :title "现价"     :w (:minmax 76.0 (:fr 1.04)) :align right  :prio 3  :sort last)
+    (change        :title "涨跌"     :w (:minmax 62.0 (:fr 0.76)) :align right  :prio 8  :sort change)
+    (speed_pct     :title "涨速"     :w (:minmax 62.0 (:fr 0.74)) :align right  :prio 20 :sort speed)
+    (turnover_pct  :title "换手%"    :w (:minmax 66.0 (:fr 0.80)) :align right  :prio 6  :sort turn)
+    (vol_ratio     :title "量比"     :w (:minmax 58.0 (:fr 0.70)) :align right  :prio 7  :sort vratio)
+    (main_inflow   :title "主力净额" :w (:minmax 80.0 (:fr 0.96)) :align right  :prio 5  :sort flow)
+    (amount        :title "成交额"   :w (:minmax 76.0 (:fr 0.90)) :align right  :prio 9  :sort amt)
+    (volume        :title "总手"     :w (:minmax 72.0 (:fr 0.86)) :align right  :prio 23 :sort vol)
+    (amplitude_pct :title "振幅%"    :w (:minmax 62.0 (:fr 0.76)) :align right  :prio 13 :sort amp)
+    (open          :title "今开"     :w (:minmax 64.0 (:fr 0.78)) :align right  :prio 17 :sort open)
+    (high          :title "最高"     :w (:minmax 64.0 (:fr 0.78)) :align right  :prio 18 :sort high)
+    (low           :title "最低"     :w (:minmax 64.0 (:fr 0.78)) :align right  :prio 19 :sort low)
+    (prev_close    :title "昨收"     :w (:minmax 64.0 (:fr 0.78)) :align right  :prio 24 :sort prev)
+    (pe_ttm        :title "市盈(动)" :w (:minmax 68.0 (:fr 0.82)) :align right  :prio 12 :sort pe)
+    (pb            :title "市净PB"   :w (:minmax 60.0 (:fr 0.74)) :align right  :prio 16 :sort pb)
+    (roe           :title "ROE%"     :w (:minmax 64.0 (:fr 0.78)) :align right  :prio 15 :sort roe)
+    (float_cap     :title "流通值"   :w (:minmax 76.0 (:fr 0.90)) :align right  :prio 14 :sort fcap)
+    (total_cap     :title "总市值"   :w (:minmax 78.0 (:fr 0.94)) :align right  :prio 10 :sort mcap)
+    (chg_5d        :title "5日%"     :w (:minmax 64.0 (:fr 0.76)) :align right  :prio 21 :sort chg5)
+    (ytd_pct       :title "年内%"    :w (:minmax 66.0 (:fr 0.78)) :align right  :prio 22 :sort ytd)
+    (industry      :title "所属行业" :w (:minmax 82.0 (:fr 1.00)) :align left   :prio 11 :sort ind)
+    (in_watchlist  :title "自选"     :w 46.0  :align center :prio 1))
+  "25-column Tongdaxin real-time tape & fundamental catalog for `选股'.")
+
+(defun egaf-market-ui--open-screener-columns-menu (app ev)
+  "Open multi-column visibility customization menu for `选股' table."
+  (let* ((default-cols (mapcar #'car egaf-market-ui--screener-column-catalog))
+         (cur (or (egaf-untracked (egaf-get app :scr-cols)) default-cols)))
+    (egaf-ui-popup-menu
+     app ev
+     (append
+      (mapcar
+       (lambda (ent)
+         (let* ((ck (car ent))
+                (pl (cdr ent))
+                (ttl (plist-get pl :title))
+                (locked (memq ck '(name change_pct last in_watchlist)))
+                (on-p (or locked (memq ck cur))))
+           (list (format "%s %s%s"
+                         (if on-p "✓" "  ")
+                         ttl
+                         (if locked " (必选)" ""))
+                 (lambda (_e)
+                   (unless locked
+                     (let ((nxt (if (memq ck cur)
+                                    (delq ck (copy-sequence cur))
+                                  (cl-remove-if-not
+                                   (lambda (k) (or (eq k ck) (memq k cur)))
+                                   default-cols))))
+                       (egaf-set app :scr-cols nxt)
+                       (egaf-market-api-save-settings-async app)))))))
+       egaf-market-ui--screener-column-catalog)
+      `(separator
+        ("恢复默认全套通达信选股列"
+         ,(lambda (_e)
+            (egaf-set app :scr-cols (copy-sequence default-cols))
+            (egaf-market-api-save-settings-async app))))))))
+
+(defun egaf-market-ui--build-screener-columns (app st vw &optional _rows)
+  "Build priority-budget-fitted Tongdaxin 25-column descriptors fitting VW."
+  (let* ((txt-col (egaf-style-get st :text))
+         (sec-col (egaf-style-get st :text-secondary))
+         (mut-col (egaf-style-get st :text-muted))
+         (up-col (egaf-market-ui--up-color app st))
+         (dn-col (egaf-market-ui--down-color app st))
+         (default-cols (mapcar #'car egaf-market-ui--screener-column-catalog))
+         (enabled (or (egaf-get app :scr-cols) default-cols))
+         (col-min-w
+          (lambda (w)
+            (cond ((numberp w) (float w))
+                  ((and (consp w) (eq (car w) :minmax) (numberp (nth 1 w)))
+                   (float (nth 1 w)))
+                  (t 60.0))))
+         (raw-avail (max 280.0 (- (float vw) 26.0)))
+         (budget (if (>= (float vw) 1520.0) (- raw-avail 110.0) raw-avail))
+         (used-w 0.0)
+         (fitted-keys
+          (let ((acc nil)
+                (by-prio
+                 (sort (cl-remove-if-not
+                        (lambda (ent)
+                          (let ((ck (car ent)))
+                            (or (memq ck '(name change_pct last in_watchlist))
+                                (memq ck enabled))))
+                        (copy-sequence egaf-market-ui--screener-column-catalog))
+                       (lambda (a b)
+                         (< (or (plist-get (cdr a) :prio) 99)
+                            (or (plist-get (cdr b) :prio) 99))))))
+            (dolist (ent by-prio)
+              (let* ((ck (car ent))
+                     (mw (funcall col-min-w (plist-get (cdr ent) :w))))
+                (when (or (memq ck '(name change_pct last in_watchlist))
+                          (<= (+ used-w mw) budget))
+                  (setq used-w (+ used-w mw))
+                  (push ck acc))))
+            acc))
+         (px-col-fn
+          (lambda (val row)
+            (let ((prev (plist-get row :prev_close)))
+              (cond ((not (and (numberp val) (numberp prev) (> prev 0))) txt-col)
+                    ((> val (+ prev 1e-4)) up-col)
+                    ((< val (- prev 1e-4)) dn-col)
+                    (t txt-col)))))
+         (row-amt
+          (lambda (r)
+            (or (plist-get r :amount)
+                (and (numberp (plist-get r :amount_yi))
+                     (> (plist-get r :amount_yi) 0)
+                     (* (plist-get r :amount_yi) 1e8)))))
+         (row-flow
+          (lambda (r)
+            (cond ((numberp (plist-get r :main_inflow)) (plist-get r :main_inflow))
+                  ((numberp (plist-get r :inflow_wan)) (* (plist-get r :inflow_wan) 1e4)))))
+         (row-tcap
+          (lambda (r)
+            (or (plist-get r :total_cap)
+                (and (numberp (plist-get r :mcap_yi))
+                     (> (plist-get r :mcap_yi) 0)
+                     (* (plist-get r :mcap_yi) 1e8)))))
+         (row-pe
+          (lambda (r)
+            (or (plist-get r :pe_dyn) (plist-get r :pe_ttm))))
+         (row-ytd
+          (lambda (r)
+            (or (plist-get r :ytd_pct) (plist-get r :chg_ytd)))))
+    (delq
+     nil
+     (mapcar
+      (lambda (ent)
+        (let* ((ck (car ent))
+               (pl (cdr ent)))
+          (when (memq ck fitted-keys)
+            (let ((kw (intern (concat ":" (symbol-name ck))))
+                  (ttl (plist-get pl :title))
+                  (w (plist-get pl :w))
+                  (al (plist-get pl :align))
+                  (sk (plist-get pl :sort)))
+              (append
+               (list :key kw :title ttl :width w :align al
+                     :mono (eq al 'right))
+               (when sk (list :sort-key sk))
+               (when (eq ck 'name)
+                 (list :header-id 'mkt-scr-hdr-name :weight 'bold))
+               (pcase ck
+                 ('code
+                  (list :color (lambda (_v _r _s) sec-col)))
+                 ('name
+                  nil)
+                 ('change_pct
+                  (list :weight 'bold
+                        :format (lambda (v _r) (egaf-market-ui--fmt-pct v))
+                        :color (lambda (v _r _s) (egaf-market-ui--delta-color app st v))))
+                 ('last
+                  (list :weight 'bold
+                        :format (lambda (v r)
+                                  (egaf-market-ui--fmt-price v (plist-get r :decimals)))
+                        :color (lambda (_v r _s)
+                                 (egaf-market-ui--delta-color app st (plist-get r :change_pct)))))
+                 ('change
+                  (list :format (lambda (v r)
+                                  (if (numberp v)
+                                      (egaf-market-ui--fmt-delta
+                                       v (plist-get r :last)
+                                       (egaf-market-ui--price-decimals
+                                        (plist-get r :last) (plist-get r :decimals)))
+                                    "—"))
+                        :color (lambda (v _r _s)
+                                 (if (numberp v)
+                                     (egaf-market-ui--delta-color app st v)
+                                   mut-col))))
+                 ('speed_pct
+                  (list :format (lambda (v _r) (if (numberp v) (egaf-market-ui--fmt-pct v) "—"))
+                        :color (lambda (v _r _s)
+                                 (if (numberp v)
+                                     (egaf-market-ui--delta-color app st v)
+                                   mut-col))))
+                 ((or 'turnover_pct 'amplitude_pct)
+                  (list :format (lambda (v _r) (if (numberp v) (format "%.2f%%" v) "—"))
+                        :color (lambda (v _r _s) (if (numberp v) txt-col mut-col))))
+                 ('vol_ratio
+                  (list :format (lambda (v _r) (if (numberp v) (format "%.2f" v) "—"))
+                        :color (lambda (v _r _s)
+                                 (cond ((not (numberp v)) mut-col)
+                                       ((>= v 2.0) up-col)
+                                       (t txt-col)))))
+                 ('main_inflow
+                  (list :sort-value row-flow
+                        :format (lambda (_v r)
+                                  (let ((fv (funcall row-flow r)))
+                                    (if (numberp fv)
+                                        (egaf-market-ui--fmt-signed-compact fv)
+                                      "—")))
+                        :color (lambda (_v r _s)
+                                 (let ((fv (funcall row-flow r)))
+                                   (if (numberp fv)
+                                       (egaf-market-ui--delta-color app st fv)
+                                     mut-col)))))
+                 ('amount
+                  (list :sort-value row-amt
+                        :format (lambda (_v r)
+                                  (let ((av (funcall row-amt r)))
+                                    (if (and (numberp av) (> av 0))
+                                        (egaf-market-ui--fmt-compact av)
+                                      "—")))
+                        :color (lambda (_v r _s)
+                                 (let ((av (funcall row-amt r)))
+                                   (if (and (numberp av) (> av 0)) sec-col mut-col)))))
+                 ((or 'volume 'float_cap)
+                  (list :format (lambda (v _r)
+                                  (if (and (numberp v) (> v 0))
+                                      (egaf-market-ui--fmt-compact v)
+                                    "—"))
+                        :color (lambda (v _r _s)
+                                 (if (and (numberp v) (> v 0)) sec-col mut-col))))
+                 ('total_cap
+                  (list :sort-value row-tcap
+                        :format (lambda (_v r)
+                                  (let ((tv (funcall row-tcap r)))
+                                    (if (and (numberp tv) (> tv 0))
+                                        (egaf-market-ui--fmt-compact tv)
+                                      "—")))
+                        :color (lambda (_v r _s)
+                                 (let ((tv (funcall row-tcap r)))
+                                   (if (and (numberp tv) (> tv 0)) sec-col mut-col)))))
+                 ((or 'open 'high 'low 'prev_close)
+                  (list :format (lambda (v r)
+                                  (if (and (numberp v) (> v 0))
+                                      (egaf-market-ui--fmt-price v (plist-get r :decimals))
+                                    "—"))
+                        :color (lambda (v r _s)
+                                 (cond ((not (and (numberp v) (> v 0))) mut-col)
+                                       ((eq ck 'prev_close) sec-col)
+                                       (t (funcall px-col-fn v r))))))
+                 ('pe_ttm
+                  (list :sort-value row-pe
+                        :format (lambda (_v r)
+                                  (let ((pv (funcall row-pe r)))
+                                    (if (numberp pv) (format "%.1f" pv) "—")))
+                        :color (lambda (_v r _s)
+                                 (let ((pv (funcall row-pe r)))
+                                   (cond ((not (numberp pv)) mut-col)
+                                         ((< pv 0) dn-col)
+                                         (t sec-col))))))
+                 ('pb
+                  (list :format (lambda (v _r) (if (numberp v) (format "%.2f" v) "—"))
+                        :color (lambda (v _r _s) (if (numberp v) sec-col mut-col))))
+                 ('roe
+                  (list :format (lambda (v _r) (if (numberp v) (format "%.1f%%" v) "—"))
+                        :color (lambda (v _r _s)
+                                 (cond ((not (numberp v)) mut-col)
+                                       ((>= v 15.0) up-col)
+                                       (t sec-col)))))
+                 ('chg_5d
+                  (list :format (lambda (v _r) (if (numberp v) (egaf-market-ui--fmt-pct v) "—"))
+                        :color (lambda (v _r _s)
+                                 (if (numberp v)
+                                     (egaf-market-ui--delta-color app st v)
+                                   mut-col))))
+                 ('ytd_pct
+                  (list :sort-value row-ytd
+                        :format (lambda (_v r)
+                                  (let ((yv (funcall row-ytd r)))
+                                    (if (numberp yv) (egaf-market-ui--fmt-pct yv) "—")))
+                        :color (lambda (_v r _s)
+                                 (let ((yv (funcall row-ytd r)))
+                                   (if (numberp yv)
+                                       (egaf-market-ui--delta-color app st yv)
+                                     mut-col)))))
+                 ('industry
+                  (list :render
+                        (lambda (v _r _sel s)
+                          (let ((ind (string-trim (format "%s" (or v "")))))
+                            (if (or (string-empty-p ind)
+                                    (member ind '("—" "CN" "HK" "US" "ETF" "ETF基金" "核心指数" "港股核心" "美股核心" "期货商品")))
+                                (egaf-text (if (string-empty-p ind) "—" ind)
+                                           :width 'fill :height 'fill :padding '(0 6)
+                                           :size 11.0 :color (egaf-style-get s :text-muted)
+                                           :valign 'middle :ellipsis t)
+                              (egaf-hstack :width 'fill :height 'fill :padding '(0 4) :align 'center
+                                (egaf-box :height 20.0 :padding '(0 6) :radius 3.5 :cursor 'hand
+                                          :align 'center :justify 'center
+                                          :hover (list :bg (egaf-style-get s :surface-hover))
+                                          :on-click (lambda (ev)
+                                                      (egaf-stop-propagation ev)
+                                                      (egaf-market-api-load-screener
+                                                       app (list :board_code nil :board_name ind)))
+                                  (egaf-text ind :size 11.0 :color (egaf-style-get s :text-secondary)
+                                             :ellipsis t))))))))
+                 ('in_watchlist
+                  (list :render
+                        (lambda (_v r _sel s)
+                          (let* ((sym (plist-get r :symbol))
+                                 (in-wl (egaf-market-ui--in-watchlist-p app sym)))
+                            (egaf-box :width 'fill :height 'fill :align 'center :justify 'center
+                                      :cursor 'hand
+                                      :on-click (lambda (ev)
+                                                  (egaf-stop-propagation ev)
+                                                  (egaf-market-ui-toggle-watchlist app sym))
+                              (egaf-text (if in-wl "★" "+")
+                                         :size 12.5 :weight 'bold
+                                         :color (if in-wl
+                                                    (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
+                                                  (egaf-style-get s :text-muted))))))))))))))
+      egaf-market-ui--screener-column-catalog))))
+
+(defun egaf-market-ui--build-pattern-screener-columns (app st vw)
+  "Build priority-fitted pattern + Tongdaxin columns for `pat_*' fitting VW."
+  (let* ((sec-col (egaf-style-get st :text-secondary))
+         (mut-col (egaf-style-get st :text-muted))
+         (txt-col (egaf-style-get st :text))
+         (up-col (egaf-market-ui--up-color app st))
+         (dn-col (egaf-market-ui--down-color app st))
+         (specs
+          `((code :prio 6 :min 62.0
+             :col (:key :code :sort-key code :title "代码" :width 62.0 :mono t
+                   :color ,(lambda (_v _r _s) sec-col)))
+            (name :prio 1 :min 86.0
+             :col (:key :name :sort-key name :header-id mkt-scr-hdr-name :title "名称"
+                   :width (:minmax 86.0 (:fr 1.05)) :weight bold))
+            (pattern_label :prio 1 :min 88.0
+             :col (:key :pattern_label :title "形态信号" :width (:minmax 88.0 (:fr 0.95)) :weight bold
+                   :color ,(lambda (_v r s)
+                             (if (plist-get r :pattern_matched)
+                                 (egaf-market-ui--up-color app s)
+                               (egaf-style-get s :accent)))))
+            (score :prio 1 :min 52.0
+             :col (:key :score :sort-key score :title "评分★" :width 52.0 :align right :mono t :weight bold
+                   :format ,(lambda (v _r) (if (numberp v) (format "%d" (round v)) "—"))
+                   :color ,(lambda (_v _r s) (egaf-style-get s :accent))))
+            (change_pct :prio 1 :min 66.0
+             :col (:key :change_pct :sort-key pct :title "涨幅" :width 66.0 :align right :mono t :weight bold
+                   :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
+                   :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v))))
+            (last :prio 1 :min 66.0
+             :col (:key :last :sort-key last :title "现价" :width 66.0 :align right :mono t :weight bold
+                   :format ,(lambda (v r) (egaf-market-ui--fmt-price v (plist-get r :decimals)))
+                   :color ,(lambda (_v r _s) (egaf-market-ui--delta-color app st (plist-get r :change_pct)))))
+            (breakout_level :prio 2 :min 70.0
+             :col (:key :breakout_level :sort-key brklv :title "突破颈线" :width 70.0 :align right :mono t
+                   :format ,(lambda (v r) (egaf-market-ui--fmt-price v (plist-get r :decimals)))
+                   :color ,(lambda (_v _r _s) up-col)))
+            (stop_level :prio 3 :min 70.0
+             :col (:key :stop_level :sort-key stoplv :title "防守止损" :width 70.0 :align right :mono t
+                   :format ,(lambda (v r) (egaf-market-ui--fmt-price v (plist-get r :decimals)))
+                   :color ,(lambda (_v _r _s) dn-col)))
+            (vol_mult :prio 4 :min 64.0
+             :col (:key :vol_mult :sort-key vmult :title "放量倍数" :width 64.0 :align right :mono t
+                   :format ,(lambda (v _r) (if (numberp v) (format "%.2fx" v) "—"))
+                   :color ,(lambda (v _r _s) (if (and (numberp v) (>= v 2.0)) up-col txt-col))))
+            (turnover_pct :prio 8 :min 62.0
+             :col (:key :turnover_pct :sort-key turn :title "换手%" :width 62.0 :align right :mono t
+                   :format ,(lambda (v _r) (if (numberp v) (format "%.2f%%" v) "—"))
+                   :color ,(lambda (v _r _s) (if (numberp v) txt-col mut-col))))
+            (main_inflow :prio 7 :min 74.0
+             :col (:key :main_inflow :sort-key flow :title "主力净额" :width 74.0 :align right :mono t
+                   :format ,(lambda (v r)
+                              (let ((fv (or v (and (numberp (plist-get r :inflow_wan))
+                                                   (* (plist-get r :inflow_wan) 1e4)))))
+                                (if (numberp fv) (egaf-market-ui--fmt-signed-compact fv) "—")))
+                   :color ,(lambda (v r _s)
+                             (let ((fv (or v (and (numberp (plist-get r :inflow_wan))
+                                                  (* (plist-get r :inflow_wan) 1e4)))))
+                               (if (numberp fv) (egaf-market-ui--delta-color app st fv) mut-col)))))
+            (amount :prio 9 :min 72.0
+             :col (:key :amount :sort-key amt :title "成交额" :width 72.0 :align right :mono t
+                   :format ,(lambda (v r)
+                              (let ((av (or v (and (numberp (plist-get r :amount_yi))
+                                                   (* (plist-get r :amount_yi) 1e8)))))
+                                (if (and (numberp av) (> av 0)) (egaf-market-ui--fmt-compact av) "—")))
+                   :color ,(lambda (_v _r _s) sec-col)))
+            (amplitude_pct :prio 13 :min 58.0
+             :col (:key :amplitude_pct :sort-key amp :title "振幅%" :width 58.0 :align right :mono t
+                   :format ,(lambda (v _r) (if (numberp v) (format "%.2f%%" v) "—"))
+                   :color ,(lambda (v _r _s) (if (numberp v) txt-col mut-col))))
+            (pe_ttm :prio 12 :min 62.0
+             :col (:key :pe_ttm :sort-key pe :title "市盈(动)" :width 62.0 :align right :mono t
+                   :format ,(lambda (v _r) (if (numberp v) (format "%.1f" v) "—"))
+                   :color ,(lambda (v _r _s)
+                             (cond ((not (numberp v)) mut-col)
+                                   ((< v 0) dn-col)
+                                   (t sec-col)))))
+            (total_cap :prio 10 :min 74.0
+             :col (:key :total_cap :sort-key mcap :title "总市值" :width 74.0 :align right :mono t
+                   :format ,(lambda (v r)
+                              (let ((tv (or v (and (numberp (plist-get r :mcap_yi))
+                                                   (* (plist-get r :mcap_yi) 1e8)))))
+                                (if (and (numberp tv) (> tv 0)) (egaf-market-ui--fmt-compact tv) "—")))
+                   :color ,(lambda (_v _r _s) sec-col)))
+            (pos_60d_pct :prio 11 :min 62.0
+             :col (:key :pos_60d_pct :sort-key pos60 :title "60日分位" :width 62.0 :align right :mono t
+                   :format ,(lambda (v _r) (if (numberp v) (format "%.0f%%" v) "—"))))
+            (industry :prio 14 :min 72.0
+             :col (:key :industry :title "所属行业" :width (:minmax 72.0 (:fr 0.85))
+                   :color ,(lambda (_v _r _s) sec-col)))
+            (summary :prio 5 :min 156.0
+             :col (:key :summary :title "量价突破结构与箱体要素" :width (:minmax 156.0 (:fr 1.85))
+                   :color ,(lambda (_v _r _s) sec-col)))
+            (in_watchlist :prio 1 :min 46.0
+             :col (:key :in_watchlist :title "自选" :width 46.0 :align center
+                   :render
+                   ,(lambda (_v r _sel s)
+                      (let* ((sym (plist-get r :symbol))
+                             (in-wl (egaf-market-ui--in-watchlist-p app sym)))
+                        (egaf-box :width 'fill :height 'fill :align 'center :justify 'center :cursor 'hand
+                                  :on-click (lambda (ev)
+                                              (egaf-stop-propagation ev)
+                                              (egaf-market-ui-toggle-watchlist app sym))
+                          (egaf-text (if in-wl "★" "+") :size 12.5 :weight 'bold
+                                     :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
+                                              (egaf-style-get s :text-muted))))))))))
+         (budget (max 408.0 (- (float vw) 26.0)))
+         (used-w 0.0)
+         (fitted
+          (let ((acc nil)
+                (by-prio (sort (copy-sequence specs)
+                               (lambda (a b)
+                                 (< (plist-get (cdr a) :prio)
+                                    (plist-get (cdr b) :prio))))))
+            (dolist (sp by-prio)
+              (let ((k (car sp))
+                    (mw (plist-get (cdr sp) :min)))
+                (when (or (= (plist-get (cdr sp) :prio) 1)
+                          (<= (+ used-w mw) budget))
+                  (setq used-w (+ used-w mw))
+                  (push k acc))))
+            acc)))
+    (delq nil
+          (mapcar (lambda (sp)
+                    (when (memq (car sp) fitted)
+                      (plist-get (cdr sp) :col)))
+                  specs))))
 
 (defun egaf-market-ui--render-screener-tab (app st vw)
   "Render Eastmoney-style market browser and multi-factor stock screener."
@@ -636,26 +1072,12 @@ unreadable skinny slivers."
         (when (and (string-prefix-p "pat_" preset)
                    (string-empty-p (or bcode ""))
                    (string-empty-p (or bname "")))
-          (let ((scan-n (or (plist-get data :scanned_count) 0))
-                (sync-run (egaf-get app :data-sync-running nil)))
+          (let ((scan-n (or (plist-get data :scanned_count) 0)))
             (egaf-hstack :gap 6.0 :align 'center :flex-shrink 0.0
               (when (> scan-n 0)
                 (egaf-text (format "本地仓已扫 %d 只" scan-n)
                            :size 10.0 :font nfont
                            :color (egaf-style-get st :text-secondary)))
-              (egaf-market-ui--chip
-               (if sync-run "盘后下载中…" "盘后下载扩样")
-               :id 'mkt-scr-pat-sync :st st :filled-idle t
-               :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.0
-               :tooltip "批量下载核心 300 股日线至本地 SQLite，扩充形态选股覆盖样本"
-               :on-click (lambda (_e)
-                           (unless sync-run
-                             (egaf-market-api-data-sync-run
-                              app "core_indices" nil
-                              (lambda (_st)
-                                (when (egaf-live-p app)
-                                  (egaf-market-api-load-screener
-                                   app (list :preset preset))))))))
               (when (consp rows)
                 (egaf-market-ui--chip
                  "✦ AI 复核买点"
@@ -681,6 +1103,22 @@ unreadable skinny slivers."
                  :tooltip "一键为前 5 只高分形态标的布设突破颈线预警并推送策略清单"
                  :on-click (lambda (_e)
                              (egaf-market-api-push-pattern-alerts app 5)))))))
+        (let* ((sync-run (egaf-get app :data-sync-running nil))
+               (sync-prog (egaf-get app :data-sync-progress))
+               (sync-pct (and sync-run sync-prog
+                              (min 100 (max 0 (or (plist-get sync-prog :pct) 0))))))
+          (egaf-market-ui--chip
+           (if (numberp sync-pct) (format "下载中 %d%%" sync-pct) "盘后下载")
+           :id 'mkt-scr-download-btn :st st :filled-idle t :active sync-run
+           :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.0
+           :tooltip "打开盘后数据下载中心（批量下载自选多周期 / 核心300 / 全市场A股日线至本地 SQLite）"
+           :on-click (lambda (_e) (egaf-market-ui-open-data-download app))))
+        (unless (equal preset "cbond")
+          (egaf-market-ui--chip
+           "列定制 ▾" :id 'mkt-scr-cols-btn :st st :filled-idle t
+           :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.0
+           :tooltip "自定义选股表通达信详细字段"
+           :on-click (lambda (ev) (egaf-market-ui--open-screener-columns-menu app ev))))
         (egaf-text (if loading "筛选中…" (format "共 %d 只标的 · 回车看K线" total))
                    :size 10.0 :font nfont :color (egaf-style-get st :text-muted) :flex-shrink 0.0))
       ;; Row 3: High-Density Sortable Screener Table
@@ -731,46 +1169,7 @@ unreadable skinny slivers."
         ((and (string-prefix-p "pat_" preset)
               (or (null bcode) (string-empty-p bcode))
               (or (null bname) (string-empty-p bname)))
-         `((:key :code :sort-key code :title "代码" :width (:minmax 66.0 (:fr 0.72)) :mono t :hide-below 540)
-           (:key :name :sort-key name :header-id mkt-scr-hdr-name :title "名称" :width (:minmax 88.0 (:fr 1.05)) :weight bold)
-           (:key :pattern_label :title "形态信号" :width (:minmax 96.0 (:fr 1.05)) :weight bold
-            :color ,(lambda (_v r s)
-                      (if (plist-get r :pattern_matched)
-                          (egaf-market-ui--up-color app s)
-                        (egaf-style-get s :accent))))
-           (:key :score :sort-key score :title "评分★" :width (:minmax 60.0 (:fr 0.68)) :align right :mono t :weight bold
-            :format ,(lambda (v _r) (if (numberp v) (format "%d" (round v)) "—"))
-            :color ,(lambda (_v _r s) (egaf-style-get s :accent)))
-           (:key :last :sort-key last :title "最新价" :width (:minmax 70.0 (:fr 0.82)) :align right :mono t :weight bold
-            :format ,(lambda (v r) (egaf-market-ui--fmt-price v (plist-get r :decimals)))
-            :color ,(lambda (_v r _s) (egaf-market-ui--delta-color app st (plist-get r :change_pct))))
-           (:key :change_pct :sort-key pct :title "涨跌幅" :width (:minmax 74.0 (:fr 0.86)) :align right :mono t :weight bold
-            :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
-            :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v)))
-           (:key :breakout_level :sort-key brklv :title "突破颈线" :width (:minmax 76.0 (:fr 0.88)) :align right :mono t :hide-below 620
-            :format ,(lambda (v r) (egaf-market-ui--fmt-price v (plist-get r :decimals)))
-            :color ,(lambda (_v _r s) (egaf-market-ui--up-color app s)))
-           (:key :stop_level :sort-key stoplv :title "防守止损" :width (:minmax 76.0 (:fr 0.88)) :align right :mono t :hide-below 700
-            :format ,(lambda (v r) (egaf-market-ui--fmt-price v (plist-get r :decimals)))
-            :color ,(lambda (_v _r s) (egaf-market-ui--down-color app s)))
-           (:key :vol_mult :sort-key vmult :title "放量倍数" :width (:minmax 72.0 (:fr 0.82)) :align right :mono t :hide-below 780
-            :format ,(lambda (v _r) (if (numberp v) (format "%.2fx" v) "—")))
-           (:key :pos_60d_pct :sort-key pos60 :title "60日分位" :width (:minmax 72.0 (:fr 0.82)) :align right :mono t :hide-below 880
-            :format ,(lambda (v _r) (if (numberp v) (format "%.0f%%" v) "—")))
-           (:key :summary :title "量价突破结构与箱体要素" :width (:minmax 176.0 (:fr 2.15)) :hide-below 660
-            :color ,(lambda (_v _r s) (egaf-style-get s :text-secondary)))
-           (:key :in_watchlist :title "自选" :width 52.0 :align center
-            :render
-            ,(lambda (_v r _sel s)
-               (let* ((sym (plist-get r :symbol))
-                      (in-wl (egaf-market-ui--in-watchlist-p app sym)))
-                 (egaf-box :width 'fill :height 'fill :align 'center :justify 'center :cursor 'hand
-                           :on-click (lambda (ev)
-                                       (egaf-stop-propagation ev)
-                                       (egaf-market-ui-toggle-watchlist app sym))
-                   (egaf-text (if in-wl "★" "+") :size 12.5 :weight 'bold
-                              :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
-                                       (egaf-style-get s :text-muted)))))))))
+         (egaf-market-ui--build-pattern-screener-columns app st vw))
         ((and (equal preset "cbond")
               (or (null bcode) (string-empty-p bcode))
               (or (null bname) (string-empty-p bname)))
@@ -819,82 +1218,7 @@ unreadable skinny slivers."
                                 :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
                                          (egaf-style-get s :text-muted)))))))))
         (t
-         (let ((has-ind-p
-              (or (null rows)
-                  (cl-some (lambda (r)
-                             (let ((ind (string-trim (format "%s" (or (plist-get r :industry) "")))))
-                               (and (not (string-empty-p ind))
-                                    (not (member ind '("—" "CN" "HK" "US" "ETF"))))))
-                           rows)))
-             (has-ytd-p
-              (cl-some (lambda (r) (numberp (plist-get r :ytd_pct))) rows)))
-         (cl-remove-if
-          #'null
-          `((:key :code :sort-key code :title "代码" :width (:minmax 68.0 (:fr 0.78)) :mono t :hide-below 540)
-            (:key :name :sort-key name :header-id mkt-scr-hdr-name :title "名称" :width (:minmax 92.0 (:fr 1.16)) :weight bold)
-            ,(when has-ind-p
-               `(:key :industry :title "所属行业" :width (:minmax 84.0 (:fr 1.05)) :hide-below 960
-                 :render
-                 ,(lambda (v _r _sel s)
-                    (let ((ind (string-trim (format "%s" (or v "")))))
-                      (if (or (string-empty-p ind) (member ind '("—" "CN" "HK" "US" "ETF")))
-                          (egaf-text (if (string-empty-p ind) "—" ind)
-                                     :width 'fill :height 'fill :padding '(0 6)
-                                     :size 11.5 :color (egaf-style-get s :text-muted)
-                                     :valign 'middle :ellipsis t)
-                        (egaf-hstack :width 'fill :height 'fill :padding '(0 4) :align 'center
-                          (egaf-box :height 20.0 :padding '(0 6) :radius 3.5 :cursor 'hand
-                                    :align 'center :justify 'center
-                                    :hover (list :bg (egaf-style-get s :surface-hover))
-                                    :on-click (lambda (ev)
-                                                (egaf-stop-propagation ev)
-                                                (egaf-market-api-load-screener
-                                                 app (list :board_code nil :board_name ind)))
-                            (egaf-text ind :size 11.0 :color (egaf-style-get s :text-secondary)
-                                       :ellipsis t))))))))
-            (:key :last :sort-key last :title "最新价" :width (:minmax 72.0 (:fr 0.86)) :align right :mono t :weight bold
-             :format ,(lambda (v _r) (egaf-market-ui--fmt-price v))
-             :color ,(lambda (_v r _s) (egaf-market-ui--delta-color app st (plist-get r :change_pct))))
-            (:key :change_pct :sort-key pct :title "涨跌幅" :width (:minmax 76.0 (:fr 0.90)) :align right :mono t :weight bold
-             :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
-             :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v)))
-            (:key :vol_ratio :sort-key vratio :title "量比" :width (:minmax 62.0 (:fr 0.74)) :align right :mono t :hide-below 1180
-             :format ,(lambda (v _r) (if (numberp v) (format "%.2f" v) "—")))
-            (:key :amount_yi :sort-key amt :title "成交(亿)" :width (:minmax 76.0 (:fr 0.92)) :align right :mono t :hide-below 580
-             :format ,(lambda (v _r) (if (numberp v) (format "%.2f" v) "—")))
-            (:key :turnover_pct :sort-key turn :title "换手%" :width (:minmax 66.0 (:fr 0.80)) :align right :mono t :hide-below 680
-             :format ,(lambda (v _r) (if (numberp v) (format "%.2f%%" v) "—")))
-            (:key :inflow_wan :sort-key flow :title "主力净额" :width (:minmax 84.0 (:fr 1.00)) :align right :mono t :hide-below 780
-             :format ,(lambda (v _r)
-                        (if (numberp v) (egaf-market-ui--fmt-signed-compact (* v 1e4)) "—"))
-             :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v)))
-            (:key :mcap_yi :sort-key mcap :title "总市值(亿)" :width (:minmax 84.0 (:fr 1.00)) :align right :mono t :hide-below 640
-             :format ,(lambda (v _r) (if (numberp v) (format "%.1f" v) "—")))
-            (:key :pe_ttm :sort-key pe :title "PE(TTM)" :width (:minmax 70.0 (:fr 0.85)) :align right :mono t :hide-below 720
-             :format ,(lambda (v _r) (if (numberp v) (format "%.1f" v) "—")))
-            (:key :pb :sort-key pb :title "PB" :width (:minmax 58.0 (:fr 0.72)) :align right :mono t :hide-below 1040
-             :format ,(lambda (v _r) (if (numberp v) (format "%.2f" v) "—")))
-            (:key :roe :sort-key roe :title "ROE%" :width (:minmax 66.0 (:fr 0.80)) :align right :mono t :hide-below 880
-             :format ,(lambda (v _r) (if (numberp v) (format "%.1f%%" v) "—")))
-            ,(when has-ytd-p
-               `(:key :ytd_pct :sort-key ytd :title "年内%" :width (:minmax 72.0 (:fr 0.88)) :align right :mono t :hide-below 1120
-                 :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
-                 :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v))))
-            (:key :in_watchlist :title "自选" :width 54.0 :align center
-             :render
-             ,(lambda (_v r _sel s)
-                (let* ((sym (plist-get r :symbol))
-                       (in-wl (egaf-market-ui--in-watchlist-p app sym)))
-                  (egaf-box :width 'fill :height 'fill :align 'center :justify 'center
-                            :cursor 'hand
-                            :on-click (lambda (ev)
-                                        (egaf-stop-propagation ev)
-                                        (egaf-market-ui-toggle-watchlist app sym))
-                    (egaf-text (if in-wl "★" "+")
-                               :size 12.5 :weight 'bold
-                               :color (if in-wl
-                                          (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
-                                        (egaf-style-get s :text-muted))))))))))))))))
+         (egaf-market-ui--build-screener-columns app st vw rows)))))))
 
 ;;;; Workspace 3 (`f9'): Institutional Single-Stock F9 & 2-4 Stock Side-by-Side PK
 
@@ -1402,7 +1726,9 @@ unreadable skinny slivers."
                                       :bg (egaf-style-get st :surface)
                                       :border (list 1.0 (egaf-style-get st :border))
                            (egaf-market-ui-render-board-hierarchy
-                            app st br f5 (if (>= vw 1360.0) 3 2))))
+                            app st br f5 (cond ((>= vw 1180.0) 4)
+                                               ((>= vw 760.0) 3)
+                                               (t 2)))))
                         ((or loading (egaf-get app :brief-loading nil))
                          (egaf-vstack :id 'mkt-f9-boards-card :width 'fill :padding '(10 12) :gap 6.0 :radius 4.0
                                       :bg (egaf-style-get st :surface)
@@ -1410,9 +1736,11 @@ unreadable skinny slivers."
                            (egaf-text "所属板块" :size 11.5 :weight 'bold :color (egaf-style-get st :text))
                            (egaf-text "正在同步所属行业、地域、概念与核心指数…"
                                       :size 10.2 :color (egaf-style-get st :text-muted))))))
+                      (pair-row-p (and (>= vw 920.0) segs shs))
                       (segments-card
                        (when segs
-                         (egaf-vstack :width 'fill :padding '(10 12) :gap 6.5 :radius 4.0
+                         (egaf-vstack :width 'fill :height (when pair-row-p 'fill)
+                                      :padding '(10 12) :gap 6.5 :radius 4.0
                                       :bg (egaf-style-get st :surface)
                                       :border (list 1.0 (egaf-style-get st :border))
                            (egaf-text (if (equal (plist-get (car segs) :kind) "重仓")
@@ -1447,7 +1775,8 @@ unreadable skinny slivers."
                                                 (:minmax 66.0 (:fr 0.82)))
                                             '(22.0 (:minmax 100.0 (:fr 1.6)) (:minmax 54.0 (:fr 0.72))
                                               (:minmax 66.0 (:fr 0.85))))))
-                           (egaf-vstack :width 'fill :padding '(10 12) :gap 5.0 :radius 4.0
+                           (egaf-vstack :width 'fill :height (when pair-row-p 'fill)
+                                        :padding '(10 12) :gap 5.0 :radius 4.0
                                         :bg (egaf-style-get st :surface)
                                         :border (list 1.0 (egaf-style-get st :border))
                              (egaf-hstack :width 'fill :justify 'between :align 'center
@@ -1505,60 +1834,76 @@ unreadable skinny slivers."
                                 (seq-take shs 10)))))))
                       (inst-card
                        (when (or f9-north (consp f9-funds))
-                         (egaf-vstack :width 'fill :padding '(10 12) :gap 6.5 :radius 4.0
-                                      :bg (egaf-style-get st :surface)
-                                      :border (list 1.0 (egaf-style-get st :border))
-                           (egaf-hstack :width 'fill :justify 'between :align 'center :wrap t :gap 6.0
-                             (egaf-text "沪深港通北向持股与重仓场内 ETF / 基金"
-                                        :size 12.0 :weight 'bold :color (egaf-style-get st :text))
-                             (when f9-north
-                               (egaf-text (format "%s %s · 变化 %s"
-                                                  (or (plist-get f9-north :channel) "北向")
-                                                  (if (plist-get f9-north :ratio_pct)
-                                                      (format "%.2f%%" (plist-get f9-north :ratio_pct))
-                                                    "—")
-                                                  (or (plist-get f9-north :change_text) "—"))
-                                          :size 10.2 :font nfont :weight 'medium
-                                          :color (egaf-style-get st :accent) :ellipsis t)))
-                           (when (consp f9-funds)
-                             (egaf-grid :cols (if (>= vw 620.0) '((:fr 1) (:fr 1)) '((:fr 1)))
-                                        :gap 6.0 :row-gap 5.0 :width 'fill
-                               (mapcar
-                                (lambda (fd)
-                                  (let* ((fsym (or (plist-get fd :symbol) ""))
-                                         (fnm (or (plist-get fd :name) ""))
-                                         (fpct (plist-get fd :change_pct))
-                                         (nav-r (plist-get fd :nav_ratio_pct))
-                                         (tradable (not (string-empty-p fsym))))
-                                    (egaf-hstack :key (format "f9-fd-%s" (or (plist-get fd :code) fnm))
-                                                 :height 25.0 :padding '(0 8) :gap 5.0 :radius 3.5
-                                                 :justify 'between :align 'center
-                                                 :cursor (when tradable 'hand)
-                                                 :bg (egaf-style-get st :bg-subtle)
-                                                 :border (list 1.0 (egaf-style-get st :border-subtle))
-                                                 :hover (when tradable (list :bg (egaf-style-get st :surface-hover)))
-                                                 :on-click (when tradable
-                                                             (lambda (_e)
-                                                               (egaf-set app :tab 'terminal)
-                                                               (egaf-market-api-select-symbol app fsym)))
-                                      (egaf-text fnm :size 10.0 :color (egaf-style-get st :text) :flex 1.0 :ellipsis t)
-                                      (when (numberp nav-r)
-                                        (egaf-text (format "%.2f%%" nav-r)
-                                                   :size 9.5 :font nfont :color (egaf-style-get st :text-muted)))
-                                      (when (numberp fpct)
-                                        (egaf-text (egaf-market-ui--fmt-pct fpct)
-                                                   :size 9.8 :font nfont :weight 'bold
-                                                   :color (egaf-market-ui--delta-color app st fpct))))))
-                                (seq-take f9-funds 8)))))))
-                      (left-cards (delq nil (list survey-card boards-card)))
-                      (right-cards (delq nil (list segments-card holders-card inst-card))))
-                 (if (and (>= vw 920.0) right-cards)
-                     ;; Dual independent waterfall columns -> cards pack flush vertically with 0px blank void!
-                     (egaf-hstack :width 'fill :gap 12.0 :align 'start
-                       (egaf-vstack :flex 1.06 :gap 10.0 left-cards)
-                       (egaf-vstack :flex 1.0 :gap 10.0 right-cards))
-                   (egaf-vstack :width 'fill :gap 10.0
-                     (append left-cards right-cards)))))
+                         (let* ((fd-cols (cond ((>= vw 1120.0) 4)
+                                               ((>= vw 620.0) 2)
+                                               (t 1)))
+                                (fd-items (seq-take f9-funds 8))
+                                (fd-rows
+                                 (let ((rest fd-items)
+                                       (acc nil))
+                                   (while rest
+                                     (let* ((chunk (seq-take rest fd-cols))
+                                            (cn (length chunk)))
+                                       (setq rest (nthcdr fd-cols rest))
+                                       (push
+                                        (egaf-grid :cols (make-list cn '(:fr 1)) :gap 6.0 :width 'fill
+                                          (mapcar
+                                           (lambda (fd)
+                                             (let* ((fsym (or (plist-get fd :symbol) ""))
+                                                    (fnm (or (plist-get fd :name) ""))
+                                                    (fpct (plist-get fd :change_pct))
+                                                    (nav-r (plist-get fd :nav_ratio_pct))
+                                                    (tradable (not (string-empty-p fsym))))
+                                               (egaf-hstack :key (format "f9-fd-%s" (or (plist-get fd :code) fnm))
+                                                            :height 25.0 :padding '(0 8) :gap 5.0 :radius 3.5
+                                                            :justify 'between :align 'center
+                                                            :cursor (when tradable 'hand)
+                                                            :bg (egaf-style-get st :bg-subtle)
+                                                            :border (list 1.0 (egaf-style-get st :border-subtle))
+                                                            :hover (when tradable (list :bg (egaf-style-get st :surface-hover)))
+                                                            :on-click (when tradable
+                                                                        (lambda (_e)
+                                                                          (egaf-set app :tab 'terminal)
+                                                                          (egaf-market-api-select-symbol app fsym)))
+                                                 (egaf-text fnm :size 10.0 :color (egaf-style-get st :text) :flex 1.0 :ellipsis t)
+                                                 (when (numberp nav-r)
+                                                   (egaf-text (format "%.2f%%" nav-r)
+                                                              :size 9.5 :font nfont :color (egaf-style-get st :text-muted)))
+                                                 (when (numberp fpct)
+                                                   (egaf-text (egaf-market-ui--fmt-pct fpct)
+                                                              :size 9.8 :font nfont :weight 'bold
+                                                              :color (egaf-market-ui--delta-color app st fpct))))))
+                                           chunk))
+                                        acc)))
+                                   (nreverse acc))))
+                           (egaf-vstack :width 'fill :padding '(10 12) :gap 6.5 :radius 4.0
+                                        :bg (egaf-style-get st :surface)
+                                        :border (list 1.0 (egaf-style-get st :border))
+                             (egaf-hstack :width 'fill :justify 'between :align 'center :wrap t :gap 6.0
+                               (egaf-text "沪深港通北向持股与重仓场内 ETF / 基金"
+                                          :size 12.0 :weight 'bold :color (egaf-style-get st :text))
+                               (when f9-north
+                                 (egaf-text (format "%s %s · 变化 %s"
+                                                    (or (plist-get f9-north :channel) "北向")
+                                                    (if (plist-get f9-north :ratio_pct)
+                                                        (format "%.2f%%" (plist-get f9-north :ratio_pct))
+                                                      "—")
+                                                    (or (plist-get f9-north :change_text) "—"))
+                                            :size 10.2 :font nfont :weight 'medium
+                                            :color (egaf-style-get st :accent) :ellipsis t)))
+                             (when fd-rows
+                               (egaf-vstack :width 'fill :gap 5.0 fd-rows))))))
+                      (mid-row
+                       (cond
+                        (pair-row-p
+                         (egaf-grid :cols '((:fr 1.0) (:fr 1.06)) :gap 10.0 :width 'fill
+                           segments-card holders-card))
+                        ((or segments-card holders-card)
+                         (egaf-vstack :width 'fill :gap 10.0
+                           (delq nil (list segments-card holders-card)))))))
+                 ;; Symmetric 4-tier flush rows -> zero bottom-left / bottom-right empty notch voids!
+                 (egaf-vstack :width 'fill :gap 10.0
+                   (delq nil (list survey-card mid-row boards-card inst-card)))))
 
               ;; Domain 2: `财务估值' — 8-Metric Strip + Equal-Height GPU Charts + 12-Col Table + Peer PK
               ('finance
