@@ -7,7 +7,7 @@
 ;; Version: 0.3.0
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: multimedia, video, tools, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.23") (egaf "0.1.18"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.33") (egaf "0.1.27"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.7
+;; Version: 0.2.8
 ;; URL: https://github.com/emacs-gfx/egaf-market
 ;; Keywords: convenience, tools, financial, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.32") (egaf "0.1.26"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.33") (egaf "0.1.27"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

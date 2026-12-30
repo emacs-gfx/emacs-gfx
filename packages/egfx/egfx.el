@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.32
+;; Version: 0.2.33
 ;; URL: https://github.com/emacs-gfx/egfx
 ;; Keywords: multimedia, graphics, gpu, tools
 ;; Package-Requires: ((emacs "29.1"))
