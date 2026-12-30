@@ -75,7 +75,10 @@ struct w32_fmt_entry_t {
 	float primary_scale;
 	float secondary_scale;
 	float symbol_scale;
+	float primary_em_ratio;   /* (ascent + descent) / designUnitsPerEm */
+	float primary_asc_ratio;  /* ascent / designUnitsPerEm */
 	bool want_tabular;
+	bool synth_semibold;
 	IDWriteTextFormat *fmt;
 	uint64_t lru;
 };
@@ -309,6 +312,66 @@ w32_family_has_char (IDWriteFontCollection *coll, const WCHAR *wname, UINT32 ch)
 	return has != FALSE;
 }
 
+static bool
+w32_family_query_metrics (IDWriteFontCollection *coll, const WCHAR *wname,
+                          DWRITE_FONT_WEIGHT req_weight, DWRITE_FONT_STYLE req_style,
+                          float *out_asc_ratio, float *out_em_ratio,
+                          bool *out_needs_synth_semibold)
+{
+	if (!coll || !wname || !wname[0])
+		return false;
+	UINT32 idx = 0;
+	BOOL exists = FALSE;
+	if (FAILED(coll->FindFamilyName(wname, &idx, &exists)) || !exists)
+		return false;
+	IDWriteFontFamily *fam = NULL;
+	if (FAILED(coll->GetFontFamily(idx, &fam)) || !fam)
+		return false;
+	IDWriteFont *font = NULL;
+	bool ok = false;
+	if (SUCCEEDED(fam->GetFirstMatchingFont(
+		              req_weight, DWRITE_FONT_STRETCH_NORMAL, req_style, &font)) && font) {
+		DWRITE_FONT_METRICS fm;
+		memset(&fm, 0, sizeof fm);
+		font->GetMetrics(&fm);
+		if (fm.designUnitsPerEm > 0) {
+			float inv = 1.0f / (float) fm.designUnitsPerEm;
+			if (out_asc_ratio) *out_asc_ratio = (float) fm.ascent * inv;
+			if (out_em_ratio) *out_em_ratio = (float) (fm.ascent + fm.descent) * inv;
+			ok = true;
+		}
+		if (out_needs_synth_semibold && req_weight == DWRITE_FONT_WEIGHT_SEMI_BOLD)
+			*out_needs_synth_semibold = ((int) font->GetWeight() < 550);
+		font->Release();
+	}
+	fam->Release();
+	return ok;
+}
+
+extern "C" bool
+egfx_text_font_available (const char *family)
+{
+	if (!family || !family[0])
+		return false;
+	if (strcmp(family, "-apple-system") == 0
+	    || strcmp(family, "BlinkMacSystemFont") == 0
+	    || strcmp(family, "SF Pro") == 0
+	    || strcmp(family, "SF Pro Text") == 0
+	    || strcmp(family, "SF Pro Display") == 0
+	    || strcmp(family, "PingFang SC") == 0)
+		return false;
+	if (egfx_font_is_mono_alias(family)
+	    || egfx_font_is_serif_alias(family)
+	    || egfx_font_is_sans_alias(family))
+		return true;
+	InitOnceExecuteOnce(&g_w32_once, w32_dwrite_once_init, NULL, NULL);
+	if (!g_w32.sys_coll)
+		return false;
+	WCHAR wname[128] = { 0 };
+	w32_utf8_to_wide(family, wname, 128);
+	return wname[0] && w32_family_exists(g_w32.sys_coll, wname);
+}
+
 static void
 w32_resolve_font_entry (const char *name, WCHAR *out, int cap)
 {
@@ -498,6 +561,16 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 		return NULL;
 	fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
+	float asc_ratio = 0.88f, em_ratio = 1.12f;
+	bool prim_synth_sb = false, sec_synth_sb = false;
+	if (sys_coll) {
+		w32_family_query_metrics(sys_coll, primary, weight, style,
+		                         &asc_ratio, &em_ratio, &prim_synth_sb);
+		if (secondary[0])
+			w32_family_query_metrics(sys_coll, secondary, weight, style,
+			                         NULL, NULL, &sec_synth_sb);
+	}
+
 	w32_fmt_entry_t *dst = &g_w32.fmt_cache[victim];
 	if (dst->fmt)
 		dst->fmt->Release();
@@ -515,7 +588,11 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 	dst->primary_scale = primary_scale;
 	dst->secondary_scale = secondary_scale;
 	dst->symbol_scale = symbol_scale;
+	dst->primary_asc_ratio = asc_ratio;
+	dst->primary_em_ratio = em_ratio;
 	dst->want_tabular = want_tabular;
+	dst->synth_semibold = (style_flags & EGFX_TEXT_SEMIBOLD)
+		&& (prim_synth_sb || sec_synth_sb);
 	dst->fmt = fmt;
 	dst->lru = tick;
 	return dst;
@@ -523,8 +600,10 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 
 static IDWriteTextLayout *
 w32_create_layout_locked (const char *utf8, float size_px,
-                          const char *family, uint32_t flags)
+                          const char *family, uint32_t flags,
+                          const w32_fmt_entry_t **out_fe)
 {
+	if (out_fe) *out_fe = NULL;
 	if (!g_w32.dwrite || !utf8 || !utf8[0])
 		return NULL;
 
@@ -532,6 +611,7 @@ w32_create_layout_locked (const char *utf8, float size_px,
 	w32_fmt_entry_t *fe = w32_get_cached_format_locked(family, sz, flags);
 	if (!fe || !fe->fmt)
 		return NULL;
+	if (out_fe) *out_fe = fe;
 
 	UINT32 wlen = 0;
 	WCHAR *wstr = w32_utf8_to_wide_alloc(utf8, &wlen);
@@ -669,7 +749,7 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 		return false;
 
 	EnterCriticalSection(&g_w32.text_mu);
-	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, size_px, family, flags);
+	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, size_px, family, flags, NULL);
 	if (!layout) {
 		LeaveCriticalSection(&g_w32.text_mu);
 		return false;
@@ -712,7 +792,9 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 		return false;
 	if (out_is_color) *out_is_color = false;
 	if (out_metrics) memset(out_metrics, 0, sizeof *out_metrics);
-	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
+	float sc = scale > 0.25f ? scale : 1.0f;
+	float log_sz = size_px > 4.0f ? size_px : 4.0f;
+	float phys_sz = log_sz * sc;
 
 	InitOnceExecuteOnce(&g_w32_once, w32_dwrite_once_init, NULL, NULL);
 	if (!g_w32.dwrite || !g_w32.d2d)
@@ -722,7 +804,11 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 		return false;
 
 	EnterCriticalSection(&g_w32.text_mu);
-	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, phys_sz, family, flags);
+	const w32_fmt_entry_t *fe = NULL;
+	/* Shape at logical `log_sz' so DirectWrite glyph advances match
+	   `egfx_text_measure(size_px)' 1:1 across every HiDPI scale factor, then
+	   rasterize outlines at full physical DPI via Direct2D Scale(sc, sc). */
+	IDWriteTextLayout *layout = w32_create_layout_locked(utf8, log_sz, family, flags, &fe);
 	if (!layout) {
 		LeaveCriticalSection(&g_w32.text_mu);
 		return false;
@@ -745,21 +831,32 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 	memset(&ohm, 0, sizeof ohm);
 	layout->GetOverhangMetrics(&ohm);
 
-	float typo_w = tm.widthIncludingTrailingWhitespace > tm.width
+	float log_typo_w = tm.widthIncludingTrailingWhitespace > tm.width
 		? tm.widthIncludingTrailingWhitespace : tm.width;
-	float typo_h = tm.height > 0.0f ? tm.height : phys_sz;
-	float left_extra = tm.left < 0.0f ? -tm.left : 0.0f;
-	if (ohm.left > left_extra) left_extra = ohm.left;
-	float top_extra = ohm.top > 0.0f ? ohm.top : 0.0f;
-	float bot_extra = ohm.bottom > 0.0f ? ohm.bottom : 0.0f;
-	float asc = (lc > 0 && lm.baseline > 0.0f) ? lm.baseline : (typo_h * 0.80f);
-	float dsc = typo_h > asc ? (typo_h - asc) : 0.0f;
+	float log_typo_h = tm.height > 0.0f ? tm.height : log_sz;
+	float log_left_extra = tm.left < 0.0f ? -tm.left : 0.0f;
+	if (ohm.left > log_left_extra) log_left_extra = ohm.left;
+	float log_top_extra = ohm.top > 0.0f ? ohm.top : 0.0f;
+	float log_bot_extra = ohm.bottom > 0.0f ? ohm.bottom : 0.0f;
+	float log_base = (lc > 0 && lm.baseline > 0.0f) ? lm.baseline : (log_typo_h * 0.80f);
+	float log_dsc = log_typo_h > log_base ? (log_typo_h - log_base) : 0.0f;
+	float sb_dx = (fe && fe->synth_semibold) ? (log_sz * 0.025f) : 0.0f;
 
+	/* Pure typographic em-box (excluding DirectWrite `lineGap' top padding)
+	   for `:valign middle' parity with macOS CoreText & Linux Pango. */
+	float eff_sz = log_sz * (fe ? fe->primary_scale : 1.0f);
+	float pure_asc = fe ? (eff_sz * fe->primary_asc_ratio) : (log_base);
+	float pure_em = fe ? (eff_sz * fe->primary_em_ratio) : (log_typo_h);
+	if (pure_asc > log_base || pure_asc <= 0.0f) pure_asc = log_base;
+	if (pure_em > log_typo_h || pure_em < eff_sz * 0.85f) pure_em = pure_asc + log_dsc;
+
+	float typo_w = log_typo_w * sc;
+	float typo_h = log_typo_h * sc;
 	const float pad = 2.0f;
-	float ox = floorf(pad + left_extra + 0.5f);
-	float oy = floorf(pad + top_extra + 0.5f);
-	int w = (int) ceilf(ox + typo_w + pad);
-	int h = (int) ceilf(oy + typo_h + bot_extra + pad);
+	float ox = floorf(pad + log_left_extra * sc + 0.5f);
+	float oy = floorf(pad + log_top_extra * sc + 0.5f);
+	int w = (int) ceilf(ox + (log_typo_w + sb_dx) * sc + pad);
+	int h = (int) ceilf(oy + typo_h + log_bot_extra * sc + pad);
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
 	if (w > 2044) w = 2044;
@@ -782,7 +879,10 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 	brush->SetColor(&fg_col);
 
 	D2D1_RECT_F clip_r = { 0.0f, 0.0f, (float) w, (float) h };
+	D2D1_MATRIX_3X2_F xform = { sc, 0.0f, 0.0f, sc, ox, oy };
+	D2D1_MATRIX_3X2_F ident = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
 	rt->BeginDraw();
+	rt->SetTransform(&ident);
 	rt->PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_ALIASED);
 	D2D1_COLOR_F transparent = { 0.0f, 0.0f, 0.0f, 0.0f };
 	rt->Clear(&transparent);
@@ -791,9 +891,17 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 		? g_w32.render_params_1x : g_w32.render_params_hi;
 	if (rp)
 		rt->SetTextRenderingParams(rp);
-	D2D1_POINT_2F origin = { ox, oy };
-	rt->DrawTextLayout(origin, layout, brush, EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT);
+	rt->SetTransform(&xform);
+	D2D1_POINT_2F origin0 = { 0.0f, 0.0f };
+	rt->DrawTextLayout(origin0, layout, brush, EGFX_D2D1_DRAW_TEXT_ENABLE_COLOR_FONT);
+	if (sb_dx > 0.0f) {
+		D2D1_POINT_2F origin1 = { sb_dx, 0.0f };
+		rt->DrawTextLayout(origin1, layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+	}
+	rt->SetTransform(&ident);
 
+	float asc = log_base * sc;
+	float dsc = log_dsc * sc;
 	float thick = phys_sz >= 24.0f ? 2.0f : 1.0f;
 	if (flags & EGFX_TEXT_UNDERLINE) {
 		float uy = floorf(oy + asc + fmaxf(1.5f, dsc * 0.45f) + 0.5f);
@@ -802,7 +910,7 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 		rt->FillRectangle(&ur, brush);
 	}
 	if (flags & EGFX_TEXT_STRIKE) {
-		float sy = floorf(oy + asc - asc * 0.34f + 0.5f);
+		float sy = floorf(oy + asc - pure_asc * sc * 0.36f + 0.5f);
 		D2D1_RECT_F sr = { ox, sy, ox + typo_w, sy + thick };
 		rt->FillRectangle(&sr, brush);
 	}
@@ -840,9 +948,12 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 	*out_w = w;
 	*out_h = h;
 	if (out_metrics) {
-		out_metrics->baseline_from_top_px = oy + asc;
+		float btop = oy + asc;
+		out_metrics->baseline_from_top_px = btop;
 		out_metrics->left_origin_px = ox;
 		out_metrics->advance_px = typo_w;
+		out_metrics->top_origin_px = btop - pure_asc * sc;
+		out_metrics->em_height_px = pure_em * sc;
 	}
 	return true;
 }
@@ -889,20 +1000,54 @@ egfx_image_load_file (const char *path,
 	if (FAILED(hr) || !frame)
 		return false;
 
+	IWICBitmapSource *base_src = frame;
+	IWICBitmapFlipRotator *rotator = NULL;
+	IWICMetadataQueryReader *mqr = NULL;
+	if (SUCCEEDED(frame->GetMetadataQueryReader(&mqr)) && mqr) {
+		PROPVARIANT pv;
+		PropVariantInit(&pv);
+		if (SUCCEEDED(mqr->GetMetadataByName(L"/app1/ifd/{ushort=274}", &pv))) {
+			UINT orient = (pv.vt == VT_UI2) ? pv.uiVal : 1u;
+			WICBitmapTransformOptions topt = WICBitmapTransformRotate0;
+			bool has_xform = true;
+			switch (orient) {
+			case 2: topt = WICBitmapTransformFlipHorizontal; break;
+			case 3: topt = WICBitmapTransformRotate180; break;
+			case 4: topt = WICBitmapTransformFlipVertical; break;
+			case 5: topt = (WICBitmapTransformOptions) (WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal); break;
+			case 6: topt = WICBitmapTransformRotate90; break;
+			case 7: topt = (WICBitmapTransformOptions) (WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal); break;
+			case 8: topt = WICBitmapTransformRotate270; break;
+			default: has_xform = false; break;
+			}
+			if (has_xform && SUCCEEDED(wic->CreateBitmapFlipRotator(&rotator)) && rotator) {
+				if (SUCCEEDED(rotator->Initialize(frame, topt))) {
+					base_src = rotator;
+				} else {
+					rotator->Release();
+					rotator = NULL;
+				}
+			}
+		}
+		PropVariantClear(&pv);
+		mqr->Release();
+	}
+
 	UINT src_w = 0, src_h = 0;
-	hr = frame->GetSize(&src_w, &src_h);
+	hr = base_src->GetSize(&src_w, &src_h);
 	if (FAILED(hr) || src_w == 0 || src_h == 0) {
+		if (rotator) rotator->Release();
 		frame->Release();
 		return false;
 	}
 
 	int w = (int) src_w, h = (int) src_h;
-	IWICBitmapSource *source = frame;
+	IWICBitmapSource *source = base_src;
 	IWICBitmapScaler *scaler = NULL;
 	if (w > EGFX_IMAGE_MAX_DIM || h > EGFX_IMAGE_MAX_DIM) {
 		egfx_image_fit_bounds(w, h, EGFX_IMAGE_MAX_DIM, &w, &h);
 		if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) && scaler) {
-			if (SUCCEEDED(scaler->Initialize(frame, (UINT) w, (UINT) h,
+			if (SUCCEEDED(scaler->Initialize(base_src, (UINT) w, (UINT) h,
 			                                 WICBitmapInterpolationModeFant))) {
 				source = scaler;
 			} else {
@@ -914,6 +1059,7 @@ egfx_image_load_file (const char *path,
 
 	if (w <= 0 || h <= 0 || w > EGFX_IMAGE_HARD_LIMIT || h > EGFX_IMAGE_HARD_LIMIT) {
 		if (scaler) scaler->Release();
+		if (rotator) rotator->Release();
 		frame->Release();
 		return false;
 	}
@@ -939,6 +1085,7 @@ egfx_image_load_file (const char *path,
 	}
 
 	if (scaler) scaler->Release();
+	if (rotator) rotator->Release();
 	frame->Release();
 
 	if (!buf)

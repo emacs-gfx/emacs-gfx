@@ -75,20 +75,51 @@ function normalizeTimeHms(raw) {
   return '';
 }
 
+function normalizeTradeDateYmd(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const mIso = s.match(/(\d{4})[-/](\d{2})[-/](\d{2})/);
+  if (mIso) return `${mIso[1]}-${mIso[2]}-${mIso[3]}`;
+  const m8 = s.match(/^(\d{4})(\d{2})(\d{2})/);
+  if (m8) return `${m8[1]}-${m8[2]}-${m8[3]}`;
+  return '';
+}
+
 // Guard against slower CDN edge nodes or 0.00%/vol=0 fallbacks clobbering a
-// fresher quote for the same symbol on the same trading day.
+// fresher quote for the same symbol on the same trading day, while IMMEDIATELY
+// rolling over when the exchange `trade_date` advances to a new trading session!
 function guardFreshQuote(sym, incoming) {
   if (!incoming || incoming.last == null) return incoming;
+  incoming._fetchedAt = Date.now();
+  const inTd = normalizeTradeDateYmd(incoming.trade_date);
+  if (inTd) incoming.trade_date = inTd;
   const prev = lastGoodGet(`q:${sym}`);
   if (!prev || prev.last == null) return incoming;
-  const todayStamp = new Date().toISOString().slice(0, 10);
-  if (prev._day && prev._day !== todayStamp) {
-    incoming._day = todayStamp;
-    return incoming;
+  const prevTd = normalizeTradeDateYmd(prev.trade_date);
+
+  // 1. Authoritative exchange trading-date rollover:
+  // Any quote carrying a newer exchange `trade_date` (`2026-12-30` > `2026-12-29`)
+  // immediately replaces yesterday's `15:00`/`15:35` closing snapshot!
+  if (inTd && prevTd) {
+    if (inTd > prevTd) return incoming;
+    if (inTd < prevTd) return prev;
   }
-  incoming._day = todayStamp;
+
   const newTime = normalizeTimeHms(incoming.time);
   const oldTime = normalizeTimeHms(prev.time);
+  // 2. Fallback cross-session rollover for providers without `trade_date`:
+  // if previous quote was a prior-day closing print (`>= 14:55:00`) fetched > 45s ago
+  // and incoming quote is a new morning session print (`09:15:00`..`14:50:00`), accept!
+  if (
+    (!inTd || !prevTd) &&
+    oldTime >= '14:55:00' &&
+    newTime >= '09:15:00' &&
+    newTime < '14:50:00' &&
+    Date.now() - Number(prev._fetchedAt || 0) > 45000
+  ) {
+    return incoming;
+  }
+
   const newVol = toNum(incoming.volume, 0);
   const oldVol = toNum(prev.volume, 0);
   // Reject stale 0.00% zero-volume fallback overwriting live trading/auction quote
@@ -100,11 +131,11 @@ function guardFreshQuote(sym, incoming) {
   ) {
     return prev;
   }
-  // Reject strictly older intraday exchange timestamp from lagging CDN node
+  // Reject strictly older intraday exchange timestamp from lagging CDN node on the SAME trade date
   if (newTime && oldTime && newTime < oldTime && newVol <= oldVol) {
     return prev;
   }
-  // Reject lower cumulative volume at same timestamp
+  // Reject lower cumulative volume at same timestamp on the SAME trade date
   if (newTime && oldTime && newTime === oldTime && oldVol > 0 && newVol > 0 && newVol < oldVol) {
     return prev;
   }
@@ -167,6 +198,7 @@ function parseSinaRow(sym, f) {
       amount: null,
       bid: posNum(f[2]),
       ask: posNum(f[3]),
+      trade_date: normalizeTradeDateYmd(f[12]),
       time: f[6] || '',
     };
   }
@@ -194,6 +226,7 @@ function parseSinaRow(sym, f) {
         amount: null,
         bid: posNum(f[16]),
         ask: posNum(f[26]),
+        trade_date: normalizeTradeDateYmd(f[36]),
         time: f[37] || '',
       };
     }
@@ -215,6 +248,7 @@ function parseSinaRow(sym, f) {
       amount: null,
       bid: posNum(f[6]),
       ask: posNum(f[7]),
+      trade_date: normalizeTradeDateYmd(f[17]),
       time: f[1] || '',
     };
   }
@@ -250,6 +284,7 @@ function parseSinaRow(sym, f) {
     avg_price: avgPrice,
     bid: bid1,
     ask: ask1,
+    trade_date: normalizeTradeDateYmd(f[30]),
     time: f[31] || '',
   };
 }
@@ -337,6 +372,7 @@ async function fetchTencentHkBatch(symbols) {
         ask: posNum(f[19]),
         pe: toNum(f[39]),
         mcap_yi: toNum(f[45]),
+        trade_date: normalizeTradeDateYmd((f[30] || '').split(' ')[0]),
         time: (f[30] || '').split(' ')[1] || '',
       };
     }
@@ -441,7 +477,157 @@ async function fetchTencentUsBatch(symbols) {
       ask: posNum(f[19]),
       pe: toNum(f[39]),
       mcap_yi: toNum(f[45]),
+      trade_date: normalizeTradeDateYmd((f[30] || '').split(' ')[0]),
       time: (f[30] || '').split(' ')[1] || '',
+    };
+  }
+  return out;
+}
+
+const SINA_GLOBAL_INDEX_MAP = {
+  'yh_^KS11':  { code: 'znb_KOSPI', kind: 'znb', name: '韩国KOSPI', market: 'INTL-IDX' },
+  'yh_^N225':  { code: 'znb_NKY',   kind: 'znb', name: '日经225',   market: 'INTL-IDX' },
+  'yh_^GDAXI': { code: 'znb_DAX',   kind: 'znb', name: '德国DAX',   market: 'INTL-IDX' },
+  'yh_^FTSE':  { code: 'znb_UKX',   kind: 'znb', name: '英国富时100', market: 'INTL-IDX' },
+  'yh_^FCHI':  { code: 'znb_CAC',   kind: 'znb', name: '法国CAC40', market: 'INTL-IDX' },
+  'yh_^TWII':  { code: 'znb_TWSE',  kind: 'znb', name: '台湾加权',  market: 'INTL-IDX' },
+  'yh_^SOX':   { code: 'gb_$sox',   kind: 'gb',  name: '费城半导体', market: 'US' },
+};
+
+async function fetchSinaGlobalIndicesBatch(symbols) {
+  const codeToSym = new Map();
+  const reqCodes = [];
+  for (const sym of symbols || []) {
+    const spec = SINA_GLOBAL_INDEX_MAP[sym];
+    if (spec) {
+      codeToSym.set(spec.code, { sym, ...spec });
+      reqCodes.push(spec.code);
+    }
+  }
+  if (!reqCodes.length) return {};
+  const txt = await fetchText(`https://hq.sinajs.cn/list=${reqCodes.join(',')}`, {
+    headers: SINA_HEADERS,
+    encoding: 'gb18030',
+  });
+  const out = {};
+  const re = /var hq_str_([^=]+)="([^"]*)";/g;
+  let m;
+  while ((m = re.exec(txt)) !== null) {
+    const rawCode = m[1].trim();
+    const spec = codeToSym.get(rawCode);
+    const body = m[2];
+    if (!spec || !body) continue;
+    const f = body.split(',');
+    if (spec.kind === 'gb') {
+      const last = posNum(f[1]);
+      if (last === null) continue;
+      const prev = posNum(f[26]);
+      const dtParts = String(f[3] || '').trim().split(/\s+/);
+      out[spec.sym] = {
+        symbol: spec.sym,
+        name: getCanonicalName(spec.sym) || spec.name,
+        market: spec.market,
+        last,
+        prev_close: prev,
+        open: posNum(f[5]),
+        high: posNum(f[6]),
+        low: posNum(f[7]),
+        change: toNum(f[4]) ?? (prev ? roundN(last - prev, 4) : 0),
+        change_pct: toNum(f[2]) ?? (prev ? roundN(((last - prev) / prev) * 100, 2) : 0),
+        volume: toNum(f[10], 0),
+        amount: null,
+        trade_date: /^\d{4}-\d{2}-\d{2}$/.test(dtParts[0] || '') ? dtParts[0] : '',
+        time: dtParts[1] || '',
+      };
+    } else {
+      const last = posNum(f[1]);
+      if (last === null) continue;
+      const chg = toNum(f[2], 0);
+      const pct = toNum(f[3], 0);
+      const prev = posNum(f[9]) ?? (Math.abs(chg) > 0 && last > chg ? roundN(last - chg, 4) : null);
+      out[spec.sym] = {
+        symbol: spec.sym,
+        name: getCanonicalName(spec.sym) || spec.name,
+        market: spec.market,
+        last,
+        prev_close: prev,
+        open: posNum(f[8]),
+        high: posNum(f[10]),
+        low: posNum(f[11]),
+        change: chg,
+        change_pct: pct,
+        volume: toNum(f[12], 0),
+        amount: null,
+        trade_date: /^\d{4}-\d{2}-\d{2}$/.test(String(f[6] || '')) ? String(f[6]) : '',
+        time: /^\d{2}:\d{2}/.test(String(f[7] || '')) ? String(f[7]) : '',
+      };
+    }
+  }
+  return out;
+}
+
+async function fetchEastmoneyGlobalQuotesBatch(symbols) {
+  if (!symbols?.length) return {};
+  const secToSym = new Map();
+  await Promise.all(
+    symbols.map(async (sym) => {
+      const secid = await resolveEmSecid(sym).catch(() => null);
+      if (secid && /^(100|101|102|103|104|112|124|133|171)\./.test(secid)) {
+        secToSym.set(secid, sym);
+      }
+    })
+  );
+  if (!secToSym.size) return {};
+  const secids = [...secToSym.keys()].join(',');
+  const u = `https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=${encodeURIComponent(secids)}&fields=f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18,f86`;
+  const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 2200 }))?.data;
+  const out = {};
+  for (const row of d?.diff || []) {
+    const sid = `${row.f13}.${row.f12}`;
+    const sym = secToSym.get(sid);
+    if (!sym) continue;
+    const last = posNum(row.f2);
+    const prev = posNum(row.f18);
+    const effLast = last ?? prev;
+    if (effLast === null) continue;
+    const rawTicker = sym.startsWith('yh_') ? sym.slice(3) : sym;
+    const tsEpoch = toNum(row.f86, 0);
+    let td = '';
+    let hms = '';
+    if (tsEpoch > 1e8) {
+      const shFmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      });
+      const pts = Object.fromEntries(shFmt.formatToParts(new Date(tsEpoch * 1000)).map((p) => [p.type, p.value]));
+      td = `${pts.year}-${pts.month}-${pts.day}`;
+      hms = `${pts.hour === '24' ? '00' : pts.hour}:${pts.minute}:${pts.second}`;
+    }
+    const nm =
+      getCanonicalName(sym) ||
+      YAHOO_NAMES[rawTicker] ||
+      (row.f14 && row.f14 !== '-' ? String(row.f14) : sym);
+    out[sym] = {
+      symbol: sym,
+      name: nm,
+      market: marketTagOf(sym),
+      last: effLast,
+      prev_close: prev,
+      open: posNum(row.f17),
+      high: posNum(row.f15),
+      low: posNum(row.f16),
+      change: toNum(row.f4) ?? (prev ? roundN(effLast - prev, 4) : 0),
+      change_pct: toNum(row.f3) ?? (prev ? roundN(((effLast - prev) / prev) * 100, 2) : 0),
+      volume: toNum(row.f5, 0),
+      amount: toNum(row.f6, null),
+      trade_date: td,
+      time: hms,
     };
   }
   return out;
@@ -472,6 +658,7 @@ async function fetchSinaFxQuote(sym) {
     change_pct: prev ? roundN(((last - prev) / prev) * 100, 2) : 0,
     volume: 0,
     amount: null,
+    trade_date: normalizeTradeDateYmd(f[17] || f[10]),
     time: f[0] || '',
   };
 }
@@ -526,6 +713,7 @@ async function fetchTencentCnBatch(symbols) {
       avg_price: canonicalVwapFromVolAmt(sym, vol, amt),
       bid: bid1,
       ask: ask1,
+      trade_date: normalizeTradeDateYmd(ts),
       time: hms,
     };
   }
@@ -576,15 +764,29 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
           out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
         }
       } catch { /* failover to Tencent batch below */ }
-      const remCn = needSina.filter((s) => !out[s] && /^(sh|sz|bj)\d{6}$/.test(s));
-      if (remCn.length) {
-        try {
-          const tcMap = await fetchTencentCnBatch(remCn);
-          for (const [k, v] of Object.entries(tcMap)) {
-            out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
-          }
-        } catch { /* ignore partial failure */ }
-      }
+      const remSina = needSina.filter((s) => !out[s]);
+      const remCn = remSina.filter((s) => /^(sh|sz|bj)\d{6}$/.test(s));
+      const remGlobal = remSina.filter((s) => s.startsWith('hf_'));
+      await Promise.all([
+        (async () => {
+          if (!remCn.length) return;
+          try {
+            const tcMap = await fetchTencentCnBatch(remCn);
+            for (const [k, v] of Object.entries(tcMap)) {
+              out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
+            }
+          } catch { /* ignore partial failure */ }
+        })(),
+        (async () => {
+          if (!remGlobal.length) return;
+          try {
+            const emMap = await fetchEastmoneyGlobalQuotesBatch(remGlobal);
+            for (const [k, v] of Object.entries(emMap)) {
+              out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
+            }
+          } catch { /* ignore */ }
+        })(),
+      ]);
     })(),
     (async () => {
       if (!needHk.length) return;
@@ -602,10 +804,24 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
           const fx = await fetchSinaFxQuote('yh_USDCNH=X');
           if (fx) out['yh_USDCNH=X'] = cacheSet('q:yh_USDCNH=X', guardFreshQuote('yh_USDCNH=X', fx));
         }
+        const remSinaGlobal = needUs.filter((s) => !out[s] && SINA_GLOBAL_INDEX_MAP[s]);
+        if (remSinaGlobal.length) {
+          const sgMap = await fetchSinaGlobalIndicesBatch(remSinaGlobal).catch(() => ({}));
+          for (const [k, v] of Object.entries(sgMap)) {
+            out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
+          }
+        }
         const remUs = needUs.filter((s) => !out[s]);
         if (remUs.length) {
           const usMap = await fetchTencentUsBatch(remUs);
           for (const [k, v] of Object.entries(usMap)) {
+            out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
+          }
+        }
+        const remGlobalIdx = needUs.filter((s) => !out[s]);
+        if (remGlobalIdx.length) {
+          const emGlobal = await fetchEastmoneyGlobalQuotesBatch(remGlobalIdx).catch(() => ({}));
+          for (const [k, v] of Object.entries(emGlobal)) {
             out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
           }
         }
@@ -782,10 +998,16 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
             out.pb = toNum(f[46]) ?? out.pb;
           }
           if (f.length > 53) {
-            out.avg_price = posNum(f[51]) ?? out.avg_price;
+            if (!isCnFundSym(sym)) {
+              out.avg_price = posNum(f[51]) ?? out.avg_price;
+            } else if (!out.avg_price && baseQuote?.avg_price) {
+              out.avg_price = baseQuote.avg_price;
+            }
             out.pe_dyn = toNum(f[52]) ?? out.pe_dyn;
             out.pe_static = toNum(f[53]) ?? out.pe_static;
           }
+          const tcTd = normalizeTradeDateYmd((f[30] || '').split(' ')[0] || f[30]);
+          if (tcTd) out.trade_date = tcTd;
           if (f.length > 73) {
             if (posNum(f[58])) out.after_amt = roundN(posNum(f[58]) * 1e4, 0);
             out.after_vol = posNum(f[59]) ?? out.after_vol;
@@ -1097,11 +1319,23 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
   if (!out.industry_code && out.industry) {
     out.industry_code = industryBoardCodeMap.get(out.industry) || '';
   }
-  const prevF5 = lastGoodGet(ckey) || getCachedDataset(stateDir, ckey)?.payload || null;
+  const expectedTd = latestCnTradeDateYmd();
+  const outTd = normalizeTradeDateYmd(out.trade_date || baseQuote?.trade_date) || expectedTd;
+  out.trade_date = outTd;
+  const prevEntry = getCachedDataset(stateDir, ckey);
+  const prevF5 = lastGoodGet(ckey) || prevEntry?.payload || null;
+  const prevTd =
+    normalizeTradeDateYmd(prevF5?.trade_date || prevEntry?.trade_date) || '';
+  const sameTradeDayP = Boolean(prevTd && prevTd === outTd);
   if (prevF5) {
-    if (!asks.length && prevF5.asks?.length) out.asks = prevF5.asks;
-    if (!bids.length && prevF5.bids?.length) out.bids = prevF5.bids;
-    if (!out.ticks.length && prevF5.ticks?.length) out.ticks = prevF5.ticks;
+    // Tier-1 single-day views (`五档` asks/bids & `逐笔` ticks) MUST NEVER carry over
+    // from yesterday's trading session into today! Static reference fields (`industry`,
+    // `pe_ttm`, `total_cap`) remain safe Tier-3 fallbacks across days.
+    if (sameTradeDayP) {
+      if (!asks.length && prevF5.asks?.length) out.asks = prevF5.asks;
+      if (!bids.length && prevF5.bids?.length) out.bids = prevF5.bids;
+      if (!out.ticks.length && prevF5.ticks?.length) out.ticks = prevF5.ticks;
+    }
     if (!out.industry && prevF5.industry) {
       out.industry = prevF5.industry;
       out.industry_code = prevF5.industry_code || industryBoardCodeMap.get(out.industry) || '';
@@ -1114,17 +1348,19 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
   out._full_f5 = true;
   if (liveStream.active && liveStream.symbol === sym) {
     const curBook = liveStream.f5 || {};
+    const curBookSameDay =
+      !curBook.trade_date || normalizeTradeDateYmd(curBook.trade_date) === outTd;
     liveStream.f5 = {
       ...out,
-      asks: curBook.asks?.length ? curBook.asks : out.asks,
-      bids: curBook.bids?.length ? curBook.bids : out.bids,
-      weibi: curBook.weibi ?? out.weibi,
-      weicha: curBook.weicha ?? out.weicha,
+      asks: curBookSameDay && curBook.asks?.length ? curBook.asks : out.asks,
+      bids: curBookSameDay && curBook.bids?.length ? curBook.bids : out.bids,
+      weibi: curBookSameDay ? (curBook.weibi ?? out.weibi) : out.weibi,
+      weicha: curBookSameDay ? (curBook.weicha ?? out.weicha) : out.weicha,
       _full_f5: true,
     };
   }
   if (out.asks.length || out.bids.length || out.ticks.length) {
-    putCachedDataset(stateDir, ckey, out, { scope: 'f5' });
+    putCachedDataset(stateDir, ckey, out, { scope: 'f5', tradeDate: outTd });
   }
   return cacheSet(ckey, out);
 }
@@ -1172,16 +1408,24 @@ async function fetchFastQuoteAndBook(sym) {
       const f = tm[1].split('~');
       if (f.length > 49) {
         if (f[1]) rememberCanonicalName(sym, f[1]);
+        const tcTd = normalizeTradeDateYmd(f[30]);
         const tcTime = normalizeTimeHms(f[30]);
         const tcHands = normalizeProviderVolume(sym, f[6], 'tencent-quote');
+        const tcAmt = normalizeProviderAmount(sym, f[37], 'tencent-quote');
+        const tcCalcAvg = canonicalVwapFromVolAmt(sym, tcHands, tcAmt);
         const tcLast = posNum(f[3]);
         const tcPrev = posNum(f[4]);
+        const sinaTd = normalizeTradeDateYmd(quote?.trade_date);
         const sinaHands = quote ? toNum(quote.volume, 0) : 0;
         const sinaTime = quote ? normalizeTimeHms(quote.time) : '';
-        // Only adopt Tencent price if Sina failed OR Tencent is strictly newer/larger volume
+        // Only adopt Tencent price if Sina failed OR Tencent has newer trade_date / timestamp / volume
         const tcNewer =
           !quote ||
-          (tcLast && tcTime && (!sinaTime || tcTime > sinaTime || (tcTime === sinaTime && tcHands > sinaHands)));
+          (tcTd && sinaTd && tcTd > sinaTd) ||
+          ((!tcTd || !sinaTd || tcTd === sinaTd) &&
+            tcLast &&
+            tcTime &&
+            (!sinaTime || tcTime > sinaTime || (tcTime === sinaTime && tcHands > sinaHands)));
         if (tcNewer && tcLast) {
           quote = {
             ...(quote || {}),
@@ -1197,13 +1441,21 @@ async function fetchFastQuoteAndBook(sym) {
             change: toNum(f[31], quote?.change ?? 0),
             change_pct: toNum(f[32], quote?.change_pct ?? 0),
             volume: tcHands,
-            amount: normalizeProviderAmount(sym, f[37], 'tencent-quote') ?? quote?.amount ?? null,
+            amount: tcAmt ?? quote?.amount ?? null,
+            avg_price: tcCalcAvg ?? quote?.avg_price ?? null,
+            trade_date: tcTd || quote?.trade_date || '',
             time: tcTime || quote?.time || '',
           };
         } else if (quote && isCnFundSym(sym) && getCanonicalName(sym)) {
           quote = { ...quote, name: getCanonicalName(sym), decimals: 3 };
         }
+        // Keep 3-4 decimal `amount / shares` VWAP on ETFs/funds (`isCnFundSym`) so
+        // Tencent's 2-decimal rounded `f[51]` never causes the yellow VWAP line to jump!
+        const bestAvg = isCnFundSym(sym)
+          ? (quote?.avg_price ?? f5Patch?.avg_price ?? tcCalcAvg ?? posNum(f[51]) ?? null)
+          : (quote?.avg_price ?? posNum(f[51]) ?? f5Patch?.avg_price ?? tcCalcAvg ?? null);
         const tcF5 = {
+          trade_date: tcTd || quote?.trade_date || '',
           outer_vol:
             f[7] !== undefined && f[7] !== ''
               ? normalizeProviderVolume(sym, f[7], 'tencent-quote')
@@ -1215,7 +1467,7 @@ async function fetchFastQuoteAndBook(sym) {
           turnover_pct: toNum(f[38]),
           amplitude_pct: toNum(f[43]),
           vol_ratio: toNum(f[49]),
-          avg_price: posNum(f[51]) ?? f5Patch?.avg_price ?? null,
+          avg_price: bestAvg,
           limit_up: posNum(f[47]),
           limit_down: posNum(f[48]),
           pe_ttm: toNum(f[39]),
@@ -1238,10 +1490,17 @@ async function fetchFastQuoteAndBook(sym) {
       return fx ? { quote: fx, f5Patch: null } : null;
     }
     const map = await fetchTencentUsBatch([sym]).catch(() => ({}));
-    return map[sym] ? { quote: map[sym], f5Patch: null } : null;
+    if (map[sym]) return { quote: map[sym], f5Patch: null };
+    const emGlobal = await fetchEastmoneyGlobalQuotesBatch([sym]).catch(() => ({}));
+    return emGlobal[sym] ? { quote: emGlobal[sym], f5Patch: null } : null;
   }
   const map = await fetchSinaBatch([sym]).catch(() => ({}));
-  return map[sym] ? { quote: map[sym], f5Patch: null } : null;
+  if (map[sym]) return { quote: map[sym], f5Patch: null };
+  if (sym.startsWith('hf_')) {
+    const emFut = await fetchEastmoneyGlobalQuotesBatch([sym]).catch(() => ({}));
+    return emFut[sym] ? { quote: emFut[sym], f5Patch: null } : null;
+  }
+  return null;
 }
 
 // Full-day tick-by-tick Time & Sales (`F1 成交明细') + Price-by-Volume (`F2 分价表') engine

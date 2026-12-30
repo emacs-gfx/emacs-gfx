@@ -75,6 +75,10 @@ typedef struct {
 	char *text;
 	int phys_w;
 	int phys_h;
+	float left_origin_px;
+	float advance_px;
+	float top_origin_px;
+	float em_height_px;
 	float u0, v0, du, dv;
 	bool is_color;
 } d2_atlas_entry_t;
@@ -596,10 +600,18 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	bool is_color = false;
 	float rsize = (float) size_q * 0.5f;
 	float rscale = (float) scale_q * 0.25f;
-	if (!egfx_text_rasterize_ex(text, rsize, rscale, fam[0] ? fam : NULL, flags, NULL,
-	                            &rgba, &rw, &rh, &is_color)) {
+	egfx_text_glyph_metrics_t gm;
+	memset(&gm, 0, sizeof gm);
+	bool used_native_glyph = egfx_text_rasterize_glyph(
+		text, rsize, rscale, fam[0] ? fam : NULL, flags, NULL,
+		&rgba, &rw, &rh, &is_color, &gm);
+	if (!used_native_glyph) {
 		if (!d2_rasterize_ascii_fallback(text, rsize * rscale, &rgba, &rw, &rh))
 			return NULL;
+		gm.left_origin_px = 0.0f;
+		gm.advance_px = (float) rw;
+		gm.top_origin_px = 0.0f;
+		gm.em_height_px = (float) rh;
 	}
 
 	/* Mixed text + color emoji: re-rasterize with target foreground RGB so
@@ -608,12 +620,15 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 		uint8_t *tinted = NULL;
 		int tw = 0, th = 0;
 		bool tc = true;
-		if (egfx_text_rasterize_ex(text, rsize, rscale, fam[0] ? fam : NULL, flags,
-		                           fg_rgba, &tinted, &tw, &th, &tc) && tinted) {
+		egfx_text_glyph_metrics_t tgm;
+		memset(&tgm, 0, sizeof tgm);
+		if (egfx_text_rasterize_glyph(text, rsize, rscale, fam[0] ? fam : NULL, flags,
+		                              fg_rgba, &tinted, &tw, &th, &tc, &tgm) && tinted) {
 			free(rgba);
 			rgba = tinted;
 			rw = tw;
 			rh = th;
+			gm = tgm;
 		}
 	}
 
@@ -676,6 +691,10 @@ d2_atlas_get (d2_state_t *st, const char *text, const char *family,
 	slot->color_key = store_key;
 	slot->phys_w = rw;
 	slot->phys_h = rh;
+	slot->left_origin_px = gm.left_origin_px;
+	slot->advance_px = gm.advance_px > 0.0f ? gm.advance_px : (float) rw;
+	slot->top_origin_px = gm.top_origin_px;
+	slot->em_height_px = gm.em_height_px > 0.0f ? gm.em_height_px : (float) rh;
 	slot->u0 = (float) ax / (float) D2_ATLAS_SIZE;
 	slot->v0 = (float) ay / (float) D2_ATLAS_SIZE;
 	slot->du = (float) rw / (float) D2_ATLAS_SIZE;
@@ -2078,12 +2097,16 @@ d2_prepare_frame (d2_state_t *st, int phys_w, int phys_h, float scale,
 						continue;
 					float lw = (float) entry->phys_w / scale;
 					float lh = (float) entry->phys_h / scale;
-					float lx = wx;
-					float ly = wy;
-					if (halign == 1)      lx -= lw * 0.5f;
-					else if (halign == 2) lx -= lw;
-					if (valign == 1)      ly -= lh * 0.5f;
-					else if (valign == 2) ly -= lh;
+					float l_ox = entry->left_origin_px / scale;
+					float l_adv = entry->advance_px / scale;
+					float l_oy = entry->top_origin_px / scale;
+					float l_emh = entry->em_height_px / scale;
+					float lx = wx - l_ox;
+					float ly = wy - l_oy;
+					if (halign == 1)      lx -= l_adv * 0.5f;
+					else if (halign == 2) lx -= l_adv;
+					if (valign == 1)      ly -= l_emh * 0.5f;
+					else if (valign == 2) ly -= l_emh;
 					/* Snap UI labels onto exact physical pixel boundaries so bilinear
 					   atlas sampling maps 1:1 to screen pixels with zero blur even
 					   under a UI-scale root group (`sc != 1.0') on 1x DPI displays. */

@@ -307,14 +307,56 @@
    ((consp row) (cdr (assq col-key row)))
    (t nil)))
 
-(defun egaf-ui--dt-compare (a b)
-  "Compare table cell values A and B (numbers numerically, strings case-folded)."
+(defun egaf-ui--dt-empty-val-p (v)
+  "Return non-nil when cell value V represents missing/null data."
+  (or (null v)
+      (and (floatp v) (isnan v))
+      (and (stringp v)
+           (let ((s (string-trim v)))
+             (or (string-empty-p s)
+                 (equal s "-")
+                 (equal s "--")
+                 (equal s "—"))))))
+
+(defun egaf-ui--dt-num-val (v)
+  "Extract numeric value from V when V is a number or numeric/percent string."
   (cond
-   ((and (numberp a) (numberp b)) (< a b))
-   ((numberp a) nil)
-   ((numberp b) t)
-   (t (string-lessp (downcase (format "%s" (or a "")))
-                    (downcase (format "%s" (or b "")))))))
+   ((numberp v) (if (and (floatp v) (isnan v)) nil v))
+   ((stringp v)
+    (let ((s (replace-regexp-in-string "," "" (string-trim v))))
+      (when (string-match
+             "\\`[+-]?\\(?:[0-9]+\\(?:\\.[0-9]*\\)?\\|\\.[0-9]+\\)%?\\'" s)
+        (string-to-number s))))
+   (t nil)))
+
+(defun egaf-ui--dt-compare-dir (a b asc-p)
+  "Strict weak ordering for cell values A and B under ASC-P.
+Missing/nil values always sink to the bottom in both ascending and descending
+modes, and numeric values (including formatted strings) sort numerically."
+  (let ((ea (egaf-ui--dt-empty-val-p a))
+        (eb (egaf-ui--dt-empty-val-p b)))
+    (cond
+     ((and ea eb) nil)
+     (ea nil)
+     (eb t)
+     (t
+      (let ((na (egaf-ui--dt-num-val a))
+            (nb (egaf-ui--dt-num-val b)))
+        (cond
+         ((and (numberp na) (numberp nb))
+          (if asc-p (< na nb) (> na nb)))
+         ((numberp na) t)
+         ((numberp nb) nil)
+         (t
+          (let ((sa (downcase (if (stringp a) a (format "%s" a))))
+                (sb (downcase (if (stringp b) b (format "%s" b)))))
+            (if asc-p
+                (string-lessp sa sb)
+              (string-lessp sb sa))))))))))
+
+(defun egaf-ui--dt-compare (a b)
+  "Compare table cell values A and B ascending (sinking nil/empty values)."
+  (egaf-ui--dt-compare-dir a b t))
 
 (defun egaf-ui--dt-row-matches-p (row needle keys)
   "Return non-nil when ROW matches case-folded substring NEEDLE across KEYS."
@@ -484,11 +526,9 @@
                                             (lambda (a b) (< (car a) (car b)))
                                           (lambda (a b) (> (car a) (car b)))))
                                 (sort pairs
-                                      (if eff-sort-asc
-                                          (lambda (a b)
-                                            (egaf-ui--dt-compare (car a) (car b)))
-                                        (lambda (a b)
-                                          (egaf-ui--dt-compare (car b) (car a))))))))
+                                      (lambda (a b)
+                                        (egaf-ui--dt-compare-dir
+                                         (car a) (car b) eff-sort-asc))))))
                         (mapcar #'cdr sorted))))
                    (step3
                     (if (and tree-parent has-tree-col (string-empty-p filter-q))
@@ -798,7 +838,9 @@
         for sortable = (if (plist-member col :sortable) (plist-get col :sortable) t)
         for active-sort = (and sortable eff-sort-by (equal sk eff-sort-by))
         for raw-w = (or (plist-get col-overrides ck) (plist-get col :width))
-        for can-resize = (and resizable (numberp raw-w))
+        for can-resize = (and resizable
+                              (numberp raw-w)
+                              (< cidx (1- (length vis-columns))))
         for min-cw = (float (or (plist-get col :min-width) 54.0))
         collect
         (let ((this-ck ck)
@@ -822,13 +864,26 @@
                      (list :bg (egaf-color-alpha (egaf-ui--tok st :text) 0.04)))
             :on-click (when this-sortable
                         (lambda (_ev)
-                          (let ((next-asc (if this-active
-                                              (not eff-sort-asc)
-                                            (not (eq this-align 'right)))))
-                            (if controlled-sort
-                                (funcall on-sort this-sk next-asc)
+                          (when (and app (egaf-live-p app) scroll-id)
+                            (egaf-scroll-to app scroll-id 0.0))
+                          (let* ((first-asc (not (eq this-align 'right)))
+                                 (second-asc (not first-asc)))
+                            (cond
+                             (controlled-sort
+                              (funcall on-sort this-sk
+                                       (if this-active (not eff-sort-asc) first-asc)))
+                             ;; 3-state cycle on initially-unsorted tables (`sort-by` nil):
+                             ;; 1st click -> natural primary direction (desc for numeric/right, asc for text);
+                             ;; 2nd click -> opposite direction;
+                             ;; 3rd click -> restore user's original custom row order!
+                             ((and this-active (null sort-by) (eq eff-sort-asc second-asc))
+                              (egaf-sig-set local-sort nil))
+                             (t
                               (egaf-sig-set local-sort
-                                            (list sort-by sort-asc this-sk next-asc))))))
+                                            (list sort-by sort-asc this-sk
+                                                  (if this-active
+                                                      (not eff-sort-asc)
+                                                    first-asc))))))))
             (when (and this-active (eq align 'right))
               (egaf-text (if eff-sort-asc "▲" "▼")
                          :size 8.5 :color (egaf-ui--tok st :accent) :ellipsis nil))

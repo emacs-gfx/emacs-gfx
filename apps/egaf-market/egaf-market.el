@@ -49,7 +49,10 @@
 ;; Width in character columns for `egaf-market-sidebar' (default 38).
 ;;
 ;; Variable: egaf-market-state-dir
-;; Local directory storing watchlist, paper/plan ledger, and `0600' broker config.
+;; Local directory storing SQLite market cache, snapshot, and `0600' credentials.
+;;
+;; Variable: egaf-market-sync-directory
+;; Optional cloud-drive sync directory for portable watchlist, holdings, notes & settings.
 ;;
 ;; Variable: egaf-market-node-program
 ;; Node.js 18+ executable name or path used for `scripts/market-worker.mjs'.
@@ -229,8 +232,19 @@
   :group 'egaf-market)
 
 (defcustom egaf-market-state-dir (locate-user-emacs-file "egaf-market")
-  "Local directory storing watchlist, paper/plan ledger, and `0600' broker config."
+  "Local directory storing SQLite market cache, snapshot, and `0600' credentials."
   :type 'directory
+  :group 'egaf-market)
+
+(defcustom egaf-market-sync-directory nil
+  "Optional cloud-drive directory (Nutstore / OneDrive / iCloud / Syncthing)
+storing lightweight portable user config and state (`settings.json',
+`watchlist.json', `watchlist_groups.json', `real_holdings.json', `ledger.json',
+`alerts.json', `drawings.json', `notes.json', and `notes/*.org') across devices,
+while keeping heavy `market.sqlite', `snapshot.json', and `0600' credentials
+strictly inside machine-local `egaf-market-state-dir'."
+  :type '(choice (const :tag "Local State Directory (No Cloud Sync)" nil)
+                 (directory :tag "Cloud Sync Directory"))
   :group 'egaf-market)
 
 (defcustom egaf-market-alert-push-command nil
@@ -347,6 +361,7 @@ runtime (`M-x egaf-nodejs-install')."
                            (memq (intern s-fflt) '(all holdings cn hkus fut)))
                       (intern s-fflt))
                      (t 'all)))
+         (float-br (egaf-market--saved-bool saved :float_show_breadth nil))
          (auto-sync (egaf-market--saved-bool saved :auto_sync_data t))
          (s-adj (let ((raw (plist-get saved :adj)))
                   (if (equal raw "") "none" raw)))
@@ -427,12 +442,56 @@ runtime (`M-x egaf-nodejs-install')."
                (max 2.0 (float (or egaf-market-refresh-interval 5.0)))))
          (paused (egaf-market--saved-bool saved :paused nil))
          (client (egaf-market-client-create :mock-p mock-p))
-         (snap (unless mock-p (egaf-market-api-load-snapshot)))
+         (raw-snap (unless mock-p (egaf-market-api-load-snapshot)))
+         (snap
+          (if (or mock-p (null raw-snap))
+              raw-snap
+            (let* ((saved-ms (or (plist-get raw-snap :saved_at) 0))
+                   (snap-age (if (and (numberp saved-ms) (> saved-ms 0))
+                                 (- (float-time) (/ (float saved-ms) 1000.0))
+                               1e9))
+                   (clk (egaf-market-api--session-clock
+                         (or (plist-get raw-snap :selected_symbol) "sh000001")))
+                   (phase (plist-get clk :phase))
+                   (snap-quotes-fresh-p
+                    (cond
+                     ((eq phase 'closed)
+                      (and (> saved-ms 0)
+                           (egaf-market-api--latest-cn-settled-p
+                            (plist-get clk :exp-ymd) saved-ms)))
+                     ((eq phase 'lunch-break)
+                      (and (> saved-ms 0)
+                           (let* ((ud (decode-time (seconds-to-time (/ (float saved-ms) 1000.0))
+                                                   (* 8 3600)))
+                                  (uymd (format "%04d-%02d-%02d"
+                                                (nth 5 ud) (nth 4 ud) (nth 3 ud)))
+                                  (uhm (+ (* 100 (nth 2 ud)) (nth 1 ud))))
+                             (and (equal uymd (plist-get clk :exp-ymd))
+                                  (>= uhm 1130)))))
+                     (t (< snap-age 15.0)))))
+              (if snap-quotes-fresh-p
+                  raw-snap
+                ;; Strip stale pre-session / pre-lunch prices so startup NEVER flashes
+                ;; yesterday's or 2-hour-old prices before live bootstrap arrives!
+                (let ((clean (copy-sequence raw-snap))
+                      (strip-row
+                       (lambda (r)
+                         (list :symbol (plist-get r :symbol)
+                               :name (or (plist-get r :name) (plist-get r :symbol))
+                               :market (plist-get r :market)
+                               :decimals (plist-get r :decimals)
+                               :last nil :change nil :change_pct nil))))
+                  (setq clean (plist-put clean :watchlist
+                                         (mapcar strip-row (plist-get raw-snap :watchlist)))
+                        clean (plist-put clean :benchmarks
+                                         (mapcar strip-row (plist-get raw-snap :benchmarks)))
+                        clean (plist-put clean :kline nil))
+                  clean)))))
          (init-dash (if mock-p
                         (egaf-market-api--mock-dashboard "sh601899" "1D" bm-syms)
                       snap))
-         (init-sym (or (plist-get snap :selected_symbol) "sh601899"))
-         (init-per (or (plist-get snap :period) "1D"))
+         (init-sym (or (plist-get raw-snap :selected_symbol) "sh601899"))
+         (init-per (or (plist-get raw-snap :period) "1D"))
          (init-opt (if mock-p
                        (egaf-market-api--mock-options "510050" "2027-01")
                      (cdr (egaf-market-api--read-local-dataset "opt:510050:"))))
@@ -450,25 +509,48 @@ runtime (`M-x egaf-nodejs-install')."
                        (plist-put (copy-sequence rd) :kind "telegraph"))))
          (init-boards (unless (or mock-p (plist-get init-dash :sectors))
                         (cdr (egaf-market-api--read-local-dataset "boards:industry"))))
-         (init-f5 (or (plist-get (plist-get init-dash :kline) :f5)
-                      (unless mock-p
-                        (cdr (egaf-market-api--read-local-dataset (format "f5:%s" init-sym))))))
+         (raw-init-f5 (or (plist-get (plist-get init-dash :kline) :f5)
+                          (unless mock-p
+                            (cdr (egaf-market-api--read-local-dataset
+                                  (format "f5:%s" init-sym) 'latest-cn-settled)))))
+         (init-f5 (if mock-p
+                      raw-init-f5
+                    (let ((clk (egaf-market-api--session-clock init-sym)))
+                      (if (memq (plist-get clk :phase) '(closed lunch-break))
+                          (egaf-market-api--strip-stale-session-f5 init-sym raw-init-f5)
+                        nil))))
          (snap-kl (plist-get init-dash :kline))
          (seed-q (or (and (equal (plist-get snap-kl :symbol) init-sym)
                           (plist-get snap-kl :quote))
                      (cl-find init-sym (plist-get init-dash :watchlist)
                               :test #'equal :key (lambda (r) (plist-get r :symbol)))))
-         ;; Always hydrate K-line / intraday bars from authoritative `market.sqlite'
-         ;; `ohlcv_bars' first (never preferring truncated `snapshot.json' bars!).
-         (init-kl (if mock-p
-                      snap-kl
-                    (or (cdr (egaf-market-api--read-local-kline
-                              nil init-sym init-per adj
-                              (plist-get (cdr (or (assq ind-preset egaf-market-api-indicator-presets)
-                                                  (car egaf-market-api-indicator-presets)))
-                                         :cfg)
-                              seed-q init-f5))
-                        snap-kl)))
+         ;; First-Frame Truth on startup: hydrate SQLite `ohlcv_bars' ONLY if it is
+         ;; already current at the active exchange clock (e.g. settled lunch / post-close),
+         ;; never flashing a partial morning or prior-day chart that jumps 200ms later!
+         (init-kl
+          (if mock-p
+              snap-kl
+            (let* ((ind-cfg (plist-get (cdr (or (assq ind-preset egaf-market-api-indicator-presets)
+                                                (car egaf-market-api-indicator-presets)))
+                                       :cfg))
+                   (sql-pair (egaf-market-api--read-local-kline
+                              nil init-sym init-per adj ind-cfg seed-q init-f5))
+                   (valid-sql (and sql-pair
+                                   (egaf-market-api--validate-and-patch-kline
+                                    nil init-sym init-per (cdr sql-pair)
+                                    (or (plist-get (cdr sql-pair) :updated_sec) 0.0)
+                                    (and (numberp (plist-get seed-q :last)) seed-q)))))
+              (or valid-sql
+                  (list :symbol init-sym
+                        :name (or (plist-get seed-q :name)
+                                  (egaf-market-api-lookup-symbol-name init-sym)
+                                  init-sym)
+                        :period init-per
+                        :adj adj
+                        :mode (if (member init-per '("1d" "5d")) "intraday" "candle")
+                        :quote seed-q
+                        :f5 init-f5
+                        :bars nil)))))
          (init-dticks (if mock-p
                           (plist-get (plist-get (plist-get init-dash :kline) :f5) :ticks)
                         (egaf-market-api--merge-newest-ticks
@@ -478,6 +560,7 @@ runtime (`M-x egaf-nodejs-install')."
                     (egaf-market-api--read-local-ai (format "stock:%s" init-sym)))))
     (list :client client
           :owns-client t
+          :sync-dir (egaf-market-api-sync-dir)
           :theme th
           :font-preset fp
           :color-scheme cs
@@ -490,6 +573,7 @@ runtime (`M-x egaf-nodejs-install')."
           :pulse-position pulse-pos
           :float-placement float-plc
           :float-filter float-flt
+          :float-show-breadth float-br
           :float-open nil
           :view-mode 'workstation
           :auto-sync-data auto-sync
@@ -770,8 +854,7 @@ runtime (`M-x egaf-nodejs-install')."
                    (when (and (egaf-market-client-p client)
                               (not (egaf-market-client-mock-p client))
                               (not (egaf-market-client-starting-proc client)))
-                     (let ((was-hid (egaf-market-client-bg-was-hidden client))
-                           (now (float-time)))
+                     (let ((was-hid (egaf-market-client-bg-was-hidden client)))
                        (setf (egaf-market-client-bg-was-hidden client) nil)
                        (cond
                         ;; If Node.js was missing at mount and installed while `*egaf-market*'
@@ -779,47 +862,19 @@ runtime (`M-x egaf-nodejs-install')."
                         ((and (egaf-market-client-missing-node client)
                               (not (process-live-p (egaf-market-client-proc client)))
                               (plist-get (egaf-market-api-node-info t) :ok))
-                         (setf (egaf-market-client-last-reveal-sync-ts client) now)
+                         (setf (egaf-market-client-last-reveal-sync-ts client) (float-time))
                          (run-hook-with-args 'egaf-nodejs-ready-hook
                                              (egaf-market-api-node-info))
                          (egaf-market--bootstrap app))
-                        ;; When returning from a hidden buffer after >= 2.5s, pull fresh
-                        ;; watchlist/benchmark quotes immediately and verify SSE stream health.
-                        ((and was-hid
-                              (not (egaf-untracked (egaf-get app :paused)))
-                              (not (egaf-untracked (egaf-get app :live-simulating)))
-                              (>= (- now (egaf-market-client-last-reveal-sync-ts client)) 2.5)
-                              (plist-get (egaf-market-api-node-info) :ok))
-                         (setf (egaf-market-client-last-reveal-sync-ts client) now)
-                         (let ((sym (egaf-untracked (egaf-get app :selected-symbol)))
-                               (per (egaf-untracked (egaf-get app :period)))
-                               (adj (egaf-untracked (egaf-get app :adj)))
-                               (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
-                                        egaf-market-api-default-benchmarks))
-                               (bkind (egaf-untracked (egaf-get app :board-kind)))
-                               (tab (egaf-untracked (egaf-get app :tab)))
-                               (rgen (egaf-market-client-kline-gen client)))
-                           (egaf-market-api-call
-                            client "poll"
-                            (list :symbol sym :period per :adj adj :days 360
-                                  :include_auction
-                                  (if (egaf-market-api-want-auction-p app sym per) t :false)
-                                  :indicator_cfg (egaf-market-api-indicator-cfg app)
-                                  :benchmarks (vconcat bms)
-                                  :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))
-                                  :board_kind bkind
-                                  :include_sectors (eq tab 'boards)
-                                  :force_quotes t
-                                  :ensure_stream t
-                                  :attach_stream :false
-                                  :skip_kline_when_streaming :false)
-                            (lambda (ok data _err)
-                              (when (and ok (egaf-live-p app))
-                                (egaf-market-api-apply-dashboard app data t rgen))))
-                           (egaf-market-api-ensure-dock-ticks app sym))))))))))))
+                        ((or was-hid
+                             (cl-some (lambda (f) (and (frame-live-p f) (frame-focus-state f)))
+                                      (frame-list)))
+                         (egaf-market-api-reveal-sync app)))))))))))
       (setf (egaf-market-client-bg-reveal-fn client) reveal-fn)
       (add-hook 'window-buffer-change-functions reveal-fn)
-      (add-hook 'window-selection-change-functions reveal-fn)))
+      (add-hook 'window-selection-change-functions reveal-fn)
+      (when (boundp 'after-focus-change-function)
+        (add-function :after after-focus-change-function reveal-fn))))
   (when-let* ((buf (egaf-app-buffer app)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
@@ -833,6 +888,8 @@ runtime (`M-x egaf-nodejs-install')."
               (rfn (egaf-market-client-bg-reveal-fn client)))
     (remove-hook 'window-buffer-change-functions rfn)
     (remove-hook 'window-selection-change-functions rfn)
+    (when (boundp 'after-focus-change-function)
+      (remove-function after-focus-change-function rfn))
     (setf (egaf-market-client-bg-reveal-fn client) nil))
   (when (egaf-untracked (egaf-get app :owns-client t))
     (egaf-market-api-save-snapshot-now app)
@@ -1422,20 +1479,34 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
               st (plist-put st :updated-at (egaf-untracked (egaf-get main :updated-at))))
         st))))
 
+(defun egaf-market-sidebar--on-tick (main _quote)
+  "Forward live `stream_tick' price updates from MAIN into `egaf-market-sidebar'."
+  (egaf-market-sidebar--sync-from-main main))
+
 (defun egaf-market-sidebar--on-mount (sb)
   "Mount sidebar SB, syncing with main `egaf-market' when shared."
   (add-hook 'egaf-market-data-hook #'egaf-market-sidebar--sync-from-main)
+  (add-hook 'egaf-market-tick-hook #'egaf-market-sidebar--on-tick)
   (if (egaf-untracked (egaf-get sb :owns-client t))
       (egaf-market--on-mount sb)
-    (let ((th (egaf-untracked (egaf-get sb :theme 'emacs))))
+    (let ((th (egaf-untracked (egaf-get sb :theme 'emacs)))
+          (main (egaf-app-find 'egaf-market)))
       (unless (eq th 'emacs)
-        (egaf-set-palette sb th)))
-    (egaf-market-ui-apply-font-preset
-     sb (egaf-untracked (egaf-get sb :font-preset egaf-market-font-preset)) t)))
+        (egaf-set-palette sb th))
+      (egaf-market-ui-apply-font-preset
+       sb (egaf-untracked (egaf-get sb :font-preset egaf-market-font-preset)) t)
+      (when (and main (egaf-live-p main))
+        (let ((mc (egaf-untracked (egaf-get main :client))))
+          (when (and (egaf-market-client-p mc)
+                     (not (egaf-market-client-mock-p mc))
+                     (not (process-live-p (egaf-market-client-proc mc))))
+            (egaf-market--bootstrap main)))
+        (egaf-market-sidebar--sync-from-main main)))))
 
 (defun egaf-market-sidebar--cleanup (sb)
   "Clean up sidebar SB without killing a shared `egaf-market' worker."
   (remove-hook 'egaf-market-data-hook #'egaf-market-sidebar--sync-from-main)
+  (remove-hook 'egaf-market-tick-hook #'egaf-market-sidebar--on-tick)
   (egaf-market--cleanup sb))
 
 (defun egaf-market-sidebar--poll-step (sb done)
@@ -1445,6 +1516,14 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
         (progn
           (egaf-market-sidebar--sync-from-main main)
           (funcall done (egaf-untracked (egaf-get sb :updated-at))))
+      (unless (egaf-untracked (egaf-get sb :owns-client t))
+        (let ((fresh-c (egaf-market-client-create
+                        :mock-p (eq egfx-default-backend 'mock)
+                        :app sb)))
+          (egaf-batch
+            (egaf-set sb :client fresh-c)
+            (egaf-set sb :owns-client t))
+          (egaf-market--bootstrap sb)))
       (egaf-market--poll-step sb done))))
 
 (egaf-defapp egaf-market-sidebar

@@ -18,6 +18,7 @@
 (require 'egfx-canvas)
 
 (declare-function egfx--native-measure-text "egfx-core" (text size &optional family flags))
+(declare-function egfx--native-font-available-p "egfx-core" (family))
 (declare-function egfx--native-surface-set-cursor "egfx-core" (handle cursor))
 (declare-function egfx--native-surface-set-focus "egfx-core" (handle &optional focused))
 
@@ -116,6 +117,20 @@ Results are cached; degrades cleanly when the native module is absent."
                 (unless (eq key fast-key)
                   (puthash fast-key res egfx--measure-cache))
                 res))))))
+
+(defun egfx-font-available-p (family)
+  "Return non-nil when font FAMILY is installed in the native OS font engine.
+Queries CoreText on macOS, DirectWrite on Windows, and Pango/Fontconfig on
+Linux; falls back cleanly to Emacs `find-font' when running without `egfx-core'."
+  (when (and (stringp family) (not (string-empty-p (string-trim family))))
+    (let ((clean (car (split-string (string-trim family) "@"))))
+      (egfx--load-module)
+      (cond
+       ((fboundp 'egfx--native-font-available-p)
+        (not (null (egfx--native-font-available-p clean))))
+       ((and (display-graphic-p) (fboundp 'find-font) (fboundp 'font-spec))
+        (ignore-errors (not (null (find-font (font-spec :family clean))))))
+       (t nil)))))
 
 (defun egfx-set-cursor (canvas cursor)
   "Set the native pointer CURSOR shape on live CANVAS.

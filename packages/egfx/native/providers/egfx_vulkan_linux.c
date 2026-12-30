@@ -2211,14 +2211,16 @@ egfx_gpu_2d_begin_frame (egfx_gpu_2d_t *g, int phys_w, int phys_h,
 		bool want_alpha = clear_rgba && clear_rgba[3] < 0.999f;
 		if (!vk_sc_ensure(sh, &g->sc, sc_w, sc_h, want_alpha))
 			return false;
+		/* Bounded 32 ms acquire timeout avoids stalling Emacs on occluded Wayland surfaces. */
+		const uint64_t k_acq_timeout = 32000000ULL;
 		VkResult r = sh->vkAcquireNextImageKHR(
-			sh->dev, g->sc.swapchain, EGFX_VK_FENCE_TIMEOUT, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
+			sh->dev, g->sc.swapchain, k_acq_timeout, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
 		if (r == VK_ERROR_OUT_OF_DATE_KHR) {
 			g->sc.needs_recreate = true;
 			if (!vk_sc_ensure(sh, &g->sc, sc_w, sc_h, want_alpha))
 				return false;
 			r = sh->vkAcquireNextImageKHR(
-				sh->dev, g->sc.swapchain, EGFX_VK_FENCE_TIMEOUT, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
+				sh->dev, g->sc.swapchain, k_acq_timeout, g->img_avail[s], VK_NULL_HANDLE, &img_idx);
 		}
 		if ((r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
 		    || img_idx >= g->sc.img_count || img_idx >= EGFX_VK_MAX_SC_IMGS) {

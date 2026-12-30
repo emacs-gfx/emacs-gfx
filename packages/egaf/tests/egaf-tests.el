@@ -5308,5 +5308,131 @@ explicitly toggled, across headless->GUI promotion, popup close, and unmount."
         (when (and app (egaf-live-p app)) (egaf-unmount app))
         (when (buffer-live-p buf) (kill-buffer buf))))))
 
+(ert-deftest egaf-test-popup-menu-scroll-and-keyboard-override ()
+  "Verify overflowing `egaf-ui-popup-menu' scrolls and captures `<up>'/`<down>'/`RET' over background tables."
+  (let ((buf (generate-new-buffer " *egaf-test-popup-scroll*"))
+        (picked nil)
+        (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-mount
+                 :name 'egaf-test-popup-scroll
+                 :buffer buf :in 'detached :backend 'mock
+                 :width 640 :height 360
+                 :state (list :sel "r1"
+                              :rows (cl-loop for i from 1 to 12
+                                             collect (list :id (format "r%d" i)
+                                                           :name (format "Row %d" i))))
+                 :render
+                 (lambda (a _st _vw _vh)
+                   (egaf-ui-data-table
+                    :id 'bg-table :scroll-id 'bg-scroll
+                    :flex 1.0 :row-id :id :bind :sel
+                    :rows (egaf-get a :rows)
+                    :columns '((:key :name :title "Name" :width (:minmax 120.0 (:fr 1))))))))
+          ;; Open a 35-item popup menu that exceeds the 360dp viewport height
+          (egaf-ui-popup-menu
+           app '(:x 120.0 :y 300.0)
+           (cl-loop for i from 1 to 35
+                    collect (let ((idx i))
+                              (list (format "Pin Candidate %02d" idx)
+                                    (lambda (_e) (setq picked idx))))))
+          (egaf-refresh app)
+          (let ((menu-box (egaf-layout-rect app 'egaf-rt-popup-box)))
+            (should menu-box)
+            (should (<= (nth 3 menu-box) 345.0)))
+          ;; `<down>' via hoisted portal `:override-keymap' navigates the popup menu
+          ;; and scrolls `egaf-rt-popup-scroll' WITHOUT moving background `:sel'!
+          (with-current-buffer buf
+            (let ((down-cmd (key-binding (kbd "<down>"))))
+              (should (commandp down-cmd))
+              (dotimes (_ 18) (funcall down-cmd)))
+            (should (equal (egaf-get app :sel) "r1"))
+            (should (> (cdr (egaf-scroll-offset app 'egaf-rt-popup-scroll)) 0.0))
+            (let ((ret-cmd (key-binding (kbd "RET"))))
+              (should (commandp ret-cmd))
+              (funcall ret-cmd)))
+          (should (eql picked 19))
+          (egaf-refresh app)
+          (should-not (egaf-layout-rect app 'egaf-rt-popup-box)))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-data-table-numeric-sort-nil-sinking-and-scroll-reset ()
+  "Verify clicking numeric `:align right' header puts top gainer/loser at row 0, sinks nil, and resets scroll."
+  (let ((buf (generate-new-buffer " *egaf-test-dt-sort*"))
+        (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-mount
+                 :name 'egaf-test-dt-sort
+                 :buffer buf :in 'detached :backend 'mock
+                 :width 420 :height 260
+                 :state (list :sel "s1"
+                              :rows '((:id "s1" :name "Alpha"   :pct -1.25)
+                                      (:id "s2" :name "UnloadedA" :pct nil)
+                                      (:id "s3" :name "TopGain" :pct 9.85)
+                                      (:id "s4" :name "TopLoss" :pct -8.42)
+                                      (:id "s5" :name "UnloadedB" :pct "—")
+                                      (:id "s6" :name "Flat"    :pct 0.0)))
+                 :render
+                 (lambda (a _st _vw _vh)
+                   (egaf-ui-data-table
+                    :id 'sort-tbl :scroll-id 'sort-scroll
+                    :flex 1.0 :row-height 32.0 :row-id :id :bind :sel
+                    :rows (egaf-get a :rows)
+                    :columns '((:key :name :title "标的" :width (:minmax 90.0 (:fr 1)))
+                               (:key :pct :sort-key pct :header-id hdr-pct :title "涨跌"
+                                :width 68.0 :align right))))))
+          ;; Pre-scroll down as if user had scrolled to bottom before clicking `涨跌'
+          (egaf-scroll-to app 'sort-scroll 140.0)
+          (let* ((hdr (egaf-layout-rect app 'hdr-pct))
+                 (sc (egaf-app-effective-scale app))
+                 (cx (* sc (+ (nth 0 hdr) (* 0.5 (nth 2 hdr)))))
+                 (cy (* sc (+ (nth 1 hdr) (* 0.5 (nth 3 hdr)))))
+                 (cv (egaf-canvas-of app))
+                 (surf (egfx-canvas-surface cv))
+                 (click-hdr
+                  (lambda ()
+                    (egfx--canvas-handle-event
+                     cv surf (list :type 'pointer-down :button 'left :x cx :y cy :clicks 1))
+                    (egfx--canvas-handle-event
+                     cv surf (list :type 'pointer-up :button 'left :x cx :y cy :clicks 1))
+                    (egaf-refresh app))))
+            ;; 1st click: descending -> +9.85 at index 0, nil/"—" sunk to tail, scroll reset to 0.0!
+            (funcall click-hdr)
+            (should (= (cdr (egaf-scroll-offset app 'sort-scroll)) 0.0))
+            (egaf-focus app 'sort-tbl)
+            (should (egaf-dispatch-key app "g"))
+            (should (equal (egaf-get app :sel) "s3"))
+            ;; 2nd click: ascending -> -8.42 at index 0, nil/"—" STILL sunk to tail!
+            (funcall click-hdr)
+            (egaf-focus app 'sort-tbl)
+            (should (egaf-dispatch-key app "g"))
+            (should (equal (egaf-get app :sel) "s4"))
+            ;; 3rd click: restores original custom watchlist order (`s1' at index 0)!
+            (funcall click-hdr)
+            (egaf-focus app 'sort-tbl)
+            (should (egaf-dispatch-key app "g"))
+            (should (equal (egaf-get app :sel) "s1"))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest egaf-test-popup-keymap-yields-to-minibuffer ()
+  "Verify `egaf--popup-wrap-keymap-for-minibuffer' yields keys cleanly when minibuffer is active."
+  (let* ((popup-ran nil)
+         (base (let ((m (make-sparse-keymap)))
+                 (define-key m (kbd "q") (lambda () (interactive) (setq popup-ran t)))
+                 m))
+         (wrapped (egaf--popup-wrap-keymap-for-minibuffer base))
+         (cmd (lookup-key wrapped (kbd "q"))))
+    (should (commandp cmd))
+    (cl-letf (((symbol-function 'active-minibuffer-window) (lambda () (selected-window))))
+      (let ((this-command-keys-vector [?q]))
+        (ignore-errors (call-interactively cmd))))
+    (should-not popup-ran)))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

@@ -2458,9 +2458,13 @@ or missing segments."
                                  (not (plist-get (egaf-market-api-node-info) :ok)))))
           (egaf-box :key (or key 'kline-empty) :width 'fill :height height :flex flex
                     :align 'center :justify 'center :bg bg-col
-            (egaf-text (if node-missing
-                           "等待 Node.js 18+ 运行时就绪后加载行情（请点击上方「一键安装内置 Node」或选择本地路径）"
-                         (format "正在加载 %s 行情序列…" (or symbol "")))
+            (egaf-text (cond
+                        (node-missing
+                         "等待 Node.js 18+ 运行时就绪后加载行情（请点击上方「一键安装内置 Node」或选择本地路径）")
+                        ((equal period "1d")
+                         (format "正在加载 %s 今日实时分时…" (or symbol "")))
+                        (t
+                         (format "正在加载 %s 行情序列…" (or symbol ""))))
                        :size 12.0 :color (egaf-style-get st :text-muted))))
       (let* ((hist-sig (list nbars start-idx vis-n symbol period mode prev-close
                              m-ind s-ind s-inds show-cyq price-lines drawings draw-anchor

@@ -1574,6 +1574,25 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                  for found = (egaf--find-first-keymap ch)
                  when found return found)))))
 
+(defun egaf--collect-portal-override-keymaps (lbox)
+  "Return top-most `:override-keymap' list from active portal overlays under LBOX."
+  (let ((out nil))
+    (when lbox
+      (dolist (ch (egaf-lbox-children lbox))
+        (when (and (stringp (egaf-lbox-key ch))
+                   (string-suffix-p ":layer" (egaf-lbox-key ch)))
+          (cl-labels
+              ((scan (lb depth)
+                 (when (and lb (<= depth 3))
+                   (when-let* ((okm (plist-get (egaf-node-props (egaf-lbox-node lb))
+                                               :override-keymap)))
+                     (when (keymapp okm)
+                       (push okm out)))
+                   (dolist (k (egaf-lbox-children lb))
+                     (scan k (1+ depth))))))
+            (scan ch 0)))))
+    out))
+
 (defun egaf--sync-emulation-keymaps (app)
   "Sync buffer-local `emulation-mode-map-alists' across interaction states."
   (when (and app (buffer-live-p (egaf-app-buffer app)))
@@ -1614,7 +1633,9 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                                           :override-keymap)))
                 (when (keymapp okm)
                   (push okm override-maps))))
-            (setq override-maps (nreverse override-maps))
+            (setq override-maps
+                  (append (egaf--collect-portal-override-keymaps (egaf-app-lbox app))
+                          (nreverse override-maps)))
             (when (and (not text-state-p)
                        (or (not (bound-and-true-p egaf-dom-enabled))
                            (egaf-app-focus-trap-active app)
@@ -3542,14 +3563,19 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                                    (egaf-css-cascade-tree base-tree sheet))
                             base-tree))
              (ov-nodes (egaf--build-runtime-overlay-nodes app style vw vh))
-             (full-raw (if (and ov-nodes (egaf-node-p styled-tree))
-                           (egaf--node-make
-                            :type (egaf-node-type styled-tree)
-                            :key (egaf-node-key styled-tree)
-                            :id (egaf-node-id styled-tree)
-                            :props (egaf-node-props styled-tree)
-                            :children (append (egaf-node-children styled-tree) ov-nodes))
-                         styled-tree))
+             (full-raw (cond
+                        ((not (and ov-nodes (egaf-node-p styled-tree)))
+                         styled-tree)
+                        ((memq (egaf-node-type styled-tree) '(box grid))
+                         (egaf--node-make
+                          :type (egaf-node-type styled-tree)
+                          :key (egaf-node-key styled-tree)
+                          :id (egaf-node-id styled-tree)
+                          :props (egaf-node-props styled-tree)
+                          :children (append (egaf-node-children styled-tree) ov-nodes)))
+                        (t
+                         (egaf-box :key 'egaf-overlay-host :width 'fill :height 'fill
+                                   styled-tree ov-nodes))))
              (concrete (and (egaf-node-p full-raw)
                             (egaf--reconcile-root
                              full-raw root-ctx app (egaf-app-instances app)

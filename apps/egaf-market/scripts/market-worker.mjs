@@ -16,7 +16,8 @@ import {
   normalizeSync, searchSymbols, resolveSymbol, marketTagOf, normalizePeriodCode,
 } from './lib/symbols.mjs';
 import {
-  stateFiles, loadWatchlistGroups, saveWatchlistGroups, loadAlerts, saveAlerts,
+  stateFiles, resolveSyncDir, getSyncDirStatus, configureSyncDir,
+  loadWatchlistGroups, saveWatchlistGroups, loadAlerts, saveAlerts,
   loadSymbolDrawings, saveSymbolDrawings, loadSymbolNotes, saveSymbolNotes,
   scanSymbolOrgNoteDates, loadRealHoldingsRaw, saveRealHoldingsRaw,
   importPiMarketSeedIfNeeded, loadWatchlist, saveWatchlist,
@@ -26,7 +27,8 @@ import {
 } from './lib/watchlist-io.mjs';
 import { fetchQuotesMap, searchWithLiveQuotes, fetchF5Snapshot, fetchFullDayTicks } from './lib/quotes.mjs';
 import {
-  fetchKline, prefetchKlinePeriods, getMarketDataSyncStatus, syncMarketDataWarehouse,
+  fetchKline, prefetchKlinePeriods, isSeriesAtExchangeWatermark,
+  getMarketDataSyncStatus, syncMarketDataWarehouse,
 } from './lib/kline.mjs';
 import { fetchOptionChainDispatch, fetchOptionContractKline } from './lib/options.mjs';
 import { readBrokerCredentials } from './lib/broker-adapter.mjs';
@@ -93,7 +95,13 @@ async function fetchDashboard(stateDir, params = {}) {
     liveStream.period === period &&
     (liveStream.adj || 'qfq') === adj &&
     liveStream.bars.length > 0 &&
-    Date.now() - liveStream.lastEventAt < 60000;
+    Date.now() - liveStream.lastEventAt < 60000 &&
+    isSeriesAtExchangeWatermark(liveStream.bars, activeSym, period, {
+      mode: liveStream.mode,
+      updatedAtMs: liveStream.lastEventAt,
+      includeAuction: Boolean(params.include_auction),
+      liveQuote: liveStream.quote,
+    });
 
   const forceQuotes = Boolean(params.force_quotes);
   const [quotesMap, klineData, secBreadth, portfolio, realHoldings] = await Promise.all([
@@ -131,7 +139,7 @@ async function fetchDashboard(stateDir, params = {}) {
     .map((s) => quotesMap[s] || quotesMap[normalizeSync(s)])
     .filter(Boolean);
   const watchlist = watchSymbols.map(
-    (s) => quotesMap[s] || { symbol: s, name: s, market: marketTagOf(s), last: null, change_pct: 0 }
+    (s) => quotesMap[s] || { symbol: s, name: s, market: marketTagOf(s), last: null, change_pct: null }
   );
 
   const pinnedQuotes = pinnedSyms
@@ -180,6 +188,7 @@ async function fetchDashboard(stateDir, params = {}) {
     breadth: secBreadth?.breadth || null,
     portfolio,
     real_holdings: realHoldings,
+    sync_dir: resolveSyncDir(stateDir),
     sync_status: params._op === 'bootstrap' ? getMarketDataSyncStatus(stateDir, watchSymbols, bmList) : undefined,
     stream_mode: liveStream.modeLabel || 'poll',
     updated_at: new Date().toTimeString().slice(0, 8),
@@ -195,6 +204,10 @@ async function dispatchRpc(msg) {
   switch (msg.op) {
     case 'ping':
       return { pong: true, broker: readBrokerCredentials(stateDir).mode };
+    case 'sync_dir_status':
+      return getSyncDirStatus(stateDir);
+    case 'sync_dir_set':
+      return configureSyncDir(stateDir, p.sync_dir || '');
     case 'bootstrap':
     case 'poll':
       return await fetchDashboard(stateDir, { ...p, _op: msg.op });

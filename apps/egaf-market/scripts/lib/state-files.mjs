@@ -11,16 +11,118 @@ const DEFAULT_WATCHLIST = [
   'yh_NVDA', 'yh_AAPL', 'yh_TSLA', 'hf_GC',
 ];
 
-function stateFiles(stateDir) {
+const PORTABLE_SYNC_FILES = [
+  'settings.json',
+  'watchlist.json',
+  'watchlist_groups.json',
+  'alerts.json',
+  'drawings.json',
+  'notes.json',
+  'real_holdings.json',
+  'ledger.json',
+];
+
+function syncConfigPath(stateDir) {
+  return path.join(stateDir, 'sync-config.json');
+}
+
+function resolveSyncDir(stateDir) {
+  const cfg = readJsonSafe(syncConfigPath(stateDir), null);
+  const raw = typeof cfg?.sync_dir === 'string' ? cfg.sync_dir.trim() : '';
+  if (!raw) return stateDir;
+  const resolved = path.resolve(raw);
+  try {
+    ensureDir(resolved);
+    return resolved;
+  } catch {
+    return stateDir;
+  }
+}
+
+function getSyncDirStatus(stateDir) {
+  const cfg = readJsonSafe(syncConfigPath(stateDir), null);
+  const raw = typeof cfg?.sync_dir === 'string' ? cfg.sync_dir.trim() : '';
+  const syncDir = resolveSyncDir(stateDir);
   return {
-    watchlist: path.join(stateDir, 'watchlist.json'),
-    groups: path.join(stateDir, 'watchlist_groups.json'),
-    alerts: path.join(stateDir, 'alerts.json'),
-    drawings: path.join(stateDir, 'drawings.json'),
-    notesJson: path.join(stateDir, 'notes.json'),
-    notesDir: path.join(stateDir, 'notes'),
-    realHoldings: path.join(stateDir, 'real_holdings.json'),
-    ledger: path.join(stateDir, 'ledger.json'),
+    state_dir: stateDir,
+    sync_dir: syncDir,
+    custom: Boolean(raw && path.resolve(raw) !== path.resolve(stateDir)),
+    portable_files: PORTABLE_SYNC_FILES,
+  };
+}
+
+function configureSyncDir(stateDir, nextSyncDir = '') {
+  ensureDir(stateDir);
+  const prevDir = resolveSyncDir(stateDir);
+  const cleanNext = typeof nextSyncDir === 'string' ? nextSyncDir.trim() : '';
+  const targetDir = cleanNext ? path.resolve(cleanNext) : stateDir;
+  ensureDir(targetDir);
+
+  const seededFiles = [];
+  const existingFiles = [];
+  if (path.resolve(targetDir) !== path.resolve(prevDir)) {
+    const srcDirs = [prevDir];
+    if (path.resolve(stateDir) !== path.resolve(prevDir)) srcDirs.push(stateDir);
+    for (const fname of PORTABLE_SYNC_FILES) {
+      const dst = path.join(targetDir, fname);
+      if (fs.existsSync(dst)) {
+        existingFiles.push(fname);
+        continue;
+      }
+      const src = srcDirs.map((d) => path.join(d, fname)).find((p) => fs.existsSync(p));
+      if (src) {
+        try {
+          fs.copyFileSync(src, dst);
+          seededFiles.push(fname);
+        } catch { /* ignore */ }
+      }
+    }
+    const dstNotes = path.join(targetDir, 'notes');
+    for (const sdir of srcDirs) {
+      const srcNotes = path.join(sdir, 'notes');
+      if (!fs.existsSync(srcNotes)) continue;
+      try {
+        ensureDir(dstNotes);
+        for (const ent of fs.readdirSync(srcNotes)) {
+          if (!ent.endsWith('.org')) continue;
+          const dstOrg = path.join(dstNotes, ent);
+          const srcOrg = path.join(srcNotes, ent);
+          if (!fs.existsSync(dstOrg)) {
+            fs.copyFileSync(srcOrg, dstOrg);
+            seededFiles.push(`notes/${ent}`);
+          } else {
+            existingFiles.push(`notes/${ent}`);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+  }
+
+  writeJsonAtomic(syncConfigPath(stateDir), {
+    sync_dir: cleanNext && path.resolve(targetDir) !== path.resolve(stateDir) ? targetDir : '',
+    updated_at: Date.now(),
+  });
+  return {
+    ...getSyncDirStatus(stateDir),
+    seeded_files: seededFiles,
+    existing_files: existingFiles,
+  };
+}
+
+function stateFiles(stateDir) {
+  const portableDir = resolveSyncDir(stateDir);
+  return {
+    syncDir: portableDir,
+    settings: path.join(portableDir, 'settings.json'),
+    watchlist: path.join(portableDir, 'watchlist.json'),
+    groups: path.join(portableDir, 'watchlist_groups.json'),
+    alerts: path.join(portableDir, 'alerts.json'),
+    drawings: path.join(portableDir, 'drawings.json'),
+    notesJson: path.join(portableDir, 'notes.json'),
+    notesDir: path.join(portableDir, 'notes'),
+    realHoldings: path.join(portableDir, 'real_holdings.json'),
+    ledger: path.join(portableDir, 'ledger.json'),
+    // Machine-local `0600` credentials & SQLite caches NEVER enter cloud sync folders!
     broker: path.join(stateDir, 'broker.json'),
     ai: path.join(stateDir, 'ai.json'),
   };
@@ -235,6 +337,7 @@ function saveLedger(stateDir, ledger) {
 
 export {
   DEFAULT_WATCHLIST, stateFiles,
+  resolveSyncDir, getSyncDirStatus, configureSyncDir,
   loadWatchlistGroups, saveWatchlistGroups,
   loadAlerts, saveAlerts,
   loadAllDrawings, loadSymbolDrawings, saveSymbolDrawings,

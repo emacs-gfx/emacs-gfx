@@ -14,7 +14,10 @@ import {
   cnLotMultiplier, normalizeProviderVolume, canonicalVwapFromVolAmt,
 } from './units.mjs';
 import { fetchSinaBatch, fetchQuotesMap, fetchF5Snapshot, fetchFastQuoteAndBook } from './quotes.mjs';
-import { fetchKline, isMarketSessionOpenNow } from './kline.mjs';
+import {
+  fetchKline, isMarketSessionOpenNow, isSeriesAtExchangeWatermark,
+  writeThroughLiveDailyBars, recentlyHadForegroundKline,
+} from './kline.mjs';
 import { evaluateAlertsAgainstQuotes } from './portfolio.mjs';
 
 const MARKET_TZ_FORMATTERS = new Map();
@@ -172,15 +175,101 @@ function updateQuotesPulseTargets(watchSymbols = null, benchmarkSymbols = null) 
   if (Array.isArray(benchmarkSymbols) && benchmarkSymbols.length) {
     liveStream.benchmarkSymbols = [...new Set(benchmarkSymbols.filter(Boolean))];
   }
+  if (!liveStream.paused && !liveStream.simulating) {
+    ensureQuotesPulse();
+  }
 }
 
 function ensureQuotesPulse() {
-  if (liveStream.watchPulseTimer || liveStream.simulating) return;
+  if (liveStream.watchPulseTimer || liveStream.simulating || liveStream.paused) return;
   let inFlight = false;
   let cycle = 0;
+  let warmCursor = 0;
+  let warmInFlight = false;
+  let healInFlight = false;
   let lastBreadth = null;
   liveStream.watchPulseTimer = setInterval(async () => {
-    if (inFlight || !liveStream.active || liveStream.simulating) return;
+    if (inFlight || liveStream.paused || liveStream.simulating) return;
+    const effDir = liveStream.stateDir || getDefaultStateDir();
+    // Auto-heal active chart across 09:15->09:30 open, 11:30..13:00 lunch settlement,
+    // 13:00 reopen, 15:00 close, or laptop sleep/wake whenever `liveStream.bars`
+    // lags behind the current exchange session clock watermark!
+    const activeBarsBehind =
+      liveStream.active &&
+      !liveStream.sseBase &&
+      liveStream.symbol &&
+      !isSeriesAtExchangeWatermark(
+        liveStream.bars,
+        liveStream.symbol,
+        liveStream.period || '1D',
+        {
+          mode: liveStream.mode,
+          updatedAtMs: liveStream.lastEventAt || 0,
+          includeAuction: Boolean(liveStream.includeAuction),
+          liveQuote: liveStream.quote,
+        }
+      );
+    if (
+      activeBarsBehind &&
+      !healInFlight &&
+      Date.now() - Number(liveStream.lastAutoHealAt || 0) > 4500
+    ) {
+      healInFlight = true;
+      liveStream.lastAutoHealAt = Date.now();
+      const hSym = liveStream.symbol;
+      const hPer = liveStream.period || '1D';
+      const hAdj = liveStream.adj || 'qfq';
+      const hAuc = Boolean(liveStream.includeAuction);
+      const hGen = liveStream.gen;
+      fetchKline(hSym, {
+        period: hPer,
+        adj: hAdj,
+        days: 360,
+        include_f5: false,
+        include_auction: hAuc,
+        state_dir: effDir,
+        force_network: true,
+        background: true,
+      })
+        .then((healed) => {
+          if (
+            hGen === liveStream.gen &&
+            liveStream.active &&
+            liveStream.symbol === hSym &&
+            liveStream.period === hPer &&
+            Array.isArray(healed?.bars) &&
+            healed.bars.length
+          ) {
+            liveStream.bars = healed.bars.map((b) => ({ ...b }));
+            liveStream.barsDate = extractBarDateYmd(liveStream.bars[liveStream.bars.length - 1]);
+            if (healed.prev_close != null) liveStream.prevClose = healed.prev_close;
+            if (healed.quote) liveStream.quote = { ...liveStream.quote, ...healed.quote };
+            liveStream.pendingReplaceBars = healed.bars.map((b) => ({ ...b }));
+            liveStream.pendingTailBar = null;
+            liveStream.pendingAppendBar = false;
+            liveStream.lastEventAt = Date.now();
+            scheduleLiveStreamFlush();
+          }
+          if (
+            hGen === liveStream.gen &&
+            isMarketSessionOpenNow(hSym) &&
+            Date.now() - Number(liveStream.stockSseLastFrameAt || 0) > 15000
+          ) {
+            return subscribeLiveStream(effDir, {
+              symbol: hSym,
+              period: hPer,
+              adj: hAdj,
+              include_auction: hAuc,
+              seed_kline: healed || undefined,
+            });
+          }
+          return null;
+        })
+        .catch(() => { /* retry next cycle */ })
+        .finally(() => {
+          healInFlight = false;
+        });
+    }
     const wlSyms = liveStream.watchSymbols || [];
     const bmSyms = liveStream.benchmarkSymbols || [];
     const allSyms = [...new Set([...bmSyms, ...wlSyms])];
@@ -197,18 +286,51 @@ function ensureQuotesPulse() {
       if (br && (br.up + br.down > 0 || br.turnover_yi > 0)) {
         lastBreadth = br;
       }
+      if (cycle === 2 || cycle % 10 === 0) {
+        writeThroughLiveDailyBars(effDir, qm);
+      }
+      // Gentle rolling background `1d` intraday pre-warmer: keeps watchlist & benchmark
+      // stocks continuously up-to-date in `market.sqlite` during active sessions and
+      // settles them once at 11:30 lunch / 15:00 close, going 100% idle afterwards!
+      if (!warmInFlight && cycle % 2 === 0 && !recentlyHadForegroundKline(1800) && allSyms.length) {
+        warmInFlight = true;
+        const batch = [];
+        for (let k = 0; k < Math.min(2, allSyms.length); k++) {
+          const cand = allSyms[warmCursor % allSyms.length];
+          warmCursor = (warmCursor + 1) % allSyms.length;
+          if (cand && cand !== liveStream.symbol && !batch.includes(cand)) {
+            batch.push(cand);
+          }
+        }
+        Promise.all(
+          batch.map((ws) =>
+            fetchKline(ws, {
+              period: '1d',
+              adj: 'qfq',
+              include_f5: false,
+              state_dir: effDir,
+              background: true,
+            }).catch(() => null)
+          )
+        ).finally(() => {
+          warmInFlight = false;
+        });
+      }
       const benchmarks = bmSyms.map((s) => qm[s]).filter(Boolean);
       const watchlist = wlSyms.map(
-        (s) => qm[s] || { symbol: s, name: s, market: marketTagOf(s), last: null, change_pct: 0 }
+        (s) => qm[s] || { symbol: s, name: s, market: marketTagOf(s), last: null, change_pct: null }
       );
       const qDigest = allSyms
         .map((s) => {
           const q = qm[s];
-          return q ? `${s}:${q.last}:${q.change_pct}:${q.time || ''}` : s;
+          return q ? `${s}:${q.last}:${q.change_pct}:${q.trade_date || ''}:${q.time || ''}` : s;
         })
         .join('|');
+      const bkDigest = Array.isArray(lastBreadth?.buckets)
+        ? lastBreadth.buckets.map((b) => b.count).join(',')
+        : '';
       const bDigest = lastBreadth
-        ? `${lastBreadth.up}/${lastBreadth.down}/${lastBreadth.flat}/${lastBreadth.turnover_yi}/${lastBreadth.turnover_delta_text || ''}`
+        ? `${lastBreadth.up}/${lastBreadth.down}/${lastBreadth.flat}/${lastBreadth.turnover_yi}/${lastBreadth.turnover_delta_text || ''}/${bkDigest}`
         : '';
       const digest = `${qDigest}##${bDigest}`;
       if (digest !== liveStream.lastPulseDigest) {
@@ -233,6 +355,7 @@ function stopLiveStream() {
   clearLiveTimersAndSockets();
   stopQuotesPulse();
   liveStream.active = false;
+  liveStream.paused = true;
   liveStream.simulating = false;
   liveStream.modeLabel = 'paused';
   return { active: false, symbol: liveStream.symbol };
@@ -247,10 +370,23 @@ function syncLiveStreamBaseline(klineObj) {
     Array.isArray(klineObj.bars) &&
     klineObj.bars.length
   ) {
-    if (!liveStream.bars.length || klineObj.bars.length >= liveStream.bars.length) {
+    const oldBd = liveStream.bars.length
+      ? extractBarDateYmd(liveStream.bars[liveStream.bars.length - 1])
+      : '';
+    const newBd = extractBarDateYmd(klineObj.bars[klineObj.bars.length - 1]);
+    const oldTailTs = liveStream.bars.length
+      ? String(liveStream.bars[liveStream.bars.length - 1]?.full_time || '')
+      : '';
+    const newTailTs = String(klineObj.bars[klineObj.bars.length - 1]?.full_time || '');
+    if (
+      !liveStream.bars.length ||
+      (newBd && oldBd && newBd > oldBd) ||
+      (newTailTs && oldTailTs && newTailTs >= oldTailTs) ||
+      klineObj.bars.length >= liveStream.bars.length
+    ) {
       liveStream.bars = klineObj.bars.map((b) => ({ ...b }));
-      const bd = extractBarDateYmd(liveStream.bars[liveStream.bars.length - 1]);
-      if (bd) liveStream.barsDate = bd;
+      if (newBd) liveStream.barsDate = newBd;
+      liveStream.lastEventAt = Date.now();
     }
     liveStream.mode = ['1d', '5d'].includes(liveStream.period) ? 'intraday' : 'candle';
     if (klineObj.prev_close != null) liveStream.prevClose = klineObj.prev_close;
@@ -434,6 +570,7 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
         cmpNew > cmpOld &&
         !(period === '1d' && lastDay >= '15:00' && bucket > '15:00' && /^(sh|sz|bj)\d{6}$/.test(liveStream.symbol));
       if (canAdvance) {
+        const prevAvg = toNum(lastBar.avg);
         const nb = {
           day: bucket,
           full_time: bucketFull,
@@ -443,19 +580,27 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
           low: px,
           volume: dVol,
           amount: dAmt,
-          avg: Number.isFinite(avgPrice) && avgPrice > 0 ? roundN(avgPrice, 4) : null,
+          avg:
+            Number.isFinite(avgPrice) && avgPrice > 0
+              ? roundN(avgPrice, 4)
+              : (prevAvg !== null && prevAvg > 0 ? prevAvg : null),
         };
         bars.push(nb);
         if (period === '1d' && bars.length > 395) bars.shift();
         if (effTradeDate) liveStream.barsDate = effTradeDate;
         appended = true;
       } else {
+        const prevAvg = toNum(lastBar.avg);
         lastBar.close = px;
         lastBar.high = Math.max(toNum(lastBar.high, px), px);
         lastBar.low = Math.min(toNum(lastBar.low, px), px);
         if (dVol > 0) lastBar.volume = roundN(toNum(lastBar.volume, 0) + dVol, 2);
         if (dAmt > 0) lastBar.amount = roundN(toNum(lastBar.amount, 0) + dAmt, 2);
-        lastBar.avg = Number.isFinite(avgPrice) && avgPrice > 0 ? roundN(avgPrice, 4) : null;
+        if (Number.isFinite(avgPrice) && avgPrice > 0) {
+          lastBar.avg = roundN(avgPrice, 4);
+        } else if (prevAvg !== null && prevAvg > 0) {
+          lastBar.avg = prevAvg;
+        }
       }
     }
     ensureIntradayAvg(bars);
@@ -1008,20 +1153,31 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
         }
       }
       ensureIntradayAvg(mergedBars);
-      const prevTailTs = liveStream.bars.length
-        ? String(liveStream.bars[liveStream.bars.length - 1]?.full_time || '')
-        : '';
-      const nextTailTs = String(mergedBars[mergedBars.length - 1]?.full_time || '');
-      const unchangedClosedSnapshot =
+      const prevTailBar = liveStream.bars.length ? liveStream.bars[liveStream.bars.length - 1] : null;
+      const prevTailTs = String(prevTailBar?.full_time || '');
+      const nextTailBar = mergedBars[mergedBars.length - 1];
+      const nextTailTs = String(nextTailBar?.full_time || '');
+      // Never let a slightly lagging SSE snapshot roll back today's newer tip bar
+      if (
+        prevTailBar &&
+        prevTailTs.slice(0, 10) === nextTailTs.slice(0, 10) &&
+        prevTailTs > nextTailTs
+      ) {
+        mergedBars.push({ ...prevTailBar });
+        ensureIntradayAvg(mergedBars);
+      }
+      const effNextTail = mergedBars[mergedBars.length - 1];
+      const effNextTs = String(effNextTail?.full_time || '');
+      const unchangedSnapshot =
         !liveStream.simulating &&
-        !isMarketSessionOpenNow(liveStream.symbol) &&
         liveStream.bars.length === mergedBars.length &&
         prevTailTs !== '' &&
-        prevTailTs === nextTailTs;
+        prevTailTs === effNextTs &&
+        Math.abs(toNum(prevTailBar?.close, 0) - toNum(effNextTail?.close, 0)) < 1e-6;
       liveStream.bars = mergedBars;
       liveStream.barsDate = extractBarDateYmd(mergedBars[mergedBars.length - 1]) || liveStream.barsDate;
       if (frame.data.preClose && !keptEarlier) liveStream.prevClose = toNum(frame.data.preClose);
-      if (!unchangedClosedSnapshot) {
+      if (!unchangedSnapshot) {
         liveStream.pendingReplaceBars = mergedBars.map((b) => ({ ...b }));
         liveStream.pendingTailBar = null;
         liveStream.pendingAppendBar = false;
@@ -1221,10 +1377,13 @@ async function subscribeLiveStream(stateDir, params = {}) {
   liveStream.pendingReplaceBars = null;
   liveStream.pendingAlerts = [];
 
-  let seed =
-    params.seed_kline && params.seed_kline.symbol === sym && params.seed_kline.period === period
-      ? params.seed_kline
-      : cacheGet(`k2:${sym}:${period}:${adj}`, 60000);
+  const hasExplicitSeed =
+    Boolean(params.seed_kline) &&
+    params.seed_kline.symbol === sym &&
+    params.seed_kline.period === period;
+  let seed = hasExplicitSeed
+    ? params.seed_kline
+    : cacheGet(`k2:${sym}:${period}:${adj}`, 60000);
   if (!seed) {
     const prefix = `k2:${sym}:${period}:${adj}:`;
     const nowMs = Date.now();
@@ -1235,7 +1394,18 @@ async function subscribeLiveStream(stateDir, params = {}) {
       }
     }
   }
-  if (seed && Array.isArray(seed.bars)) {
+  if (
+    seed &&
+    Array.isArray(seed.bars) &&
+    (hasExplicitSeed ||
+      Boolean(sseBase) ||
+      isSeriesAtExchangeWatermark(seed.bars, sym, period, {
+        mode: seed.mode || liveStream.mode,
+        updatedAtMs: Date.now(),
+        includeAuction: liveStream.includeAuction,
+        liveQuote: seed.quote,
+      }))
+  ) {
     liveStream.bars = seed.bars.map((b) => ({ ...b }));
     if ((seed.mode || liveStream.mode) === 'intraday') ensureIntradayAvg(liveStream.bars);
     liveStream.barsDate = extractBarDateYmd(liveStream.bars[liveStream.bars.length - 1]);
@@ -1332,15 +1502,29 @@ async function subscribeLiveStream(stateDir, params = {}) {
           const newHands = toNum(fq.volume, 0) > 0 ? toNum(fq.volume, 0) : null;
           const newTime = String(fq.time || '').trim();
           const curTime = String(liveStream.lastTradeTime || prevQ.time || '').trim();
-          // Strict monotonic guard against slower CDN nodes or older snapshots
-          if (newTime && curTime && newTime < curTime) return;
-          if (
-            newHands != null &&
-            liveStream.lastTotalHands != null &&
-            newHands < liveStream.lastTotalHands &&
-            (!newTime || newTime <= curTime)
-          ) {
-            return;
+          const fqTd = String(fq.trade_date || '').slice(0, 10);
+          const prevTd = String(liveStream.lastTradeDate || prevQ.trade_date || '').slice(0, 10);
+          const dayRolledOver =
+            (fqTd && prevTd && fqTd > prevTd) ||
+            (!fqTd && curTime >= '14:55:00' && newTime >= '09:15:00' && newTime < '14:50:00');
+          if (dayRolledOver) {
+            liveStream.lastTradeDate = fqTd || formatMarketDateTime(Math.floor(Date.now() / 1000), sym)?.dateYmd || '';
+            liveStream.lastTradeTime = '';
+            liveStream.lastTotalHands = null;
+            liveStream.lastTotalAmount = null;
+            liveStream.ticks = [];
+          } else {
+            if (fqTd && prevTd && fqTd < prevTd) return;
+            // Strict monotonic guard against slower CDN nodes or older snapshots on the SAME trade date
+            if (newTime && curTime && newTime < curTime) return;
+            if (
+              newHands != null &&
+              liveStream.lastTotalHands != null &&
+              newHands < liveStream.lastTotalHands &&
+              (!newTime || newTime <= curTime)
+            ) {
+              return;
+            }
           }
           const fp = snap.f5Patch || {};
           const bookKey = (b) =>
@@ -1370,7 +1554,7 @@ async function subscribeLiveStream(stateDir, params = {}) {
           if (newHands != null) liveStream.lastTotalHands = newHands;
           if (newAmt != null) liveStream.lastTotalAmount = newAmt;
           if (newTime) liveStream.lastTradeTime = newTime;
-          if (todayYmd) liveStream.lastTradeDate = todayYmd;
+          if (fqTd || todayYmd) liveStream.lastTradeDate = fqTd || todayYmd;
 
           const nextQuote = {
             ...prevQ,

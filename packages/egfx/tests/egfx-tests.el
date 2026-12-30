@@ -2853,5 +2853,18 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
            cv surf '(:type pointer-move :button nil :x 60.0 :y 20.0 :dx 30.0 :dy 0.0))
           (should (null (egfx-canvas-press-button cv))))))))
 
+(ert-deftest egfx-test-font-available-api ()
+  "Verify cross-platform `egfx-font-available-p' contract across empty, absent, and system families."
+  (should-not (egfx-font-available-p nil))
+  (should-not (egfx-font-available-p ""))
+  (should-not (egfx-font-available-p "   "))
+  (should-not (egfx-font-available-p "__EgfxDefinitelyMissingFontFamily9999__"))
+  (when (and (egfx-available-p) (fboundp 'egfx--native-font-available-p))
+    (let ((candidates (pcase system-type
+                        ('darwin '("Menlo" "Helvetica" "PingFang SC"))
+                        ('windows-nt '("Consolas" "Segoe UI" "Microsoft YaHei"))
+                        (_ '("DejaVu Sans" "Liberation Sans" "Noto Sans" "Monospace")))))
+      (should (booleanp (egfx-font-available-p (car candidates)))))))
+
 (provide 'egfx-tests)
 ;;; egfx-tests.el ends here

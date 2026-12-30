@@ -429,11 +429,42 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
 
 ;;;; Emulation Keymap Builder (OS IME & Modal-Mode Safe)
 
+(defun egaf--popup-minibuffer-safe-cmd (cmd)
+  "Wrap popup keymap CMD so nested minibuffer prompts (`read-file-name') work."
+  (if (not (commandp cmd))
+      cmd
+    (lambda ()
+      (interactive)
+      (if (or (minibufferp) (active-minibuffer-window))
+          (let ((egaf--popup-active-p nil))
+            (when-let* ((mb-cmd (key-binding (this-command-keys-vector) t)))
+              (call-interactively mb-cmd)))
+        (call-interactively cmd)))))
+
+(defun egaf--popup-wrap-keymap-for-minibuffer (keymap)
+  "Return a copy of KEYMAP whose commands yield cleanly to active minibuffers."
+  (if (not (keymapp keymap))
+      (make-sparse-keymap)
+    (let ((out (make-sparse-keymap)))
+      (map-keymap
+       (lambda (ev binding)
+         (cond
+          ((keymapp binding)
+           (define-key out (vector ev)
+                       (egaf--popup-wrap-keymap-for-minibuffer binding)))
+          ((commandp binding)
+           (define-key out (vector ev)
+                       (egaf--popup-minibuffer-safe-cmd binding)))
+          (t
+           (define-key out (vector ev) binding))))
+       keymap)
+      out)))
+
 (defun egaf--popup-build-emulation-map
     (popup base-keymap input-id on-self-insert on-edit-key
            close-on-outside-click on-outside-click)
   "Build top-priority emulation keymap for POPUP."
-  (let* ((km (if (keymapp base-keymap) (copy-keymap base-keymap) (make-sparse-keymap)))
+  (let* ((km (egaf--popup-wrap-keymap-for-minibuffer base-keymap))
          (self-fn
           (or on-self-insert
               (when input-id
@@ -477,8 +508,12 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
             (define-key km kvec
                         (lambda ()
                           (interactive)
-                          (when (egaf-popup-live-p popup)
-                            (funcall self-fn ch)))))))
+                          (if (or (minibufferp) (active-minibuffer-window))
+                              (let ((egaf--popup-active-p nil))
+                                (when-let* ((mb-cmd (key-binding (this-command-keys-vector) t)))
+                                  (call-interactively mb-cmd)))
+                            (when (egaf-popup-live-p popup)
+                              (funcall self-fn ch))))))))
       (unless (lookup-key km [remap self-insert-command])
         (define-key km [remap self-insert-command] self-cmd)))
     ;; Route standard Emacs editing keys when not explicitly claimed.
@@ -983,6 +1018,8 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
               (egaf-refresh app)
               (unless (frame-visible-p cframe)
                 (make-frame-visible cframe))
+              (unless (eq window-system 'ns)
+                (ignore-errors (raise-frame cframe)))
               (unless (eq (selected-frame) parent)
                 (select-frame parent))
               (when (and (window-live-p win) (not (eq (selected-window) win)))

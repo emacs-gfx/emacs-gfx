@@ -116,8 +116,12 @@ const KNOWN_SH_000_INDICES = new Set([
   '000510', '000688', '000852', '000903', '000905', '000906', '000922', '000985',
 ]);
 
-// Detect whether a 7-digit `.ebk`/`.blk` payload uses Tongdaxin `.blk` polarity
-// (`1` = SH, `0` = SZ) or Eastmoney/DZH `.ebk` polarity (`0` = SH, `1` = SZ).
+const UNAMBIG_SH_6 = /^(60[0135]|68[89]|5[0123568]\d|11[01358]|900)/;
+const UNAMBIG_SZ_6 = /^(00[1234]|30[012]|15[09]|16\d|18[04]|12[378]|399|20[01])/;
+const UNAMBIG_BJ_6 = /^(920|8[2378]\d|43\d|899)/;
+
+// Detect whether a 7-digit `.ebk`/`.blk` payload uses Tongdaxin `.blk`/`.ebk` polarity
+// (`1` = SH, `0` = SZ, `2` = BJ) or Eastmoney/DZH polarity (`0` = SH, `1` = SZ).
 function detect7DigitPolarity(text) {
   const matches = String(text || '').match(/\b[012]\d{6}\b/g) || [];
   let tdxScore = 0; // `1` + unambiguous SH, or `0` + unambiguous SZ
@@ -125,8 +129,8 @@ function detect7DigitPolarity(text) {
   for (const tok of matches) {
     const mkt = tok[0];
     const code = tok.slice(1);
-    const isUnambigSh = /^(60[0135]|68[89]|5[012368]\d|11[0138]|900)/.test(code);
-    const isUnambigSz = /^(00[123]|30[01]|159|16\d|12[378]|399|200)/.test(code);
+    const isUnambigSh = UNAMBIG_SH_6.test(code);
+    const isUnambigSz = UNAMBIG_SZ_6.test(code);
     if (mkt === '1' && isUnambigSh) tdxScore += 1;
     else if (mkt === '0' && isUnambigSz) tdxScore += 1;
     else if (mkt === '0' && isUnambigSh) emScore += 1;
@@ -137,14 +141,14 @@ function detect7DigitPolarity(text) {
   return 'auto';
 }
 
-function map7DigitBrokerCode(token, polarity = 'auto') {
-  if (!/^[0123]\d{6}$/.test(token)) return '';
+function map7DigitBrokerCode(token, polarity = 'auto', { strictBinary = false } = {}) {
+  if (!/^[012]\d{6}$/.test(token)) return '';
   const mkt = token[0];
   const code = token.slice(1);
   // 1. Unambiguous 6-digit exchange ranges (disjoint across SH / SZ / BJ regardless of broker market prefix!)
-  if (/^(60[0135]|68[89]|5[012368]\d|11[0138]|900)/.test(code)) return `sh${code}`;
-  if (/^(00[123]|30[01]|159|16\d|12[378]|399|200)/.test(code)) return `sz${code}`;
-  if (/^(920|8[378]\d|43\d|899)/.test(code)) return `bj${code}`;
+  if (UNAMBIG_SH_6.test(code)) return `sh${code}`;
+  if (UNAMBIG_SZ_6.test(code)) return `sz${code}`;
+  if (UNAMBIG_BJ_6.test(code)) return `bj${code}`;
   // 2. `000xxx` overlap (`sh000xxx` SSE indices vs `sz000xxx` SZSE main-board equities)
   if (/^000\d{3}$/.test(code)) {
     if (polarity === 'em') {
@@ -160,13 +164,20 @@ function map7DigitBrokerCode(token, polarity = 'auto') {
     }
     return `sz${code}`;
   }
+  // 3. Clean text `.ebk`/`.blk` fallback by market prefix for newly issued fund/bond/index codes
+  if (!strictBinary && code !== '000000') {
+    if (mkt === '2') return `bj${code}`;
+    if (polarity === 'em') return mkt === '0' ? `sh${code}` : `sz${code}`;
+    if (mkt === '1') return `sh${code}`;
+    if (mkt === '0') return `sz${code}`;
+  }
   return '';
 }
 
-function mapExtendedBrokerCode(token, polarity = 'auto') {
+function mapExtendedBrokerCode(token, polarity = 'auto', opts = {}) {
   // 8-digit 2-char market prefix in Tongdaxin (`01600519`, `00000001`, `00300750`, `02920000`)
   if (/^0[0123]\d{6}$/.test(token)) {
-    return map7DigitBrokerCode(token.slice(1), polarity);
+    return map7DigitBrokerCode(token.slice(1), polarity, opts);
   }
   // 7-digit Tongdaxin HK market 31/33 (`3100700` -> `hk00700`)
   const hkM = token.match(/^(?:31|33)(\d{5})$/);
@@ -175,8 +186,11 @@ function mapExtendedBrokerCode(token, polarity = 'auto') {
 }
 
 function isPlausible6DigitCnCode(code) {
-  return /^(60[0135]\d{3}|68[89]\d{3}|5[168]\d{4}|50\d{4}|00[0123]\d{3}|30[01]\d{3}|159\d{3}|16\d{4}|11[0138]\d{3}|12[378]\d{3}|399\d{3}|920\d{3}|8[378]\d{4}|43\d{4}|899050)$/.test(
-    code
+  return (
+    UNAMBIG_SH_6.test(code) ||
+    UNAMBIG_SZ_6.test(code) ||
+    UNAMBIG_BJ_6.test(code) ||
+    /^000\d{3}$/.test(code)
   );
 }
 
@@ -217,12 +231,12 @@ function parseTokenToSymbol(rawTok, { strictBinary = false, polarity = 'auto' } 
   }
 
   // 3. Tongdaxin / Eastmoney `.blk` / `.ebk` 7-digit or 8-digit market-prefixed code
-  if (/^[0123]\d{6}$/.test(tok)) {
-    const s7 = map7DigitBrokerCode(tok, polarity);
+  const sExt = mapExtendedBrokerCode(tok, polarity, { strictBinary });
+  if (sExt) return sExt;
+  if (/^[012]\d{6}$/.test(tok)) {
+    const s7 = map7DigitBrokerCode(tok, polarity, { strictBinary });
     if (s7) return s7;
   }
-  const sExt = mapExtendedBrokerCode(tok, polarity);
-  if (sExt) return sExt;
 
   // 4. Explicit market prefix/suffix (`sh600519`, `600519.SH`, `00700.HK`, `hk00700`, `NVDA.US`, `yh_NVDA`)
   if (
@@ -363,7 +377,7 @@ function extractCandidatesFromText(text, { ext = '', binary = false } = {}) {
   }
 
   for (const rawLine of lines) {
-    const ln = rawLine.trim().replace(/^\uFEFF/, '');
+    const ln = rawLine.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim().replace(/^\uFEFF/, '');
     if (!ln || ln.startsWith('#') || ln.startsWith('//') || ln.startsWith(';')) continue;
 
     // INI section group header `[半导体]` / `[核心持仓]`

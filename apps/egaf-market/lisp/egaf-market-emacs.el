@@ -20,7 +20,10 @@
 (require 'egaf-market-ui)
 
 (declare-function egaf-market "egaf-market" ())
+(declare-function egaf-market--bootstrap "egaf-market" (app &optional force-probe))
+(declare-function egaf-market-sidebar--sync-from-main "egaf-market" (main))
 (declare-function egaf-market-float "egaf-market" ())
+(declare-function egaf-market-select "egaf-market" (symbol))
 (declare-function egaf-market-ai "egaf-market" (&optional scope))
 (declare-function egaf-market-open-alerts "egaf-market" ())
 (declare-function org-link-set-parameters "ol" (type &rest parameters))
@@ -39,8 +42,32 @@
 (defvar egaf-market--mode-line-string ""
   "Formatted indicator string shown in `global-mode-string'.")
 
+(defun egaf-market--ensure-headless-ready (&optional app)
+  "Ensure headless/background `egaf-market' APP has an active bootstrapped worker."
+  (let ((a (or app
+               (egaf-app-find 'egaf-market)
+               (egaf-app-ensure 'egaf-market :headless t))))
+    (when (and a (egaf-live-p a))
+      (let ((client (egaf-untracked (egaf-get a :client))))
+        (when (and (egaf-market-client-p client)
+                   (not (egaf-market-client-mock-p client))
+                   (not (egaf-market-client-starting-proc client))
+                   (not (process-live-p (egaf-market-client-proc client)))
+                   (fboundp 'egaf-market--bootstrap))
+          (egaf-market--bootstrap a))))
+    a))
+
+(defun egaf-market--mode-line-switch-symbol (app sym)
+  "Switch active mode-line & workstation symbol on APP to SYM immediately."
+  (let ((a (egaf-market--ensure-headless-ready app)))
+    (when (and a (egaf-live-p a) (stringp sym) (not (string-empty-p sym)))
+      (egaf-market-api-select-symbol a sym)
+      (egaf-market--sync-mode-line a)
+      (when (fboundp 'egaf-market-sidebar--sync-from-main)
+        (egaf-market-sidebar--sync-from-main a)))))
+
 (defun egaf-market--mode-line-menu-spec (app)
-  "Build hierarchical `x-popup-menu' keymap for `egaf-market-mode-line-mode'."
+  "Build hierarchical `popup-menu' keymap for `egaf-market-mode-line-mode'."
   (let* ((menu (make-sparse-keymap "EGAF 实时行情"))
          (style-menu (make-sparse-keymap "状态栏显示密度"))
          (bm-menu (make-sparse-keymap "核心基准指数"))
@@ -68,7 +95,7 @@
                          (egaf-market--sync-mode-line app))))))
     ;; Benchmarks submenu
     (let ((idx 0))
-      (dolist (bm (reverse (seq-take bms 10)))
+      (dolist (bm (reverse bms))
         (let ((bsym (plist-get bm :symbol))
               (bnm (or (plist-get bm :name) ""))
               (bpx (plist-get bm :last))
@@ -82,11 +109,10 @@
                                  (egaf-market-ui--fmt-pct bpct))
                         ,(lambda ()
                            (interactive)
-                           (when (and app (egaf-live-p app))
-                             (egaf-market-api-select-symbol app bsym))))))))
-    ;; Watchlist & Holdings submenu
+                           (egaf-market--mode-line-switch-symbol app bsym)))))))
+    ;; Watchlist & Holdings submenu (full list, never truncated to 20)
     (let ((idx 0))
-      (dolist (row (reverse (seq-take wl 20)))
+      (dolist (row (reverse wl))
         (let ((rsym (plist-get row :symbol))
               (rnm (or (plist-get row :name) ""))
               (rpx (plist-get row :last))
@@ -100,14 +126,13 @@
                                  (egaf-market-ui--fmt-pct rpct))
                         ,(lambda ()
                            (interactive)
-                           (when (and app (egaf-live-p app))
-                             (egaf-market-api-select-symbol app rsym))))))))
+                           (egaf-market--mode-line-switch-symbol app rsym)))))))
     ;; Root popup items (defined bottom-up for `define-key' ordering)
     (define-key menu [off]
       `(menu-item "关闭状态栏行情"
                   ,(lambda () (interactive) (egaf-market-mode-line-mode -1))))
     (define-key menu [sep-3] '(menu-item "--"))
-    (define-key menu [style] (cons "状态栏显示密度" style-menu))
+    (define-key menu [style] `(menu-item "状态栏显示密度" ,style-menu))
     (define-key menu [org-chart]
       '(menu-item "导出 SVG 图表内嵌 Org" egaf-market-org-insert-chart))
     (define-key menu [org-link]
@@ -140,21 +165,34 @@
       `(menu-item "打开看盘主界面"
                   ,(lambda () (interactive) (egaf-market))))
     (define-key menu [sep-1] '(menu-item "--"))
+    (define-key menu [pick-any]
+      `(menu-item "输入代码 / 名称切换盯盘标的…"
+                  ,(lambda ()
+                     (interactive)
+                     (let* ((a (egaf-market--ensure-headless-ready app))
+                            (q (string-trim
+                                (read-string "切换状态栏盯盘标的 (代码/名称/拼音，如 600519 / 腾讯 / KOSPI): "))))
+                       (unless (string-empty-p q)
+                         (let ((client (and a (egaf-untracked (egaf-get a :client)))))
+                           (if (and client (not (egaf-market-client-mock-p client)))
+                               (egaf-market-api-call
+                                client "search" (list :query q)
+                                (lambda (ok items _err)
+                                  (when (and ok (consp items) (egaf-live-p a))
+                                    (egaf-market--mode-line-switch-symbol
+                                     a (plist-get (car items) :symbol)))))
+                             (egaf-market--mode-line-switch-symbol a q))))))))
     (when bms
-      (define-key menu [bms] (cons "核心基准指数" bm-menu)))
+      (define-key menu [bms] `(menu-item "核心基准指数" ,bm-menu)))
     (when wl
-      (define-key menu [wls] (cons "切换盯盘标的" wl-menu)))
+      (define-key menu [wls] `(menu-item "切换盯盘标的" ,wl-menu)))
     menu))
 
 (defun egaf-market--mode-line-popup (event)
   "Pop up the hierarchical `egaf-market' submenu from `mode-line' EVENT."
-  (let* ((app (or (egaf-app-find 'egaf-market)
-                  (egaf-app-ensure 'egaf-market :headless t)))
-         (menu (egaf-market--mode-line-menu-spec app))
-         (choice (x-popup-menu event menu))
-         (cmd (and choice (lookup-key menu (vconcat choice)))))
-    (when (commandp cmd)
-      (call-interactively cmd))))
+  (let* ((app (egaf-market--ensure-headless-ready))
+         (menu (egaf-market--mode-line-menu-spec app)))
+    (popup-menu menu event)))
 
 (defvar egaf-market--mode-line-keymap
   (let ((map (make-sparse-keymap))
@@ -164,6 +202,11 @@
     (define-key map [mode-line down-mouse-1] open-fn)
     (define-key map [mode-line mouse-1] #'ignore)
     (define-key map [mode-line down-mouse-3] open-fn)
+    (define-key map [mode-line mouse-3] #'ignore)
+    (define-key map [header-line down-mouse-1] open-fn)
+    (define-key map [header-line mouse-1] #'ignore)
+    (define-key map [down-mouse-1] open-fn)
+    (define-key map [mouse-1] #'ignore)
     map)
   "Mouse keymap opening the `egaf-market' mode-line submenu.")
 
@@ -239,20 +282,25 @@
     (setq egaf-market--mode-line-string (egaf-market--format-mode-line app))
     (force-mode-line-update t)))
 
+(defun egaf-market--on-mode-line-tick (app _quote)
+  "Refresh mode-line ticker on live `stream_tick' from APP."
+  (egaf-market--sync-mode-line app))
+
 (define-minor-mode egaf-market-mode-line-mode
   "Display live `egaf-market' active ticker and PnL in `global-mode-string'."
   :global t
   :group 'egaf-market
   (unless global-mode-string (setq global-mode-string '("")))
   (if egaf-market-mode-line-mode
-      (progn
-        (egaf-app-ensure 'egaf-market :headless t)
+      (let ((app (egaf-market--ensure-headless-ready)))
         (add-hook 'egaf-market-data-hook #'egaf-market--sync-mode-line)
+        (add-hook 'egaf-market-tick-hook #'egaf-market--on-mode-line-tick)
         (unless (memq 'egaf-market--mode-line-string global-mode-string)
           (setq global-mode-string
                 (append global-mode-string '(egaf-market--mode-line-string))))
-        (egaf-market--sync-mode-line))
+        (egaf-market--sync-mode-line app))
     (remove-hook 'egaf-market-data-hook #'egaf-market--sync-mode-line)
+    (remove-hook 'egaf-market-tick-hook #'egaf-market--on-mode-line-tick)
     (setq global-mode-string (delq 'egaf-market--mode-line-string global-mode-string)
           egaf-market--mode-line-string "")
     (force-mode-line-update t)))

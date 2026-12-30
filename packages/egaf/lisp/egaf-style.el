@@ -192,7 +192,7 @@ custom styles registered via `egaf-register-style' are also accepted."
 Returns t in non-graphic headless/batch sessions for deterministic testing."
   (if (not (and (stringp family) (not (string-empty-p family))))
       nil
-    (if (not (and (display-graphic-p) (fboundp 'find-font) (fboundp 'font-spec)))
+    (if (not (display-graphic-p))
         t
       (let ((clean (car (split-string (string-trim family) "@"))))
         (if (not (eq (gethash clean egaf--font-installed-cache 'miss) 'miss))
@@ -200,11 +200,11 @@ Returns t in non-graphic headless/batch sessions for deterministic testing."
           (let* ((cjk-entry (assoc clean egaf-cjk-font-catalog))
                  (cands (cons clean (plist-get (cdr cjk-entry) :aliases)))
                  (hit (cl-some (lambda (nm)
-                                 (or (and (eq system-type 'darwin)
-                                          (or (equal nm "SF Pro Text")
-                                              (equal nm "PingFang SC")))
-                                     (ignore-errors
-                                       (not (null (find-font (font-spec :family nm)))))))
+                                 (if (fboundp 'egfx-font-available-p)
+                                     (egfx-font-available-p nm)
+                                   (and (fboundp 'find-font) (fboundp 'font-spec)
+                                        (ignore-errors
+                                          (not (null (find-font (font-spec :family nm))))))))
                                cands)))
             (puthash clean (not (null hit)) egaf--font-installed-cache)))))))
 

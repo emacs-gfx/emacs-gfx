@@ -281,7 +281,7 @@ native GPU and `'mock' modes) with memoization."
         :id 'mkt-breadth-btn :height 22.0 :padding '(0 6) :radius 3.5
         :gap 6.0 :align 'center :flex-shrink 0.0 :cursor 'hand
         :hover (list :bg (egaf-style-get st :surface-hover))
-        :tooltip "点击查看全市场 11 档涨跌分布柱状图与量能对比"
+        :tooltip "点击查看东方财富标准 9 档涨跌分布柱状图与量能对比"
         :on-click (lambda (_e) (egaf-market-ui-open-breadth-popover app))
         (egaf-hstack :gap 3.0 :align 'center
           (egaf-text (format "▲%d" up-n) :size 10.5 :font nfont :color up-col :ellipsis nil)
@@ -782,13 +782,13 @@ into VISIBLE without ever exceeding the single-row width budget."
          (:key :change_pct :sort-key pct :title "涨跌" :width ,pct-col-w :align right :mono t
           :render
           ,(lambda (v _row _sel s)
-             (let* ((n (float (or v 0.0)))
-                    (col (cond ((> n 0.001) up-col)
-                               ((< n -0.001) dn-col)
-                               (t (egaf-style-get s :text-muted)))))
+             (let ((col (cond ((not (numberp v)) (egaf-style-get s :text-muted))
+                              ((> v 0.001) up-col)
+                              ((< v -0.001) dn-col)
+                              (t (egaf-style-get s :text-muted)))))
                (egaf-box :width 'fill :height 33.0 :padding '(0 4)
                          :align 'end :justify 'center
-                 (egaf-text (egaf-market-ui--fmt-pct n)
+                 (egaf-text (egaf-market-ui--fmt-pct v)
                             :size (if compact-p 10.0 10.5)
                             :font (egaf-market-ui--num-font s) :weight 'bold
                             :color col :ellipsis nil))))))))))
@@ -1093,7 +1093,7 @@ into VISIBLE without ever exceeding the single-row width budget."
                          (cmds nil))
                     (egaf-untracked (egaf-set-value tick-vis-ref vis-rows))
                     (if (null slice)
-                        (push (list :text :x pad-x :y 12.0 :text "暂无逐笔成交数据"
+                        (push (list :text :x pad-x :y 12.0 :text "等待今日实时成交明细…"
                                     :size 10.0 :color muted-col :valign 'middle)
                               cmds)
                       (let ((tk-px-x (+ pad-x (* inner-w 0.56)))
@@ -2795,7 +2795,7 @@ into VISIBLE without ever exceeding the single-row width budget."
           (add-cand s (plist-get row :name))))
       (dolist (it rh-items)
         (add-cand (plist-get it :symbol) (plist-get it :name)))
-      (dolist (r (seq-take wl 20))
+      (dolist (r wl)
         (add-cand (plist-get r :symbol) (plist-get r :name))))
     (setq entries (nreverse entries))
     (when pinned

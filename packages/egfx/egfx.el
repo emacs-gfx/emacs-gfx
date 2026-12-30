@@ -219,6 +219,10 @@
 ;; Measure UTF-8 TEXT using the native GPU font engine and return metrics plist.
 ;;;###autoload (autoload 'egfx-measure-text "egfx" nil nil)
 ;;
+;; Function: egfx-font-available-p (family)
+;; Return non-nil when font FAMILY is installed in the native OS font engine.
+;;;###autoload (autoload 'egfx-font-available-p "egfx" nil nil)
+;;
 ;; Function: egfx-set-cursor (canvas cursor)
 ;; Set the native OS pointer CURSOR shape on live CANVAS.
 ;;;###autoload (autoload 'egfx-set-cursor "egfx" nil nil)

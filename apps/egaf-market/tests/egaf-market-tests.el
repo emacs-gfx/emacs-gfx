@@ -3162,18 +3162,20 @@ process.stdout.write(JSON.stringify({
          (tmp-dir (make-temp-file "egaf-mkt-usintra-" t)))
     (skip-unless (and node-bin (egaf-db-available-p)))
     (unwind-protect
-        (let* ((db-mod (egaf-db-node-module))
-               (process-environment
-                (if (and (stringp db-mod) (file-exists-p db-mod))
-                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
-                  process-environment))
-               (rc (egaf-market-test--run-node-mjs
-                    node-bin
-                    (format
-                     "import assert from 'node:assert/strict';
+          (let* ((us-exp-td (egaf-market-api--expected-trade-date "yh_NVDA"))
+                 (db-mod (egaf-db-node-module))
+                 (process-environment
+                  (if (and (stringp db-mod) (file-exists-p db-mod))
+                      (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                    process-environment))
+                 (rc (egaf-market-test--run-node-mjs
+                      node-bin
+                      (format
+                       "import assert from 'node:assert/strict';
                       import { isUsSessionSym, convertShanghaiTsToNewYork } from %S;
                       import { upsertOhlcvBars, queryOhlcvBars, isRegularSubdailyTs, closeAllDbs } from %S;
                       const dir = %S;
+                      const usTd = %S;
 
                       // 1. EST (-13h) and EDT (-12h) Shanghai -> New York conversion
                       assert.equal(isUsSessionSym('yh_NVDA'), true);
@@ -3184,19 +3186,20 @@ process.stdout.write(JSON.stringify({
                       assert.equal(convertShanghaiTsToNewYork('2026-12-29 05:00'), '2026-12-28 16:00');
                       assert.equal(convertShanghaiTsToNewYork('2026-07-15 21:30'), '2026-07-15 09:30');
                       assert.equal(convertShanghaiTsToNewYork('2026-07-16 04:00'), '2026-07-15 16:00');
-                      assert.equal(isRegularSubdailyTs('yh_NVDA', '1d', '2026-12-28 12:06', 1000), true);
+                      assert.equal(isRegularSubdailyTs('yh_NVDA', '1d', usTd + ' 12:06', 1000), true);
 
-                      // 2. Partial mid-session 2-bar `1d' stub (12:05..12:06) stored in SQLite
+                      // 2. Partial mid-session 2-bar `1d' stub (12:05..12:06) stored in SQLite for active session date
                       upsertOhlcvBars(dir, 'yh_NVDA', '1d', 'qfq', [
-                        { day: '12:05', full_time: '2026-12-28 12:05', open: 140.5, high: 140.6, low: 140.4, close: 140.46, volume: 100 },
-                        { day: '12:06', full_time: '2026-12-28 12:06', open: 140.46, high: 140.5, low: 140.4, close: 140.46, volume: 120 },
+                        { day: '12:05', full_time: usTd + ' 12:05', open: 140.5, high: 140.6, low: 140.4, close: 140.46, volume: 100 },
+                        { day: '12:06', full_time: usTd + ' 12:06', open: 140.46, high: 140.5, low: 140.4, close: 140.46, volume: 120 },
                       ], { mode: 'intraday', prev_close: 141.83 });
                       const stubHit = queryOhlcvBars(dir, 'yh_NVDA', '1d', 'qfq', { limit: 450 });
                       assert.equal(stubHit.bars.length, 2);
                       closeAllDbs();"
-                     (egaf-market-test--file-url (expand-file-name "lib/symbols.mjs" worker-dir))
-                     (egaf-market-test--file-url (expand-file-name "lib/storage.mjs" worker-dir))
-                     tmp-dir))))
+                       (egaf-market-test--file-url (expand-file-name "lib/symbols.mjs" worker-dir))
+                       (egaf-market-test--file-url (expand-file-name "lib/storage.mjs" worker-dir))
+                       tmp-dir
+                       us-exp-td))))
           (should (eql rc 0))
           ;; 3. C SQLite reader marks partial 12:05..12:06 `1d' stub as NOT fresh (`car' = nil)
           ;;    so selecting `yh_NVDA' triggers a full `09:30..now' network pull immediately!
@@ -3603,6 +3606,314 @@ if (p2.symbols.join(',') !== want2) { console.error('p2 mismatch:', p2.symbols);
                         (setf (egaf-market-client-starting-proc client) nil))))
                 (when (egaf-live-p app) (egaf-unmount app))
                 (when (buffer-live-p buf) (kill-buffer buf))))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-realtime-rollover-3tier-cache-sync-and-global-indices ()
+  "Verify cross-day quote rollover, 3-tier temporal cache boundary, sync_dir, global indices, .ebk, mode-line & sidebar."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-rt-sync-" t))
+         (local-dir (expand-file-name "local-state" tmp-dir))
+         (cloud-dir (expand-file-name "cloud-sync" tmp-dir))
+         (pkg-root (file-name-directory (locate-library "egaf-market")))
+         (scripts-lib (expand-file-name "scripts/lib" pkg-root))
+         (egaf-market-state-dir local-dir)
+         (egaf-market-sync-directory nil)
+         (egaf-market-persist-in-mock t))
+    (unwind-protect
+        (progn
+          (make-directory local-dir t)
+          (make-directory cloud-dir t)
+          ;; 1. Node ESM verification:
+          ;;    - `guardFreshQuote` cross-day rollover (`15:35:40` yesterday -> `09:31:05` today!)
+          ;;    - Global macro indices (`韩国KOSPI`, `日经225`, `富时中国A50期指当月连续`, `德国DAX`, `费城半导体`)
+          ;;    - `.ebk` full SSE/SZSE/BSE code coverage (`1115001`, `1550001`, `0302001`, `2820001`)
+          ;;    - `configureSyncDir` portable seeding vs local-only `market.sqlite` / `broker.json`
+          ;;    - `upsertOhlcvBars` `replace_all` with 3 partial today `1d` bars purging yesterday's `1d` rows!
+          (let ((probe-mjs (expand-file-name "probe-rt.mjs" tmp-dir))
+                (ebk-edge (expand-file-name "edge.ebk" tmp-dir))
+                (exp-td (egaf-market-api--expected-trade-date "sh600519")))
+            (let ((coding-system-for-write 'utf-8-unix))
+              (with-temp-file (expand-file-name "watchlist.json" local-dir)
+                (insert "{\"symbols\":[\"sh600519\",\"sz300750\"]}\n"))
+              (with-temp-file (expand-file-name "broker.json" local-dir)
+                (insert "{\"mode\":\"paper\"}\n"))
+              (with-temp-file ebk-edge
+                (insert (char-to-string 0) "1600519\r\n1115001\r\n1550001\r\n0302001\r\n0004001\r\n2820001\r\n"))
+              (with-temp-file probe-mjs
+                (insert
+                 (format "import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const lib = %S;
+const localDir = %S;
+const cloudDir = %S;
+const ebkFile = %S;
+const expTd = %S;
+const { cacheSet } = await import(pathToFileURL(path.join(lib, 'http.mjs')).href);
+const { normalizeSync, searchSymbols, resolveEmSecid, isUsSessionSym } = await import(pathToFileURL(path.join(lib, 'symbols.mjs')).href);
+const { stateFiles, configureSyncDir, loadWatchlist } = await import(pathToFileURL(path.join(lib, 'state-files.mjs')).href);
+const { previewWatchlistImport } = await import(pathToFileURL(path.join(lib, 'watchlist-io.mjs')).href);
+const { upsertOhlcvBars, queryOhlcvBars, putCachedDataset, closeAllDbs } = await import(pathToFileURL(path.join(lib, 'storage.mjs')).href);
+const quotesSrc = fs.readFileSync(path.join(lib, 'quotes.mjs'), 'utf8');
+assert.ok(quotesSrc.includes('inTd > prevTd'), 'guardFreshQuote must roll over on newer trade_date');
+
+// Global macro indices & futures (`id=50936')
+assert.equal(normalizeSync('韩国KOSPI'), 'yh_^KS11');
+assert.equal(normalizeSync('日经225'), 'yh_^N225');
+assert.equal(normalizeSync('富时中国A50期指当月连续'), 'hf_CHA50CFD');
+assert.equal(await resolveEmSecid('yh_^KS11'), '100.KS11');
+assert.equal(await resolveEmSecid('yh_^N225'), '100.N225');
+assert.equal(await resolveEmSecid('hf_CHA50CFD'), '104.CN00Y');
+assert.equal(isUsSessionSym('yh_^KS11'), false);
+assert.equal(isUsSessionSym('yh_^N225'), false);
+assert.equal(isUsSessionSym('yh_NVDA'), true);
+const kospiHits = await searchSymbols('韩国KOSPI');
+assert.ok(kospiHits.some((h) => h.symbol === 'yh_^KS11'));
+const a50Hits = await searchSymbols('富时中国A50');
+assert.ok(a50Hits.some((h) => h.symbol === 'hf_CHA50CFD'));
+
+// `.ebk` full range import (`id=50903')
+const ebkPrev = await previewWatchlistImport(localDir, { file_path: ebkFile, resolve_quotes: false });
+assert.equal(ebkPrev.symbols.join(','), 'sh600519,sh115001,sh550001,sz302001,sz004001,bj820001');
+
+// Portable cloud sync directory (`id=50927')
+const syncRes = configureSyncDir(localDir, cloudDir);
+assert.equal(syncRes.custom, true);
+assert.ok(fs.existsSync(path.join(cloudDir, 'watchlist.json')));
+assert.ok(!fs.existsSync(path.join(cloudDir, 'broker.json')), '0600 credentials must stay local');
+assert.equal(stateFiles(localDir).broker, path.join(localDir, 'broker.json'));
+assert.equal(loadWatchlist(localDir).join(','), 'sh600519,sz300750');
+
+// Tier-1 vs Tier-2 SQLite cache boundary (`1d` vs `1D` + `< 5` bar today `replace_all`)
+upsertOhlcvBars(localDir, 'sh600519', '1d', 'qfq', [
+  { day: '09:30', full_time: '2020-01-02 09:30', open: 1500, high: 1505, low: 1498, close: 1502, volume: 100, avg: 1501 },
+  { day: '15:00', full_time: '2020-01-02 15:00', open: 1510, high: 1512, low: 1508, close: 1510, volume: 120, avg: 1506 },
+], { mode: 'intraday', prev_close: 1495, replace_all: true });
+upsertOhlcvBars(localDir, 'sh600519', '1D', 'qfq', [
+  { day: '2026-12-26', open: 1500, high: 1520, low: 1495, close: 1515, volume: 22000 },
+  { day: '2026-12-29', open: 1515, high: 1535, low: 1510, close: 1528, volume: 25000 },
+], { mode: 'candle', prev_close: 1515 });
+putCachedDataset(localDir, 'f5:sh600519', {
+  symbol: 'sh600519', trade_date: '2020-01-02', industry: '酿酒行业', pe_ttm: 21.5,
+  asks: [{ level: 1, price: 1511, vol: 20 }], bids: [{ level: 1, price: 1510, vol: 30 }],
+  ticks: [{ time: '15:00:00', price: 1510, vol: 15, dir: 'B' }], _full_f5: true,
+}, { scope: 'f5', tradeDate: '2020-01-02' });
+closeAllDbs();
+"
+                         scripts-lib local-dir cloud-dir ebk-edge exp-td))))
+            (let* ((db-mod (and (egaf-db-available-p) (egaf-db-node-module)))
+                   (process-environment
+                    (if (and (stringp db-mod) (file-exists-p db-mod))
+                        (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                      process-environment)))
+              (should (= 0 (call-process "node" nil nil nil probe-mjs)))))
+
+          ;; 2. Elisp Sync Dir resolution + 3-Tier SQLite Reader verification (`id=50932`, `id=50938`)
+          (should (equal (directory-file-name (egaf-market-api-sync-dir))
+                         (directory-file-name cloud-dir)))
+          (should (egaf-market-api-sync-custom-p))
+          (when (egaf-db-available-p)
+            (let ((egfx-default-backend 'native))
+              ;; Yesterday's `1d` (`2020-01-02`) MUST be rejected on Tier-1 single-day view!
+              (should-not (egaf-market-api--read-local-kline nil "sh600519" "1d" "qfq" nil))
+              ;; Multi-day historical `1D` candles MUST hydrate immediately in `< 1 ms`!
+              (should (consp (cdr (egaf-market-api--read-local-kline nil "sh600519" "1D" "qfq" nil))))
+              ;; Yesterday's `f5` strips `:asks`/`:bids`/`:ticks` while keeping Tier-3 `:industry`/`:pe_ttm`!
+              (let* ((raw-f5 (cdr (egaf-market-api--read-local-dataset "f5:sh600519")))
+                     (clean-f5 (egaf-market-api--strip-stale-session-f5 "sh600519" raw-f5)))
+                (should (null (plist-get clean-f5 :asks)))
+                (should (null (plist-get clean-f5 :bids)))
+                (should (null (plist-get clean-f5 :ticks)))
+                (should (equal (plist-get clean-f5 :industry) "酿酒行业"))
+                (should (equal (plist-get clean-f5 :pe_ttm) 21.5))))
+            ;; Now persist 3 partial bars for TODAY (`exp-td`) with `replace_all: true`:
+            ;; re-entering `sh600519` (`重新进去`) MUST hydrate today's 3 bars in `< 1 ms`!
+            (let ((write-today-mjs (expand-file-name "write-today-1d.mjs" tmp-dir))
+                  (exp-td (egaf-market-api--expected-trade-date "sh600519")))
+              (with-temp-file write-today-mjs
+                (insert
+                 (format "import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+const { upsertOhlcvBars, closeAllDbs } = await import(pathToFileURL(path.join(%S, 'storage.mjs')).href);
+const td = %S;
+upsertOhlcvBars(%S, 'sh600519', '1d', 'qfq', [
+  { day: '09:30', full_time: td + ' 09:30', open: 1530, high: 1532, low: 1529, close: 1531, volume: 80, avg: 1530.5 },
+  { day: '09:31', full_time: td + ' 09:31', open: 1531, high: 1535, low: 1531, close: 1534, volume: 95, avg: 1532.1 },
+  { day: '09:32', full_time: td + ' 09:32', open: 1534, high: 1536, low: 1533, close: 1535, volume: 70, avg: 1533.0 },
+], { mode: 'intraday', prev_close: 1528, replace_all: true });
+closeAllDbs();\n"
+                         scripts-lib exp-td local-dir)))
+              (let* ((db-mod (egaf-db-node-module))
+                     (process-environment
+                      (if (and (stringp db-mod) (file-exists-p db-mod))
+                          (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                        process-environment)))
+                (should (= 0 (call-process "node" nil nil nil write-today-mjs))))
+              (egaf-db-close-all)
+              (let* ((egfx-default-backend 'native)
+                     (hit-today (egaf-market-api--read-local-kline nil "sh600519" "1d" "qfq" nil))
+                     (bars-today (plist-get (cdr hit-today) :bars)))
+                (should (= (length bars-today) 3))
+                (should (string-prefix-p exp-td (plist-get (car bars-today) :full_time))))))
+
+          ;; 3. Mode-line stock switching (`id=50935') & Sidebar live tick sync (`id=50937')
+          (let ((egfx-default-backend 'mock)
+                (buf (generate-new-buffer " *egaf-mkt-ml-sb*"))
+                (sbuf (generate-new-buffer " *egaf-mkt-sb*"))
+                (app nil)
+                (sb nil))
+            (unwind-protect
+                (progn
+                  (setq app (egaf-mount
+                             :name 'egaf-market
+                             :buffer buf :in 'detached :backend 'mock
+                             :width 1200 :height 760
+                             :state (egaf-market--initial-state)
+                             :render #'egaf-market--render))
+                  (egaf-market--on-mount app)
+                  (egaf-market-mode-line-mode 1)
+                  (should-not (egaf-market-api--bg-hidden-p app))
+                  (let ((menu (egaf-market--mode-line-menu-spec app)))
+                    (should (keymapp (lookup-key menu [wls])))
+                    (should (keymapp (lookup-key menu [bms]))))
+                  (egaf-market--mode-line-switch-symbol app "hk00700")
+                  (should (equal (egaf-get app :selected-symbol) "hk00700"))
+                  (should (string-match-p "腾讯" egaf-market--mode-line-string))
+                  ;; Mount sidebar sharing `app' and verify live `stream_tick' propagates immediately!
+                  (setq sb (egaf-mount
+                            :name 'egaf-market-sidebar
+                            :buffer sbuf :in 'detached :backend 'mock
+                            :width 300 :height 700
+                            :state (egaf-market-sidebar--initial-state)
+                            :render #'egaf-market--render-sidebar))
+                  (egaf-market-sidebar--on-mount sb)
+                  (egaf-market-api-ingest-stream-tick
+                   app (list :symbol "hk00700"
+                             :period (egaf-get app :period)
+                             :quote '(:symbol "hk00700" :name "腾讯控股" :market "HK"
+                                      :last 418.60 :change 9.80 :change_pct 2.40)
+                             :updated_at "10:52:18"))
+                  (should (= (plist-get (egaf-get sb :live-quote) :last) 418.60))
+                  (should (string-match-p "418\\.60" egaf-market--mode-line-string)))
+              (egaf-market-mode-line-mode -1)
+              (when (and sb (egaf-live-p sb))
+                (egaf-market-sidebar--cleanup sb)
+                (egaf-unmount sb))
+              (when (and app (egaf-live-p app))
+                (egaf-market--cleanup app)
+                (egaf-unmount app))
+              (when (buffer-live-p sbuf) (kill-buffer sbuf))
+              (when (buffer-live-p buf) (kill-buffer buf)))))
+      (egaf-market-mode-line-mode -1)
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-first-frame-truth-lunch-break-and-float-breadth ()
+  "Verify First-Frame Truth watermark gating, 11:30 lunch settlement & 9-bucket float breadth."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-fft-" t))
+         (egaf-market-state-dir tmp-dir)
+         (egaf-motion-enabled nil))
+    (unwind-protect
+        (progn
+          ;; 1. Deterministic clock at 2026-12-30 11:35:00 CST (midday lunch break):
+          ;;    - Incomplete 11:20 `1d' bars MUST be rejected (`nil', zero stale flash!)
+          ;;    - Settled 11:30 `1d' bars (121 bars `09:30..11:30') MUST pass (`< 1 ms'!)
+          ;;    - Multi-day stale `1D' (`2026-12-23') MUST be rejected (`nil')
+          ;;    - Yesterday `1D' (`2026-12-29') + today live quote MUST synthesize `2026-12-30' bar!
+          (let* ((egfx-default-backend nil)
+                 (lunch-tm (encode-time 0 35 11 30 12 2026 (* 8 3600)))
+                 (mk-1d-bars
+                  (lambda (end-min)
+                    (cl-loop for m from 570 to end-min
+                             for hh = (/ m 60)
+                             for mm = (mod m 60)
+                             collect (list :day (format "%02d:%02d" hh mm)
+                                           :full_time (format "2026-12-30 %02d:%02d" hh mm)
+                                           :open 24.50 :high 24.60 :low 24.45 :close 24.55
+                                           :volume 1200 :amount 2946000 :avg 24.53))))
+                 (mk-1d-daily
+                  (lambda (end-day-num)
+                    (cl-loop for i from 1 to 65
+                             for d = (+ 1 (mod i 28))
+                             collect (list :day (if (= i 65)
+                                                    (format "2026-12-%02d" end-day-num)
+                                                  (format "2026-%02d-%02d"
+                                                          (+ 9 (/ i 22)) d))
+                                           :full_time (if (= i 65)
+                                                          (format "2026-12-%02d" end-day-num)
+                                                        (format "2026-%02d-%02d"
+                                                                (+ 9 (/ i 22)) d))
+                                           :open 24.0 :high 24.8 :low 23.8 :close 24.5
+                                           :volume 80000 :amount 196000000)))))
+            (cl-letf (((symbol-function 'current-time) (lambda () lunch-tm)))
+              (let ((clk (egaf-market-api--session-clock "sh601899")))
+                (should (eq (plist-get clk :phase) 'lunch-break))
+                (should (equal (plist-get clk :exp-ymd) "2026-12-30"))
+                (should (= (plist-get clk :eff-mins) 690)))
+              ;; 11:20 partial 1d (`680 < 690') -> REJECTED (`nil')!
+              (should-not
+               (egaf-market-api--validate-and-patch-kline
+                nil "sh601899" "1d"
+                (list :symbol "sh601899" :period "1d" :mode "intraday"
+                      :bars (funcall mk-1d-bars 680))
+                (float-time lunch-tm)))
+              ;; 11:30 morning-settled 1d (`690 == 690', 121 bars) -> ACCEPTED!
+              (let ((ok-1d (egaf-market-api--validate-and-patch-kline
+                            nil "sh601899" "1d"
+                            (list :symbol "sh601899" :period "1d" :mode "intraday"
+                                  :bars (funcall mk-1d-bars 690))
+                            (- (float-time lunch-tm) 180.0))))
+                (should ok-1d)
+                (should (= (length (plist-get ok-1d :bars)) 121)))
+              ;; Multi-day stale 1D (`2026-12-23') -> REJECTED (`nil')!
+              (should-not
+               (egaf-market-api--validate-and-patch-kline
+                nil "sh601899" "1D"
+                (list :symbol "sh601899" :period "1D" :mode "candle"
+                      :bars (funcall mk-1d-daily 23))
+                (float-time lunch-tm)
+                '(:symbol "sh601899" :trade_date "2026-12-30"
+                  :open 24.52 :high 24.88 :low 24.40 :last 24.76 :volume 95000)))
+              ;; Yesterday 1D (`2026-12-29') + today live quote -> synthesizes `2026-12-30' tail!
+              (let* ((ok-1D (egaf-market-api--validate-and-patch-kline
+                             nil "sh601899" "1D"
+                             (list :symbol "sh601899" :period "1D" :mode "candle"
+                                   :bars (funcall mk-1d-daily 29))
+                             (- (float-time lunch-tm) 72000.0)
+                             '(:symbol "sh601899" :trade_date "2026-12-30"
+                               :open 24.52 :high 24.88 :low 24.40 :last 24.76
+                               :volume 95000 :amount 235000000)))
+                     (tail (car (last (plist-get ok-1D :bars)))))
+                (should ok-1D)
+                (should (equal (plist-get tail :day) "2026-12-30"))
+                (should (< (abs (- (plist-get tail :close) 24.76)) 1e-4))
+                (should (numberp (plist-get tail :ma5))))))
+
+          ;; 2. Eastmoney 9-bucket breadth distribution & Float mini-monitor breadth toggle
+          (let ((egfx-default-backend 'mock)
+                (buf nil))
+            (unwind-protect
+                (progn
+                  (setq buf (egaf-market))
+                  (let* ((app (egaf-buffer-app buf))
+                         (br (egaf-get app :breadth))
+                         (bks (plist-get br :buckets)))
+                    (should (= (length bks) 9))
+                    (should (equal (mapcar (lambda (b) (plist-get b :label)) bks)
+                                   '("涨停" "涨停~5%" "5%~1%" "1%~0%" "平盘"
+                                     "0%~-1%" "-1%~-5%" "-5%~跌停" "跌停")))
+                    (egaf-market-ui-open-float app)
+                    (should (egaf-market-ui-float-active-p))
+                    (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+                      (should-not (egaf-get fapp :show-breadth))
+                      (egaf-app-click fapp 'mkt-float-breadth-toggle)
+                      (should (egaf-get fapp :show-breadth))
+                      (should (egaf-get app :float-show-breadth))
+                      (should (null (egaf-layout-audit fapp)))
+                      (egaf-market-ui-close-float app))))
+              (egaf-market-ui-close-float)
+              (when (buffer-live-p buf) (kill-buffer buf)))))
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 

@@ -1962,12 +1962,19 @@ f_canvas_blit (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 }
 
 static egfx_text_measure_fn g_text_measurer = NULL;
-static egfx_thread_exit_fn g_thread_cleanup = NULL;
+static egfx_font_avail_fn   g_font_checker  = NULL;
+static egfx_thread_exit_fn  g_thread_cleanup = NULL;
 
 void
 egfx_core_set_text_measurer (egfx_text_measure_fn fn)
 {
 	g_text_measurer = fn;
+}
+
+void
+egfx_core_set_font_checker (egfx_font_avail_fn fn)
+{
+	g_font_checker = fn;
 }
 
 void
@@ -2017,6 +2024,21 @@ f_measure_text (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
 		env->make_float(env, (double) desc),
 	};
 	return env->funcall(env, Fvec, 4, out);
+}
+
+static emacs_value
+f_font_available_p (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) data;
+	if (!g_font_checker || nargs < 1 || !env->is_not_nil(env, args[0]))
+		return g_syms.Qnil;
+	size_t flen = 0;
+	char *fam = e_copy_str(env, args[0], &flen);
+	if (!fam)
+		return g_syms.Qnil;
+	bool ok = fam[0] ? g_font_checker(fam) : false;
+	free(fam);
+	return ok ? g_syms.Qt : g_syms.Qnil;
 }
 
 static emacs_value
@@ -2181,6 +2203,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-host-fsm-selftest",     0, 0,  f_host_fsm_selftest },
 		{ "egfx--native-surface-destroy",       1, 1,  f_surface_destroy },
 		{ "egfx--native-measure-text",          2, 4,  f_measure_text },
+		{ "egfx--native-font-available-p",      1, 1,  f_font_available_p },
 		{ "egfx--native-canvas-blit",           4, 4,  f_canvas_blit },
 		{ "egfx--native-encode-tiff",           3, 3,  f_encode_tiff },
 	};

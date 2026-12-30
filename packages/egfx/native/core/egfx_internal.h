@@ -200,11 +200,13 @@ typedef bool (*egfx_text_measure_fn)(const char *utf8, float size_px,
                                      const char *family, uint32_t flags,
                                      float *out_w, float *out_h,
                                      float *out_ascent, float *out_descent);
+typedef bool (*egfx_font_avail_fn)(const char *family);
 typedef void (*egfx_d2_subviewport_fn)(void *provider_user,
                                        int fb_w, int fb_h,
                                        int vp_x, int vp_y);
 typedef void (*egfx_thread_exit_fn)(void);
 void egfx_core_set_text_measurer (egfx_text_measure_fn fn);
+void egfx_core_set_font_checker (egfx_font_avail_fn fn);
 void egfx_core_set_thread_cleanup (egfx_thread_exit_fn fn);
 void egfx_core_notify_thread_exit (void);
 void egfx_core_set_pixel_blitter (const egfx_blitter_ops_t *ops);

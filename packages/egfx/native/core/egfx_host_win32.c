@@ -655,10 +655,20 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			double sc = h->scale > 0.0 ? h->scale : 1.0;
 			ev.x = (double) pt.x / sc;
 			ev.y = (double) pt.y / sc;
-			if (msg == WM_MOUSEWHEEL)
-				ev.dy = (double) GET_WHEEL_DELTA_WPARAM(wp) / 120.0;
-			else
-				ev.dx = -(double) GET_WHEEL_DELTA_WPARAM(wp) / 120.0;
+			int raw_delta = (int) GET_WHEEL_DELTA_WPARAM(wp);
+			bool precise = (raw_delta != 0 && (abs(raw_delta) % WHEEL_DELTA) != 0);
+			if (precise) {
+				ev.code = 1u;
+				if (msg == WM_MOUSEWHEEL)
+					ev.dy = (double) raw_delta * (36.0 / (double) WHEEL_DELTA);
+				else
+					ev.dx = -(double) raw_delta * (36.0 / (double) WHEEL_DELTA);
+			} else {
+				if (msg == WM_MOUSEWHEEL)
+					ev.dy = (double) raw_delta / (double) WHEEL_DELTA;
+				else
+					ev.dx = -(double) raw_delta / (double) WHEEL_DELTA;
+			}
 			ev.modifiers = win32_mods();
 			egfx_surface_push_event(h->surf, &ev);
 			return 0;

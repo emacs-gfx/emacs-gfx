@@ -67,6 +67,7 @@ egfx_register_builtin_providers (const egfx_host_api_t *host)
 	egfx_text_platform_init();
 	egfx_core_set_thread_cleanup(egfx_text_thread_cleanup);
 	egfx_core_set_text_measurer(egfx_text_measure);
+	egfx_core_set_font_checker(egfx_text_font_available);
 	egfx_core_set_pixel_blitter(&ops);
 	egfx_core_set_d2_subviewport(&egfx_provider_2d_vtable, egfx_d2_set_subviewport);
 	if (!host || !host->register_provider)

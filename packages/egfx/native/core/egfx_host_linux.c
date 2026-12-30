@@ -1754,6 +1754,7 @@ typedef struct {
 	double last_sx, last_sy;
 	bool wheel_pending;
 	bool wheel_has_v120_x, wheel_has_v120_y;
+	uint32_t wheel_axis_source;
 	double wheel_dx, wheel_dy;
 	uint32_t pressed_button;
 	uint32_t last_click_btn;
@@ -1926,9 +1927,12 @@ lx_wl_flush_wheel (void)
 	egfx_host_t *h = g_wl.focus_host;
 	double dx = g_wl.wheel_dx;
 	double dy = g_wl.wheel_dy;
+	bool precise = (g_wl.wheel_axis_source == 1u || g_wl.wheel_axis_source == 2u)
+		&& !g_wl.wheel_has_v120_x && !g_wl.wheel_has_v120_y;
 	g_wl.wheel_pending = false;
 	g_wl.wheel_has_v120_x = false;
 	g_wl.wheel_has_v120_y = false;
+	g_wl.wheel_axis_source = 0u;
 	g_wl.wheel_dx = 0.0;
 	g_wl.wheel_dy = 0.0;
 	if (!h || !h->surf || (dx == 0.0 && dy == 0.0)
@@ -1937,6 +1941,7 @@ lx_wl_flush_wheel (void)
 	egfx_input_event_t ev;
 	memset(&ev, 0, sizeof ev);
 	ev.type = EGFX_EV_WHEEL;
+	ev.code = precise ? 1u : 0u;
 	ev.x = g_wl.last_sx + h->wl_sub_ox;
 	ev.y = g_wl.last_sy + h->wl_sub_oy;
 	ev.dx = dx;
@@ -2099,13 +2104,15 @@ lx_wl_ptr_axis (void *data, struct wl_proxy *ptr, uint32_t time,
 	if (!g_wl.focus_host)
 		return;
 	double v = (double) value / 256.0;
+	bool precise = (g_wl.wheel_axis_source == 1u || g_wl.wheel_axis_source == 2u);
+	double step = precise ? v : (v / 15.0);
 	/* Match EGFX/macOS sign convention: +dy = scroll up, -dx = scroll right. */
 	if (axis == 0u) {
 		if (!g_wl.wheel_has_v120_y)
-			g_wl.wheel_dy -= v / 15.0;
+			g_wl.wheel_dy -= step;
 	} else if (axis == 1u) {
 		if (!g_wl.wheel_has_v120_x)
-			g_wl.wheel_dx -= v / 15.0;
+			g_wl.wheel_dx -= step;
 	}
 	g_wl.wheel_pending = true;
 	if (g_wl.seat_ver < 5u)
@@ -2121,7 +2128,10 @@ lx_wl_ptr_frame (void *data, struct wl_proxy *ptr)
 
 static void
 lx_wl_ptr_axis_source (void *data, struct wl_proxy *ptr, uint32_t source)
-{ (void) data; (void) ptr; (void) source; }
+{
+	(void) data; (void) ptr;
+	g_wl.wheel_axis_source = source;
+}
 
 static void
 lx_wl_ptr_axis_stop (void *data, struct wl_proxy *ptr, uint32_t time, uint32_t axis)
@@ -2901,9 +2911,11 @@ init_fail:
 						h->x_mapped = false;
 					}
 				} else {
+					bool reparented = false;
 					if (wxp && wxp != h->x_parent) {
 						g_lx.XReparentWindow(h->xdpy, h->x_clip, wxp, cx, cy);
 						h->x_parent = wxp;
+						reparented = true;
 					}
 					g_lx.XMoveResizeWindow(h->xdpy, h->x_clip, cx, cy, (unsigned int) cw, (unsigned int) ch);
 					g_lx.XMoveResizeWindow(h->xdpy, h->x_win, rx, ry, (unsigned int) rw, (unsigned int) rh);
@@ -2918,11 +2930,13 @@ init_fail:
 							evmask |= LX_MASK_KEY_PRESS | LX_MASK_KEY_REL | LX_MASK_FOCUS;
 						g_lx.XSelectInput(h->xdpy, h->x_win, evmask);
 					}
-					if (!h->x_mapped) {
+					bool just_mapped = !h->x_mapped;
+					if (just_mapped) {
 						g_lx.XMapWindow(h->xdpy, h->x_clip);
 						h->x_mapped = true;
 					}
-					g_lx.XRaiseWindow(h->xdpy, h->x_clip);
+					if (just_mapped || reparented)
+						g_lx.XRaiseWindow(h->xdpy, h->x_clip);
 					g_lx.XFlush(h->xdpy);
 				}
 			}
@@ -4643,6 +4657,50 @@ lx_im_hook_focus_in (void *ctx)
 }
 
 static void
+lx_im_emit_preedit (void *ctx, bool clear_only)
+{
+	if (!g_lx_im.active || !g_lx_im.owner || !g_lx_im.owner->surf)
+		return;
+	char *pstr = NULL;
+	int caret = 0;
+	if (!clear_only && ctx && g_lx_im.orig.get_preedit_string)
+		g_lx_im.orig.get_preedit_string(ctx, &pstr, NULL, &caret);
+	const char *txt = pstr ? pstr : "";
+	egfx_kv_t kvs[2];
+	memset(kvs, 0, sizeof kvs);
+	kvs[0].key = "text";
+	kvs[0].value.kind = EGFX_VAL_STRING;
+	kvs[0].value.as.str.ptr = txt;
+	kvs[0].value.as.str.len = strlen(txt);
+	kvs[1].key = "caret";
+	kvs[1].value.kind = EGFX_VAL_INT;
+	kvs[1].value.as.i = caret >= 0 ? caret : 0;
+	egfx_surface_emit_custom(g_lx_im.owner->surf, "ime-preedit", kvs, 2);
+	if (pstr && g_lx.XFree) {
+		void (*gf)(void *) = (void (*)(void *)) (g_lx.glib ? dlsym(g_lx.glib, "g_free") : NULL);
+		if (gf) gf(pstr);
+	}
+}
+
+static void
+lx_im_hook_preedit_changed (void *ctx)
+{
+	if (g_lx_im.orig.preedit_changed)
+		g_lx_im.orig.preedit_changed(ctx);
+	if (g_lx_im.active && ctx == g_lx_im.emacs_ctx)
+		lx_im_emit_preedit(ctx, false);
+}
+
+static void
+lx_im_hook_preedit_end (void *ctx)
+{
+	if (g_lx_im.orig.preedit_end)
+		g_lx_im.orig.preedit_end(ctx);
+	if (g_lx_im.active && ctx == g_lx_im.emacs_ctx)
+		lx_im_emit_preedit(ctx, true);
+}
+
+static void
 lx_im_hook_focus_out (void *ctx)
 {
 	if (ctx == g_lx_im.emacs_ctx)
@@ -4701,6 +4759,8 @@ lx_im_ensure_hook (void)
 	lx_gtk_im_vtable_t *vt =
 		(lx_gtk_im_vtable_t *) ((char *) mc_klass + obj_q.class_size);
 	g_lx_im.orig = *vt;
+	if (vt->preedit_changed)     vt->preedit_changed     = lx_im_hook_preedit_changed;
+	if (vt->preedit_end)         vt->preedit_end         = lx_im_hook_preedit_end;
 	if (vt->set_client_window)   vt->set_client_window   = lx_im_hook_set_client_window;
 	if (vt->filter_keypress)     vt->filter_keypress     = lx_im_hook_filter_keypress;
 	if (vt->focus_in)            vt->focus_in            = lx_im_hook_focus_in;

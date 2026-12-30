@@ -53,8 +53,10 @@ typedef bool (*egfx_text_measure_fn)(const char *utf8, float size_px,
                                      const char *family, uint32_t flags,
                                      float *out_w, float *out_h,
                                      float *out_ascent, float *out_descent);
+typedef bool (*egfx_font_avail_fn)(const char *family);
 typedef void (*egfx_thread_exit_fn)(void);
 extern void egfx_core_set_text_measurer (egfx_text_measure_fn fn);
+extern void egfx_core_set_font_checker (egfx_font_avail_fn fn);
 extern void egfx_core_set_thread_cleanup (egfx_thread_exit_fn fn);
 
 #ifdef _WIN32
@@ -100,10 +102,11 @@ void egfx_px_compute_viewport (egfx_fit_mode_t fit, int src_w, int src_h,
                                int dst_w, int dst_h,
                                int *out_x, int *out_y, int *out_w, int *out_h);
 
-/* Platform native text measurer (CoreText / Pango / DirectWrite / stub). */
+/* Platform native text measurer & font availability probe. */
 bool egfx_text_measure (const char *utf8, float size_px, const char *family,
                         uint32_t flags, float *out_w, float *out_h,
                         float *out_ascent, float *out_descent);
+bool egfx_text_font_available (const char *family);
 
 /* Platform native text rasterizer (CoreText / Pango+Cairo / DirectWrite+D2D).
    `size_px' is the logical point/pixel size (so optical-size variable fonts
@@ -119,6 +122,8 @@ typedef struct {
 	float baseline_from_top_px; /* physical px from bitmap top to text baseline */
 	float left_origin_px;       /* physical px from bitmap left to pen origin x=0 */
 	float advance_px;           /* physical px typographic advance width */
+	float top_origin_px;        /* physical px from bitmap top to typographic ascent top */
+	float em_height_px;         /* physical px typographic ascent + descent (no lineGap) */
 } egfx_text_glyph_metrics_t;
 
 bool egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,

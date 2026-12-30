@@ -5,6 +5,13 @@
 #include "egfx_providers_internal.h"
 
 bool
+egfx_text_font_available (const char *family)
+{
+	(void) family;
+	return false;
+}
+
+bool
 egfx_text_measure (const char *utf8, float size_px, const char *family,
                    uint32_t flags, float *out_w, float *out_h,
                    float *out_ascent, float *out_descent)

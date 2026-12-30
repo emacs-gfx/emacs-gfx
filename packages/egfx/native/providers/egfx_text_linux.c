@@ -620,6 +620,17 @@ lx_apply_layout_attrs (void *layout, const char *utf8, float size_px,
 }
 
 bool
+egfx_text_font_available (const char *family)
+{
+	if (!family || !family[0])
+		return false;
+	pthread_once(&g_lx_init_once, lx_media_init_once);
+	if (!g_lxm.has_text)
+		return false;
+	return lx_family_installed(family);
+}
+
+bool
 egfx_text_measure (const char *utf8, float size_px, const char *family,
                    uint32_t flags, float *out_w, float *out_h,
                    float *out_ascent, float *out_descent)
@@ -686,7 +697,9 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 		return false;
 	if (out_is_color) *out_is_color = false;
 	if (out_metrics) memset(out_metrics, 0, sizeof *out_metrics);
-	float phys_sz = size_px * (scale > 0.25f ? scale : 1.0f);
+	double sc = (scale > 0.25f) ? (double) scale : 1.0;
+	float log_sz = size_px > 4.0f ? size_px : 4.0f;
+	float phys_sz = (float) ((double) log_sz * sc);
 
 	pthread_once(&g_lx_init_once, lx_media_init_once);
 	if (!g_lxm.has_text)
@@ -696,7 +709,10 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 
 	float p_sc = 1.0f, cjk_sc = 1.0f;
 	bool want_tnum = false;
-	void *desc = lx_make_font_desc(family, phys_sz, flags, lx_utf8_wants_emoji(utf8),
+	bool want_emoji = lx_utf8_wants_emoji(utf8);
+	/* Shape at logical `log_sz' so Pango advances match `egfx_text_measure' 1:1
+	   at every HiDPI scale factor, then rasterize at physical DPI via cairo_scale. */
+	void *desc = lx_make_font_desc(family, log_sz, flags, want_emoji,
 	                               &p_sc, &cjk_sc, &want_tnum);
 	void *layout = desc ? g_lxm.pango_layout_new(g_lxm.measure_ctx) : NULL;
 	if (!desc || !layout) {
@@ -708,25 +724,27 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 
 	g_lxm.pango_layout_set_font_description(layout, desc);
 	g_lxm.pango_layout_set_text(layout, utf8, -1);
-	lx_apply_layout_attrs(layout, utf8, phys_sz, p_sc, cjk_sc, want_tnum);
+	lx_apply_layout_attrs(layout, utf8, log_sz, p_sc, cjk_sc, want_tnum);
 
 	lx_pango_rect_t ink = { 0, 0, 0, 0 };
 	lx_pango_rect_t log = { 0, 0, 0, 0 };
 	g_lxm.pango_layout_get_extents(layout, &ink, &log);
-	double typo_w = (double) log.width / (double) LX_PANGO_SCALE;
-	double typo_h = (double) log.height / (double) LX_PANGO_SCALE;
-	double ink_left = (double) ink.x / (double) LX_PANGO_SCALE;
-	double ink_right = (double) (ink.x + ink.width) / (double) LX_PANGO_SCALE;
-	double left_extra = ink_left < 0.0 ? -ink_left : 0.0;
-	double asc = g_lxm.pango_layout_get_baseline
+	double log_typo_w = (double) log.width / (double) LX_PANGO_SCALE;
+	double log_typo_h = (double) log.height / (double) LX_PANGO_SCALE;
+	double log_ink_left = (double) ink.x / (double) LX_PANGO_SCALE;
+	double log_ink_right = (double) (ink.x + ink.width) / (double) LX_PANGO_SCALE;
+	double log_left_extra = log_ink_left < 0.0 ? -log_ink_left : 0.0;
+	double log_asc = g_lxm.pango_layout_get_baseline
 		? ((double) g_lxm.pango_layout_get_baseline(layout) / (double) LX_PANGO_SCALE)
-		: (typo_h * 0.80);
-	double dsc = typo_h > asc ? (typo_h - asc) : 0.0;
+		: (log_typo_h * 0.80);
+	double log_dsc = log_typo_h > log_asc ? (log_typo_h - log_asc) : 0.0;
 
 	const double pad = 2.0;
-	double max_w = typo_w > ink_right ? typo_w : ink_right;
-	int w = (int) ceil(left_extra + max_w + pad * 2.0);
-	int h = (int) ceil(typo_h + pad * 2.0);
+	double ox = floor(pad + log_left_extra * sc + 0.5);
+	double oy = pad;
+	double max_log_w = log_typo_w > log_ink_right ? log_typo_w : log_ink_right;
+	int w = (int) ceil(ox + max_log_w * sc + pad);
+	int h = (int) ceil(oy + log_typo_h * sc + pad);
 	if (w < 1) w = 1;
 	if (h < 1) h = 1;
 	if (w > 2044) w = 2044;
@@ -745,27 +763,34 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 	if (g_lxm.font_opts && g_lxm.cairo_set_font_options)
 		g_lxm.cairo_set_font_options(cr, g_lxm.font_opts);
 
-	/* Reuse the already-shaped layout directly on Cairo: measure_ctx was
-	   created from pango_cairo_font_map_new() with identical font_opts and
-	   96 DPI, avoiding a second Pango shaping pass and guaranteeing exact
-	   advance agreement between measure and rasterization. */
 	double cr_r = fg_rgb ? (double) fg_rgb[0] : 1.0;
 	double cr_g = fg_rgb ? (double) fg_rgb[1] : 1.0;
 	double cr_b = fg_rgb ? (double) fg_rgb[2] : 1.0;
 	g_lxm.cairo_set_source_rgba(cr, cr_r, cr_g, cr_b, 1.0);
-	g_lxm.cairo_move_to(cr, pad + left_extra, pad);
+	if (g_lxm.cairo_scale && fabs(sc - 1.0) > 1e-4) {
+		g_lxm.cairo_scale(cr, sc, sc);
+		g_lxm.cairo_move_to(cr, ox / sc, oy / sc);
+	} else {
+		g_lxm.cairo_move_to(cr, ox, oy);
+	}
 	g_lxm.pango_cairo_show_layout(cr, layout);
 
-	double thick = phys_sz >= 24.0f ? 2.0 : 1.0;
+	double asc = log_asc * sc;
+	double dsc = log_dsc * sc;
+	double typo_w = log_typo_w * sc;
+	double log_thick = phys_sz >= 24.0f ? (2.0 / sc) : (1.0 / sc);
 	if (flags & EGFX_TEXT_UNDERLINE) {
-		double uy = pad + asc + fmax(1.5, dsc * 0.45);
-		if (uy + thick > (double) h) uy = fmax(0.0, (double) h - thick);
-		g_lxm.cairo_rectangle(cr, pad + left_extra, uy, typo_w, thick);
+		double uy = (oy + asc + fmax(1.5, dsc * 0.45)) / (g_lxm.cairo_scale ? sc : 1.0);
+		double ux = ox / (g_lxm.cairo_scale ? sc : 1.0);
+		double uw = g_lxm.cairo_scale ? log_typo_w : typo_w;
+		g_lxm.cairo_rectangle(cr, ux, uy, uw, g_lxm.cairo_scale ? log_thick : (log_thick * sc));
 		g_lxm.cairo_fill(cr);
 	}
 	if (flags & EGFX_TEXT_STRIKE) {
-		double sy = pad + asc - asc * 0.34;
-		g_lxm.cairo_rectangle(cr, pad + left_extra, sy, typo_w, thick);
+		double sy = (oy + asc - asc * 0.34) / (g_lxm.cairo_scale ? sc : 1.0);
+		double sx = ox / (g_lxm.cairo_scale ? sc : 1.0);
+		double sw = g_lxm.cairo_scale ? log_typo_w : typo_w;
+		g_lxm.cairo_rectangle(cr, sx, sy, sw, g_lxm.cairo_scale ? log_thick : (log_thick * sc));
 		g_lxm.cairo_fill(cr);
 	}
 
@@ -795,9 +820,11 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 	*out_w = w;
 	*out_h = h;
 	if (out_metrics) {
-		out_metrics->baseline_from_top_px = (float) (pad + asc);
-		out_metrics->left_origin_px = (float) (pad + left_extra);
+		out_metrics->baseline_from_top_px = (float) (oy + asc);
+		out_metrics->left_origin_px = (float) ox;
 		out_metrics->advance_px = (float) typo_w;
+		out_metrics->top_origin_px = (float) oy;
+		out_metrics->em_height_px = (float) (log_typo_h * sc);
 	}
 	return true;
 }

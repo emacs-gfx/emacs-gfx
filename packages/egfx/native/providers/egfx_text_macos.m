@@ -669,6 +669,60 @@ egfx_ct_draw_line (CTLineRef line, CGContextRef cg, float size_px, uint32_t flag
 }
 
 bool
+egfx_text_font_available (const char *family)
+{
+	if (!family || !family[0])
+		return false;
+	if (egfx_font_is_mono_alias(family)
+	    || egfx_font_is_serif_alias(family)
+	    || egfx_font_is_sans_alias(family)
+	    || strcmp(family, "PingFang SC") == 0)
+		return true;
+	static pthread_mutex_t s_fam_mu = PTHREAD_MUTEX_INITIALIZER;
+	static CFSetRef s_fam_set = NULL;
+	static bool s_fam_init = false;
+	pthread_mutex_lock(&s_fam_mu);
+	if (!s_fam_init) {
+		s_fam_init = true;
+		CFArrayRef arr = CTFontManagerCopyAvailableFontFamilyNames();
+		if (arr) {
+			CFIndex n = CFArrayGetCount(arr);
+			CFMutableSetRef mset = CFSetCreateMutable(
+				kCFAllocatorDefault, n, &kCFTypeSetCallBacks);
+			if (mset) {
+				for (CFIndex i = 0; i < n; i++) {
+					CFStringRef s = (CFStringRef) CFArrayGetValueAtIndex(arr, i);
+					if (s) {
+						CFMutableStringRef low = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, s);
+						if (low) {
+							CFStringLowercase(low, NULL);
+							CFSetAddValue(mset, low);
+							CFRelease(low);
+						}
+					}
+				}
+				s_fam_set = mset;
+			}
+			CFRelease(arr);
+		}
+	}
+	CFSetRef fset = s_fam_set;
+	pthread_mutex_unlock(&s_fam_mu);
+
+	CFStringRef q = CFStringCreateWithCString(kCFAllocatorDefault, family, kCFStringEncodingUTF8);
+	if (!q)
+		return false;
+	CFMutableStringRef qlow = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, q);
+	CFRelease(q);
+	if (!qlow)
+		return false;
+	CFStringLowercase(qlow, NULL);
+	bool found = fset ? (CFSetContainsValue(fset, qlow) != 0) : false;
+	CFRelease(qlow);
+	return found;
+}
+
+bool
 egfx_text_measure (const char *utf8, float size_px, const char *family,
                    uint32_t flags, float *out_w, float *out_h,
                    float *out_ascent, float *out_descent)
@@ -785,9 +839,12 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 	*out_w = w;
 	*out_h = h;
 	if (out_metrics) {
-		out_metrics->baseline_from_top_px = (float) ((double) h - (double) base_y);
+		double btop = (double) h - (double) base_y;
+		out_metrics->baseline_from_top_px = (float) btop;
 		out_metrics->left_origin_px = (float) (pad + left_extra * sc);
 		out_metrics->advance_px = (float) (typo_w * sc);
+		out_metrics->top_origin_px = (float) (btop - (double) ascent * sc);
+		out_metrics->em_height_px = (float) ((double) (ascent + descent) * sc);
 	}
 	return true;
 }

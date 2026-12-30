@@ -262,25 +262,87 @@ function parseCnMoneyYi(raw) {
   return roundN(v, 1);
 }
 
+function buildEastmoneyBreadthBucketsFromFenbu(fenbuList) {
+  if (!Array.isArray(fenbuList) || !fenbuList.length) return null;
+  const map = {};
+  for (const item of fenbuList) {
+    if (item && typeof item === 'object') {
+      for (const [k, v] of Object.entries(item)) {
+        map[String(k)] = Math.max(0, Math.round(toNum(v, 0)));
+      }
+    }
+  }
+  const sumKeys = (keys) => keys.reduce((acc, k) => acc + (map[String(k)] || 0), 0);
+  const zt = map['11'] || 0;
+  const u5p = sumKeys([6, 7, 8, 9, 10]);
+  const u1_5 = sumKeys([2, 3, 4, 5]);
+  const u0_1 = map['1'] || 0;
+  const flat = map['0'] || 0;
+  const d0_1 = map['-1'] || 0;
+  const d1_5 = sumKeys([-2, -3, -4, -5]);
+  const d5p = sumKeys([-6, -7, -8, -9, -10]);
+  const dt = map['-11'] || 0;
+  const upTotal = zt + u5p + u1_5 + u0_1;
+  const downTotal = dt + d5p + d1_5 + d0_1;
+  if (upTotal + downTotal <= 0) return null;
+  return {
+    up: upTotal,
+    down: downTotal,
+    flat,
+    limit_up: zt,
+    limit_down: dt,
+    buckets: [
+      { id: 'zt',   label: '涨停',     short: '涨停',   count: zt,   dir: 'up',   extreme: true },
+      { id: 'u5p',  label: '涨停~5%',  short: '>5%',    count: u5p,  dir: 'up' },
+      { id: 'u1_5', label: '5%~1%',    short: '5~1%',   count: u1_5, dir: 'up' },
+      { id: 'u0_1', label: '1%~0%',    short: '1~0%',   count: u0_1, dir: 'up' },
+      { id: 'fl',   label: '平盘',     short: '平盘',   count: flat, dir: 'flat' },
+      { id: 'd0_1', label: '0%~-1%',   short: '0~-1%',  count: d0_1, dir: 'down' },
+      { id: 'd1_5', label: '-1%~-5%',  short: '-1~-5%', count: d1_5, dir: 'down' },
+      { id: 'd5p',  label: '-5%~跌停', short: '<-5%',   count: d5p,  dir: 'down' },
+      { id: 'dt',   label: '跌停',     short: '跌停',   count: dt,   dir: 'down', extreme: true },
+    ],
+  };
+}
+
 function buildBreadthBuckets(ud) {
   if (!ud) return [];
+  const zt = Math.max(0, Math.round(toNum(ud.up_num, 0)));
+  const dt = Math.max(0, Math.round(toNum(ud.down_num, 0)));
+  const up10 = Math.max(0, Math.round(toNum(ud.up_10, 0)));
+  const up8 = Math.max(0, Math.round(toNum(ud.up_8, 0)));
+  const up6 = Math.max(0, Math.round(toNum(ud.up_6, 0)));
+  const up4 = Math.max(0, Math.round(toNum(ud.up_4, 0)));
+  const up2 = Math.max(0, Math.round(toNum(ud.up_2, 0)));
+  const dn10 = Math.max(0, Math.round(toNum(ud.down_10, 0)));
+  const dn8 = Math.max(0, Math.round(toNum(ud.down_8, 0)));
+  const dn6 = Math.max(0, Math.round(toNum(ud.down_6, 0)));
+  const dn4 = Math.max(0, Math.round(toNum(ud.down_4, 0)));
+  const dn2 = Math.max(0, Math.round(toNum(ud.down_2, 0)));
+  const flat = Math.max(0, Math.round(toNum(ud.flat_num, 0)));
+  const riseTot = Math.max(zt, Math.round(toNum(ud.rise_num, up10 + up8 + up6 + up4 + up2)));
+  const fallTot = Math.max(dt, Math.round(toNum(ud.fall_num, dn10 + dn8 + dn6 + dn4 + dn2)));
+  const u5p = Math.max(0, up10 + up8 + Math.round(up6 * 0.5) - zt);
+  const u0_1 = Math.min(Math.max(0, riseTot - zt - u5p), Math.round(up2 * 0.58));
+  const u1_5 = Math.max(0, riseTot - zt - u5p - u0_1);
+  const d5p = Math.max(0, dn10 + dn8 + Math.round(dn6 * 0.5) - dt);
+  const d0_1 = Math.min(Math.max(0, fallTot - dt - d5p), Math.round(dn2 * 0.58));
+  const d1_5 = Math.max(0, fallTot - dt - d5p - d0_1);
   return [
-    { id: 'u10', label: '≥+8%',   short: '≥8',    count: Math.max(0, Math.round(toNum(ud.up_10, 0))),    dir: 'up' },
-    { id: 'u8',  label: '+6~+8%', short: '6~8',   count: Math.max(0, Math.round(toNum(ud.up_8, 0))),     dir: 'up' },
-    { id: 'u6',  label: '+4~+6%', short: '4~6',   count: Math.max(0, Math.round(toNum(ud.up_6, 0))),     dir: 'up' },
-    { id: 'u4',  label: '+2~+4%', short: '2~4',   count: Math.max(0, Math.round(toNum(ud.up_4, 0))),     dir: 'up' },
-    { id: 'u2',  label: '0~+2%',  short: '0~2',   count: Math.max(0, Math.round(toNum(ud.up_2, 0))),     dir: 'up' },
-    { id: 'fl',  label: '平盘',    short: '平',    count: Math.max(0, Math.round(toNum(ud.flat_num, 0))), dir: 'flat' },
-    { id: 'd2',  label: '0~-2%',  short: '0~-2',  count: Math.max(0, Math.round(toNum(ud.down_2, 0))),   dir: 'down' },
-    { id: 'd4',  label: '-2~-4%', short: '-2~-4', count: Math.max(0, Math.round(toNum(ud.down_4, 0))),   dir: 'down' },
-    { id: 'd6',  label: '-4~-6%', short: '-4~-6', count: Math.max(0, Math.round(toNum(ud.down_6, 0))),   dir: 'down' },
-    { id: 'd8',  label: '-6~-8%', short: '-6~-8', count: Math.max(0, Math.round(toNum(ud.down_8, 0))),   dir: 'down' },
-    { id: 'd10', label: '≤-8%',   short: '≤-8',   count: Math.max(0, Math.round(toNum(ud.down_10, 0))),  dir: 'down' },
+    { id: 'zt',   label: '涨停',     short: '涨停',   count: zt,   dir: 'up',   extreme: true },
+    { id: 'u5p',  label: '涨停~5%',  short: '>5%',    count: u5p,  dir: 'up' },
+    { id: 'u1_5', label: '5%~1%',    short: '5~1%',   count: u1_5, dir: 'up' },
+    { id: 'u0_1', label: '1%~0%',    short: '1~0%',   count: u0_1, dir: 'up' },
+    { id: 'fl',   label: '平盘',     short: '平盘',   count: flat, dir: 'flat' },
+    { id: 'd0_1', label: '0%~-1%',   short: '0~-1%',  count: d0_1, dir: 'down' },
+    { id: 'd1_5', label: '-1%~-5%',  short: '-1~-5%', count: d1_5, dir: 'down' },
+    { id: 'd5p',  label: '-5%~跌停', short: '<-5%',   count: d5p,  dir: 'down' },
+    { id: 'dt',   label: '跌停',     short: '跌停',   count: dt,   dir: 'down', extreme: true },
   ];
 }
 
-// Fast (~50ms) standalone A-share breadth, volume delta vs yesterday same-minute,
-// predicted full-day turnover, and 11-bucket rise/fall distribution histogram.
+// Fast (~75ms) standalone A-share breadth, volume delta vs yesterday same-minute,
+// predicted full-day turnover, and Eastmoney-standard 9-bucket rise/fall histogram.
 async function fetchBreadthSnapshot() {
   const ckey = 'breadth_snapshot';
   const cached = cacheGet(ckey, 2600);
@@ -307,41 +369,64 @@ async function fetchBreadthSnapshot() {
   };
 
   let gotEmotion = false;
-  try {
-    const emoJson = JSON.parse(
-      await fetchText('https://x-quote.cls.cn/v2/quote/a/stock/emotion?app=CailianpressWeb&os=web&sv=7.7.5', {
-        timeoutMs: 2800,
-        retries: 0,
-      })
-    );
-    const ed = emoJson?.data;
-    if (ed) {
-      gotEmotion = true;
-      const ud = ed.up_down_dis;
-      if (ud && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
-        breadth.up = Math.round(toNum(ud.rise_num, 0));
-        breadth.down = Math.round(toNum(ud.fall_num, 0));
-        breadth.flat = Math.round(toNum(ud.flat_num, 0));
-        breadth.limit_up = ud.up_num != null ? Math.round(toNum(ud.up_num, 0)) : null;
-        breadth.limit_down = ud.down_num != null ? Math.round(toNum(ud.down_num, 0)) : null;
-        breadth.buckets = buildBreadthBuckets(ud);
+  let gotEmFenbu = false;
+  const [emRes, clsRes] = await Promise.allSettled([
+    fetchText('https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt', {
+      timeoutMs: 2400,
+      retries: 0,
+    }),
+    fetchText('https://x-quote.cls.cn/v2/quote/a/stock/emotion?app=CailianpressWeb&os=web&sv=7.7.5', {
+      timeoutMs: 2800,
+      retries: 0,
+    }),
+  ]);
+
+  if (emRes.status === 'fulfilled' && emRes.value) {
+    try {
+      const emParsed = buildEastmoneyBreadthBucketsFromFenbu(JSON.parse(emRes.value)?.data?.fenbu);
+      if (emParsed) {
+        gotEmFenbu = true;
+        breadth.up = emParsed.up;
+        breadth.down = emParsed.down;
+        breadth.flat = emParsed.flat;
+        breadth.limit_up = emParsed.limit_up;
+        breadth.limit_down = emParsed.limit_down;
+        breadth.buckets = emParsed.buckets;
       }
-      const turnYi = parseCnMoneyYi(ed.shsz_balance);
-      if (turnYi != null && turnYi > 0) breadth.turnover_yi = Math.round(turnYi);
-      const dTxt = String(ed.shsz_balance_change_px || '').trim();
-      const dYi = parseCnMoneyYi(dTxt);
-      if (dYi != null) {
-        breadth.turnover_delta_yi = dYi;
-        breadth.turnover_delta_text = dTxt || `${dYi >= 0 ? '+' : ''}${Math.round(dYi)}亿`;
+    } catch { /* fallback to CLS buckets below */ }
+  }
+
+  if (clsRes.status === 'fulfilled' && clsRes.value) {
+    try {
+      const ed = JSON.parse(clsRes.value)?.data;
+      if (ed) {
+        gotEmotion = true;
+        const ud = ed.up_down_dis;
+        if (!gotEmFenbu && ud && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
+          breadth.up = Math.round(toNum(ud.rise_num, 0));
+          breadth.down = Math.round(toNum(ud.fall_num, 0));
+          breadth.flat = Math.round(toNum(ud.flat_num, 0));
+          breadth.limit_up = ud.up_num != null ? Math.round(toNum(ud.up_num, 0)) : null;
+          breadth.limit_down = ud.down_num != null ? Math.round(toNum(ud.down_num, 0)) : null;
+          breadth.buckets = buildBreadthBuckets(ud);
+        }
+        const turnYi = parseCnMoneyYi(ed.shsz_balance);
+        if (turnYi != null && turnYi > 0) breadth.turnover_yi = Math.round(turnYi);
+        const dTxt = String(ed.shsz_balance_change_px || '').trim();
+        const dYi = parseCnMoneyYi(dTxt);
+        if (dYi != null) {
+          breadth.turnover_delta_yi = dYi;
+          breadth.turnover_delta_text = dTxt || `${dYi >= 0 ? '+' : ''}${Math.round(dYi)}亿`;
+        }
+        breadth.preview_turnover_text = String(ed.preview_balance || '').trim();
+        breadth.preview_delta_text = String(ed.preview_balance_change_px || '').trim();
+        breadth.seal_rate_text = String(ed.up_ratio || '').trim();
+        breadth.broken_count = ed.up_open_num != null ? Math.round(toNum(ed.up_open_num, 0)) : null;
+        breadth.market_degree = toNum(ed.market_degree);
+        breadth.profit_ratio = String(ed.profit_ratio || '').trim();
       }
-      breadth.preview_turnover_text = String(ed.preview_balance || '').trim();
-      breadth.preview_delta_text = String(ed.preview_balance_change_px || '').trim();
-      breadth.seal_rate_text = String(ed.up_ratio || '').trim();
-      breadth.broken_count = ed.up_open_num != null ? Math.round(toNum(ed.up_open_num, 0)) : null;
-      breadth.market_degree = toNum(ed.market_degree);
-      breadth.profit_ratio = String(ed.profit_ratio || '').trim();
-    }
-  } catch { /* fallback below */ }
+    } catch { /* fallback below */ }
+  }
 
   if (!gotEmotion || breadth.up + breadth.down === 0 || breadth.avg_rise_pct === null) {
     try {
