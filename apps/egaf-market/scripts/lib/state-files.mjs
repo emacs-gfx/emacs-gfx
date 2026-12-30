@@ -22,6 +22,17 @@ const PORTABLE_SYNC_FILES = [
   'ledger.json',
 ];
 
+const CLOUD_ROOT_BASENAME_RE =
+  /^(OneDrive(\s*-.*)?|iCloud|iCloudDrive|com~apple~CloudDocs|Dropbox|Nutstore(\s*Files)?|坚果云|Google\s*Drive|BaiduSyncdisk|WPS\s*Cloud)$/i;
+
+function normalizeCloudSyncTarget(rawDir) {
+  const clean = typeof rawDir === 'string' ? rawDir.trim() : '';
+  if (!clean) return '';
+  const resolved = path.resolve(clean);
+  const base = path.basename(resolved);
+  return CLOUD_ROOT_BASENAME_RE.test(base) ? path.join(resolved, 'egaf-market') : resolved;
+}
+
 function syncConfigPath(stateDir) {
   return path.join(stateDir, 'sync-config.json');
 }
@@ -30,7 +41,7 @@ function resolveSyncDir(stateDir) {
   const cfg = readJsonSafe(syncConfigPath(stateDir), null);
   const raw = typeof cfg?.sync_dir === 'string' ? cfg.sync_dir.trim() : '';
   if (!raw) return stateDir;
-  const resolved = path.resolve(raw);
+  const resolved = normalizeCloudSyncTarget(raw);
   try {
     ensureDir(resolved);
     return resolved;
@@ -46,7 +57,7 @@ function getSyncDirStatus(stateDir) {
   return {
     state_dir: stateDir,
     sync_dir: syncDir,
-    custom: Boolean(raw && path.resolve(raw) !== path.resolve(stateDir)),
+    custom: Boolean(raw && path.resolve(syncDir) !== path.resolve(stateDir)),
     portable_files: PORTABLE_SYNC_FILES,
   };
 }
@@ -55,7 +66,7 @@ function configureSyncDir(stateDir, nextSyncDir = '') {
   ensureDir(stateDir);
   const prevDir = resolveSyncDir(stateDir);
   const cleanNext = typeof nextSyncDir === 'string' ? nextSyncDir.trim() : '';
-  const targetDir = cleanNext ? path.resolve(cleanNext) : stateDir;
+  const targetDir = cleanNext ? normalizeCloudSyncTarget(cleanNext) : stateDir;
   ensureDir(targetDir);
 
   const seededFiles = [];
@@ -337,7 +348,7 @@ function saveLedger(stateDir, ledger) {
 
 export {
   DEFAULT_WATCHLIST, stateFiles,
-  resolveSyncDir, getSyncDirStatus, configureSyncDir,
+  normalizeCloudSyncTarget, resolveSyncDir, getSyncDirStatus, configureSyncDir,
   loadWatchlistGroups, saveWatchlistGroups,
   loadAlerts, saveAlerts,
   loadAllDrawings, loadSymbolDrawings, saveSymbolDrawings,

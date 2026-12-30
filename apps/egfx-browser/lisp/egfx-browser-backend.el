@@ -583,29 +583,43 @@ Ignores active minibuffers, Link Hints, transient menus, and live hover URLs."
       mbw)))
 
 (defun egfx-browser--run-outside-minibuffer (win fn)
-  "Invoke zero-arg FN cleanly outside any active minibuffer on WIN's frame.
-When no minibuffer is active on WIN's frame, calls FN synchronously.
-Otherwise aborts the active minibuffer via `abort-recursive-edit' before
-running FN on the top-level event loop so clicking browser chrome never
-steals window focus while leaving an orphaned non-selected minibuffer."
-  (if (and (> (minibuffer-depth) 0)
-           (egfx-browser--frame-minibuffer-active-p win))
-      (let ((target-win win)
-            (action fn))
-        (when (functionp action)
-          (run-at-time
-           0 nil
-           (lambda ()
-             (let ((inhibit-quit nil))
-               (if (and (> (minibuffer-depth) 0)
-                        (egfx-browser--frame-minibuffer-active-p target-win))
-                   (egfx-browser--run-outside-minibuffer target-win action)
-                 (condition-case nil
-                     (funcall action)
-                   (quit nil)))))))
-        (abort-recursive-edit))
+  "Invoke zero-arg FN cleanly outside any active minibuffer or `egfx' pipe filter.
+When called synchronously inside native `egfx' pipe event dispatch, defers FN
+onto the top-level Emacs event loop (`run-at-time 0') with `inhibit-quit' nil
+so interactive minibuffer prompts (`read-string', `completing-read') never
+block inside `egfx-events' process filters.  Runs synchronously in batch/mock."
+  (cond
+   ((and (> (minibuffer-depth) 0)
+         (egfx-browser--frame-minibuffer-active-p win))
+    (let ((target-win win)
+          (action fn))
+      (when (functionp action)
+        (run-at-time
+         0 nil
+         (lambda ()
+           (let ((inhibit-quit nil))
+             (if (and (> (minibuffer-depth) 0)
+                      (egfx-browser--frame-minibuffer-active-p target-win))
+                 (egfx-browser--run-outside-minibuffer target-win action)
+               (condition-case nil
+                   (funcall action)
+                 (quit nil)))))))
+      (abort-recursive-edit)))
+   ((and (not noninteractive)
+         (fboundp 'egfx-in-event-dispatch-p)
+         (egfx-in-event-dispatch-p))
     (when (functionp fn)
-      (funcall fn))))
+      (run-at-time
+       0 nil
+       (lambda ()
+         (let ((inhibit-quit nil))
+           (condition-case nil
+               (funcall fn)
+             (quit nil))))))
+    nil)
+   (t
+    (when (functionp fn)
+      (funcall fn)))))
 
 (defun egfx-browser--notify (fmt &rest args)
   "Display a transient browser notification formatted from FMT and ARGS.

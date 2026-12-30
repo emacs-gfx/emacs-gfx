@@ -10021,5 +10021,61 @@ SQLite bookmark deletion tombstones, Omni-Switcher `Other Devices' recall,
           (when (buffer-live-p b2) (kill-buffer b2))
           (mapc #'kill-buffer (copy-sequence (egfx-browser--all-buffers t))))))))
 
+(ert-deftest egfx-browser-test-context-menu-anchor-dismiss-and-event-deferral ()
+  "Verify Windows `(frame nil . nil)' right-click anchor, blank-click dismissal, and filter deferral."
+  ;; 1. When Windows `(mouse-pixel-position)' returns `(pf nil . nil)' over a native
+  ;;    `egfx' surface, `egfx-browser--shell-event-anchor-px' + `egfx-browser--ctx-menu-resolve-pos'
+  ;;    use the EGAF pointer coordinates instead of drifting to `x = 40'.
+  (let* ((pf (selected-frame))
+         (buf (generate-new-buffer " *egfx-browser-anchor-test*"))
+         (app (egaf-mount :buffer buf :backend 'mock :width 1200 :height 84
+                          :state '(:rev 0)
+                          :render (lambda (_a _s vw vh) (egaf-box :width vw :height vh)))))
+    (unwind-protect
+        (let ((egfx-browser--shell-app app))
+          (cl-letf (((symbol-function 'egfx-browser--shell-chrome-rect)
+                     (lambda () (list :x 24 :y 10 :w 1200 :h 84)))
+                    ((symbol-function 'frame-pixel-width) (lambda (&optional _f) 1400))
+                    ((symbol-function 'frame-pixel-height) (lambda (&optional _f) 900))
+                    ((symbol-function 'mouse-pixel-position) (lambda () (cons pf (cons nil nil)))))
+            (let* ((anch (egfx-browser--shell-event-anchor-px app '(:x 340.0 :y 22.0)))
+                   (pos (egfx-browser--ctx-menu-resolve-pos pf 220 180 anch)))
+              (should (equal anch '(364 . 36)))
+              ;; Menu X stays anchored at 364, never drifting to fallback `x = 40'!
+              (should (= (car pos) 364))
+              (should (= (cdr pos) 40)))
+            ;; Clicking blank chrome on `app' while context menu is open dismisses it immediately:
+            (let ((egfx-browser--ctx-menu-open-p t)
+                  (egfx-browser--ctx-menu-app nil))
+              (egfx--canvas-handle-event
+               (egaf-canvas-of app) nil
+               '(:type pointer-down :button left :x 100.0 :y 18.0))
+              (should-not egfx-browser--ctx-menu-open-p))))
+      (when (egaf-live-p app) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf))))
+  ;; 2. Verify `egfx-browser--run-outside-minibuffer' defers via `run-at-time'
+  ;;    when `egfx-in-event-dispatch-p' is true in interactive GUI mode (fixing
+  ;;    `Add to New Group…' / `+ Group' minibuffer freeze inside `egfx-events' filter).
+  (let ((scheduled nil)
+        (ran nil))
+    (cl-letf (((symbol-function 'run-at-time)
+               (lambda (_sec _rep fn &rest _args) (setq scheduled fn) 'timer)))
+      (let ((noninteractive nil)
+            (egfx--in-event-dispatch t))
+        (egfx-browser--run-outside-minibuffer (selected-window) (lambda () (setq ran t)))
+        (should-not ran)
+        (should (functionp scheduled))
+        (funcall scheduled)
+        (should ran))))
+  ;; 3. Verify WebView `egfx:click:' dismisses an active context menu immediately.
+  (let ((b (let ((egfx-default-backend 'mock))
+             (egfx-browser-open "https://ctx-dismiss.example/"))))
+    (unwind-protect
+        (let ((egfx-browser--ctx-menu-open-p t))
+          (with-current-buffer b
+            (egfx-browser--handle-web-message "egfx:click:0000")
+            (should-not egfx-browser--ctx-menu-open-p)))
+      (when (buffer-live-p b) (kill-buffer b)))))
+
 (provide 'egfx-browser-tests)
 ;;; egfx-browser-tests.el ends here

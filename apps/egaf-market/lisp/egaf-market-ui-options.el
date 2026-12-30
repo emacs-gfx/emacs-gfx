@@ -645,9 +645,16 @@
            :tooltip "输入任意美股/ETF或国内期权代码 (如 MSFT / AMD / BABA / COIN / GLD / 159915 / mo)"
            :on-click
            (lambda (_e)
-             (let ((u (read-string "输入期权标的代码 (如 MSFT / AMD / BABA / GLD / 159915 / io / ag): ")))
-               (unless (string-empty-p (string-trim u))
-                 (egaf-market-api-load-options app (string-trim u) nil)))))))
+             (egaf-ui-prompt
+              app
+              :title "切换期权链标的"
+              :placeholder "输入期权标的代码 (如 510050 / 510300 / 159915 / MSFT / NVDA / GLD / mo)…"
+              :choices '("510050" "510300" "159915" "588000" "NVDA" "AAPL" "TSLA")
+              :confirm-label "加载期权链"
+              :on-submit
+              (lambda (u)
+                (unless (string-empty-p (string-trim u))
+                  (egaf-market-api-load-options app (string-trim u) nil))))))))
 
       ;; Row 2: Complete Expiration Dates (zero truncation!) + Chain Telemetry
       (egaf-hstack :width 'fill :min-height 29.0 :padding '(4 10)

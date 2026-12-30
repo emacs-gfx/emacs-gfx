@@ -84,6 +84,10 @@
 (defvar egaf-after-action-hook nil
   "Abnormal hook run with `(APP ACTION ARGS RESULT)' after `egaf-app-call'.")
 
+(defvar egaf-outside-click-functions nil
+  "Abnormal hook run with `(TARGET-APP EVENT)' on `pointer-down'.
+Any function returning non-nil consumes the pointer press as an outside-dismiss.")
+
 (defvar egaf--app-specs (make-hash-table :test #'eq)
   "Global registry mapping `egaf-defapp' symbol -> app spec plist.")
 
@@ -2472,8 +2476,9 @@ KIND is `hover' or `active'."
 (defun egaf--handle-pointer-down (app ev)
   "Handle `pointer-down' EV for `:active', editable caret, and right-click."
   (when (egaf-live-p app)
-    (if (and (fboundp 'egaf-popup-dismiss-outside)
-             (egaf-popup-dismiss-outside app ev))
+    (if (or (and (fboundp 'egaf-popup-dismiss-outside)
+                 (egaf-popup-dismiss-outside app ev))
+            (run-hook-with-args-until-success 'egaf-outside-click-functions app ev))
         (setf (egaf-app-active-key app) nil
               (egaf-app-drag-editable app) nil
               (egaf-app-press-target-key app) 'egaf--popup-dismissed
@@ -3848,14 +3853,51 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
 
 ;;;; Emacs Hybrid Minibuffer Input (Optional Fallback) & Base Mode
 
+(defun egaf-call-with-minibuffer (app fn)
+  "Invoke zero-arg FN safely for Emacs minibuffer prompts from EGAF callbacks.
+When called synchronously inside native `egfx' pipe event dispatch, defers FN
+onto the top-level Emacs event loop (`run-at-time 0') with `inhibit-quit' nil
+and selects APP's host window/frame so minibuffer prompts never block or lose
+focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
+  (when (functionp fn)
+    (let ((run-now
+           (lambda ()
+             (let ((inhibit-quit nil))
+               (when (and app (egaf-live-p app))
+                 (let* ((buf (egaf-app-buffer app))
+                        (win (or (and (window-live-p (egaf-app-window app))
+                                      (egaf-app-window app))
+                                 (and (buffer-live-p buf)
+                                      (get-buffer-window buf t)))))
+                   (when (window-live-p win)
+                     (let* ((fr (window-frame win))
+                            (pf (or (and (fboundp 'frame-parent) (frame-parent fr)) fr)))
+                       (when (and (frame-live-p pf) (not (eq (selected-frame) pf)))
+                         (select-frame pf))
+                       (when (eq (window-frame win) (selected-frame))
+                         (select-window win))))))
+               (condition-case nil
+                   (funcall fn)
+                 (quit nil))))))
+      (if (and (not noninteractive)
+               (fboundp 'egfx-in-event-dispatch-p)
+               (egfx-in-event-dispatch-p))
+          (progn
+            (run-at-time 0 nil run-now)
+            nil)
+        (funcall run-now)))))
+
 (defun egaf-prompt-input (app state-key prompt &optional on-submit)
   "Edit text state STATE-KEY on APP using Emacs native minibuffer."
-  (let* ((cur (or (egaf-get app state-key) ""))
-         (val (read-string prompt cur)))
-    (egaf-set app state-key val)
-    (when (functionp on-submit)
-      (funcall on-submit val))
-    val))
+  (egaf-call-with-minibuffer
+   app
+   (lambda ()
+     (let* ((cur (or (egaf-get app state-key) ""))
+            (val (read-string prompt cur)))
+       (egaf-set app state-key val)
+       (when (functionp on-submit)
+         (funcall on-submit val))
+       val))))
 
 (defun egaf--fallback-non-egaf-buffer (&optional exclude-buf)
   "Return a live non-internal buffer (or `*scratch*') replacing EXCLUDE-BUF."

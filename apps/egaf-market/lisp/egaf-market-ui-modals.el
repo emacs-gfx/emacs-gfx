@@ -23,6 +23,8 @@
 (declare-function egaf-market-ui--watch-fut-p "egaf-market-ui-terminal" (row))
 (declare-function egaf-market-ui--dir-arrow-cmds "egaf-market-ui-terminal"
                   (cx cy height up-p color))
+(declare-function egaf-market-ui-prompt-add-benchmark "egaf-market-ui-terminal"
+                  (app))
 
 (defun egaf-market-ui--mock-backend-p (&optional app)
   "Return non-nil only when running under headless batch/ERT `'mock' backend.
@@ -942,8 +944,8 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                    (egaf-ui-button "选本地 CSV 文件…" :id 'mkt-csv-pick :variant 'secondary :size 'xs
                                 :on-click
                                 (lambda (_e)
-                                  (run-at-time
-                                   0 nil
+                                  (egaf-call-with-minibuffer
+                                   app
                                    (lambda ()
                                      (let ((f (ignore-errors (read-file-name "选择券商交割单 CSV: " nil nil t))))
                                        (when (and (stringp f) (file-readable-p f) (egaf-live-p papp))
@@ -952,8 +954,8 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                    (egaf-ui-button "导出账本 CSV…" :id 'mkt-csv-export :variant 'ghost :size 'xs
                                 :on-click
                                 (lambda (_e)
-                                  (run-at-time
-                                   0 nil
+                                  (egaf-call-with-minibuffer
+                                   app
                                    (lambda ()
                                      (let ((f (ignore-errors
                                                 (read-file-name "导出实盘交割流水至 CSV: "
@@ -1156,8 +1158,8 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
                                    :disabled inst-busy :style st
                                    :on-click
                                    (lambda (_e)
-                                     (run-at-time
-                                      0 nil
+                                     (egaf-call-with-minibuffer
+                                      app
                                       (lambda ()
                                         (condition-case err
                                             (progn
@@ -1434,6 +1436,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
   (let ((def-bms (copy-sequence egaf-market-api-default-benchmarks)))
     (egaf-batch
       (egaf-set app :color-scheme 'cn)
+      (egaf-set app :hero-layout 'standard)
       (egaf-set app :benchmark-symbols def-bms)
       (egaf-set app :show-breadth t)
       (egaf-set app :pulse-position 'top)
@@ -1731,19 +1734,63 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
              :description "支持一键预设、5% 微调或自由输入任意比例 (50%~300%，回车立即生效并持久化，不影响代码缓冲区字号)"
              :style st)))
 
-         ;; Section 2: Top Global Benchmark Ticker Tape Customization
+         ;; Section 2: Top Global Benchmark & Custom ETF Ticker Tape Customization
          (egaf-ui-settings-section
-          (format "顶部全球指数行情条定制 (已选 %d 项)" (length bm-syms))
+          (format "顶部全球指数与自定义 ETF 行情条定制 (已选 %d 项)" (length bm-syms))
           :id 'mkt-sec-benchmarks :style st
-          :subtitle "点击下方指数标签即可实时增删顶部常驻行情条；按勾选顺序排列，点击顶部任意指数可直达其分时/K线"
-          :right (egaf-ui-button
-                  "恢复默认 7 项" :id 'mkt-set-bm-reset :variant 'ghost :size 'xs
-                  :on-click
-                  (lambda (_e)
-                    (let ((defs (copy-sequence egaf-market-api-default-benchmarks)))
-                      (egaf-set app :benchmark-symbols defs)
-                      (egaf-market-api-save-settings app)
-                      (egaf-market-api-refresh-benchmarks app defs))))
+          :subtitle "支持勾选全球基准指数，或自由添加任意场内 ETF、股票与期货代码；按排列顺序展示，右键可调序或移除"
+          :right (egaf-hstack :gap 6.0 :align 'center
+                   (egaf-ui-button
+                    "+ 添加任意 ETF / 股票…" :id 'mkt-set-bm-add-custom :variant 'secondary :size 'xs
+                    :on-click (lambda (_e) (egaf-market-ui-prompt-add-benchmark app)))
+                   (egaf-ui-button
+                    "恢复默认 7 项" :id 'mkt-set-bm-reset :variant 'ghost :size 'xs
+                    :on-click
+                    (lambda (_e)
+                      (let ((defs (copy-sequence egaf-market-api-default-benchmarks)))
+                        (egaf-set app :benchmark-symbols defs)
+                        (egaf-market-api-save-settings app)
+                        (egaf-market-api-refresh-benchmarks app defs)))))
+          (let ((live-bms (egaf-get app :benchmarks)))
+            (egaf-vstack :width 'fill :padding '(11 16) :gap 8.0
+                         :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+              (egaf-hstack :width 'fill :justify 'between :align 'center :wrap t
+                (egaf-text "当前已启用顺序 (左键移除 · 右键前移/后移)" :size 11.5 :weight 'bold
+                           :color (egaf-style-get st :text-secondary))
+                (egaf-text "看盘时也可在自选列表或行情条上直接右键固定" :size 10.5
+                           :color (egaf-style-get st :text-muted)))
+              (egaf-hstack :width 'fill :gap 6.0 :wrap t :align 'center
+                (cl-loop
+                 for sym in bm-syms
+                 for ord from 1
+                 collect
+                 (let* ((cat-pl (cdr (assoc sym egaf-market-api-benchmark-catalog)))
+                        (live-pl (cl-find sym live-bms :test #'equal
+                                          :key (lambda (b) (plist-get b :symbol))))
+                        (nm (or (plist-get live-pl :name)
+                                (plist-get cat-pl :name)
+                                (egaf-market-api-lookup-symbol-name sym)
+                                (egaf-market-ui--short-code sym))))
+                   (egaf-market-ui--chip
+                    (format "%d · %s ×" ord nm)
+                    :id (intern (format "mkt-set-bm-active-%s" sym))
+                    :key (format "set-bm-act-%s" sym)
+                    :st st :active t :filled-idle t
+                    :height 25.0 :pad-x 9.0 :radius 5.0 :font-size 10.8
+                    :tooltip "左键从顶部行情栏移除 · 右键调整前后顺序"
+                    :on-click (lambda (_e) (egaf-market-api-remove-benchmark app sym))
+                    :on-context-menu
+                    (lambda (ev)
+                      (egaf-ui-popup-menu
+                       app ev
+                       `((,(format "← 前移「%s」" nm)
+                          ,(lambda (_e) (egaf-market-api-move-benchmark app sym -1)))
+                         (,(format "→ 后移「%s」" nm)
+                          ,(lambda (_e) (egaf-market-api-move-benchmark app sym 1)))
+                         separator
+                         (,(format "× 移除「%s」" nm)
+                          ,(lambda (_e) (egaf-market-api-remove-benchmark app sym))
+                          :icon close :danger t))))))))))
           (cl-loop
            for grp in '("A股核心" "港美指数" "宏观商品")
            collect
@@ -1969,6 +2016,29 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                              (egaf-market-api-save-settings app))))))
            :description "控制默认视野与双击重置跨度；看盘时仍可随时用滚轮或 -/= 键在 18 至 360 根间无级缩放"
            :style st)
+          (let ((hlay (egaf-get app :hero-layout 'standard)))
+            (egaf-ui-settings-row
+             "盘口核心报价区位置"
+             (egaf-hstack :gap 6.0 :align 'center :wrap t
+               (egaf-market-ui--chip
+                "顶部双行报价头 (默认)" :id 'mkt-set-hlay-standard :st st
+                :active (eq hlay 'standard) :filled-idle t
+                :height 26.0 :pad-x 10.0 :radius 5.0 :font-size 11.0
+                :on-click (lambda (_e)
+                            (egaf-set app :hero-layout 'standard)
+                            (egaf-market-api-save-settings app)))
+               (egaf-market-ui--chip
+                "收拢至右侧五档栏 (释放 K 线高度)" :id 'mkt-set-hlay-sidebar :st st
+                :active (eq hlay 'sidebar) :filled-idle t
+                :height 26.0 :pad-x 10.0 :radius 5.0 :font-size 11.0
+                :on-click (lambda (_e)
+                            (egaf-batch
+                              (egaf-set app :hero-layout 'sidebar)
+                              (egaf-set app :f5-dock-open t)
+                              (egaf-set app :f5-sub 'orderbook))
+                            (egaf-market-api-save-settings app))))
+             :description "切换为「收拢至右侧五档栏」后，顶部自动折为单行释放 K 线高度，今开/最高/最低/换手/市值统一在右侧五档集中展示（同屏零重复）"
+             :style st))
           (egaf-ui-settings-row
            "看盘左右侧栏默认显隐"
            (egaf-hstack :gap 6.0 :align 'center :wrap t
@@ -2123,8 +2193,8 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                   "选择同步目录…" :id 'mkt-set-sync-dir-pick :variant 'secondary :size 'xs
                   :on-click
                   (lambda (_e)
-                    (run-at-time
-                     0 nil
+                    (egaf-call-with-minibuffer
+                     app
                      (lambda ()
                        (let ((picked (ignore-errors
                                        (read-directory-name

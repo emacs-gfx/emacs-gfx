@@ -4,7 +4,7 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.34
+;; Version: 0.2.35
 ;; URL: https://github.com/emacs-gfx/egfx
 ;; Keywords: multimedia, graphics, gpu, tools
 ;; Package-Requires: ((emacs "29.1"))
@@ -89,6 +89,10 @@
 ;; Function: egfx-hid-code (key-sym)
 ;; Return canonical USB HID Usage Page 0x07 scancode for KEY-SYM, or nil.
 ;;;###autoload (autoload 'egfx-hid-code "egfx" nil nil)
+;;
+;; Function: egfx-in-event-dispatch-p ()
+;; Return non-nil when running synchronously inside native `egfx' event dispatch.
+;;;###autoload (autoload 'egfx-in-event-dispatch-p "egfx" nil nil)
 ;;
 ;; Function: egfx-register-native-module (init-fn)
 ;; Register a sibling native rendering module with `egfx' via INIT-FN.

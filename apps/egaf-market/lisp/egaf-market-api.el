@@ -228,14 +228,97 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
            dir)))
   "Load-time package root directory for `egaf-market'.")
 
+(defconst egaf-market-api--cloud-path-regexp
+  (rx (or "/" "\\")
+      (or (seq "OneDrive" (* (not (any "/" "\\"))))
+          "iCloud"
+          "iCloudDrive"
+          "CloudDocs"
+          "com~apple~CloudDocs"
+          "Mobile Documents"
+          "Dropbox"
+          (seq "Nutstore" (* (not (any "/" "\\"))))
+          "坚果云"
+          "Google Drive"
+          "GoogleDrive"
+          "Syncthing"
+          "Nextcloud"
+          "ownCloud"
+          "BaiduSyncdisk"
+          "WPS Cloud")
+      (or "/" "\\" eos))
+  "Case-insensitive regexp matching cloud-drive dirs unsuitable for SQLite WAL.")
+
+(defconst egaf-market-api--cloud-root-name-regexp
+  (rx bos
+      (or (seq "OneDrive" (* anything))
+          "iCloud"
+          "iCloudDrive"
+          "com~apple~CloudDocs"
+          "Dropbox"
+          (seq "Nutstore" (* anything))
+          "坚果云"
+          "Google Drive"
+          "GoogleDrive"
+          "BaiduSyncdisk"
+          "WPS Cloud")
+      eos)
+  "Case-insensitive basename regexp matching top-level cloud-drive root folders.")
+
+(defun egaf-market-api--cloud-drive-path-p (path)
+  "Return non-nil when PATH resides inside a cloud-synced directory."
+  (and (stringp path)
+       (not (string-empty-p (string-trim path)))
+       (let ((case-fold-search t))
+         (not (null (string-match-p
+                     egaf-market-api--cloud-path-regexp
+                     (expand-file-name (string-trim path))))))))
+
+(defun egaf-market-api--normalize-sync-dir (dir)
+  "Normalize cloud sync path DIR, appending `egaf-market' on bare cloud roots.
+Prevents dumping JSON files directly into a parent cloud root (`OneDrive/')."
+  (when (and (stringp dir) (not (string-empty-p (string-trim dir))))
+    (let* ((clean (directory-file-name (expand-file-name (string-trim dir))))
+           (base (file-name-nondirectory clean))
+           (case-fold-search t))
+      (if (and (stringp base)
+               (string-match-p egaf-market-api--cloud-root-name-regexp base))
+          (expand-file-name "egaf-market" clean)
+        clean))))
+
+(defun egaf-market-api--fallback-local-cache-dir ()
+  "Return a strictly machine-local directory outside cloud-synced folders."
+  (let ((emacs-local (expand-file-name (locate-user-emacs-file "egaf-market"))))
+    (if (not (egaf-market-api--cloud-drive-path-p emacs-local))
+        emacs-local
+      (let ((os-cache (or (and (eq system-type 'windows-nt)
+                               (or (getenv "LOCALAPPDATA")
+                                   (expand-file-name "~/AppData/Local")))
+                          (getenv "XDG_CACHE_HOME")
+                          (expand-file-name "~/.cache"))))
+        (expand-file-name "emacs-gfx/egaf-market" os-cache)))))
+
+(defun egaf-market-api--configured-cloud-state-dir ()
+  "Return cloud sync path if `egaf-market-state-dir' points at a cloud drive."
+  (let ((raw (and (boundp 'egaf-market-state-dir)
+                  (stringp egaf-market-state-dir)
+                  (not (string-empty-p (string-trim egaf-market-state-dir)))
+                  egaf-market-state-dir)))
+    (when (and raw (egaf-market-api--cloud-drive-path-p raw))
+      (egaf-market-api--normalize-sync-dir raw))))
+
 (defun egaf-market-api--state-dir ()
-  "Return expanded local state directory for `egaf-market'."
-  (expand-file-name
-   (or (and (boundp 'egaf-market-state-dir)
-            (stringp egaf-market-state-dir)
-            (not (string-empty-p egaf-market-state-dir))
-            egaf-market-state-dir)
-       (locate-user-emacs-file "egaf-market"))))
+  "Return expanded machine-local state/cache directory for `egaf-market'.
+If the user pointed `egaf-market-state-dir' at a cloud drive (e.g. OneDrive),
+automatically keeps `market.sqlite' WAL, `snapshot.json', and `0600' secrets in
+a strictly local cache directory while routing portable JSON/Org files there."
+  (let ((raw (and (boundp 'egaf-market-state-dir)
+                  (stringp egaf-market-state-dir)
+                  (not (string-empty-p (string-trim egaf-market-state-dir)))
+                  (expand-file-name (string-trim egaf-market-state-dir)))))
+    (cond
+     ((and raw (not (egaf-market-api--cloud-drive-path-p raw))) raw)
+     (t (egaf-market-api--fallback-local-cache-dir)))))
 
 (defun egaf-market-api--worker-script ()
   "Locate `scripts/market-worker.mjs' adjacent to this package."
@@ -404,20 +487,55 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
           (rename-file tmp file t))
       (error nil))))
 
+(defconst egaf-market-api--portable-sync-files
+  '("settings.json" "watchlist.json" "watchlist_groups.json"
+    "alerts.json" "drawings.json" "notes.json"
+    "real_holdings.json" "ledger.json")
+  "Lightweight portable user files safe for multi-device cloud synchronization.")
+
+(defun egaf-market-api--seed-portable-files (src-dir dst-dir)
+  "Copy missing portable user files from SRC-DIR into DST-DIR non-destructively."
+  (when (and (stringp src-dir) (stringp dst-dir)
+             (file-directory-p src-dir)
+             (not (equal (directory-file-name src-dir)
+                         (directory-file-name dst-dir))))
+    (ignore-errors
+      (make-directory dst-dir t)
+      (dolist (fn egaf-market-api--portable-sync-files)
+        (let ((s (expand-file-name fn src-dir))
+              (d (expand-file-name fn dst-dir)))
+          (when (and (file-readable-p s) (not (file-exists-p d)))
+            (copy-file s d nil t))))
+      (let ((sn (expand-file-name "notes" src-dir))
+            (dn (expand-file-name "notes" dst-dir)))
+        (when (file-directory-p sn)
+          (make-directory dn t)
+          (dolist (org (directory-files sn nil "\\.org\\'"))
+            (let ((so (expand-file-name org sn))
+                  (do-f (expand-file-name org dn)))
+              (when (and (file-readable-p so) (not (file-exists-p do-f)))
+                (copy-file so do-f nil t)))))))))
+
 (defun egaf-market-api-sync-dir ()
   "Return active directory storing portable settings, watchlists, holdings & notes.
-Honors `egaf-market-sync-directory' when customized, else `sync-config.json',
-falling back to `egaf-market-api--state-dir'."
+Honors `egaf-market-sync-directory' (or a cloud-pointed `egaf-market-state-dir')
+over `sync-config.json', falling back to `egaf-market-api--state-dir'."
   (let* ((sdir (directory-file-name (egaf-market-api--state-dir)))
-         (custom-var (and (boundp 'egaf-market-sync-directory)
-                          (stringp egaf-market-sync-directory)
-                          (not (string-empty-p (string-trim egaf-market-sync-directory)))
-                          (directory-file-name
-                           (expand-file-name (string-trim egaf-market-sync-directory)))))
-         (saved-cfg (egaf-market-api--read-sync-config-dir))
+         (custom-var (or (and (boundp 'egaf-market-sync-directory)
+                              (stringp egaf-market-sync-directory)
+                              (not (string-empty-p (string-trim egaf-market-sync-directory)))
+                              (egaf-market-api--normalize-sync-dir egaf-market-sync-directory))
+                         (egaf-market-api--configured-cloud-state-dir)))
+         (raw-saved (egaf-market-api--read-sync-config-dir))
+         (saved-cfg (and raw-saved (egaf-market-api--normalize-sync-dir raw-saved)))
          (target (or custom-var saved-cfg sdir)))
-    (when (and custom-var (not (equal custom-var saved-cfg)))
+    (when (and custom-var (not (equal custom-var raw-saved)))
+      (egaf-market-api--seed-portable-files (or raw-saved sdir) custom-var)
+      (egaf-market-api--seed-portable-files sdir custom-var)
       (egaf-market-api--write-sync-config-dir custom-var))
+    (when (and (null custom-var) saved-cfg (not (equal saved-cfg raw-saved)))
+      (egaf-market-api--seed-portable-files raw-saved saved-cfg)
+      (egaf-market-api--write-sync-config-dir saved-cfg))
     (condition-case nil
         (progn
           (make-directory target t)
@@ -480,6 +598,7 @@ falling back to `egaf-market-api--state-dir'."
                                    ((and (numberp sc) (> sc 0))
                                     (/ (float (round (* sc 1000.0))) 1000.0))
                                    (t "auto")))
+                      :hero_layout (symbol-name (or (egaf-untracked (egaf-get app :hero-layout)) 'standard))
                       :benchmark_symbols (vconcat bms)
                       :show_breadth (if (egaf-untracked (egaf-get app :show-breadth t)) t :false)
                       :adj (or (egaf-untracked (egaf-get app :adj)) "qfq")
@@ -562,22 +681,87 @@ falling back to `egaf-market-api--state-dir'."
                     (egaf-market-api-save-settings app))))
                egaf-market-api--save-timers))))
 
+(defconst egaf-market-api--mock-custom-etfs
+  '(("sh510300" :name "沪深300ETF"  :market "CN" :decimals 3 :last 3.986 :change 0.038 :change_pct 0.96)
+    ("sh588000" :name "科创50ETF"   :market "CN" :decimals 3 :last 1.165 :change 0.006 :change_pct 0.52)
+    ("sz159915" :name "创业板ETF"   :market "CN" :decimals 3 :last 2.215 :change 0.001 :change_pct 0.05)
+    ("sh512880" :name "证券ETF"     :market "CN" :decimals 3 :last 0.960 :change 0.001 :change_pct 0.10)
+    ("sh518880" :name "黄金ETF"     :market "CN" :decimals 3 :last 6.182 :change 0.042 :change_pct 0.68)
+    ("sh513050" :name "中概互联ETF" :market "CN" :decimals 3 :last 1.328 :change 0.019 :change_pct 1.45))
+  "Mock ETF fixtures for arbitrary custom top-bar ticker tests.")
+
+(defun egaf-market-api-normalize-symbol-input (raw)
+  "Normalize user symbol/code input RAW (`\"588000\"', `\"510300.SH\"', `\"00700\"').
+Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
+  (let* ((trimmed (string-trim (or raw "")))
+         (tok (car (split-string trimmed "[ \t]+" t)))
+         (s (or tok "")))
+    (cond
+     ((string-empty-p s) "")
+     ((assoc s egaf-market-api-benchmark-catalog) s)
+     ((string-match "\\`\\([0-9]\\{6\\}\\)\\.\\(SH\\|SS\\|SZ\\|BJ\\)\\'" (upcase s))
+      (let ((code (match-string 1 (upcase s)))
+            (ex (match-string 2 (upcase s))))
+        (concat (cond ((member ex '("SH" "SS")) "sh")
+                      ((equal ex "BJ") "bj")
+                      (t "sz"))
+                code)))
+     ((string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" (downcase s))
+      (downcase s))
+     ((string-match-p "\\`hk[0-9]\\{5\\}\\'" (downcase s))
+      (downcase s))
+     ((string-match-p "\\`\\(yh_\\|hf_\\|nf_\\|fx_\\)" s)
+      s)
+     ((string-match-p "\\`[0-9]\\{6\\}\\'" s)
+      (cond
+       ((string-match-p "\\`\\(5[0123568]\\|6[08]\\|900\\|11[0138]\\)" s)
+        (concat "sh" s))
+       ((string-match-p "\\`\\(43\\|8[3789]\\|92\\)" s)
+        (concat "bj" s))
+       (t (concat "sz" s))))
+     ((string-match-p "\\`[0-9]\\{5\\}\\'" s)
+      (concat "hk" s))
+     ((string-match-p "\\`[A-Za-z^][A-Za-z0-9._=-]\\{0,11\\}\\'" s)
+      (concat "yh_" (upcase s)))
+     (t trimmed))))
+
+(defvar egaf-market-api--mock-extra-stocks)
+
 (defun egaf-market-api--mock-benchmarks (&optional symbols)
-  "Build deterministic mock benchmark quote plists for SYMBOLS."
+  "Build deterministic mock benchmark/ETF/stock quote plists for SYMBOLS."
   (let ((syms (if (and symbols (> (length symbols) 0))
-                  (append symbols nil)
+                  (mapcar #'egaf-market-api-normalize-symbol-input (append symbols nil))
                 egaf-market-api-default-benchmarks)))
     (delq nil
           (mapcar
            (lambda (s)
-             (when-let* ((ent (assoc s egaf-market-api-benchmark-catalog)))
-               (let ((pl (cdr ent)))
+             (cond
+              ((assoc s egaf-market-api-benchmark-catalog)
+               (let ((pl (cdr (assoc s egaf-market-api-benchmark-catalog))))
                  (list :symbol s
                        :name (plist-get pl :name)
                        :market (plist-get pl :market)
                        :last (plist-get pl :last)
                        :change (plist-get pl :change)
-                       :change_pct (plist-get pl :change_pct)))))
+                       :change_pct (plist-get pl :change_pct))))
+              ((assoc s egaf-market-api--mock-custom-etfs)
+               (let ((pl (cdr (assoc s egaf-market-api--mock-custom-etfs))))
+                 (append (list :symbol s) pl)))
+              ((cl-find s egaf-market-api--mock-extra-stocks
+                        :test #'equal :key (lambda (r) (plist-get r :symbol))))
+              ((and (not (string-empty-p s))
+                    (let* ((ls (downcase s))
+                           (etf-p (string-match-p "\\`\\(sh5[168]\\|sz1[56]\\)" ls)))
+                      (list :symbol s
+                            :name (or (egaf-market-api-lookup-symbol-name s) s)
+                            :market (cond ((string-prefix-p "hk" ls) "HK")
+                                          ((string-prefix-p "yh_" ls) "US")
+                                          ((string-prefix-p "hf_" ls) "FUT")
+                                          (t "CN"))
+                            :decimals (if etf-p 3 2)
+                            :last (if etf-p 1.246 24.50)
+                            :change (if etf-p 0.012 0.28)
+                            :change_pct 0.97))))))
            syms))))
 
 (defun egaf-market-api--json-to-lisp (str)
@@ -2101,9 +2285,7 @@ Seeds missing portable files into NEXT-DIR, hot-reloads existing cloud-synced
 preferences/watchlists/holdings/alerts/notes, and keeps `market.sqlite' local."
   (when (egaf-live-p app)
     (let* ((sdir (directory-file-name (egaf-market-api--state-dir)))
-           (clean (and (stringp next-dir)
-                       (not (string-empty-p (string-trim next-dir)))
-                       (directory-file-name (expand-file-name (string-trim next-dir)))))
+           (clean (egaf-market-api--normalize-sync-dir next-dir))
            (custom-p (and clean (not (ignore-errors (file-equal-p clean sdir)))))
            (eff-dir (if custom-p clean ""))
            (client (egaf-untracked (egaf-get app :client)))
@@ -2133,6 +2315,10 @@ preferences/watchlists/holdings/alerts/notes, and keeps `market.sqlite' local."
                                                (intern (plist-get saved :color_scheme)))))
                            (when (memq scs '(cn intl))
                              (egaf-set app :color-scheme scs)))
+                         (when-let* ((shl (and (stringp (plist-get saved :hero_layout))
+                                               (intern (plist-get saved :hero_layout)))))
+                           (when (memq shl '(standard sidebar))
+                             (egaf-set app :hero-layout shl)))
                          (when-let* ((bms (plist-get saved :benchmark_symbols)))
                            (egaf-set app :benchmark-symbols bms))
                          (when (plist-member saved :pinned_symbols)
@@ -3846,7 +4032,8 @@ seconds, `'cn-settled', or nil."
 (defun egaf-market-api-lookup-symbol-name (symbol)
   "Return cached display name for SYMBOL from catalog or `symbol_meta', or nil."
   (when (and (stringp symbol) (not (string-empty-p symbol)))
-    (or (cadr (assoc symbol egaf-market-api-benchmark-catalog))
+    (or (plist-get (cdr (assoc symbol egaf-market-api-benchmark-catalog)) :name)
+        (plist-get (cdr (assoc symbol egaf-market-api--mock-custom-etfs)) :name)
         (when-let* ((db (egaf-market-api--open-local-db)))
           (condition-case nil
               (let ((nm (caar (egaf-db-query
@@ -4971,11 +5158,90 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                      (egaf-untracked (egaf-get app :benchmark-symbols))
                      egaf-market-api-default-benchmarks)))
       (egaf-market-api-call
-       client "quotes" (list :symbols (vconcat syms))
+       client "quotes" (list :symbols (vconcat syms) :update_benchmarks t)
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
+           (when-let* ((resolved (plist-get data :symbols)))
+             (when (and (consp resolved)
+                        (not (equal resolved (egaf-untracked (egaf-get app :benchmark-symbols)))))
+               (egaf-set app :benchmark-symbols resolved)
+               (egaf-market-api-save-settings-async app)))
            (when-let* ((items (plist-get data :items)))
              (egaf-set app :benchmarks items))))))))
+
+(defun egaf-market-api-add-benchmark (app query-or-sym)
+  "Resolve QUERY-OR-SYM (any ETF, stock, index, or futures) and pin to top bar."
+  (when (and (egaf-live-p app) (stringp query-or-sym))
+    (let* ((raw (string-trim query-or-sym))
+           (norm (egaf-market-api-normalize-symbol-input raw))
+           (client (egaf-untracked (egaf-get app :client)))
+           (commit-sym
+            (lambda (sym &optional disp-name)
+              (when (and (egaf-live-p app) (stringp sym) (not (string-empty-p sym)))
+                (let ((cur (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                               (copy-sequence egaf-market-api-default-benchmarks))))
+                  (if (member sym cur)
+                      (egaf-ui-notify app (format "「%s」已在顶部行情栏中" (or disp-name sym))
+                                      :variant 'info :duration 1.8 :placement 'top-center)
+                    (let ((next (append cur (list sym))))
+                      (egaf-set app :benchmark-symbols next)
+                      (egaf-market-api-save-settings app)
+                      (egaf-market-api-refresh-benchmarks app next)
+                      (egaf-ui-notify app (format "已添加到顶部行情栏: %s" (or disp-name sym))
+                                      :variant 'success :duration 2.0 :placement 'top-center))))))))
+      (cond
+       ((string-empty-p raw) nil)
+       ;; Direct canonical code or prefixed symbol -> add & refresh immediately
+       ((or (assoc norm egaf-market-api-benchmark-catalog)
+            (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" norm)
+            (string-match-p "\\`hk[0-9]\\{5\\}\\'" norm)
+            (string-match-p "\\`\\(yh_\\|hf_\\|nf_\\|fx_\\)" norm))
+        (funcall commit-sym norm (egaf-market-api-lookup-symbol-name norm)))
+       ;; Name / pinyin query -> search first match via `search_quotes'
+       (t
+        (egaf-market-api-call
+         client "search_quotes" (list :query raw)
+         (lambda (ok data _err)
+           (let ((hit (car (and ok (plist-get data :items)))))
+             (if hit
+                 (funcall commit-sym (plist-get hit :symbol) (plist-get hit :name))
+               (egaf-ui-notify app (format "未检索到匹配的 ETF / 股票 / 指数: %s" raw)
+                               :variant 'warning :placement 'top-center))))))))))
+
+(defun egaf-market-api-remove-benchmark (app sym)
+  "Remove SYM from APP's top pulse bar (preserving at least 1 item)."
+  (when (and (egaf-live-p app) (stringp sym))
+    (let ((cur (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                   egaf-market-api-default-benchmarks)))
+      (if (<= (length cur) 1)
+          (egaf-ui-notify app "顶部行情栏至少保留 1 项标的"
+                          :variant 'warning :placement 'top-center)
+        (let ((next (remove sym cur)))
+          (egaf-set app :benchmark-symbols next)
+          (egaf-set app :benchmarks
+                    (cl-remove-if (lambda (b) (equal (plist-get b :symbol) sym))
+                                  (egaf-untracked (egaf-get app :benchmarks))))
+          (egaf-market-api-save-settings app)
+          (egaf-market-api-refresh-benchmarks app next))))))
+
+(defun egaf-market-api-move-benchmark (app sym delta)
+  "Move SYM by DELTA (`-1' left or `+1' right) in APP's top pulse bar."
+  (when (and (egaf-live-p app) (stringp sym))
+    (let* ((cur (copy-sequence (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                                   egaf-market-api-default-benchmarks)))
+           (idx (cl-position sym cur :test #'equal))
+           (nidx (and idx (+ idx delta))))
+      (when (and idx nidx (>= nidx 0) (< nidx (length cur)))
+        (cl-rotatef (nth idx cur) (nth nidx cur))
+        (egaf-set app :benchmark-symbols cur)
+        (let ((bms (egaf-untracked (egaf-get app :benchmarks))))
+          (when (consp bms)
+            (egaf-set app :benchmarks
+                      (delq nil (mapcar (lambda (s)
+                                          (cl-find s bms :test #'equal
+                                                   :key (lambda (b) (plist-get b :symbol))))
+                                        cur)))))
+        (egaf-market-api-save-settings app)))))
 
 (defun egaf-market-api-extend-kline-history (app)
   "Lazily fetch +450 older historical K-line bars when panning near left edge."

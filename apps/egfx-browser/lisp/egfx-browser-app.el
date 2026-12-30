@@ -2330,6 +2330,9 @@ with HTTP/HTTPS port filtering and require explicit user confirmation."
            (widget (and (>= (length bits) 4) (eq (aref bits 3) ?1)))
            (allowed (or egfx-browser--web-focused user-act is-click)))
       (when is-click
+        (when (and (bound-and-true-p egfx-browser--ctx-menu-open-p)
+                   (fboundp 'egfx-browser--ctx-menu-egaf-close))
+          (egfx-browser--ctx-menu-egaf-close))
         (egfx-browser--popup-dismiss-tooltip)
         (egfx-browser--clear-echo))
       (setq egfx-browser--selection-active sel

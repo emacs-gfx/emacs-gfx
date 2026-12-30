@@ -622,6 +622,100 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
          :on-dismiss on-cancel))))
   t)
 
+(cl-defun egaf-ui-prompt (app &key title subtitle
+                              (placeholder "请输入…")
+                              (initial "")
+                              choices
+                              (confirm-label "确定")
+                              (cancel-label "取消")
+                              on-submit on-cancel)
+  "Open a focus-trapped in-canvas GPU text prompt modal on APP.
+Eliminates OS minibuffer focus contention across macOS, Windows, and Linux.
+Supports `RET' to submit, `ESC'/`C-g' to cancel, CJK IME composition, and
+optional 1-click preset CHOICES (`(\"标签\" ...)' or `((VAL . \"标签\") ...)')."
+  (let ((a (or app (egaf-buffer-app))))
+    (when (and a (egaf-live-p a))
+      (let* ((draft-ref (egaf-ref (or initial "")))
+             (close-cancel
+              (lambda (&optional ev)
+                (egaf-overlay-clear a :prompt)
+                (egaf-ui--apply-cb on-cancel ev)))
+             (do-submit
+              (lambda (&optional val-override)
+                (let ((txt (string-trim (or val-override
+                                            (egaf-untracked (egaf-value draft-ref))
+                                            ""))))
+                  (egaf-overlay-clear a :prompt)
+                  (when (functionp on-submit)
+                    (funcall on-submit txt)))))
+             (km (let ((m (make-sparse-keymap)))
+                   (dolist (k '("<escape>" "C-g"))
+                     (define-key m (kbd k)
+                                 (lambda () (interactive) (funcall close-cancel))))
+                   m)))
+        (egaf-overlay-set
+         a :prompt
+         (lambda (style vw _vh)
+           (let ((bw (float (or (plist-get style :border-width) 1.0)))
+                 (card-w (min 432.0 (max 256.0 (- (float vw) 32.0)))))
+             (egaf-portal
+              :key "egaf-rt-prompt" :placement 'center :z 255
+              :backdrop (if (and (egaf-app-p a)
+                                 (plist-member (egaf-app-style-overrides a) :scrim))
+                            (plist-get style :scrim)
+                          (egaf--resolve-scrim (plist-get style :scrim)
+                                               (plist-get style :dark)))
+              :focus-trap t
+              :on-dismiss close-cancel
+              (egaf-vstack
+               :key "egaf-rt-prompt-card" :id 'egaf-prompt-card
+               :width card-w :padding '(16 18) :gap 11.0
+               :bg (plist-get style :surface-elevated)
+               :border (plist-get style :border-strong) :border-width bw
+               :radius (float (or (plist-get style :radius-xl) 10.0))
+               :shadow (list :blur 24.0 :dy 8.0 :color (plist-get style :shadow-lg))
+               :override-keymap km
+               :on-click #'ignore
+               (egaf-vstack :gap 3.0 :width 'fill
+                 (egaf-text (or title "输入") :size 14.0 :weight 'bold
+                            :color (plist-get style :text))
+                 (when (and (stringp subtitle) (not (string-empty-p subtitle)))
+                   (egaf-text subtitle :size 11.2 :wrap t
+                              :color (plist-get style :text-muted))))
+               (egaf-ui-input
+                :bind draft-ref :id 'egaf-prompt-input :key 'egaf-prompt-input
+                :width 'fill :height 32.0 :font-size 12.0
+                :placeholder placeholder :style style
+                :on-submit (lambda (txt) (funcall do-submit txt)))
+               (when (consp choices)
+                 (egaf-hstack :width 'fill :gap 5.0 :row-gap 5.0 :wrap t :align 'center
+                   (cl-loop
+                    for ch in choices for cidx from 0
+                    for cval = (if (consp ch) (car ch) (format "%s" ch))
+                    for clbl = (if (consp ch) (cdr ch) (format "%s" ch))
+                    collect
+                    (egaf-ui-button
+                     clbl :key (format "rt-prm-ch-%d" cidx)
+                     :id (intern (format "egaf-prompt-choice-%d" cidx))
+                     :variant 'secondary :size 'xs :style style
+                     :on-click (lambda (_e)
+                                 (egaf-set-value draft-ref (format "%s" cval))
+                                 (funcall do-submit (format "%s" cval)))))))
+               (egaf-hstack :width 'fill :justify 'end :gap 8.0 :padding '(2 0 0 0)
+                 (egaf-ui-button cancel-label :key 'rt-prm-cancel :id 'egaf-prompt-cancel
+                                 :variant 'ghost :size 'sm :style style
+                                 :on-click close-cancel)
+                 (egaf-ui-button confirm-label :key 'rt-prm-ok :id 'egaf-prompt-ok
+                                 :variant 'primary :size 'sm :style style
+                                 :on-click (lambda (_ev) (funcall do-submit))))))))
+         :on-dismiss on-cancel)
+        (ignore-errors (egaf-focus a 'egaf-prompt-input))
+        (egaf-next-tick
+         (lambda ()
+           (when (egaf-live-p a)
+             (ignore-errors (egaf-focus a 'egaf-prompt-input))))))))
+  t)
+
 (defun egaf-ui-popup-menu (app event-or-xy items)
   "Open a scrollable, keyboard-navigable Portal context menu on APP at EVENT-OR-XY."
   (let ((a (or app (egaf-buffer-app))))

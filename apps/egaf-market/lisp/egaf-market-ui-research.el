@@ -973,10 +973,17 @@ unreadable skinny slivers."
                 :height 22.0 :pad-x 8.5 :font-size 10.5
                 :on-click
                 (lambda (_e)
-                  (let ((ns (read-string "输入对比股票代码或名称 (如 600519 / 00700 / NVDA / 比亚迪): ")))
-                    (unless (string-empty-p (string-trim ns))
-                      (egaf-market-api-load-pk
-                       app (append psyms (list (string-trim ns))) pdays)))))))
+                  (egaf-ui-prompt
+                   app
+                   :title "添加多股横向对比标的"
+                   :placeholder "输入股票代码、拼音或名称 (如 600519 / 00700 / NVDA / 比亚迪)…"
+                   :choices '("600519" "00700" "NVDA" "002594" "510300")
+                   :confirm-label "加入对比"
+                   :on-submit
+                   (lambda (ns)
+                     (unless (string-empty-p (string-trim ns))
+                       (egaf-market-api-load-pk
+                        app (append psyms (list (string-trim ns))) pdays))))))))
             (when peers
               (list
                (egaf-market-ui--chip

@@ -26,6 +26,13 @@
 (defvar egfx--event-timer nil
   "Fallback polling timer used only when OS pipe wakeup is unavailable.")
 
+(defvar egfx--in-event-dispatch nil
+  "Non-nil while `egfx--poll-all-events' dispatches a native event callback.")
+
+(defun egfx-in-event-dispatch-p ()
+  "Return non-nil when running synchronously inside native `egfx' event dispatch."
+  egfx--in-event-dispatch)
+
 (defconst egfx--builtin-input-types
   '(pointer-move pointer-down pointer-up pointer-leave wheel pinch
                  key-down key-up focus-in focus-out
@@ -391,11 +398,12 @@ Preserves exact ordering around clicks, button changes, keys, and focus."
                                      (plist-get ev :button)))
                         (ignore-errors (egfx--clear-emacs-echo-area)))
                       (when (functionp cb)
-                        (condition-case err
-                            (funcall cb s ev)
-                          (error
-                           (when (functionp (egfx-surface-on-error s))
-                             (ignore-errors (funcall (egfx-surface-on-error s) s err)))))))))
+                        (let ((egfx--in-event-dispatch t))
+                          (condition-case err
+                              (funcall cb s ev)
+                            (error
+                             (when (functionp (egfx-surface-on-error s))
+                               (ignore-errors (funcall (egfx-surface-on-error s) s err))))))))))
                 (setq more (>= count 64))))))))))
 
 (defun egfx--event-pipe-filter (_proc _chunk)

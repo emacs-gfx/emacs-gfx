@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.28
+;; Version: 0.1.29
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: gui, graphics, gpu, framework, tools
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.34"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.35"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -856,6 +856,9 @@
 ;; Hook: egaf-app-unmount-hook
 ;; Normal hook run with `(APP)' right before an EGAF app unmounts.
 ;;
+;; Hook: egaf-outside-click-functions
+;; Abnormal hook run with `(TARGET-APP EVENT)' on `pointer-down'; non-nil consumes click.
+;;
 ;; Hook: egaf-before-action-hook
 ;; Abnormal hook run with `(APP ACTION ARGS)' before `egaf-app-call'.
 ;;
@@ -1170,6 +1173,10 @@
 ;; Stop Capture/Bubble propagation for synthetic input EVENT plist.
 ;;;###autoload (autoload 'egaf-stop-propagation "egaf" nil nil)
 ;;
+;; Function: egaf-call-with-minibuffer (app fn)
+;; Invoke zero-arg FN safely for Emacs minibuffer prompts outside `egfx' filters.
+;;;###autoload (autoload 'egaf-call-with-minibuffer "egaf" nil nil)
+;;
 ;; Function: egaf-prompt-input (app state-key prompt &optional on-submit)
 ;; Edit text state STATE-KEY on APP using Emacs native minibuffer with full IME.
 ;;;###autoload (autoload 'egaf-prompt-input "egaf" nil nil)
@@ -1389,6 +1396,10 @@
 ;; Function: egaf-ui-confirm (app &key title subtitle (confirm-label "Confirm") (cancel-label "Cancel") danger extra-buttons on-confirm on-cancel)
 ;; Open a runtime-managed focus-trapped confirmation dialog on APP.
 ;;;###autoload (autoload 'egaf-ui-confirm "egaf" nil nil)
+;;
+;; Function: egaf-ui-prompt (app &key title subtitle (placeholder "请输入…") (initial "") choices (confirm-label "确定") (cancel-label "取消") on-submit on-cancel)
+;; Open a focus-trapped in-canvas GPU text prompt modal on APP.
+;;;###autoload (autoload 'egaf-ui-prompt "egaf" nil nil)
 ;;
 ;; Function: egaf-ui-toast (visible message &key (variant 'info) icon key on-dismiss style)
 ;; Create a declarative floating bottom-right toast banner when VISIBLE is non-nil.

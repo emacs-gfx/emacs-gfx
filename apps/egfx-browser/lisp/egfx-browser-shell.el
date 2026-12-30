@@ -1590,10 +1590,17 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
      (lambda ()
        (egfx-browser--shell-hide-hover-preview)
        (when (window-live-p win)
+         (let ((fr (window-frame win)))
+           (when (and (frame-live-p fr) (not (eq (selected-frame) fr)))
+             (select-frame fr)))
          (select-window win))
        (with-current-buffer (if (window-live-p win)
                                 (window-buffer win)
                               (current-buffer))
+         (when (and (derived-mode-p 'egfx-browser-mode)
+                    (bound-and-true-p egfx-browser--web-focused)
+                    (fboundp 'egfx-browser--release-web-focus))
+           (egfx-browser--release-web-focus))
          (unwind-protect
              (if (commandp fn)
                  (call-interactively fn)
@@ -1667,6 +1674,27 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                 (with-current-buffer buf (egfx-browser-close t))
               (egfx-browser--close-buffer buf)))))))))
 
+(defun egfx-browser--shell-event-anchor-px (app ev &optional fallback-buf)
+  "Convert EGAF pointer EVENT on APP into parent-frame pixel `(X . Y)'."
+  (let ((ex (and (consp ev) (plist-get ev :x)))
+        (ey (and (consp ev) (plist-get ev :y))))
+    (cond
+     ((and (numberp ex) (numberp ey) (egaf-live-p app))
+      (let* ((sc (max 0.5 (egaf-app-effective-scale app)))
+             (in-drawer-p (and (boundp 'egfx-browser--drawer-app)
+                               (eq app egfx-browser--drawer-app)
+                               (framep egfx-browser--drawer-frame)
+                               (frame-live-p egfx-browser--drawer-frame)))
+             (dpos (and in-drawer-p (ignore-errors (frame-position egfx-browser--drawer-frame))))
+             (crect (unless in-drawer-p (egfx-browser--shell-chrome-rect)))
+             (ox (if (consp dpos) (or (car dpos) 0) (or (plist-get crect :x) 0)))
+             (oy (if (consp dpos) (or (cdr dpos) 0) (or (plist-get crect :y) 0))))
+        (cons (+ ox (round (* sc (float ex))))
+              (+ oy (round (* sc (float ey))) 4))))
+     (fallback-buf
+      (egfx-browser--shell-tab-anchor-px fallback-buf))
+     (t nil))))
+
 (defun egfx-browser--shell-tab-anchor-px (buf)
   "Return parent-frame pixel `(X . Y)' below tab pill BUF when laid out."
   (when (and (buffer-live-p buf) (egaf-live-p egfx-browser--shell-app))
@@ -1739,7 +1767,8 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                  (let* ((win (egfx-browser--primary-browser-window))
                         (pf (and (window-live-p win) (window-frame win)))
                         (mp (ignore-errors (mouse-pixel-position))))
-                   (unless (and pf (consp mp)
+                   (unless (and pf (consp mp) (consp (cdr mp))
+                                (numberp (cadr mp)) (numberp (cddr mp))
                                 (or (eq (car mp) pf)
                                     (and (framep (car mp))
                                          (eq (frame-parent (car mp)) pf))))
@@ -1796,7 +1825,7 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
          ('ungroup (egfx-browser-group-ungroup gid))
          ('close (egfx-browser-group-close gid)))))))
 
-(defun egfx-browser--shell-group-context-menu (gid)
+(defun egfx-browser--shell-group-context-menu (gid &optional anchor-px)
   "Open EGAF GPU (or fallback OS) right-click context menu for tab group GID."
   (when (or egfx-browser--force-egaf-shell
             (and (not noninteractive) (display-graphic-p)))
@@ -1819,7 +1848,8 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
                    (list :id 'close :label "Close All Tabs in Group" :shortcut "s X"
                          :danger t))
              (lambda (choice)
-               (egfx-browser--shell-dispatch-group-context-choice gid ttl choice)))
+               (egfx-browser--shell-dispatch-group-context-choice gid ttl choice))
+             anchor-px)
           (let* ((menu
                   (list (format "Group: %s" ttl)
                         (list "Tab Group Actions"
@@ -1857,7 +1887,7 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
             (egfx-browser-session-delete sid)
             (egfx-browser--refresh-all-chrome))))))))
 
-(defun egfx-browser--shell-space-context-menu (sid)
+(defun egfx-browser--shell-space-context-menu (sid &optional anchor-px)
   "Open EGAF GPU (or fallback OS) right-click context menu for workspace Space SID."
   (when (and (stringp sid)
              (or egfx-browser--force-egaf-shell
@@ -1882,7 +1912,8 @@ Schedules automatic echo-area cleanup for any notification emitted by FN."
               (egfx-browser--ctx-menu-egaf-open
                (format "Space: %s" sid) items
                (lambda (choice)
-                 (egfx-browser--shell-dispatch-space-context-choice sid choice)))))
+                 (egfx-browser--shell-dispatch-space-context-choice sid choice))
+               anchor-px)))
         (let* ((menu
                 (list (format "Space: %s" sid)
                       (append
@@ -3286,7 +3317,8 @@ clicks on visible tabs (0.0px layout jitter)."
                (lambda (ev)
                  (when (eq (plist-get ev :button) 'right)
                    (egaf-stop-propagation ev)
-                   (egfx-browser--shell-tab-context-menu b)))
+                   (egfx-browser--shell-tab-context-menu
+                    b (egfx-browser--shell-event-anchor-px app ev b))))
                :on-drag
                (lambda (ev)
                  (egfx-browser--shell-handle-tab-drag app 'x b tab-id-sym ev))
@@ -3420,7 +3452,8 @@ clicks on visible tabs (0.0px layout jitter)."
                     :on-pointer-up (lambda (ev)
                                      (when (eq (plist-get ev :button) 'right)
                                        (egaf-stop-propagation ev)
-                                       (egfx-browser--shell-group-context-menu gid)))
+                                       (egfx-browser--shell-group-context-menu
+                                        gid (egfx-browser--shell-event-anchor-px app ev))))
                     :on-click (lambda (_e)
                                 (egfx-browser--shell-call-in-browser
                                  (lambda () (egfx-browser-group-toggle-collapse gid))))
@@ -3540,7 +3573,8 @@ clicks on visible tabs (0.0px layout jitter)."
                           :on-pointer-up (lambda (ev)
                                            (when (eq (plist-get ev :button) 'right)
                                              (egaf-stop-propagation ev)
-                                             (egfx-browser--shell-tab-context-menu pb)))
+                                             (egfx-browser--shell-tab-context-menu
+                                              pb (egfx-browser--shell-event-anchor-px app ev pb))))
                           :on-click (lambda (_e)
                                       (if (and is-act drifted)
                                           (egfx-browser--shell-call-in-browser
@@ -3790,7 +3824,8 @@ clicks on visible tabs (0.0px layout jitter)."
                   (lambda (ev)
                     (when (eq (plist-get ev :button) 'right)
                       (egaf-stop-propagation ev)
-                      (egfx-browser--shell-tab-context-menu pb)))
+                      (egfx-browser--shell-tab-context-menu
+                       pb (egfx-browser--shell-event-anchor-px app ev pb))))
                   :on-click
                   (lambda (_e)
                     (if (and is-act drifted)
@@ -4092,7 +4127,8 @@ clicks on visible tabs (0.0px layout jitter)."
      (lambda (ev)
        (when (eq (plist-get ev :button) 'right)
          (egaf-stop-propagation ev)
-         (egfx-browser--shell-tab-context-menu buf)))
+         (egfx-browser--shell-tab-context-menu
+          buf (egfx-browser--shell-event-anchor-px app ev buf))))
      :on-drag
      (lambda (ev)
        (egfx-browser--shell-handle-tab-drag app 'y buf row-id ev))
@@ -4139,7 +4175,8 @@ clicks on visible tabs (0.0px layout jitter)."
     (&key key gid gtitle gtone gfill count collapsed dark-p
           base-px surf2 hov-bg fg fg-sec fg-mut)
   "Quiet folder-tree group header row with hover-revealed `+` / `⋯` actions."
-  (let* ((hov-sig (egaf-use-signal :hov nil))
+  (let* ((app (egaf-use-app))
+         (hov-sig (egaf-use-signal :hov nil))
          (hovered (egaf-sig-get hov-sig))
          (ghdr-id (intern (format "sb-grp-%s" gid)))
          (gnew-id (intern (format "sb-grp-new-%s" gid)))
@@ -4155,7 +4192,8 @@ clicks on visible tabs (0.0px layout jitter)."
      :on-pointer-up (lambda (ev)
                       (when (eq (plist-get ev :button) 'right)
                         (egaf-stop-propagation ev)
-                        (egfx-browser--shell-group-context-menu gid)))
+                        (egfx-browser--shell-group-context-menu
+                         gid (egfx-browser--shell-event-anchor-px app ev))))
      :on-click (lambda (_e)
                  (egfx-browser--shell-call-in-browser
                   (lambda () (egfx-browser-group-toggle-collapse gid))))
@@ -4200,7 +4238,8 @@ clicks on visible tabs (0.0px layout jitter)."
                    :bg 'transparent :hover (list :bg surf2)
                    :on-click (lambda (ev)
                                (egaf-stop-propagation ev)
-                               (egfx-browser--shell-group-context-menu gid))
+                               (egfx-browser--shell-group-context-menu
+                                gid (egfx-browser--shell-event-anchor-px app ev)))
            (egfx-browser--vec-more fg-sec 12.5)))))))
 
 (defun egfx-browser--render-sidebar (app st _vw _vh &optional in-drawer)
@@ -4467,7 +4506,8 @@ clicks on visible tabs (0.0px layout jitter)."
                  (lambda (ev)
                    (when (eq (plist-get ev :button) 'right)
                      (egaf-stop-propagation ev)
-                     (egfx-browser--shell-tab-context-menu pb)))
+                     (egfx-browser--shell-tab-context-menu
+                      pb (egfx-browser--shell-event-anchor-px app ev pb))))
                  :on-click
                  (lambda (_e)
                    (if (and is-act drifted)
@@ -4588,7 +4628,8 @@ clicks on visible tabs (0.0px layout jitter)."
                :on-pointer-up (lambda (ev)
                                 (when (eq (plist-get ev :button) 'right)
                                   (egaf-stop-propagation ev)
-                                  (egfx-browser--shell-space-context-menu sid)))
+                                  (egfx-browser--shell-space-context-menu
+                                   sid (egfx-browser--shell-event-anchor-px app ev))))
                :on-click (lambda (_e)
                            (unless is-act
                              (egfx-browser--shell-call-in-browser
@@ -7583,6 +7624,46 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                               :color fg-mut :ellipsis nil)))))))
        items))))
 
+(defun egfx-browser--ctx-menu-on-outside-click (target-app ev)
+  "Dismiss open browser context menu when pointer press lands on TARGET-APP.
+Consumes left-clicks so dismissing a menu never misfires chrome buttons,
+while letting right-clicks pass through to open the new context menu."
+  (when (and egfx-browser--ctx-menu-open-p
+             (not (eq target-app egfx-browser--ctx-menu-app)))
+    (egfx-browser--ctx-menu-egaf-close)
+    (not (eq (plist-get ev :button) 'right))))
+
+(add-hook 'egaf-outside-click-functions #'egfx-browser--ctx-menu-on-outside-click)
+
+(defun egfx-browser--ctx-menu-resolve-pos (parent card-w card-h &optional anchor-px)
+  "Resolve clamped parent-frame `(X . Y)' for menu of CARD-W x CARD-H.
+Prefers ANCHOR-PX (derived from EGAF pointer coordinates), falling back
+to `(mouse-pixel-position)' only when X and Y are numbers (guarding
+against Windows `(frame nil . nil)' over native child HWNDs)."
+  (let* ((mpos (or (and (consp anchor-px)
+                        (numberp (car anchor-px))
+                        (numberp (cdr anchor-px))
+                        anchor-px)
+                   (let ((mp (ignore-errors (mouse-pixel-position))))
+                     (when (and (consp mp) (consp (cdr mp))
+                                (numberp (cadr mp)) (numberp (cddr mp)))
+                       (let ((mf (car mp)))
+                         (if (eq mf parent)
+                             (cons (cadr mp) (cddr mp))
+                           (when (and (framep mf) (eq (frame-parent mf) parent))
+                             (let ((fp (ignore-errors (frame-position mf))))
+                               (when (consp fp)
+                                 (cons (+ (car fp) (cadr mp))
+                                       (+ (cdr fp) (cddr mp))))))))))))
+         (fw (frame-pixel-width parent))
+         (fh (frame-pixel-height parent))
+         (raw-x (if (consp mpos) (car mpos) 40))
+         (raw-y (if (consp mpos) (+ (cdr mpos) 4)
+                  (+ (egfx-browser--shell-effective-topbar-height parent) 6)))
+         (px (max 6 (min (- fw card-w 6) raw-x)))
+         (py (max 6 (min (- fh card-h 6) raw-y))))
+    (cons px py)))
+
 (defun egfx-browser--ctx-menu-egaf-open (title items on-select &optional anchor-px)
   "Open floating EGAF GPU context menu with TITLE, ITEMS, and ON-SELECT callback."
   (egfx-browser--shell-hide-hover-preview)
@@ -7674,25 +7755,9 @@ Positions near ANCHOR-WINDOW and auto-closes after TIMEOUT seconds when > 0."
                (framep egfx-browser--ctx-menu-frame)
                (frame-live-p egfx-browser--ctx-menu-frame))
       (let* ((frame-resize-pixelwise t)
-             (mpos (or (and (consp anchor-px) anchor-px)
-                       (let ((mp (ignore-errors (mouse-pixel-position))))
-                         (when (and (consp mp) (consp (cdr mp))
-                                    (numberp (cadr mp)) (numberp (cddr mp)))
-                           (let ((mf (car mp)))
-                             (if (eq mf parent)
-                                 (cons (cadr mp) (cddr mp))
-                               (when (and (framep mf) (eq (frame-parent mf) parent))
-                                 (let ((fp (ignore-errors (frame-position mf))))
-                                   (when (consp fp)
-                                     (cons (+ (car fp) (cadr mp))
-                                           (+ (cdr fp) (cddr mp))))))))))))
-             (fw (frame-pixel-width parent))
-             (fh (frame-pixel-height parent))
-             (raw-x (if (consp mpos) (car mpos) 40))
-             (raw-y (if (consp mpos) (+ (cdr mpos) 4)
-                      (+ (egfx-browser--shell-effective-topbar-height parent) 6)))
-             (px (max 6 (min (- fw card-w 6) raw-x)))
-             (py (max 6 (min (- fh card-h 6) raw-y))))
+             (xy (egfx-browser--ctx-menu-resolve-pos parent card-w card-h anchor-px))
+             (px (car xy))
+             (py (cdr xy)))
         (set-frame-size egfx-browser--ctx-menu-frame card-w card-h t)
         (when-let* ((cv (and (egaf-live-p egfx-browser--ctx-menu-app)
                              (egaf-canvas-of egfx-browser--ctx-menu-app))))

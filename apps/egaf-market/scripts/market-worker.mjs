@@ -221,12 +221,25 @@ async function dispatchRpc(msg) {
       stopLiveStream();
       return await subscribeLiveStream(stateDir, p);
     case 'quotes': {
-      const syms = Array.isArray(p.symbols)
+      const rawSyms = Array.isArray(p.symbols)
         ? p.symbols.map((s) => String(s || '').trim()).filter(Boolean)
         : [];
+      const syms = [];
+      for (const rs of rawSyms) {
+        const resolved = await resolveSymbol(rs).catch(() => normalizeSync(rs));
+        if (resolved && !syms.includes(resolved)) syms.push(resolved);
+      }
+      if (p.update_benchmarks && syms.length > 0) {
+        updateQuotesPulseTargets(null, syms);
+      }
       const qm = await fetchQuotesMap(syms, { force: Boolean(p.force) });
       return {
-        items: syms.map((s) => qm[s] || qm[normalizeSync(s)]).filter(Boolean),
+        symbols: syms,
+        items: syms.map((s) => qm[s] || qm[normalizeSync(s)] || {
+          symbol: s,
+          name: s,
+          market: marketTagOf(s),
+        }).filter(Boolean),
       };
     }
     case 'kline':

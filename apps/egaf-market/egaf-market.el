@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.2.9
+;; Version: 0.2.10
 ;; URL: https://github.com/emacs-gfx/egaf-market
 ;; Keywords: convenience, tools, financial, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.34") (egaf "0.1.28"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.35") (egaf "0.1.29"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -333,10 +333,18 @@ runtime (`M-x egaf-nodejs-install')."
           (if (and (consp ui-scale-spec) (eq (car ui-scale-spec) :fixed))
               (format "%d" (round (* 100.0 (cdr ui-scale-spec))))
             ""))
-         (s-bms (cl-remove-if-not
-                 (lambda (s) (and (stringp s) (assoc s egaf-market-api-benchmark-catalog)))
-                 (plist-get saved :benchmark_symbols)))
+         (s-bms (cl-delete-duplicates
+                 (delq nil
+                       (mapcar (lambda (s)
+                                 (and (stringp s)
+                                      (let ((ts (string-trim s)))
+                                        (and (not (string-empty-p ts)) ts))))
+                               (plist-get saved :benchmark_symbols)))
+                 :test #'equal :from-end t))
          (bm-syms (or s-bms (copy-sequence egaf-market-api-default-benchmarks)))
+         (s-hlay (and (stringp (plist-get saved :hero_layout))
+                      (intern (plist-get saved :hero_layout))))
+         (hero-lay (if (memq s-hlay '(standard sidebar)) s-hlay 'standard))
          (show-br (egaf-market--saved-bool saved :show_breadth t))
          (s-ppos (and (stringp (plist-get saved :pulse_position))
                       (intern (plist-get saved :pulse_position))))
@@ -574,6 +582,7 @@ runtime (`M-x egaf-nodejs-install')."
           :ui-scale-draft ui-scale-draft
           :tab 'terminal
           :prev-tab 'terminal
+          :hero-layout hero-lay
           :benchmark-symbols bm-syms
           :show-breadth show-br
           :pulse-position pulse-pos

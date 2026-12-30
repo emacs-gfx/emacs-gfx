@@ -4070,5 +4070,157 @@ closeAllDbs();\n"
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-cloud-sync-isolation-prompt-etfs-pin-jump-and-sidebar-hero ()
+  "Verify OneDrive SQLite isolation, GPU group prompt, custom ETFs, pin jump, and 0-dup sidebar hero."
+  ;; 1. Cloud-drive `egaf-market-state-dir' auto-isolation & bare cloud-root subfolder normalization
+  (let* ((root-tmp (make-temp-file "egaf-mkt-cloud-" t))
+         (fake-onedrive (expand-file-name "OneDrive" root-tmp))
+         (fake-local (expand-file-name "local-emacs/egaf-market" root-tmp))
+         (node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script))))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "egaf-market" fake-onedrive) t)
+          (make-directory fake-local t)
+          ;; Stale `sync-config.json' pointing to bare `OneDrive/' parent folder:
+          (with-temp-file (expand-file-name "sync-config.json" fake-local)
+            (insert (json-serialize (list :sync_dir fake-onedrive))))
+          ;; Case A: User customized `egaf-market-state-dir' to `.../OneDrive/egaf-market'
+          (cl-letf (((symbol-function 'egaf-market-api--fallback-local-cache-dir)
+                     (lambda () fake-local)))
+            (let ((egaf-market-state-dir (expand-file-name "egaf-market" fake-onedrive))
+                  (egaf-market-sync-directory nil))
+              ;; `state-dir' MUST stay in machine-local cache (never putting `market.sqlite-wal' in OneDrive!)
+              (should (file-equal-p (egaf-market-api--state-dir) fake-local))
+              ;; `sync-dir' MUST route portable JSONs to `.../OneDrive/egaf-market', overriding bare `OneDrive/'!
+              (should (file-equal-p (egaf-market-api-sync-dir)
+                                    (expand-file-name "egaf-market" fake-onedrive)))
+              (should (egaf-market-api-sync-custom-p)))
+            ;; Case B: User picked bare `.../OneDrive/' root in `egaf-market-sync-directory':
+            ;; auto-normalizes to `.../OneDrive/egaf-market' instead of polluting parent folder!
+            (let ((egaf-market-state-dir fake-local)
+                  (egaf-market-sync-directory fake-onedrive))
+              (should (file-equal-p (egaf-market-api-sync-dir)
+                                    (expand-file-name "egaf-market" fake-onedrive)))))
+          ;; Verify Node `state-files.mjs' `normalizeCloudSyncTarget' & `resolveSyncDir' agree 100%:
+          (when (and node-bin (file-directory-p worker-dir))
+            (let* ((script
+                    (format
+                     "import { normalizeCloudSyncTarget, resolveSyncDir } from %S;
+process.stdout.write(JSON.stringify({
+  bareOneDrive: normalizeCloudSyncTarget(%S),
+  subOneDrive: normalizeCloudSyncTarget(%S),
+  resolvedFromStaleCfg: resolveSyncDir(%S)
+}));"
+                     (egaf-market-test--file-url (expand-file-name "lib/state-files.mjs" worker-dir))
+                     fake-onedrive
+                     (expand-file-name "egaf-market" fake-onedrive)
+                     fake-local))
+                   (out (egaf-market-test--run-node-mjs node-bin script t))
+                   (expected (expand-file-name "egaf-market" fake-onedrive)))
+              (should (file-equal-p (plist-get out :bareOneDrive) expected))
+              (should (file-equal-p (plist-get out :subOneDrive) expected))
+              (should (file-equal-p (plist-get out :resolvedFromStaleCfg) expected)))))
+      (ignore-errors (delete-directory root-tmp t))))
+
+  ;; 2. End-to-end UI interactions: GPU group prompt, pin jump from `screener',
+  ;;    custom 3-decimal ETF in top pulse bar, and `sidebar' hero zero-duplication invariant!
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (egaf-market-persist-in-mock t)
+         (tmp-dir (make-temp-file "egaf-mkt-p3-" t))
+         (egaf-market-state-dir tmp-dir)
+         (egaf-market-sync-directory nil)
+         (buf (egaf-market)))
+    (unwind-protect
+        (let* ((app (egaf-buffer-app buf))
+               (click-id
+                (lambda (id)
+                  (let ((r (egaf-layout-rect app id))
+                        (cv (egaf-canvas-of app)))
+                    (should r)
+                    (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                          (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                      (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x cx :y cy))
+                      (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :x cx :y cy :clicks 1))
+                      (egaf-refresh app)))))
+               (find-lbox
+                (lambda (target-id)
+                  (let ((found nil))
+                    (cl-labels ((walk (lb)
+                                  (when (and (null found) (egaf-lbox-p lb))
+                                    (when (eq (egaf-lbox-id lb) target-id)
+                                      (setq found lb))
+                                    (dolist (ch (egaf-lbox-children lb)) (walk ch)))))
+                      (walk (egaf-app-lbox app)))
+                    found)))
+               (lbox-texts
+                (lambda (root-lb)
+                  (let ((acc nil))
+                    (cl-labels ((walk (lb)
+                                  (when (egaf-lbox-p lb)
+                                    (when-let* ((nd (egaf-lbox-node lb))
+                                                (tx (plist-get (egaf-node-props nd) :text)))
+                                      (push tx acc))
+                                    (dolist (ch (egaf-lbox-children lb)) (walk ch)))))
+                      (walk root-lb))
+                    (nreverse acc)))))
+          (egfx-configure (egaf-canvas-of app) :width 1360 :height 820)
+          (egaf-refresh app)
+
+          ;; A. Watchlist `+` -> `+ 新建自定义自选分组…` opens GPU `egaf-ui-prompt' (0 minibuffer freeze)
+          (funcall click-id 'mkt-wf-add-group)
+          (should (assq :popup (egaf-app-overlays app)))
+          (funcall click-id 'egaf-popup-item-0)
+          (should (assq :prompt (egaf-app-overlays app)))
+          (egaf-editable-type app 'egaf-prompt-input "半导体")
+          (egaf-refresh app)
+          (funcall click-id 'egaf-prompt-ok)
+          (should-not (assq :prompt (egaf-app-overlays app)))
+          (should (cl-some (lambda (g) (equal (plist-get g :name) "半导体"))
+                           (egaf-get app :watchlist-groups)))
+
+          ;; B. Bottom statusbar pinned stock jumps from `选股' (`screener') back to `看盘' (`terminal')
+          (egaf-market-api-toggle-pin-symbol app "sh600030")
+          (egaf-set app :tab 'screener)
+          (egaf-refresh app)
+          (should (eq (egaf-get app :tab) 'screener))
+          (funcall click-id 'mkt-sb-pin-0)
+          (should (eq (egaf-get app :tab) 'terminal))
+          (should (equal (egaf-get app :selected-symbol) "sh600030"))
+
+          ;; C. Add arbitrary 3-decimal ETF (`588000' -> `sh588000' 科创50ETF `1.165') to top bar,
+          ;;    move it to slot 1, and verify persistence across `settings.json' reload!
+          (egaf-market-api-add-benchmark app "588000")
+          (egaf-refresh app)
+          (should (member "sh588000" (egaf-get app :benchmark-symbols)))
+          ;; Move `sh588000' to front so it is guaranteed visible on 1360px top bar:
+          (dotimes (_ 10) (egaf-market-api-move-benchmark app "sh588000" -1))
+          (egaf-refresh app)
+          (should (equal (car (egaf-get app :benchmark-symbols)) "sh588000"))
+          (let ((etf-lb (funcall find-lbox 'mkt-bm-sh588000)))
+            (should etf-lb)
+            (should (member "1.165" (funcall lbox-texts etf-lb))))
+          (let ((saved-st (egaf-market--initial-state)))
+            (should (equal (car (plist-get saved-st :benchmark-symbols)) "sh588000")))
+
+          ;; D. Toggle `:hero-layout' to `'sidebar' via `mkt-f5-hero-layout' (`收拢'):
+          ;;    top Hero collapses to 1 row (zero `"今开"`/`"换手率"`/`"总市值"`) while right
+          ;;    `mkt-f5-orderbook-vec' grows in height and hosts OHLC + turnover with 0 duplication!
+          (let ((std-book-r (egaf-layout-rect app 'mkt-f5-orderbook-vec)))
+            (should std-book-r)
+            (funcall click-id 'mkt-f5-hero-layout)
+            (should (eq (egaf-get app :hero-layout) 'sidebar))
+            (let* ((sb-book-r (egaf-layout-rect app 'mkt-f5-orderbook-vec))
+                   (all-tx (funcall lbox-texts (egaf-app-lbox app))))
+              (should (> (nth 3 sb-book-r) (+ (nth 3 std-book-r) 60.0)))
+              ;; Top Hero DOM text nodes NO LONGER contain `"换手率"` or `"总市值"`:
+              (should-not (member "换手率" all-tx))
+              (should-not (member "总市值" all-tx))
+              ;; Persist & reload check for `:hero_layout`:
+              (should (eq (plist-get (egaf-market--initial-state) :hero-layout) 'sidebar)))))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

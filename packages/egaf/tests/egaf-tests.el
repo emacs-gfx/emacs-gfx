@@ -5660,5 +5660,83 @@ and restores seamlessly on exit (without flashing if closed before exit)."
       (when (and host-app (egaf-live-p host-app)) (egaf-unmount host-app))
       (when (buffer-live-p host-buf) (kill-buffer host-buf)))))
 
+(ert-deftest egaf-test-ui-prompt-overlay-and-minibuffer-deferral ()
+  "Verify `egaf-ui-prompt' GPU input modal and `egaf-call-with-minibuffer' filter safety."
+  (let* ((buf (generate-new-buffer " *egaf-prompt-test*"))
+         (submitted nil)
+         (cancelled 0)
+         (app (egaf-mount
+               :buffer buf :backend 'mock :width 900 :height 600
+               :render
+               (lambda (a _s vw vh)
+                 (egaf-box :width vw :height vh
+                   (egaf-ui-button
+                    "Open Prompt" :id 'open-prompt-btn
+                    :on-click
+                    (lambda (_e)
+                      (egaf-ui-prompt
+                       a
+                       :title "新建分组"
+                       :placeholder "输入分组名"
+                       :choices '("持仓" "科技")
+                       :on-submit (lambda (v) (push v submitted))
+                       :on-cancel (lambda () (cl-incf cancelled))))))))))
+    (unwind-protect
+        (let ((click-id
+               (lambda (id)
+                 (let ((r (egaf-layout-rect app id))
+                       (cv (egaf-app-canvas app)))
+                   (should r)
+                   (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                         (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                     (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x cx :y cy))
+                     (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :x cx :y cy :clicks 1))
+                     (egaf-refresh app))))))
+          (egaf-refresh app)
+          ;; 1. Click trigger -> opens `:prompt' overlay with focused input & preset chips
+          (funcall click-id 'open-prompt-btn)
+          (should (assq :prompt (egaf-app-overlays app)))
+          ;; Click preset choice chip `"科技"' -> submits & closes overlay immediately
+          (funcall click-id 'egaf-prompt-choice-1)
+          (should-not (assq :prompt (egaf-app-overlays app)))
+          (should (equal submitted '("科技")))
+          ;; 2. Re-open, type directly into focused `egaf-prompt-input', submit via confirm
+          (funcall click-id 'open-prompt-btn)
+          (should (assq :prompt (egaf-app-overlays app)))
+          (egaf-editable-type app 'egaf-prompt-input "高股息红利")
+          (egaf-refresh app)
+          (funcall click-id 'egaf-prompt-ok)
+          (should-not (assq :prompt (egaf-app-overlays app)))
+          (should (equal submitted '("高股息红利" "科技")))
+          ;; 3. Re-open & click cancel button
+          (funcall click-id 'open-prompt-btn)
+          (funcall click-id 'egaf-prompt-cancel)
+          (should-not (assq :prompt (egaf-app-overlays app)))
+          (should (= cancelled 1))
+          ;; 4. Verify `egaf-call-with-minibuffer' defers onto idle/0-timer when
+          ;;    `egfx-in-event-dispatch-p' is active in interactive GUI mode.
+          (let ((scheduled-fn nil)
+                (ran-inline nil)
+                (seen-inhibit-quit 'unset))
+            (cl-letf (((symbol-function 'run-at-time)
+                       (lambda (_sec _rep fn &rest _args)
+                         (setq scheduled-fn fn)
+                         'mock-timer)))
+              (let ((noninteractive nil)
+                    (egfx--in-event-dispatch t)
+                    (inhibit-quit t))
+                (should (egfx-in-event-dispatch-p))
+                (egaf-call-with-minibuffer
+                 app (lambda ()
+                       (setq ran-inline t
+                             seen-inhibit-quit inhibit-quit)))
+                (should-not ran-inline)
+                (should (functionp scheduled-fn))
+                (funcall scheduled-fn)
+                (should ran-inline)
+                (should (null seen-inhibit-quit))))))
+      (when (egaf-live-p app) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here
