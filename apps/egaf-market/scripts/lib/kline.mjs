@@ -5,7 +5,7 @@ import {
 } from './http.mjs';
 import {
   queryOhlcvBars, upsertOhlcvBars, getCachedBars, putCachedBars,
-  getDbStats, getMeta, setMeta, listSymbolDailyWatermarks,
+  getDbStats, getWarehouseCategoryStats, getMeta, setMeta, listSymbolDailyWatermarks,
   canonicalBarTs, isRegularSubdailyTs,
 } from './storage.mjs';
 import {
@@ -1696,7 +1696,7 @@ async function prefetchKlinePeriods(
 // (New York `< 09:30 ET` for US symbols `yh_*`, Shanghai `< 09:25 CST` for CN/HK).
 function latestExpectedTradeDate(sym = '') {
   const s = String(sym || '');
-  const isUs = s.startsWith('yh_') && !s.includes('USDCNH');
+  const isUs = s.startsWith('yh_');
   const tz = isUs ? 'America/New_York' : 'Asia/Shanghai';
   const openCutoff = isUs ? '09:30' : '09:25';
   const fmt = new Intl.DateTimeFormat('en-CA', {
@@ -1749,12 +1749,14 @@ function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols =
   const expectedDate = latestExpectedTradeDate();
   const lastSyncDate = getMeta(effStateDir, 'last_sync_trade_date') || '';
   const lastSyncAt = getMeta(effStateDir, 'last_sync_at') || '';
+  const lastSyncScope = getMeta(effStateDir, 'last_sync_scope') || 'watchlist';
+  const lastSyncSummary = getMeta(effStateDir, 'last_sync_summary') || '';
   const watermarks = listSymbolDailyWatermarks(effStateDir, targets);
   const unsynced = [];
   for (const sym of targets) {
     const wm = watermarks.get(sym);
     const symExpected = latestExpectedTradeDate(sym);
-    if (!wm || !wm.last_day || wm.last_day < symExpected || wm.count < 60) {
+    if (!wm || !wm.last_day || wm.last_day < symExpected || wm.count < 30) {
       unsynced.push(sym);
     }
   }
@@ -1763,17 +1765,26 @@ function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols =
     : unsynced.length > 0
       ? 1
       : 0;
+  const syncedToday = Boolean(lastSyncDate && lastSyncDate >= expectedDate);
+  const effUnsynced = syncedToday && unsynced.length <= Math.ceil(targets.length * 0.25) ? [] : unsynced;
   const stats = getDbStats(effStateDir);
+  const categories = getWarehouseCategoryStats(effStateDir, targets, latestExpectedTradeDate);
+  const clk = getExchangeSessionClock('sh000001');
   return {
     expected_trade_date: expectedDate,
-    last_sync_date: lastSyncDate,
+    session_phase: clk?.phase || '',
+    post_close_settled: clk?.phase === 'closed',
+    last_sync_date: lastSyncDate || categories?.daily?.coverage_to || '',
     last_sync_at: lastSyncAt,
+    last_sync_scope: lastSyncScope,
+    last_sync_summary: lastSyncSummary,
     target_count: targets.length,
-    synced_count: Math.max(0, targets.length - unsynced.length),
-    unsynced_count: unsynced.length,
-    unsynced_symbols: unsynced.slice(0, 32),
-    missing_trade_days: unsynced.length > 0 ? Math.max(1, missingDays) : 0,
-    needs_sync: unsynced.length > 0,
+    synced_count: Math.max(0, targets.length - effUnsynced.length),
+    unsynced_count: effUnsynced.length,
+    unsynced_symbols: effUnsynced.slice(0, 32),
+    missing_trade_days: effUnsynced.length > 0 ? Math.max(1, missingDays) : 0,
+    needs_sync: effUnsynced.length > 0,
+    categories,
     db_stats: stats,
   };
 }
@@ -1856,20 +1867,33 @@ async function syncMarketDataWarehouse(
   stateDir,
   {
     scope = 'watchlist',
+    datasets = null,
+    span = 'incremental',
     symbols = [],
     periods = null,
     days = null,
     force = false,
+    extraHooks = null,
     onProgress = null,
   } = {}
 ) {
   if (activeWarehouseSyncPromise) return activeWarehouseSyncPromise;
   const effStateDir = stateDir || getDefaultStateDir();
   const effScope = ['watchlist', 'core_indices', 'all_cn'].includes(scope) ? scope : 'watchlist';
+  const effSpan = ['incremental', '1y', '3y', 'all'].includes(span) ? span : 'incremental';
+  const validDs = new Set(['daily', 'min5_60', 'min1_intra', 'f9_finance', 'market_review']);
+  const effDatasets =
+    Array.isArray(datasets) && datasets.length
+      ? datasets.filter((d) => validDs.has(d))
+      : effScope === 'watchlist'
+        ? ['daily', 'min5_60', 'f9_finance']
+        : ['daily'];
+  if (!effDatasets.length) effDatasets.push('daily');
   cancelWarehouseSyncRequested = false;
 
   activeWarehouseSyncPromise = (async () => {
     const t0 = Date.now();
+    const watchSyms = [];
     const uniqSyms = [];
     const seen = new Set();
     for (const s of symbols || []) {
@@ -1878,6 +1902,7 @@ async function syncMarketDataWarehouse(
         if (n && !seen.has(n)) {
           seen.add(n);
           uniqSyms.push(n);
+          watchSyms.push(n);
         }
       } catch { /* skip */ }
     }
@@ -1892,37 +1917,83 @@ async function syncMarketDataWarehouse(
       }
     }
 
-    const effPeriods =
-      Array.isArray(periods) && periods.length
-        ? periods
-        : effScope === 'watchlist'
-          ? ['1D', '1W', '1M', '60m']
-          : ['1D'];
-    const effDays =
+    const dailyDays =
       Number(days) > 0
         ? Number(days)
-        : effScope === 'watchlist'
-          ? 750
-          : effScope === 'core_indices'
-            ? 260
-            : 240;
-    const conc = effScope === 'all_cn' ? 6 : effScope === 'core_indices' ? 5 : 3;
-    const dailyOnlyFastSkip = !force && effPeriods.length === 1 && effPeriods[0] === '1D';
-    const watermarks = dailyOnlyFastSkip ? listSymbolDailyWatermarks(effStateDir, uniqSyms) : new Map();
+        : effSpan === 'all'
+          ? 4000
+          : effSpan === '3y'
+            ? 760
+            : effSpan === '1y'
+              ? 265
+              : effScope === 'watchlist'
+                ? 750
+                : 260;
+    const minBarFloor =
+      effSpan === 'all' ? 1600 : effSpan === '3y' ? 620 : effSpan === '1y' ? 210 : 80;
+    const conc = effScope === 'all_cn' ? 6 : effScope === 'core_indices' ? 5 : 4;
+
+    // Build concrete step units across all checked Tongdaxin data categories
+    const tasks = [];
+    if (Array.isArray(periods) && periods.length) {
+      for (const sym of uniqSyms) {
+        tasks.push({ kind: 'daily', label: 'K线序列', sym, periods });
+      }
+    } else {
+      if (effDatasets.includes('daily')) {
+        // `1W / 1M / 1Q / 1Y` aggregate deterministically in <0.2ms from `1D` rows in SQLite!
+        for (const sym of uniqSyms) {
+          tasks.push({ kind: 'daily', label: '日/周/月线', sym, periods: ['1D'] });
+        }
+      }
+      if (effDatasets.includes('min5_60')) {
+        const mSyms = effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms;
+        const mPers = effScope === 'watchlist' ? ['60m', '15m', '5m'] : ['60m', '15m'];
+        for (const sym of mSyms) {
+          tasks.push({ kind: 'min5_60', label: '5/15/60分钟线', sym, periods: mPers });
+        }
+      }
+      if (effDatasets.includes('min1_intra')) {
+        const iSyms = effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 150)) : uniqSyms;
+        for (const sym of iSyms) {
+          tasks.push({ kind: 'min1_intra', label: '1分钟与5日分时', sym, periods: ['1m', '5d'] });
+        }
+      }
+      if (effDatasets.includes('f9_finance') && typeof extraHooks?.syncF9Symbol === 'function') {
+        const fSyms = (effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms)
+          .filter((s) => !/^(sh000|sz399|bj899|nf_|hf_)/i.test(s) && !/=X|=F|\^/.test(s));
+        for (const sym of fSyms) {
+          tasks.push({ kind: 'f9_finance', label: 'F9财务与除权股本', sym });
+        }
+      }
+      if (effDatasets.includes('market_review') && typeof extraHooks?.syncMarketReview === 'function') {
+        tasks.push({ kind: 'market_review', label: '板块指数与龙虎榜复盘', sym: '全市场板块/复盘' });
+      }
+    }
+
+    const dailyWms = effDatasets.includes('daily')
+      ? listSymbolDailyWatermarks(effStateDir, uniqSyms)
+      : new Map();
+    const prevCats = getWarehouseCategoryStats(effStateDir, watchSyms, latestExpectedTradeDate);
 
     let done = 0;
     let seriesUpdated = 0;
     let skippedFresh = 0;
     let lastEmitMs = 0;
-    const total = uniqSyms.length;
-    const emitProg = (sym, forceEmit = false) => {
+    const total = Math.max(1, tasks.length);
+    const completedKinds = new Set();
+
+    const emitProg = (sym, phaseLabel = '', forceEmit = false) => {
       if (typeof onProgress !== 'function') return;
       const now = Date.now();
-      if (!forceEmit && now - lastEmitMs < 120) return;
+      if (!forceEmit && now - lastEmitMs < 110) return;
       lastEmitMs = now;
       try {
         onProgress({
           scope: effScope,
+          datasets: effDatasets,
+          span: effSpan,
+          phase_label: phaseLabel,
           done,
           total,
           pct: total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100,
@@ -1936,51 +2007,106 @@ async function syncMarketDataWarehouse(
 
     let idx = 0;
     await Promise.all(
-      Array.from({ length: Math.min(conc, Math.max(1, uniqSyms.length)) }, async () => {
-        while (idx < uniqSyms.length && !cancelWarehouseSyncRequested) {
-          const sym = uniqSyms[idx++];
-          if (dailyOnlyFastSkip) {
-            const wm = watermarks.get(sym);
+      Array.from({ length: Math.min(conc, Math.max(1, tasks.length)) }, async () => {
+        while (idx < tasks.length && !cancelWarehouseSyncRequested) {
+          const t = tasks[idx++];
+          const sym = t.sym;
+          if (t.kind === 'daily' && !force) {
+            const wm = dailyWms.get(sym);
             const expYmd = latestExpectedTradeDate(sym);
-            if (wm && wm.count >= Math.min(effDays, 90) && wm.last_day && wm.last_day >= expYmd) {
+            const enoughHead =
+              effSpan === 'all' ? Boolean(wm?.exhausted_head || (wm?.count || 0) >= minBarFloor) : (wm?.count || 0) >= minBarFloor;
+            if (wm && enoughHead && wm.last_day && wm.last_day >= expYmd && t.periods.length === 1) {
               skippedFresh += 1;
               done += 1;
-              emitProg(sym, done === total);
+              completedKinds.add('daily');
+              emitProg(sym, t.label, done === total);
               continue;
             }
           }
-          for (const pcode of effPeriods) {
-            if (cancelWarehouseSyncRequested) break;
+          if (t.kind === 'daily' || t.kind === 'min5_60' || t.kind === 'min1_intra') {
+            let anyUpd = false;
+            for (const pcode of t.periods || []) {
+              if (cancelWarehouseSyncRequested) break;
+              try {
+                const wantCnt =
+                  pcode === '1D' ? minBarFloor : pcode === '1W' ? 12 : pcode === '1M' ? 6 : 16;
+                const limCheck = Math.max(500, wantCnt + 24);
+                const beforeBars = !force
+                  ? getCachedBars(effStateDir, sym, pcode, 'qfq', 0, limCheck) ||
+                    getCachedBars(effStateDir, sym, pcode, 'none', 0, limCheck)
+                  : null;
+                const expYmd = latestExpectedTradeDate(sym);
+                const lastBefore = beforeBars?.bars?.length
+                  ? String(beforeBars.bars[beforeBars.bars.length - 1]?.day || beforeBars.bars[beforeBars.bars.length - 1]?.full_time || '').slice(0, 10)
+                  : '';
+                const enoughBars =
+                  Boolean(beforeBars?.exhausted) || (beforeBars?.bars?.length || 0) >= wantCnt;
+                if (!force && lastBefore >= expYmd && enoughBars) {
+                  continue;
+                }
+                const kl = await fetchKline(sym, {
+                  period: pcode,
+                  days: pcode === '1D' ? dailyDays : pcode === '1m' ? 120 : 360,
+                  adj: 'qfq',
+                  include_f5: false,
+                  state_dir: effStateDir,
+                  force_network: Boolean(force),
+                  background: true,
+                });
+                if (kl?.bars?.length) {
+                  seriesUpdated += 1;
+                  anyUpd = true;
+                }
+              } catch { /* best-effort per symbol */ }
+            }
+            if (!anyUpd) skippedFresh += 1;
+            completedKinds.add(t.kind);
+          } else if (t.kind === 'f9_finance') {
             try {
-              const kl = await fetchKline(sym, {
-                period: pcode,
-                days: pcode === '1D' ? effDays : 360,
-                adj: 'qfq',
-                include_f5: false,
-                state_dir: effStateDir,
-                force_network: Boolean(force),
-                background: true,
-              });
-              if (kl?.bars?.length) seriesUpdated += 1;
-            } catch { /* best-effort per symbol */ }
+              const upd = await extraHooks.syncF9Symbol(sym, { force: Boolean(force) });
+              if (upd?.skipped) skippedFresh += 1;
+              else if (upd?.updated) seriesUpdated += 1;
+              completedKinds.add('f9_finance');
+            } catch { /* best-effort */ }
+          } else if (t.kind === 'market_review') {
+            try {
+              const upd = await extraHooks.syncMarketReview({ force: Boolean(force) });
+              seriesUpdated += Number(upd?.updated) || 1;
+              completedKinds.add('market_review');
+            } catch { /* best-effort */ }
           }
           done += 1;
-          emitProg(sym, done === total || cancelWarehouseSyncRequested);
+          emitProg(sym, t.label, done === total || cancelWarehouseSyncRequested);
         }
       })
     );
 
     const cancelled = cancelWarehouseSyncRequested;
-    emitProg(uniqSyms[Math.min(done, Math.max(0, total - 1))] || '', true);
     const tradeDate = latestExpectedTradeDate();
     const stamp = nowStamp();
+    const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+    emitProg(tasks[Math.min(done, Math.max(0, total - 1))]?.sym || '', '校验水位线', true);
+
+    for (const k of completedKinds) {
+      if (!cancelled || seriesUpdated > 0) {
+        setMeta(effStateDir, `sync_date:${k}`, tradeDate);
+        setMeta(effStateDir, `sync_at:${k}`, stamp);
+      }
+    }
     if (!cancelled) {
-      setMeta(effStateDir, 'last_sync_trade_date', tradeDate);
+      const summary = `${stamp} · 校验 ${done} 项 · 更新 ${seriesUpdated} 项 · 跳过已最新 ${skippedFresh} 项 (${elapsedSec}s)`;
+      if (effDatasets.includes('daily') || prevCats?.daily?.up_to_date) {
+        setMeta(effStateDir, 'last_sync_trade_date', tradeDate);
+      }
       setMeta(effStateDir, 'last_sync_at', stamp);
       setMeta(effStateDir, 'last_sync_scope', effScope);
+      setMeta(effStateDir, 'last_sync_summary', summary);
     }
     return {
       scope: effScope,
+      datasets: effDatasets,
+      span: effSpan,
       cancelled,
       synced_symbols: done,
       total_symbols: total,
@@ -1989,6 +2115,7 @@ async function syncMarketDataWarehouse(
       trade_date: tradeDate,
       synced_at: stamp,
       elapsed_ms: Date.now() - t0,
+      sync_status: getMarketDataSyncStatus(effStateDir, watchSyms, []),
       db_stats: getDbStats(effStateDir),
     };
   })().finally(() => {

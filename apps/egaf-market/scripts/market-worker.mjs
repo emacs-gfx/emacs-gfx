@@ -7,7 +7,7 @@ import {
   setDefaultStateDir, getDefaultStateDir, ensureDir, readJsonSafe, writeJsonAtomic, toNum, roundN, nowStamp,
 } from './lib/http.mjs';
 import {
-  getDbStats, pruneBarsCache, listAlertHistory, clearAlertHistory,
+  getDbStats, getCachedF9, getCachedDataset, pruneBarsCache, listAlertHistory, clearAlertHistory,
   listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, listAiAnalysisHistory, clearAiAnalyses, closeAllDbs,
 } from './lib/storage.mjs';
 import { runBacktestOnBars } from './lib/indicators.mjs';
@@ -493,12 +493,16 @@ async function dispatchRpc(msg) {
         p.max_age_days ?? 30,
         [...new Set([...BENCHMARK_INDICES, ...loadWatchlist(stateDir)])]
       );
-    case 'data_sync_status':
+    case 'data_sync_status': {
+      const holdingSyms = loadRealHoldingsRaw(stateDir)
+        .map((h) => normalizeSync(h?.symbol))
+        .filter(Boolean);
       return getMarketDataSyncStatus(
         stateDir,
-        loadWatchlist(stateDir),
+        [...new Set([...loadWatchlist(stateDir), ...holdingSyms])],
         Array.isArray(p.benchmarks) && p.benchmarks.length ? p.benchmarks : BENCHMARK_INDICES
       );
+    }
     case 'data_sync_run': {
       const bmList =
         Array.isArray(p.benchmarks) && p.benchmarks.length ? p.benchmarks : BENCHMARK_INDICES;
@@ -511,10 +515,40 @@ async function dispatchRpc(msg) {
           : [...new Set([...bmList, ...loadWatchlist(stateDir), ...holdingSyms])];
       return await syncMarketDataWarehouse(stateDir, {
         scope: p.scope || 'watchlist',
+        datasets: Array.isArray(p.datasets) && p.datasets.length ? p.datasets : null,
+        span: p.span || 'incremental',
         symbols: targets,
         periods: Array.isArray(p.periods) && p.periods.length ? p.periods : null,
         days: Number(p.days) || null,
         force: Boolean(p.force),
+        extraHooks: {
+          syncF9Symbol: async (sym, { force } = {}) => {
+            if (!force) {
+              const hit =
+                getCachedF9(stateDir, sym, 7 * 86400 * 1000) ||
+                getCachedDataset(stateDir, `f9:${sym}`, { maxAgeMs: 7 * 86400 * 1000 })?.payload;
+              if (hit) return { skipped: true, updated: false };
+            }
+            const [f9, brief] = await Promise.allSettled([
+              fetchF9Profile(sym, stateDir),
+              fetchStockDeepBrief(sym, stateDir),
+            ]);
+            return {
+              skipped: false,
+              updated: f9.status === 'fulfilled' || brief.status === 'fulfilled',
+            };
+          },
+          syncMarketReview: async () => {
+            const jobs = await Promise.allSettled([
+              fetchSectorsAndBreadth('industry', stateDir),
+              fetchSectorsAndBreadth('concept', stateDir),
+              fetchReviewDispatch('ladder', stateDir),
+              fetchReviewDispatch('lhb', stateDir),
+              fetchMarketRadar('', { stateDir, scope: 'all', category: 'all' }),
+            ]);
+            return { updated: jobs.filter((j) => j.status === 'fulfilled').length };
+          },
+        },
         onProgress: (prog) => emitEvent('data_sync_progress', prog),
       });
     }

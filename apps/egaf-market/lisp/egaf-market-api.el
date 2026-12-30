@@ -657,6 +657,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
                                                   (egaf-untracked (egaf-get app :float-show-breadth nil)))
                                               t :false)
                       :auto_sync_data (if (egaf-untracked (egaf-get app :auto-sync-data t)) t :false)
+                      :post_market_remind (if (egaf-untracked (egaf-get app :post-market-remind t)) t :false)
                       :alert_sound (if (egaf-untracked (egaf-get app :alert-sound nil)) t :false)
                       :alert_os_notify (if (egaf-untracked (egaf-get app :alert-os-notify t)) t :false)
                       :alert_telegram (if (egaf-untracked (egaf-get app :alert-telegram nil)) t :false)
@@ -1897,36 +1898,62 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
         ("data_sync_status"
          (funcall callback t
                   '(:expected_trade_date "2026-12-28"
-                    :last_sync_date "2026-12-28" :last_sync_at "2026-12-28 11:30:00"
+                    :session_phase "closed" :post_close_settled t
+                    :last_sync_date "2026-12-28" :last_sync_at "2026-12-28 16:08:00"
+                    :last_sync_scope "watchlist"
+                    :last_sync_summary "2026-12-28 16:08:00 · 校验 16 项 · 更新 4 项 · 跳过已最新 12 项 (0.8s)"
                     :target_count 16 :synced_count 16 :unsynced_count 0
                     :unsynced_symbols () :missing_trade_days 0 :needs_sync nil
+                    :categories
+                    (:daily (:symbols 16 :rows 4320 :coverage_from "2023-01-03" :coverage_to "2026-12-28"
+                             :watch_synced 16 :watch_total 16 :core_ready nil :all_ready nil
+                             :last_sync_date "2026-12-28" :last_sync_at "2026-12-28 16:08:00" :up_to_date t)
+                     :min5_60 (:symbols 16 :rows 1680 :coverage_from "" :coverage_to "2026-12-28"
+                               :watch_synced 16 :watch_total 16
+                               :last_sync_date "2026-12-28" :last_sync_at "2026-12-28 16:08:00" :up_to_date t)
+                     :min1_intra (:symbols 6 :rows 420 :coverage_from "" :coverage_to "2026-12-28"
+                                  :watch_synced 6 :watch_total 16
+                                  :last_sync_date "2026-12-28" :last_sync_at "" :up_to_date nil)
+                     :f9_finance (:symbols 14 :rows 28 :coverage_from "" :coverage_to "2026-12-28"
+                                  :watch_synced 14 :watch_total 14
+                                  :last_sync_date "2026-12-28" :last_sync_at "2026-12-28 16:08:00" :up_to_date t)
+                     :market_review (:symbols 5 :rows 5 :coverage_from "" :coverage_to "2026-12-28"
+                                     :watch_synced 1 :watch_total 1
+                                     :last_sync_date "2026-12-28" :last_sync_at "2026-12-28 16:08:00" :up_to_date t))
                     :db_stats (:available t :engine "egaf-db (SQLite WAL WITHOUT ROWID)"
-                               :size_kb 128.4 :bars_entries 18 :ohlcv_rows 6420
-                               :cached_symbols 12 :daily_bars_total 4320
+                               :size_kb 328.4 :bars_entries 38 :ohlcv_rows 6420
+                               :cached_symbols 16 :daily_bars_total 4320
+                               :f9_entries 14 :dataset_entries 18
                                :coverage_from "2023-01-03" :coverage_to "2026-12-28"))
                   nil))
         ("data_sync_run"
          (let* ((sc (or (plist-get params :scope) "watchlist"))
+                (ds (let ((raw (plist-get params :datasets)))
+                      (cond ((vectorp raw) (append raw nil))
+                            ((consp raw) raw)
+                            (t '("daily")))))
+                (sp (or (plist-get params :span) "incremental"))
                 (tot (pcase sc
                        ("all_cn" 5120)
                        ("core_indices" 300)
-                       (_ 16)))
+                       (_ (* 16 (max 1 (length ds))))))
                 (ser (pcase sc
                        ("all_cn" 4980)
                        ("core_indices" 284)
-                       (_ 64))))
+                       (_ (max 4 (/ tot 2))))))
            (egaf-market-api--handle-push-event
             client
             (list :event "data_sync_progress"
-                  :data (list :scope sc :done tot :total tot :pct 100
+                  :data (list :scope sc :datasets ds :span sp :phase_label "日/周/月线"
+                              :done tot :total tot :pct 100
                               :symbol "sh601899" :series_updated ser
                               :skipped_fresh (- tot (min tot ser))
                               :cancelled nil)))
            (funcall callback t
-                    (list :scope sc :cancelled nil
+                    (list :scope sc :datasets ds :span sp :cancelled nil
                           :synced_symbols tot :total_symbols tot
-                          :series_updated ser :skipped_fresh 0
-                          :trade_date "2026-12-28" :synced_at "2026-12-28 11:35:00"
+                          :series_updated ser :skipped_fresh (- tot (min tot ser))
+                          :trade_date "2026-12-28" :synced_at "2026-12-28 16:12:00"
                           :elapsed_ms 142)
                     nil)))
         ("data_sync_cancel"
@@ -3197,15 +3224,28 @@ workspace lists without overwriting active symbol, period, or K-line."
           (egaf-set app :loading nil)))
       (when-let* ((sync-st (and (not eff-poll-p) (plist-get data :sync_status))))
         (when (and (plist-get sync-st :needs_sync)
-                   (egaf-untracked (egaf-get app :auto-sync-data t))
                    client
                    (not (egaf-market-client-mock-p client)))
-          (run-at-time
-           3.5 nil
-           (lambda ()
-             (when (and (egaf-live-p app)
-                        (not (egaf-untracked (egaf-get app :data-sync-running))))
-               (egaf-market-api-data-sync-run app nil t))))))
+          (let ((exp-d (or (plist-get sync-st :expected_trade_date) ""))
+                (unsync-n (or (plist-get sync-st :unsynced_count) 0))
+                (auto-p (egaf-untracked (egaf-get app :auto-sync-data t)))
+                (remind-p (egaf-untracked (egaf-get app :post-market-remind t))))
+            (when (and remind-p
+                       (plist-get sync-st :post_close_settled)
+                       (not auto-p)
+                       (not (equal exp-d (egaf-untracked (egaf-get app :data-sync-reminded-date)))))
+              (egaf-set app :data-sync-reminded-date exp-d)
+              (egaf-ui-notify
+               app (format "今日盘后行情已收盘，有 %d 只自选待同步本地数据（点底栏「盘后待补」或按 b 打开下载中心）"
+                           (max 1 unsync-n))
+               :variant 'info :duration 4.2 :placement 'top-center))
+            (when auto-p
+              (run-at-time
+               3.5 nil
+               (lambda ()
+                 (when (and (egaf-live-p app)
+                            (not (egaf-untracked (egaf-get app :data-sync-running))))
+                   (egaf-market-api-data-sync-run app nil t))))))))
       (egaf-market-api-save-snapshot-async app)
       (egaf-market-api--notify-triggered-alerts app (plist-get data :newly_triggered_alerts))
       (run-hook-with-args 'egaf-market-data-hook app))))
@@ -6170,7 +6210,7 @@ When FORCE-P is non-nil, bypasses cache; passes result to CALLBACK."
            (when (functionp callback) (funcall callback data))))))))
 
 (defun egaf-market-api-data-sync-run (app &optional scope-or-callback quiet-p callback)
-  "Run incremental or post-market batch OHLCV download on APP.
+  "Run Tongdaxin-style multi-dataset post-market batch download on APP.
 SCOPE-OR-CALLBACK may be a scope (`\"watchlist\"', `\"core_indices\"',
 `\"all_cn\"') or a completion CALLBACK; QUIET-P suppresses notifications."
   (when (egaf-live-p app)
@@ -6180,10 +6220,21 @@ SCOPE-OR-CALLBACK may be a scope (`\"watchlist\"', `\"core_indices\"',
                        ((symbolp scope-or-callback) (symbol-name scope-or-callback))
                        (t (or (egaf-untracked (egaf-get app :data-sync-scope)) "watchlist"))))
            (eff-cb (if has-scope-p callback scope-or-callback))
+           (eff-ds (if quiet-p
+                       '("daily" "min5_60" "f9_finance")
+                     (or (egaf-untracked (egaf-get app :data-sync-datasets))
+                         (if (equal eff-scope "watchlist")
+                             '("daily" "min5_60" "f9_finance")
+                           '("daily")))))
+           (eff-span (if quiet-p
+                         "incremental"
+                       (or (egaf-untracked (egaf-get app :data-sync-span)) "incremental")))
+           (eff-force (and (not quiet-p)
+                           (not (null (egaf-untracked (egaf-get app :data-sync-force))))))
            (scope-lbl (pcase eff-scope
-                        ("all_cn" "全市场 A 股日线")
-                        ("core_indices" "核心 300 股日线")
-                        (_ "自选与持仓多周期")))
+                        ("all_cn" "全市场沪深京 A 股")
+                        ("core_indices" "核心 300 股 + 主流 ETF")
+                        (_ "自选与持仓")))
            (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
                     egaf-market-api-default-benchmarks)))
       (egaf-batch
@@ -6192,17 +6243,27 @@ SCOPE-OR-CALLBACK may be a scope (`\"watchlist\"', `\"core_indices\"',
         (egaf-set app :data-sync-progress nil))
       (unless quiet-p
         (egaf-ui-notify
-         app (format "正在后台执行盘后数据下载 (%s)…" scope-lbl)
-         :variant 'info :duration 2.2 :placement 'top-center))
+         app (format "正在同步盘后数据 (%s)…" scope-lbl)
+         :variant 'info :duration 2.0 :placement 'top-center))
       (egaf-market-api-call
        (egaf-untracked (egaf-get app :client))
-       "data_sync_run" (list :scope eff-scope :benchmarks (vconcat bms))
+       "data_sync_run"
+       (list :scope eff-scope
+             :datasets (vconcat eff-ds)
+             :span eff-span
+             :force (if eff-force t :false)
+             :benchmarks (vconcat bms))
        (lambda (ok data err)
          (when (egaf-live-p app)
            (let ((cancelled-p (plist-get data :cancelled)))
              (egaf-batch
                (egaf-set app :data-sync-running nil)
                (egaf-set app :data-sync-progress nil)
+               (egaf-set app :data-sync-force nil)
+               (when ok
+                 (egaf-set app :data-sync-last-result data))
+               (when-let* ((sst (plist-get data :sync_status)))
+                 (egaf-set app :data-sync-status sst))
                (when-let* ((dbs (plist-get data :db_stats)))
                  (egaf-set app :db-stats dbs)))
              (egaf-market-api-data-sync-status app eff-cb)
@@ -6210,22 +6271,21 @@ SCOPE-OR-CALLBACK may be a scope (`\"watchlist\"', `\"core_indices\"',
               ((and ok cancelled-p)
                (unless quiet-p
                  (egaf-ui-notify
-                  app (format "已停止盘后数据下载 (已完成 %d/%d 只标的)"
+                  app (format "已暂停下载 (完成 %d/%d 项)"
                               (or (plist-get data :synced_symbols) 0)
                               (or (plist-get data :total_symbols) 0))
-                  :variant 'info :duration 2.6 :placement 'top-center)))
+                  :variant 'info :duration 2.4 :placement 'top-center)))
               (ok
                (unless quiet-p
                  (egaf-ui-notify
-                  app (format "盘后下载完成 (%s): %d 只标的 · 更新 %d 条序列 (耗时 %.1fs)"
-                              scope-lbl
-                              (or (plist-get data :synced_symbols) 0)
+                  app (format "✓ 盘后同步完成: 更新 %d · 跳过 %d (%.1fs)"
                               (or (plist-get data :series_updated) 0)
+                              (or (plist-get data :skipped_fresh) 0)
                               (/ (float (or (plist-get data :elapsed_ms) 0)) 1000.0))
-                  :variant 'success :duration 3.2 :placement 'top-center)))
+                  :variant 'success :duration 3.0 :placement 'top-center)))
               (t
                (unless quiet-p
-                 (egaf-ui-notify app (format "盘后数据下载失败: %s" err)
+                 (egaf-ui-notify app (format "盘后数据同步失败: %s" err)
                                  :variant 'warning :placement 'top-center)))))))))))
 
 (defun egaf-market-api-data-sync-cancel (app)

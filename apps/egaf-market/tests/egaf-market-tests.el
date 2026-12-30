@@ -4270,49 +4270,63 @@ process.stdout.write(JSON.stringify({
           (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
           (egaf-refresh app)
 
-          ;; 1. Watchlist filter bar: all 6 group tabs + `+' fit without folding; dock/expand buttons sit beside left-aligned `"标的"' (leaving right-aligned `"涨跌"' unpolluted!)
-          (let ((grp-r (or (egaf-layout-rect app 'mkt-wf-grp-global)
+          ;; 1. Watchlist group row (`mkt-watch-filter-bar'): all 6 group tabs + `+' fit without folding,
+          ;;    and unified pure-icon dock/fullscreen controls (`mkt-watch-dock-left-btn',
+          ;;    `mkt-watch-dock-bottom-btn', `mkt-watch-expand-btn') sit right-aligned on the exact same
+          ;;    group row (`mkt-watch-filter-bar'), keeping `"标的 / 最新 / 涨跌"' headers 100% pure!
+          ;;    Top toolbar stays decluttered (no `mkt-btn-pause' or `mkt-btn-download').
+          (should-not (egaf-layout-rect app 'mkt-btn-pause))
+          (should-not (egaf-layout-rect app 'mkt-btn-download))
+          (should (egaf-layout-rect app 'mkt-sb-data-btn))
+          (should (egaf-layout-rect app 'mkt-sb-stream-btn))
+          (let ((bar-r (egaf-layout-rect app 'mkt-watch-filter-bar))
+                (grp-r (or (egaf-layout-rect app 'mkt-wf-grp-global)
                            (egaf-layout-rect app 'mkt-wf-fut)))
                 (add-r (egaf-layout-rect app 'mkt-wf-add-group))
-                (dock-r (egaf-layout-rect app 'mkt-watch-dock-btn))
+                (left-r (egaf-layout-rect app 'mkt-watch-dock-left-btn))
+                (bot-r (egaf-layout-rect app 'mkt-watch-dock-bottom-btn))
                 (exp-r (egaf-layout-rect app 'mkt-watch-expand-btn))
                 (hdr-last-r (egaf-layout-rect app 'mkt-watch-table-sort-last))
                 (hdr-pct-r (egaf-layout-rect app 'mkt-watch-table-sort-pct)))
-            (should (and grp-r add-r dock-r exp-r hdr-last-r hdr-pct-r))
+            (should (and bar-r grp-r add-r left-r bot-r exp-r hdr-last-r hdr-pct-r))
             ;; `+' sits immediately after rightmost visible group tab
             (should (< (- (nth 0 add-r) (+ (nth 0 grp-r) (nth 2 grp-r))) 12.0))
-            ;; `mkt-watch-dock-btn' & `mkt-watch-expand-btn' sit in the left `"标的"' column, well to the left of `"最新"' and `"涨跌"'!
-            (should (< (+ (nth 0 exp-r) (nth 2 exp-r)) (nth 0 hdr-last-r)))
-            (should (< (+ (nth 0 exp-r) (nth 2 exp-r)) (nth 0 hdr-pct-r))))
+            ;; All 3 unified layout icons sit on the group row (`mkt-watch-filter-bar'), to the right of `+'
+            ;; and strictly above the table header row (`hdr-last-r')!
+            (should (> (nth 0 left-r) (+ (nth 0 add-r) (nth 2 add-r))))
+            (should (< (+ (nth 1 exp-r) (nth 3 exp-r)) (nth 1 hdr-last-r))))
           (funcall click-on app 'mkt-watch-expand-btn)
           (should (eq (egaf-get app :watch-maximized) t))
           (let ((wt-r (egaf-layout-rect app 'mkt-watch-table)))
             (should wt-r)
             (should (>= (nth 2 wt-r) 1400.0)))
           (should (egaf-layout-rect app 'mkt-watch-cols-btn))
+          (should (egaf-layout-rect app 'mkt-watch-dock-left-btn))
+          (should (egaf-layout-rect app 'mkt-watch-dock-bottom-btn))
+          (should (egaf-layout-rect app 'mkt-watch-collapse-btn))
           (should-not (egaf-layout-rect app 'mkt-kline-crosshair))
           (let ((txs (funcall lbox-texts (egaf-app-lbox app))))
             (dolist (col-lbl '("涨速" "换手%" "量比" "主力净额" "市盈(动)" "流通值" "所属行业"))
               (should (member col-lbl txs))))
           (should (null (egaf-layout-audit app)))
-          ;; Collapse back via `mkt-watch-collapse-btn'
-          (funcall click-on app 'mkt-watch-collapse-btn)
+          ;; 1-click direct transition from Fullscreen straight to Bottom dock (no popup menu!)
+          (funcall click-on app 'mkt-watch-dock-bottom-btn)
           (should-not (egaf-get app :watch-maximized))
+          (should (eq (egaf-get app :watch-dock) 'bottom))
           (should (egaf-layout-rect app 'mkt-kline-crosshair))
 
-          ;; 2. Bottom-docked Watchlist (`上图下表' `:watch-dock 'bottom') via left sidebar `mkt-watch-dock-btn'
-          (funcall click-on app 'mkt-watch-dock-btn)
-          (should (eq (egaf-get app :watch-dock) 'bottom))
+          ;; 2. Bottom-docked Watchlist (`上图下表' `:watch-dock 'bottom'): verify pure icons & layout
           (egaf-market-api-save-settings app)
           (egaf-refresh app)
           (let ((kl-r (egaf-layout-rect app 'mkt-kline-crosshair))
                 (wb-r (egaf-layout-rect app 'mkt-watch-table))
                 (add-r (egaf-layout-rect app 'mkt-wf-add-group))
-                (cols-r (egaf-layout-rect app 'mkt-watch-cols-btn)))
-            (should kl-r)
-            (should wb-r)
-            (should (and add-r cols-r))
-            ;; Even at 1440px wide, `+' hugs the left group tabs (< 340px), never pushed to far right!
+                (cols-r (egaf-layout-rect app 'mkt-watch-cols-btn))
+                (left-r (egaf-layout-rect app 'mkt-watch-dock-left-btn))
+                (bot-r (egaf-layout-rect app 'mkt-watch-dock-bottom-btn))
+                (exp-r (egaf-layout-rect app 'mkt-watch-expand-btn)))
+            (should (and kl-r wb-r add-r cols-r left-r bot-r exp-r))
+            ;; Even at 1440px wide, `+' hugs the left group tabs (< 340px), and pure icons sit at far right!
             (should (< (nth 0 add-r) 340.0))
             (should (> (nth 0 cols-r) 900.0))
             (should (> (nth 1 wb-r) (nth 1 kl-r))))
@@ -4321,9 +4335,11 @@ process.stdout.write(JSON.stringify({
           (egaf-refresh app)
           (should (null (egaf-layout-audit app)))
           (should (eq (plist-get (egaf-market--initial-state) :watch-dock) 'bottom))
-          ;; Restore left dock & 1440px
-          (egaf-set app :watch-dock 'left)
+          ;; 1-click direct switch back to Left sidebar via `mkt-watch-dock-left-btn'
           (egfx-configure (egaf-canvas-of app) :width 1440 :height 860)
+          (egaf-refresh app)
+          (funcall click-on app 'mkt-watch-dock-left-btn)
+          (should (eq (egaf-get app :watch-dock) 'left))
           (egaf-refresh app)
 
           ;; 3. Streamlined `Float' mini-window: 8-way invisible frame resize + single-line 24dp bottom bar
@@ -4337,6 +4353,15 @@ process.stdout.write(JSON.stringify({
             (should (egaf-layout-rect fapp 'mkt-float-bottom-bar))
             (dolist (dir '(n s w e nw ne sw se))
               (should (egaf-layout-rect fapp (intern (format "egaf-popup-resize-%s" dir)))))
+            ;; Responsive resize across compact (255x230), standard (364x390), and wide (530x460):
+            ;; zero clipping, intact borders/buttons, and progressive columns (`代码', `换手%')!
+            (dolist (dims '((255 . 230) (310 . 300) (364 . 390) (530 . 460)))
+              (egaf-popup-resize egaf-market-ui--float-popup (car dims) (cdr dims))
+              (should (null (egaf-layout-audit fapp)))
+              (should (egaf-layout-rect fapp 'mkt-float-close)))
+            (let ((txs-wide (funcall lbox-texts (egaf-app-lbox fapp))))
+              (should (member "代码" txs-wide))
+              (should (member "换手%" txs-wide)))
             ;; Persist custom Float size & bottom slot mode
             (egaf-set app :float-size '(412 . 468))
             (egaf-set app :float-bottom-slot 'radar)
@@ -4373,9 +4398,10 @@ process.stdout.write(JSON.stringify({
           (should (>= (length (egaf-get app :radar-items)) 5))
           (should (null (egaf-layout-audit app)))
 
-          ;; 5. First-Class `盘后数据下载中心' Modal (top toolbar `下载' + `选股' `盘后下载' + atomic scrim)
-          (should (egaf-layout-rect app 'mkt-btn-download))
-          (funcall click-on app 'mkt-btn-download)
+          ;; 5. Tongdaxin-Grade `盘后数据下载与本地数据维护中心' (opened from bottom statusbar `mkt-sb-data-btn'
+          ;;    + `选股' `mkt-scr-download-btn' + `设置' + `b' key, with 5 categories & sync watermarks)
+          (should (egaf-layout-rect app 'mkt-sb-data-btn))
+          (funcall click-on app 'mkt-sb-data-btn)
           ;; Scrim MUST be mounted & flushed synchronously on the exact same turn (0ms lag)!
           (should (assq :popup-scrim (egaf-app-overlays app)))
           (should-not (egaf-app-dirty app))
@@ -4385,10 +4411,18 @@ process.stdout.write(JSON.stringify({
               (should (egaf-live-p papp))
               (egaf-refresh papp)
               (should (null (egaf-layout-audit papp)))
+              (dolist (dsk '(mkt-dl-ds-daily mkt-dl-ds-min5_60 mkt-dl-ds-min1_intra
+                             mkt-dl-ds-f9_finance mkt-dl-ds-market_review))
+                (should (egaf-layout-rect papp dsk)))
+              (funcall click-on papp 'mkt-dl-ds-market_review)
+              (should (member "market_review" (egaf-get app :data-sync-datasets)))
+              (funcall click-on papp 'mkt-dl-span-3y)
+              (should (equal (egaf-get app :data-sync-span) "3y"))
               (funcall click-on papp 'mkt-dl-scope-core_indices)
               (should (equal (egaf-get app :data-sync-scope) "core_indices"))
               (funcall click-on papp 'mkt-dl-start-btn)
               (should-not (egaf-get app :data-sync-running))
+              (should (egaf-get app :data-sync-last-result))
               (funcall click-on papp 'mkt-dl-close)))
           (should-not (egaf-popup-active))
           (should-not (assq :popup-scrim (egaf-app-overlays app)))

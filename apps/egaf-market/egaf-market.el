@@ -413,6 +413,7 @@ runtime (`M-x egaf-nodejs-install')."
                          pe_ttm pb roe float_cap total_cap
                          chg_5d ytd_pct industry in_watchlist)))
          (auto-sync (egaf-market--saved-bool saved :auto_sync_data t))
+         (post-remind (egaf-market--saved-bool saved :post_market_remind t))
          (s-adj (let ((raw (plist-get saved :adj)))
                   (if (equal raw "") "none" raw)))
          (adj (if (member s-adj '("qfq" "none" "hfq")) s-adj "qfq"))
@@ -635,10 +636,16 @@ runtime (`M-x egaf-nodejs-install')."
           :float-open nil
           :view-mode 'workstation
           :auto-sync-data auto-sync
+          :post-market-remind post-remind
           :data-sync-status nil
           :data-sync-running nil
           :data-sync-progress nil
           :data-sync-scope "watchlist"
+          :data-sync-datasets '("daily" "min5_60" "f9_finance")
+          :data-sync-span "incremental"
+          :data-sync-force nil
+          :data-sync-last-result nil
+          :data-sync-reminded-date nil
           :f1-loading nil
           :f1-data nil
           :f5-loading nil

@@ -79,6 +79,12 @@
 (defvar egaf--popup-minibuffer-restore-timer nil
   "Zero-delay timer restoring modal `egaf-popup' frames after minibuffer exit.")
 
+(defvar egaf--popup-in-position-frame nil
+  "Non-nil while `egaf--popup-position-frame' is programmatically sizing a frame.")
+
+(defvar egaf--popup-resize-specs (make-hash-table :test #'eq :weakness 'key)
+  "Weak table mapping resizable `egaf-popup' handles to perimeter resize specs.")
+
 (defconst egaf--popup-default-edit-keys
   '(("DEL" . "DEL")
     ("<backspace>" . "DEL")
@@ -418,7 +424,10 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
              (y (nth 1 geom))
              (w (nth 2 geom))
              (h (nth 3 geom))
+             (egaf--popup-in-position-frame t)
              (frame-resize-pixelwise t))
+        (unless (eq (frame-parameter frame 'frame-resize-pixelwise) t)
+          (ignore-errors (set-frame-parameter frame 'frame-resize-pixelwise t)))
         (set-frame-size frame w h t)
         ;; Never force synchronous `(redisplay t)' here on macOS NS (`ns'):
         ;; `set-frame-size' / `make-frame' opens an implicit AppKit
@@ -439,10 +448,14 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                  ;; frame dimensions (e.g. `637x480'), leaving a stale right/bottom
                  ;; framebuffer strip on wider popups.
                  (cw (max 1 (round w)))
-                 (ch (max 1 (round h))))
-            (setf (egaf-app-cached-scale app) sc
-                  (egaf-app-width app) (/ (float cw) sc)
-                  (egaf-app-height app) (/ (float ch) sc))
+                 (ch (max 1 (round h)))
+                 (dw (/ (float cw) sc))
+                 (dh (/ (float ch) sc)))
+            (setf (egaf-popup-width popup) (round dw)
+                  (egaf-popup-height popup) (round dh)
+                  (egaf-app-cached-scale app) sc
+                  (egaf-app-width app) dw
+                  (egaf-app-height app) dh)
             (when (and cv (fboundp 'egfx-configure))
               (ignore-errors (egfx-configure cv :width cw :height ch)))))
         (let ((cur (frame-position frame)))
@@ -640,14 +653,65 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
             (egaf-refresh app)))))))
 
 (defun egaf--popup-on-frame-size-change (frame)
-  "Keep corner-anchored modeless `egaf-popup' frames aligned when FRAME resizes."
-  (dolist (pop egaf--popup-stack)
-    (when (and (egaf-popup-live-p pop)
-               (egaf-popup-modeless pop)
-               (eq (egaf-popup-parent-frame pop) frame)
-               (egaf-popup-frame pop)
-               (frame-live-p (egaf-popup-frame pop)))
-      (egaf--popup-position-frame pop (egaf-popup-source-window pop)))))
+  "Synchronize `egaf-popup' surfaces on OS child-frame or parent-frame resize."
+  (unless egaf--popup-in-position-frame
+    (dolist (pop egaf--popup-stack)
+      (when (and (egaf-popup-live-p pop)
+                 (egaf-popup-frame pop)
+                 (frame-live-p (egaf-popup-frame pop)))
+        (cond
+         ;; 1. Child-frame itself was resized directly by OS / AppKit / WM:
+         ;;    immediately re-fit canvas & responsive layout 1:1 to `frame'
+         ;;    so borders and columns never clip or drift!
+         ((eq (egaf-popup-frame pop) frame)
+          (let* ((app (egaf-popup-app pop))
+                 (cv (and (egaf-live-p app) (egaf-canvas-of app)))
+                 (parent (egaf-popup-parent-frame pop))
+                 (sc (max 0.25 (float (or (and app (egaf-app-effective-scale app))
+                                          (egaf-scale parent)
+                                          1.0))))
+                 (ie (ignore-errors (frame-edges frame 'inner-edges)))
+                 (fw (max 1 (if (and ie (> (- (nth 2 ie) (nth 0 ie)) 0))
+                                (- (nth 2 ie) (nth 0 ie))
+                              (frame-pixel-width frame))))
+                 (fh (max 1 (if (and ie (> (- (nth 3 ie) (nth 1 ie)) 0))
+                                (- (nth 3 ie) (nth 1 ie))
+                              (frame-pixel-height frame))))
+                 (cv-sz (and cv (egfx-canvas-size cv)))
+                 (cur-cw (or (car-safe cv-sz) 0))
+                 (cur-ch (or (cdr-safe cv-sz) 0)))
+            (when (or (> (abs (- fw cur-cw)) 1)
+                      (> (abs (- fh cur-ch)) 1))
+              (let* ((dw (/ (float fw) sc))
+                     (dh (/ (float fh) sc))
+                     (nw (round dw))
+                     (nh (round dh))
+                     (fpos (ignore-errors (frame-position frame)))
+                     (sp (gethash pop egaf--popup-resize-specs))
+                     (on-rz (plist-get sp :on-resize)))
+                (setf (egaf-popup-width pop) nw
+                      (egaf-popup-height pop) nh)
+                (when (and (consp fpos)
+                           (numberp (car fpos))
+                           (numberp (cdr fpos))
+                           (consp (egaf-popup-placement pop)))
+                  (setf (egaf-popup-placement pop) fpos))
+                (egfx-with-sync-inhibited
+                  (when (egaf-live-p app)
+                    (setf (egaf-app-cached-scale app) sc
+                          (egaf-app-width app) dw
+                          (egaf-app-height app) dh)
+                    (when (and cv (fboundp 'egfx-configure))
+                      (ignore-errors (egfx-configure cv :width fw :height fh)))
+                    (egaf-refresh app))
+                  (when (fboundp 'egfx-refresh)
+                    (egfx-refresh)))
+                (when (functionp on-rz)
+                  (funcall on-rz pop nw nh (egaf-popup-placement pop) 'end))))))
+         ;; 2. Parent Emacs frame resized: keep corner-anchored modeless float aligned
+         ((and (egaf-popup-modeless pop)
+               (eq (egaf-popup-parent-frame pop) frame))
+          (egaf--popup-position-frame pop (egaf-popup-source-window pop))))))))
 
 (add-hook 'window-size-change-functions #'egaf--popup-on-frame-size-change)
 (add-hook 'egaf-scale-change-hook #'egaf--popup-on-scale-change)
@@ -688,9 +752,6 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
 
 (defvar egaf--popup-scrim-timers (make-hash-table :test #'eq :weakness 'key)
   "Legacy weak table retained for cleanup compatibility.")
-
-(defvar egaf--popup-resize-specs (make-hash-table :test #'eq :weakness 'key)
-  "Weak table mapping resizable `egaf-popup' handles to perimeter resize specs.")
 
 (defun egaf--popup-flush-scrim-now (scrim)
   "Flush SCRIM app's GPU scene synchronously inside an active sync batch."
@@ -737,8 +798,7 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                                   (sc (max 0.5 (egaf-scale parent (egaf-app-scale-spec papp)))))
                              (pcase phase
                                ('start
-                                (let* ((mpos (ignore-errors (mouse-absolute-pixel-position)))
-                                       (fpos (if (and (framep cframe) (frame-live-p cframe))
+                                (let* ((fpos (if (and (framep cframe) (frame-live-p cframe))
                                                  (frame-position cframe)
                                                '(0 . 0)))
                                        (w0 (float (egaf-popup-width popup)))
@@ -748,33 +808,43 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                                               (round (* w0 sc))))
                                        (ph0 (if (and (framep cframe) (frame-live-p cframe))
                                                 (frame-pixel-height cframe)
-                                              (round (* h0 sc)))))
+                                              (round (* h0 sc))))
+                                       (sx0 (float (or (plist-get ev :start-x)
+                                                       (plist-get ev :x) 0.0)))
+                                       (sy0 (float (or (plist-get ev :start-y)
+                                                       (plist-get ev :y) 0.0))))
                                   (setcar drag-state
-                                          (list w0 h0 (car fpos) (cdr fpos) pw0 ph0
-                                                (car-safe mpos) (cdr-safe mpos)))))
+                                          (list w0 h0 (car fpos) (cdr fpos) pw0 ph0 sx0 sy0))))
                                ((or 'move 'end)
-                                (let* ((anc (or (car drag-state)
+                                (let* ((cur-fpos (and (framep cframe) (frame-live-p cframe)
+                                                      (frame-position cframe)))
+                                       (anc (or (car drag-state)
                                                 (list (float (egaf-popup-width popup))
                                                       (float (egaf-popup-height popup))
-                                                      0 0
+                                                      (or (car-safe cur-fpos) 0)
+                                                      (or (cdr-safe cur-fpos) 0)
                                                       (round (* (egaf-popup-width popup) sc))
                                                       (round (* (egaf-popup-height popup) sc))
-                                                      nil nil)))
+                                                      (plist-get ev :start-x)
+                                                      (plist-get ev :start-y))))
                                        (w0 (nth 0 anc)) (h0 (nth 1 anc))
                                        (fx0 (nth 2 anc)) (fy0 (nth 3 anc))
                                        (pw0 (nth 4 anc)) (ph0 (nth 5 anc))
                                        (sx0 (nth 6 anc)) (sy0 (nth 7 anc))
-                                       (mpos (ignore-errors (mouse-absolute-pixel-position)))
-                                       (use-abs (and (numberp sx0) (numberp sy0)
-                                                     (numberp (car-safe mpos))
-                                                     (numberp (cdr-safe mpos))
-                                                     (or (/= (car mpos) sx0)
-                                                         (/= (cdr mpos) sy0))))
-                                       (dw (if use-abs
-                                               (/ (float (- (car mpos) sx0)) sc)
+                                       (ex (plist-get ev :x))
+                                       (ey (plist-get ev :y))
+                                       (cfx (if (consp cur-fpos) (car cur-fpos) fx0))
+                                       (cfy (if (consp cur-fpos) (cdr cur-fpos) fy0))
+                                       ;; Exact parent-frame screen displacement in dp using
+                                       ;; hardware canvas event coordinates + live frame shift
+                                       ;; (zero `mouse-absolute-pixel-position' desync!).
+                                       (dw (if (and (numberp ex) (numberp sx0))
+                                               (+ (- (float ex) (float sx0))
+                                                  (/ (float (- cfx fx0)) sc))
                                              (float (or (plist-get ev :dx) 0.0))))
-                                       (dh (if use-abs
-                                               (/ (float (- (cdr mpos) sy0)) sc)
+                                       (dh (if (and (numberp ey) (numberp sy0))
+                                               (+ (- (float ey) (float sy0))
+                                                  (/ (float (- cfy fy0)) sc))
                                              (float (or (plist-get ev :dy) 0.0))))
                                        (raw-w (cond (east-p (+ w0 dw))
                                                     (west-p (- w0 dw))
@@ -795,7 +865,9 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                                   (when (eq phase 'end)
                                     (setcar drag-state nil))
                                   (when (functionp on-rz)
-                                    (funcall on-rz popup nw nh
+                                    (funcall on-rz popup
+                                             (egaf-popup-width popup)
+                                             (egaf-popup-height popup)
                                              (egaf-popup-placement popup) phase))))))))
                        pos-props)))))
             (egaf-zstack :key 'egaf-popup-rz-host :width 'fill :height 'fill

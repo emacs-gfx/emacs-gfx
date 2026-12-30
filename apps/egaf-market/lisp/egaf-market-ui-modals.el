@@ -2126,7 +2126,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                             (egaf-batch
                               (egaf-set app :tab 'terminal)
                               (egaf-set app :watch-maximized t)))))
-             :description "看盘中也可点击自选「涨跌」旁的 ⤢ 按钮（或按 Z）一键全屏展开 18 列通达信报价网格，右键 ⤢ 快速切换停靠槽位"
+             :description "看盘中自选分组行最右侧提供统一的 3 枚停靠与全屏图标（靠左 / 靠底 / 全屏多列，快捷键 Z），三种形态一键直达切换"
              :style st))
           (egaf-ui-settings-row
            "看盘左右侧栏默认显隐"
@@ -2270,8 +2270,15 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                     "停止下载" :id 'mkt-set-sync-cancel :variant 'danger :size 'xs
                     :on-click (lambda (_e)
                                 (egaf-market-api-data-sync-cancel app))))
-                 (egaf-ui-button "下载中心…" :id 'mkt-set-open-dl-modal :variant 'secondary :size 'xs
+                 (egaf-ui-button "数据维护中心…" :id 'mkt-set-open-dl-modal :variant 'secondary :size 'xs
                               :on-click (lambda (_e) (egaf-market-ui-open-data-download app)))
+                 (egaf-market-ui--chip
+                  "收盘提醒" :id 'mkt-set-post-remind :st st
+                  :active (egaf-get app :post-market-remind t) :filled-idle t :dot t
+                  :height 24.0 :pad-x 8.0 :radius 4.5 :font-size 10.5
+                  :on-click (lambda (_e)
+                              (egaf-update app :post-market-remind #'not)
+                              (egaf-market-api-save-settings app)))
                  (egaf-market-ui--chip
                   "自动补全" :id 'mkt-set-auto-sync :st st
                   :active auto-sync :filled-idle t :dot t
@@ -3302,10 +3309,105 @@ INITIAL-MODE selects `import' (default) or `export'."
                                (egaf-popup-close (egaf-popup-active)))))))))))))))))))
 
 
-;;;; Centered GPU Post-Market Data Download & Local SQLite Warehouse Modal
+;;;; Centered GPU Post-Market Data Download & Local SQLite Warehouse Center (Tongdaxin Standard)
+
+(defun egaf-market-ui--dl-checkbox-icon (checked-p st)
+  "Render crisp `15x15' vector checkbox for the Data Download Center."
+  (let ((acc (egaf-style-get st :accent))
+        (brd (egaf-style-get st :border-strong)))
+    (egaf-box :width 15.0 :height 15.0 :radius 3.5 :flex-shrink 0.0
+              :align 'center :justify 'center
+              :bg (when checked-p acc)
+              :border (unless checked-p (list 1.4 brd))
+      (when checked-p
+        (egaf-vector
+         :width 10.0 :height 10.0 :view-box 'pixel :pointer-events 'none
+         :render
+         (lambda (_w _h)
+           (list (list :line :x1 1.8 :y1 5.2 :x2 4.1 :y2 7.6
+                       :stroke "#ffffff" :line-width 1.6)
+                 (list :line :x1 4.1 :y1 7.6 :x2 8.4 :y2 2.4
+                       :stroke "#ffffff" :line-width 1.6))))))))
+
+(defun egaf-market-ui--dl-cat-status (cat-key cat-pl sync-scope exp-ymd st)
+  "Compute `(STATUS-TEXT SUB-TEXT COLOR FRESH-P)' for Tongdaxin dataset CAT-KEY."
+  (let* ((syms (or (plist-get cat-pl :symbols) 0))
+         (rows (or (plist-get cat-pl :rows) 0))
+         (cov-to (or (plist-get cat-pl :coverage_to) ""))
+         (w-syn (or (plist-get cat-pl :watch_synced) 0))
+         (w-tot (or (plist-get cat-pl :watch_total) 0))
+         (up-p (plist-get cat-pl :up_to_date))
+         (ok-col (egaf-style-get st :success))
+         (warn-col (egaf-style-get st :warning))
+         (sec-col (egaf-style-get st :text-secondary))
+         (mut-col (egaf-style-get st :text-muted))
+         (scope-fresh-p
+          (cond
+           ((equal cat-key "daily")
+            (pcase sync-scope
+              ("all_cn" (not (null (plist-get cat-pl :all_ready))))
+              ("core_indices" (not (null (plist-get cat-pl :core_ready))))
+              (_ (not (null up-p)))))
+           ((equal cat-key "market_review")
+            (not (null up-p)))
+           ((equal sync-scope "watchlist")
+            (not (null up-p)))
+           (t
+            (and (> syms (if (equal sync-scope "all_cn") 280 220))
+                 (not (string-empty-p cov-to))
+                 (or (string-empty-p exp-ymd) (not (string< cov-to exp-ymd))))))))
+    (cond
+     ;; 1. Completely fresh for the active scope
+     (scope-fresh-p
+      (list (if (not (string-empty-p cov-to))
+                (format "✓ 已最新 · 至 %s" cov-to)
+              "✓ 今日已同步")
+            (cond ((equal cat-key "market_review")
+                   (format "已归档 %d 份盘后榜单" rows))
+                  ((equal cat-key "f9_finance")
+                   (format "已存 %d 只财务与板块档案" syms))
+                  ((equal sync-scope "watchlist")
+                   (format "%d/%d 只 · %d 根 K 线" w-syn (max w-syn w-tot) rows))
+                  (t
+                   (format "已存 %d 只 · %d 根 K 线" syms rows)))
+            ok-col
+            t))
+     ;; 2. Has local data, but either behind latest trade date or narrower than chosen scope
+     ((> rows 0)
+      (let ((behind-date-p (and (not (string-empty-p cov-to))
+                                (not (string-empty-p exp-ymd))
+                                (string< cov-to exp-ymd))))
+        (list (cond (behind-date-p
+                     (format "待补齐 · 至 %s" cov-to))
+                    ((and (equal sync-scope "watchlist") (> w-tot 0) (< w-syn w-tot))
+                     (format "部分同步 (%d/%d 只)" w-syn w-tot))
+                    ((equal sync-scope "all_cn")
+                     (format "本地已存 %d 只 (待扩全市场)" syms))
+                    ((equal sync-scope "core_indices")
+                     (format "本地已存 %d 只 (待扩核心300)" syms))
+                    ((not (string-empty-p cov-to))
+                     (format "已缓存 · 至 %s" cov-to))
+                    (t "已有部分缓存"))
+              (cond ((equal cat-key "market_review")
+                     (format "已存 %d 份历史榜单" rows))
+                    ((equal cat-key "f9_finance")
+                     (format "已存 %d 只 (自选 %d/%d)" syms w-syn w-tot))
+                    (t
+                     (format "已存 %d 只 · %d 根 K 线" syms rows)))
+              (if behind-date-p warn-col sec-col)
+              nil)))
+     ;; 3. Never downloaded yet
+     (t
+      (list "未下载"
+            (pcase cat-key
+              ("market_review" "勾选后归档当日板块与龙虎榜")
+              ("f9_finance" "勾选后落盘财务、股本与行业概念")
+              (_ "本地尚无该周期离线序列"))
+            mut-col
+            nil)))))
 
 (defun egaf-market-ui-open-data-download (app)
-  "Open centered EGAF GPU Post-Market Data Download & Warehouse Center on APP."
+  "Open Tongdaxin-style Post-Market Data Download & Maintenance Center."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (mock-p (and client (egaf-market-client-mock-p client)))
@@ -3325,8 +3427,11 @@ INITIAL-MODE selects `import' (default) or `export'."
              :style-overrides ovr
              :backend (when (or mock-p (egaf-market-ui--mock-backend-p app)) 'mock)
              :placement 'center
-             :width 620
-             :height 402
+             :width 696
+             :height 558
+             :resizable t
+             :min-width 580
+             :min-height 504
              :state '(:ready t)
              :keymap
              (lambda (_papp popup)
@@ -3339,158 +3444,319 @@ INITIAL-MODE selects `import' (default) or `export'."
                (let* ((nfont (egaf-market-ui--num-font st))
                       (dbs (egaf-get app :db-stats))
                       (sync-st (egaf-get app :data-sync-status))
+                      (cats (plist-get sync-st :categories))
                       (sync-run (egaf-get app :data-sync-running nil))
                       (sync-prog (egaf-get app :data-sync-progress))
                       (sync-scope (egaf-get app :data-sync-scope "watchlist"))
+                      (checked-ds (or (egaf-get app :data-sync-datasets)
+                                      '("daily" "min5_60" "f9_finance")))
+                      (sync-span (egaf-get app :data-sync-span "incremental"))
+                      (force-p (egaf-get app :data-sync-force nil))
+                      (last-res (egaf-get app :data-sync-last-result))
                       (auto-sync (egaf-get app :auto-sync-data t))
+                      (post-remind (egaf-get app :post-market-remind t))
                       (prog-done (or (plist-get sync-prog :done) 0))
                       (prog-tot (max 1 (or (plist-get sync-prog :total) 1)))
                       (prog-pct (min 100 (max 0 (or (plist-get sync-prog :pct)
                                                     (round (* 100.0 (/ (float prog-done) prog-tot)))))))
                       (prog-sym (or (plist-get sync-prog :symbol) ""))
+                      (prog-phase (or (plist-get sync-prog :phase_label) "行情序列"))
+                      (prog-upd (or (plist-get sync-prog :series_updated) 0))
+                      (prog-skip (or (plist-get sync-prog :skipped_fresh) 0))
+                      (exp-ymd (or (plist-get sync-st :expected_trade_date) ""))
+                      (last-at (or (plist-get sync-st :last_sync_at)
+                                   (plist-get dbs :last_sync_at) ""))
+                      (last-sum (or (plist-get sync-st :last_sync_summary)
+                                    (plist-get dbs :last_sync_summary) ""))
                       (needs-sync (plist-get sync-st :needs_sync))
                       (unsynced-n (or (plist-get sync-st :unsynced_count) 0))
                       (miss-days (or (plist-get sync-st :missing_trade_days) 0))
+                      (target-n (or (plist-get sync-st :target_count)
+                                    (length (egaf-get app :watchlist))))
                       (cached-n (or (plist-get dbs :cached_symbols) 0))
                       (bars-n (or (plist-get dbs :ohlcv_rows) (plist-get dbs :daily_bars_total) 0))
+                      (f9-n (or (plist-get dbs :f9_entries) 0))
+                      (ds-n (or (plist-get dbs :dataset_entries) 0))
                       (size-kb (or (plist-get dbs :size_kb) 0.0))
                       (cov-from (or (plist-get dbs :coverage_from) ""))
                       (cov-to (or (plist-get dbs :coverage_to) ""))
-                      (scopes '(("watchlist"
-                                 "自选与持仓多周期"
-                                 "同步全部自选股、实盘持仓与顶部指数的日K / 周K / 月K 与 5分 / 15分 / 60分 K 线")
-                                ("core_indices"
-                                 "沪深核心 300 股日线"
-                                 "批量下载高流动性核心 300 股前复权日线，扩充本地形态选股与策略回测样本池")
-                                ("all_cn"
-                                 "全市场 A 股日线 (5000+ 只)"
-                                 "全量下载沪深北 A 股日线至本地 SQLite，水位线秒跳已对齐标的，支持随时停止与断点续传"))))
+                      (dataset-specs
+                       '(("daily"
+                          "日线与周月季线 (前复权 K 线 + 除权因子)"
+                          "支撑长中线趋势看盘、均线/MACD/筹码峰计算、离线技术形态选股与策略回测")
+                         ("min5_60"
+                          "5 分钟 / 15 分钟 / 60 分钟周期 K 线"
+                          "支撑波段买卖点、60 分钟级别背离与多周期共振分析，看盘切换周期零等待")
+                         ("min1_intra"
+                          "1 分钟高频 K 线与近 5 日分时线"
+                          "支撑日内超短复盘、5 日分时连看与分时放量突破细节回放")
+                         ("f9_finance"
+                          "F9 专业财务、股本除权与行业概念板块"
+                          "对应通达信专业财务包：ROE/营收净利/十大股东/总股本流通盘/所属一二三级行业与概念")
+                         ("market_review"
+                          "行业概念板块排行、涨跌分布与龙虎榜归档"
+                          "归档当日全市场板块资金流、涨跌停连板梯队、龙虎榜席位与主力异动快照")))
+                      (checked-statuses
+                       (mapcar
+                        (lambda (dk)
+                          (egaf-market-ui--dl-cat-status
+                           dk (plist-get cats (intern (concat ":" dk)))
+                           sync-scope exp-ymd st))
+                        checked-ds))
+                      (all-checked-fresh
+                       (and (consp checked-ds)
+                            (equal sync-span "incremental")
+                            (cl-every (lambda ( quad) (nth 3 quad)) checked-statuses))))
                  (egaf-vstack :width 'fill :height 'fill
                               :bg (egaf-style-get st :surface)
                               :border (list 1.0 (egaf-style-get st :border-strong))
                               :radius 8.0 :overflow 'hidden
-                   ;; Header
+                   ;; 1. Header with crystal-clear sync watermark status
                    (egaf-hstack :width 'fill :height 42.0 :padding '(0 14)
                                 :justify 'between :align 'center
                                 :bg (egaf-style-get st :surface-chrome)
                                 :border-bottom (list 1.0 (egaf-style-get st :border))
                      (egaf-hstack :gap 8.0 :align 'center
-                       (egaf-text "盘后数据下载与本地 SQLite 行情仓" :size 13.0 :weight 'bold
+                       (egaf-text "盘后数据下载与本地数据维护中心" :size 13.0 :weight 'bold
                                   :color (egaf-style-get st :text))
                        (egaf-market-ui--meta-sep st 11.0)
-                       (egaf-text (cond (sync-run (format "正在下载 %d%%" prog-pct))
-                                        (needs-sync (format "差 %d 个交易日 (%d 只待补齐)" miss-days unsynced-n))
-                                        (t "已对齐最新交易日"))
-                                  :size 10.5 :font nfont :weight 'medium
-                                  :color (cond (sync-run (egaf-style-get st :accent))
-                                               (needs-sync (egaf-style-get st :warning))
-                                               (t (egaf-style-get st :text-secondary)))))
+                       (egaf-text
+                        (cond (sync-run
+                               (format "正在同步 %d%% · %s" prog-pct prog-phase))
+                              (all-checked-fresh
+                               (format "✓ 所选数据已同步至 %s"
+                                       (if (string-empty-p exp-ymd) "最新交易日" exp-ymd)))
+                              (needs-sync
+                               (format "自选差 %d 个交易日 (%d 只待补齐)" (max 1 miss-days) unsynced-n))
+                              ((not (string-empty-p exp-ymd))
+                               (format "基准交易日 %s" exp-ymd))
+                              (t "SQLite WAL 永久离线行情仓"))
+                        :size 10.5 :font nfont :weight 'medium
+                        :color (cond (sync-run (egaf-style-get st :accent))
+                                     (all-checked-fresh (egaf-style-get st :success))
+                                     (needs-sync (egaf-style-get st :warning))
+                                     (t (egaf-style-get st :text-secondary)))))
                      (egaf-ui-button "关闭 ESC" :id 'mkt-dl-close :variant 'ghost :size 'xs
                                   :on-click (lambda (_e)
                                               (when-let* ((p (egaf-popup-active)))
                                                 (egaf-popup-close p)))))
-                   ;; Read-only Warehouse Summary Strip (Zero button fills/borders on metrics)
-                   (egaf-hstack :width 'fill :height 36.0 :padding '(0 14) :gap 10.0 :align 'center
+                   ;; 2. Read-Only Local Warehouse Inventory Strip (zero button fills on metrics)
+                   (egaf-hstack :width 'fill :height 32.0 :padding '(0 14) :gap 8.0 :align 'center
                                 :bg (egaf-style-get st :bg-subtle)
                                 :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                     (egaf-text (format "已缓存标的 %d 只" cached-n)
-                                :size 10.5 :font nfont :weight 'medium
+                     (egaf-text (format "K 线标的 %d 只" cached-n)
+                                :size 10.2 :font nfont :weight 'medium
                                 :color (egaf-style-get st :text))
-                     (egaf-market-ui--meta-sep st 10.5)
-                     (egaf-text (format "永久 K 线 %d 根" bars-n)
-                                :size 10.5 :font nfont :weight 'medium
+                     (egaf-market-ui--meta-sep st 9.5)
+                     (egaf-text (format "总 K 线 %d 根" bars-n)
+                                :size 10.2 :font nfont
+                                :color (egaf-style-get st :text-secondary))
+                     (egaf-market-ui--meta-sep st 9.5)
+                     (egaf-text (format "F9 财务 %d 只" f9-n)
+                                :size 10.2 :font nfont
+                                :color (egaf-style-get st :text-secondary))
+                     (egaf-market-ui--meta-sep st 9.5)
+                     (egaf-text (format "榜单归档 %d 份" ds-n)
+                                :size 10.2 :font nfont
                                 :color (egaf-style-get st :text-secondary))
                      (when (and (not (string-empty-p cov-from)) (not (string-empty-p cov-to)))
                        (list
-                        (egaf-market-ui--meta-sep st 10.5)
+                        (egaf-market-ui--meta-sep st 9.5)
                         (egaf-text (format "%s ~ %s" cov-from cov-to)
-                                   :size 10.2 :font nfont
+                                   :size 10.0 :font nfont
                                    :color (egaf-style-get st :text-muted))))
                      (egaf-spacer)
                      (egaf-text (if (> size-kb 1024.0)
-                                    (format "%.1f MB" (/ size-kb 1024.0))
-                                  (format "%.0f KB" size-kb))
-                                :size 10.2 :font nfont
+                                    (format "占用 %.1f MB" (/ size-kb 1024.0))
+                                  (format "占用 %.0f KB" size-kb))
+                                :size 10.0 :font nfont
                                 :color (egaf-style-get st :text-muted)))
-                   ;; 3 Selectable Scope Cards + Live Progress
-                   (egaf-vstack :width 'fill :flex 1.0 :padding '(12 14) :gap 9.0
-                     (egaf-text "选择盘后下载范围（历史收盘数据落盘后永久有效，后续翻看与形态选股 0 网络直读）："
-                                :size 10.8 :color (egaf-style-get st :text-secondary))
-                     (mapcar
-                      (lambda (sc-spec)
-                        (let* ((sk (nth 0 sc-spec))
-                               (stitle (nth 1 sc-spec))
-                               (sdesc (nth 2 sc-spec))
-                               (sel-p (equal sync-scope sk)))
-                          (egaf-hstack :key (format "dl-sc-%s" sk)
-                                       :id (intern (format "mkt-dl-scope-%s" sk))
-                                       :width 'fill :padding '(10 12) :gap 10.0 :radius 6.0
-                                       :align 'center :cursor (if sync-run 'default 'hand)
-                                       :bg (if sel-p
-                                               (egaf-style-get st :surface-selected)
-                                             (egaf-style-get st :surface-2))
-                                       :border (list (if sel-p 1.5 1.0)
-                                                     (if sel-p
-                                                         (egaf-style-get st :accent)
-                                                       (egaf-style-get st :border-subtle)))
-                                       :hover (unless sync-run
-                                                (list :bg (if sel-p
-                                                              (egaf-style-get st :surface-selected)
-                                                            (egaf-style-get st :surface-hover))))
-                                       :on-click (lambda (_e)
-                                                   (unless sync-run
-                                                     (egaf-set app :data-sync-scope sk)))
-                            (egaf-box :width 15.0 :height 15.0 :radius 99.0 :flex-shrink 0.0
-                                      :align 'center :justify 'center
-                                      :border (list 1.5 (if sel-p
-                                                            (egaf-style-get st :accent)
-                                                          (egaf-style-get st :border-strong)))
-                              (when sel-p
-                                (egaf-box :width 7.5 :height 7.5 :radius 99.0
-                                          :bg (egaf-style-get st :accent))))
-                            (egaf-vstack :flex 1.0 :gap 2.5
-                              (egaf-text stitle :size 12.0 :weight 'bold
-                                         :color (egaf-style-get st :text))
-                              (egaf-text sdesc :size 10.3
-                                         :color (egaf-style-get st :text-secondary) :wrap t)))))
-                      scopes)
-                     (egaf-spacer)
-                     ;; Live Progress Bar Area
+                   ;; 3. Scope & Time-Span Selector Strip (Tongdaxin 品种范围 × 时间跨度)
+                   (egaf-vstack :width 'fill :padding '(8 14) :gap 6.0
+                                :bg (egaf-style-get st :surface)
+                                :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                     (egaf-hstack :width 'fill :gap 6.0 :align 'center
+                       (egaf-text "下载品种" :size 10.5 :weight 'medium :width 54.0
+                                  :color (egaf-style-get st :text-muted))
+                       (cl-loop
+                        for pair in `(("watchlist"    . ,(format "自选与持仓 (%d只)" (max 1 target-n)))
+                                      ("core_indices" . "沪深核心 300 股 + 主流 ETF")
+                                      ("all_cn"       . "全市场沪深京 A 股 (5300+只)"))
+                        collect
+                        (let ((sk (car pair))
+                              (slbl (cdr pair)))
+                          (egaf-market-ui--chip
+                           slbl :id (intern (format "mkt-dl-scope-%s" sk))
+                           :st st :active (equal sync-scope sk) :filled-idle t
+                           :height 23.0 :pad-x 9.0 :radius 4.5 :font-size 10.5
+                           :on-click
+                           (lambda (_e)
+                             (unless sync-run
+                               (egaf-batch
+                                 (egaf-set app :data-sync-scope sk)
+                                 (cond
+                                  ((and (equal sk "all_cn")
+                                        (equal (egaf-untracked (egaf-get app :data-sync-datasets))
+                                               '("daily" "min5_60" "f9_finance")))
+                                   (egaf-set app :data-sync-datasets '("daily")))
+                                  ((and (equal sk "watchlist")
+                                        (equal (egaf-untracked (egaf-get app :data-sync-datasets))
+                                               '("daily")))
+                                   (egaf-set app :data-sync-datasets
+                                             '("daily" "min5_60" "f9_finance")))))))))))
+                     (egaf-hstack :width 'fill :gap 6.0 :align 'center
+                       (egaf-text "时间跨度" :size 10.5 :weight 'medium :width 54.0
+                                  :color (egaf-style-get st :text-muted))
+                       (cl-loop
+                        for pair in '(("incremental" . "智能增量补齐 (秒跳已最新)")
+                                      ("1y"          . "近 1 年")
+                                      ("3y"          . "近 3 年")
+                                      ("all"         . "上市以来全量"))
+                        collect
+                        (let ((spk (car pair))
+                              (splbl (cdr pair)))
+                          (egaf-market-ui--chip
+                           splbl :id (intern (format "mkt-dl-span-%s" spk))
+                           :st st :active (equal sync-span spk) :filled-idle t
+                           :height 22.0 :pad-x 8.5 :radius 4.0 :font-size 10.2
+                           :on-click (lambda (_e)
+                                       (unless sync-run
+                                         (egaf-set app :data-sync-span spk))))))
+                       (egaf-spacer)
+                       (egaf-market-ui--chip
+                        "强制重下修复" :id 'mkt-dl-force-toggle
+                        :st st :active force-p :gold force-p
+                        :height 22.0 :pad-x 7.5 :radius 4.0 :font-size 10.0
+                        :tooltip "忽略本地水位线重新拉取并覆盖重算前复权因子"
+                        :on-click (lambda (_e)
+                                    (unless sync-run
+                                      (egaf-update app :data-sync-force #'not))))))
+                   ;; 4. 5 Checkable Tongdaxin Data Categories with Per-Row Sync Watermarks
+                   (egaf-scroll :id 'mkt-dl-cat-scroll :scroll-id 'mkt-dl-cat-scroll
+                                :width 'fill :flex 1.0
+                     (egaf-vstack :width 'fill :padding '(8 14) :gap 6.0
+                       (mapcar
+                        (lambda (spec)
+                          (let* ((dk (nth 0 spec))
+                                 (dtitle (nth 1 spec))
+                                 (ddesc (nth 2 spec))
+                                 (on-p (not (null (member dk checked-ds))))
+                                 (cat-pl (plist-get cats (intern (concat ":" dk))))
+                                 (quad (egaf-market-ui--dl-cat-status
+                                        dk cat-pl sync-scope exp-ymd st))
+                                 (st-main (nth 0 quad))
+                                 (st-sub (nth 1 quad))
+                                 (st-col (nth 2 quad)))
+                            (egaf-hstack :key (format "dl-ds-%s" dk)
+                                         :id (intern (format "mkt-dl-ds-%s" dk))
+                                         :width 'fill :padding '(7 11) :gap 10.0 :radius 5.5
+                                         :align 'center :cursor (if sync-run 'default 'hand)
+                                         :bg (if on-p
+                                                 (egaf-style-get st :surface-2)
+                                               (egaf-style-get st :bg-subtle))
+                                         :border (list 1.0 (if on-p
+                                                               (egaf-style-get st :border-strong)
+                                                             (egaf-style-get st :border-subtle)))
+                                         :hover (unless sync-run
+                                                  (list :bg (egaf-style-get st :surface-hover)))
+                                         :on-click
+                                         (lambda (_e)
+                                           (unless sync-run
+                                             (let* ((cur (or (egaf-untracked (egaf-get app :data-sync-datasets))
+                                                             '("daily")))
+                                                    (nxt (if (member dk cur)
+                                                             (if (> (length cur) 1)
+                                                                 (remove dk cur)
+                                                               cur)
+                                                           (cl-remove-if-not
+                                                            (lambda (k) (or (equal k dk) (member k cur)))
+                                                            '("daily" "min5_60" "min1_intra"
+                                                              "f9_finance" "market_review")))))
+                                               (egaf-set app :data-sync-datasets nxt))))
+                              (egaf-market-ui--dl-checkbox-icon on-p st)
+                              (egaf-vstack :flex 1.0 :gap 1.5 :overflow 'hidden
+                                (egaf-text dtitle :size 11.5 :weight 'bold
+                                           :color (if on-p
+                                                      (egaf-style-get st :text)
+                                                    (egaf-style-get st :text-secondary))
+                                           :ellipsis t)
+                                (egaf-text ddesc :size 9.9
+                                           :color (egaf-style-get st :text-muted) :ellipsis t))
+                              ;; Right-aligned read-only watermark & local count (zero fake button box!)
+                              (egaf-vstack :align 'end :gap 1.5 :flex-shrink 0.0
+                                (egaf-text st-main :size 10.5 :font nfont :weight 'bold
+                                           :color st-col :ellipsis nil)
+                                (egaf-text st-sub :size 9.6 :font nfont
+                                           :color (egaf-style-get st :text-muted) :ellipsis nil)))))
+                        dataset-specs)))
+                   ;; 5. Live Progress Bar OR Persistent Last-Download Completion Receipt
+                   (egaf-box :width 'fill :padding '(7 14)
+                             :bg (egaf-style-get st :bg-subtle)
+                             :border-top (list 1.0 (egaf-style-get st :border-subtle))
                      (if sync-run
-                         (egaf-vstack :width 'fill :gap 5.0 :padding '(6 10) :radius 5.0
-                                      :bg (egaf-style-get st :bg-subtle)
-                                      :border (list 1.0 (egaf-style-get st :border-subtle))
+                         (egaf-vstack :width 'fill :gap 4.5
                            (egaf-hstack :width 'fill :justify 'between :align 'center
-                             (egaf-text (if sync-prog
-                                            (format "正在并发下载 %d / %d 只 (%d%%) · %s"
-                                                    prog-done prog-tot prog-pct prog-sym)
-                                          "正在扫描本地水位线并准备增量批次…")
-                                        :size 10.5 :font nfont :weight 'medium
-                                        :color (egaf-style-get st :text))
-                             (egaf-text "关闭窗口后仍可在后台继续下载"
-                                        :size 9.8 :color (egaf-style-get st :text-muted)))
-                           (egaf-hstack :width 'fill :height 6.5 :radius 3.0 :overflow 'hidden
+                             (egaf-text
+                              (if sync-prog
+                                  (format "[%s] %d / %d (%d%%) · %s · 已更新 %d 项 · 秒跳已最新 %d 项"
+                                          prog-phase prog-done prog-tot prog-pct prog-sym prog-upd prog-skip)
+                                "正在扫描本地 SQLite 水位线并构建增量队列…")
+                              :size 10.2 :font nfont :weight 'medium
+                              :color (egaf-style-get st :text) :ellipsis t)
+                             (egaf-text "关闭后仍在后台继续，底栏实时显示进度"
+                                        :size 9.6 :color (egaf-style-get st :text-muted)
+                                        :flex-shrink 0.0))
+                           (egaf-hstack :width 'fill :height 6.0 :radius 3.0 :overflow 'hidden
                                         :bg (egaf-style-get st :track)
                              (egaf-box :flex (max 0.02 (/ (float prog-pct) 100.0))
                                        :height 'fill :bg (egaf-style-get st :accent))
                              (egaf-box :flex (max 0.001 (- 1.0 (/ (float prog-pct) 100.0)))
                                        :height 'fill)))
-                       (egaf-text "提示：点击「开始盘后下载」后可随时按 ESC 回到看盘，顶栏「下载」按钮会实时显示进度百分比。"
-                                  :size 10.0 :color (egaf-style-get st :text-muted))))
-                   ;; Footer Action Bar
+                       (let* ((res-txt
+                               (cond
+                                ((and last-res (not (plist-get last-res :cancelled)))
+                                 (format "✓ 本次同步完成 (%s)：共校验 %d 项 · 新增/更新 %d 项 · 自动跳过已最新 %d 项 (耗时 %.1fs)"
+                                         (or (plist-get last-res :synced_at) "刚刚")
+                                         (or (plist-get last-res :synced_symbols) 0)
+                                         (or (plist-get last-res :series_updated) 0)
+                                         (or (plist-get last-res :skipped_fresh) 0)
+                                         (/ (float (or (plist-get last-res :elapsed_ms) 0)) 1000.0)))
+                                ((not (string-empty-p last-sum))
+                                 (format "✓ 上次下载记录：%s" last-sum))
+                                ((not (string-empty-p last-at))
+                                 (format "✓ 上次同步时间：%s · 已落盘的历史收盘数据永久有效，无需重复下载" last-at))
+                                (all-checked-fresh
+                                 "✓ 当前勾选的数据类别均已同步至最新交易日，无需重复下载")
+                                (t
+                                 "提示：历史收盘 K 线与 F9 财务落盘后永久有效；增量补齐仅拉取缺失交易日，已最新标的 0 网络秒跳")))
+                              (res-col (if (or last-res all-checked-fresh (not (string-empty-p last-sum)))
+                                           (egaf-style-get st :success)
+                                         (egaf-style-get st :text-muted))))
+                         (egaf-text res-txt :size 10.0 :font nfont
+                                    :color res-col :ellipsis t))))
+                   ;; 6. Footer Automation Toggles & Primary Action Button
                    (egaf-hstack :width 'fill :height 44.0 :padding '(0 14)
                                 :justify 'between :align 'center
                                 :bg (egaf-style-get st :surface-chrome)
                                 :border-top (list 1.0 (egaf-style-get st :border))
                      (egaf-hstack :gap 6.0 :align 'center
                        (egaf-market-ui--chip
-                        "空闲自动补全" :id 'mkt-dl-auto-sync :st st
+                        "收盘未同步提醒" :id 'mkt-dl-remind-toggle :st st
+                        :active post-remind :filled-idle t :dot t
+                        :height 23.0 :pad-x 8.0 :radius 4.5 :font-size 10.2
+                        :tooltip "每个交易日 15:05 收盘后若本地数据落后则自动提醒"
+                        :on-click (lambda (_e)
+                                    (egaf-update app :post-market-remind #'not)
+                                    (egaf-market-api-save-settings app)))
+                       (egaf-market-ui--chip
+                        "空闲自动补全自选" :id 'mkt-dl-auto-sync :st st
                         :active auto-sync :filled-idle t :dot t
-                        :height 24.0 :pad-x 8.5 :radius 4.5 :font-size 10.5
+                        :height 23.0 :pad-x 8.0 :radius 4.5 :font-size 10.2
+                        :tooltip "启动后在后台静默补齐自选股缺失的日线与分钟线"
                         :on-click (lambda (_e)
                                     (egaf-update app :auto-sync-data #'not)
                                     (egaf-market-api-save-settings app)))
-                       (egaf-ui-button "清理 30 天前临时缓存" :id 'mkt-dl-prune :variant 'ghost :size 'xs
+                       (egaf-ui-button "清理临时缓存" :id 'mkt-dl-prune :variant 'ghost :size 'xs
                                     :disabled sync-run
                                     :on-click (lambda (_e) (egaf-market-api-db-prune app 30))))
                      (egaf-hstack :gap 8.0 :align 'center
@@ -3500,11 +3766,16 @@ INITIAL-MODE selects `import' (default) or `export'."
                           :on-click (lambda (_e) (egaf-market-api-data-sync-cancel app))))
                        (egaf-ui-button
                         (cond (sync-run "后台运行并关闭")
-                              ((equal sync-scope "all_cn") "开始全市场盘后下载")
-                              ((equal sync-scope "core_indices") "开始下载核心 300 股")
-                              (t "开始盘后下载"))
+                              ((and all-checked-fresh (not force-p))
+                               "✓ 所选数据已最新 (重新校验)")
+                              (force-p
+                               (format "强制重下所选 (%d 项)" (length checked-ds)))
+                              (t
+                               (format "开始增量下载 (%d 项)" (length checked-ds))))
                         :id 'mkt-dl-start-btn
-                        :variant (if sync-run 'secondary 'primary)
+                        :variant (if (or sync-run (and all-checked-fresh (not force-p)))
+                                     'secondary
+                                   'primary)
                         :size 'xs
                         :on-click
                         (lambda (_e)
@@ -3826,12 +4097,22 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             :color-scheme (egaf-untracked (egaf-get app :color-scheme 'cn))
                             :updated-at (egaf-untracked (egaf-get app :updated-at "—")))
                :render
-             (lambda (fapp st _vw _vh)
-               (let* ((nfont (egaf-market-ui--num-font st))
+             (lambda (fapp st vw vh)
+               (let* ((eff-vw (float (or vw 364.0)))
+                      (eff-vh (float (or vh 390.0)))
+                      (compact-w-p (< eff-vw 305.0))
+                      (ultra-narrow-p (< eff-vw 260.0))
+                      (wide-float-p (>= eff-vw 435.0))
+                      (short-h-p (< eff-vh 245.0))
+                      (nfont (egaf-market-ui--num-font st))
                       (up-col (egaf-market-ui--up-color fapp st))
                       (dn-col (egaf-market-ui--down-color fapp st))
                       (all-bms (egaf-get fapp :benchmarks))
-                      (bms (seq-take all-bms 2))
+                      (bm-limit (cond ((>= eff-vw 440.0) 3)
+                                      ((>= eff-vw 325.0) 2)
+                                      ((>= eff-vw 240.0) 1)
+                                      (t 0)))
+                      (bms (seq-take all-bms bm-limit))
                       (bslot (egaf-market-ui--norm-float-slot
                               (or (egaf-get fapp :bottom-slot)
                                   (if (egaf-get fapp :show-breadth nil) 'breadth 'pinned))))
@@ -3877,8 +4158,41 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                          flt))
                       (disp-rows (egaf-market-ui--float-filter-rows
                                   wl eff-flt groups real-h))
-                      (vis-cgrps (seq-take custom-grps 2))
-                      (ovf-cgrps (nthcdr 2 custom-grps))
+                      (all-flt-tabs
+                       (append
+                        '((all . "全部")
+                          (holdings . "持仓")
+                          (cn . "沪深")
+                          (hkus . "港美"))
+                        (mapcar (lambda (g)
+                                  (cons (plist-get g :id)
+                                        (or (plist-get g :name) "分组")))
+                                custom-grps)))
+                      (max-flt-tabs (cond ((< eff-vw 268.0) 3)
+                                          ((< eff-vw 315.0) 4)
+                                          ((< eff-vw 365.0) 5)
+                                          ((< eff-vw 430.0) 6)
+                                          (t 8)))
+                      (vis-ftabs (let ((head (seq-take all-flt-tabs max-flt-tabs)))
+                                   (if (or (assoc eff-flt head)
+                                           (null (assoc eff-flt all-flt-tabs)))
+                                       head
+                                     (append (butlast head)
+                                             (list (assoc eff-flt all-flt-tabs))))))
+                      (ovf-ftabs (cl-remove-if (lambda (p) (member p vis-ftabs)) all-flt-tabs))
+                      (spark-w (cond (ultra-narrow-p 0.0)
+                                     ((< eff-vw 315.0) 76.0)
+                                     ((< eff-vw 385.0) 114.0)
+                                     (t (min 196.0 (float (round (* eff-vw 0.36)))))))
+                      (px-col-w (cond (ultra-narrow-p 54.0)
+                                      (compact-w-p 60.0)
+                                      (wide-float-p 74.0)
+                                      (t 68.0)))
+                      (pct-col-w (cond (ultra-narrow-p 56.0)
+                                       (compact-w-p 60.0)
+                                       (wide-float-p 72.0)
+                                       (t 66.0)))
+                      (name-min-w (if compact-w-p 72.0 88.0))
                       (set-flt
                        (lambda (next-f)
                          (egaf-set fapp :filter next-f)
@@ -3923,37 +4237,37 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                                   :on-drag
                                   (lambda (ev)
                                     (when-let* ((fpop egaf-market-ui--float-popup))
-                                      (let ((phase (plist-get ev :phase)))
+                                      (let ((phase (plist-get ev :phase))
+                                            (cf (egaf-popup-frame fpop)))
                                         (pcase phase
                                           ('start
-                                           (let* ((cf (egaf-popup-frame fpop))
-                                                  (fpos (or (and cf (frame-live-p cf) (frame-position cf))
-                                                            (and (consp (egaf-popup-placement fpop))
-                                                                 (egaf-popup-placement fpop))
-                                                            '(40 . 40)))
-                                                  (mpos (ignore-errors (mouse-absolute-pixel-position))))
-                                             (setcar drag-box
-                                                     (list (car fpos) (cdr fpos)
-                                                           (car-safe mpos) (cdr-safe mpos)))))
+                                           (setcar drag-box
+                                                   (list (float (or (plist-get ev :start-x)
+                                                                    (plist-get ev :x) 0.0))
+                                                         (float (or (plist-get ev :start-y)
+                                                                    (plist-get ev :y) 0.0)))))
                                           ((or 'move 'end)
-                                           (let* ((anc (or (car drag-box) '(40 40 nil nil)))
-                                                  (fx0 (nth 0 anc))
-                                                  (fy0 (nth 1 anc))
-                                                  (sx0 (nth 2 anc))
-                                                  (sy0 (nth 3 anc))
-                                                  (mpos (ignore-errors (mouse-absolute-pixel-position)))
-                                                  (use-abs (and (numberp sx0) (numberp sy0)
-                                                                (numberp (car-safe mpos))
-                                                                (numberp (cdr-safe mpos))
-                                                                (or (/= (car mpos) sx0)
-                                                                    (/= (cdr mpos) sy0))))
-                                                  (sc (egaf-scale (egaf-popup-parent-frame fpop)))
-                                                  (nx (if use-abs
-                                                          (+ fx0 (- (car mpos) sx0))
-                                                        (+ fx0 (round (* (float (or (plist-get ev :dx) 0.0)) sc)))))
-                                                  (ny (if use-abs
-                                                          (+ fy0 (- (cdr mpos) sy0))
-                                                        (+ fy0 (round (* (float (or (plist-get ev :dy) 0.0)) sc)))))
+                                           (let* ((anc (or (car drag-box) '(0.0 0.0)))
+                                                  (sx0 (nth 0 anc))
+                                                  (sy0 (nth 1 anc))
+                                                  (cur-fpos (or (and cf (frame-live-p cf) (frame-position cf))
+                                                                (and (consp (egaf-popup-placement fpop))
+                                                                     (egaf-popup-placement fpop))
+                                                                '(40 . 40)))
+                                                  (sc (max 0.5 (egaf-scale (egaf-popup-parent-frame fpop)
+                                                                           (egaf-app-scale-spec fapp))))
+                                                  (ex (plist-get ev :x))
+                                                  (ey (plist-get ev :y))
+                                                  (nx (if (numberp ex)
+                                                          (+ (car cur-fpos)
+                                                             (round (* (- (float ex) sx0) sc)))
+                                                        (+ (car cur-fpos)
+                                                           (round (* (float (or (plist-get ev :dx) 0.0)) sc)))))
+                                                  (ny (if (numberp ey)
+                                                          (+ (cdr cur-fpos)
+                                                             (round (* (- (float ey) sy0) sc)))
+                                                        (+ (cdr cur-fpos)
+                                                           (round (* (float (or (plist-get ev :dy) 0.0)) sc)))))
                                                   (clamped (egaf-popup-move fpop nx ny)))
                                              (when (eq phase 'end)
                                                (setcar drag-box nil)
@@ -4043,62 +4357,78 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                                              (egaf-market-ui-set-view-mode 'closed app))
                          (egaf-market-ui--float-header-icon
                           'close (egaf-style-get st :text-secondary)))))
-                   ;; 2. Active Ticker Mini Sparkline Strip
-                   (egaf-hstack :width 'fill :height 60.0 :padding '(6 10) :gap 8.0
-                                :justify 'between :align 'center
+                   ;; 2. Responsive Active Ticker Mini Sparkline Strip
+                   (egaf-hstack :width 'fill :height (if short-h-p 34.0 58.0)
+                                :padding (if compact-w-p '(4 8) '(6 10)) :gap 6.0
+                                :justify 'between :align 'center :overflow 'hidden
                                 :bg (egaf-style-get st :bg-subtle)
                                 :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                     (egaf-vstack :gap 2.0 :justify 'center :overflow 'hidden
-                       (egaf-hstack :gap 5.0 :align 'center
-                         (egaf-text nm :size 12.5 :weight 'bold
-                                    :color (egaf-style-get st :text) :ellipsis t)
-                         (egaf-text (egaf-market-ui--short-code sym) :size 9.5 :font nfont
-                                    :color (egaf-style-get st :text-muted)))
-                       (egaf-hstack :gap 6.0 :align 'center
-                         (egaf-text (egaf-market-ui--fmt-price px dec)
-                                    :size 14.0 :font nfont :weight 'bold :color dcol)
-                         (egaf-text (egaf-market-ui--fmt-pct pct)
-                                    :size 11.0 :font nfont :weight 'bold :color dcol)))
-                     (egaf-vector
-                      :key (format "flt-spark-%s" sym) :id 'mkt-float-spark
-                      :width 122.0 :height 44.0 :view-box 'pixel :flex-shrink 0.0
-                      :render
-                      (lambda (w h)
-                        (if (< (length closes) 2)
-                            (list (list :line :x1 2.0 :y1 (* 0.5 h) :x2 (- w 2.0) :y2 (* 0.5 h)
-                                        :stroke (egaf-style-get st :border-subtle) :line-width 1.0))
-                          (let* ((lo (apply #'min closes))
-                                 (hi (apply #'max closes))
-                                 (span (max 1e-6 (- hi lo)))
-                                 (cnt (length closes))
-                                 (base-y (- h 2.0))
-                                 (pts (cl-loop for v in closes for i from 0
-                                               for x = (+ 2.0 (* (/ (float i) (1- cnt)) (- w 4.0)))
-                                               for y = (- (- h 4.0) (* (/ (- v lo) span) (- h 8.0)))
-                                               collect (list x y)))
-                                 (afill (egaf-color-alpha dcol 0.14))
-                                 (cmds nil))
-                            (cl-loop for tail on pts
-                                     while (cdr tail)
-                                     for p0 = (car tail)
-                                     for p1 = (cadr tail)
-                                     for x0 = (car p0) for y0 = (cadr p0)
-                                     for x1 = (car p1) for y1 = (cadr p1)
-                                     do (push (list :triangle :p0 (list x0 y0)
-                                                    :p1 (list x0 base-y) :p2 (list x1 base-y)
-                                                    :fill afill)
-                                              cmds)
-                                        (push (list :triangle :p0 (list x0 y0)
-                                                    :p1 (list x1 base-y) :p2 (list x1 y1)
-                                                    :fill afill)
-                                              cmds))
-                            (push (list :polyline :points pts
-                                        :stroke dcol :line-width 1.5)
-                                  cmds)
-                            (nreverse cmds))))))
-                   ;; 3. Watchlist Group Filter Strip (`全部' / `持仓' / `沪深' / `港美' / Custom Groups)
+                     (if short-h-p
+                         (egaf-hstack :flex 1.0 :gap 5.0 :align 'center :overflow 'hidden
+                           (egaf-text nm :size 11.5 :weight 'bold
+                                      :color (egaf-style-get st :text) :ellipsis t)
+                           (egaf-text (egaf-market-ui--fmt-price px dec)
+                                      :size 12.0 :font nfont :weight 'bold :color dcol
+                                      :flex-shrink 0.0)
+                           (egaf-text (egaf-market-ui--fmt-pct pct)
+                                      :size 10.5 :font nfont :weight 'bold :color dcol
+                                      :flex-shrink 0.0))
+                       (egaf-vstack :flex 1.0 :gap 2.0 :justify 'center :overflow 'hidden
+                         (egaf-hstack :gap 5.0 :align 'center :overflow 'hidden
+                           (egaf-text nm :size (if compact-w-p 11.5 12.5) :weight 'bold
+                                      :color (egaf-style-get st :text) :ellipsis t)
+                           (unless ultra-narrow-p
+                             (egaf-text (egaf-market-ui--short-code sym) :size 9.5 :font nfont
+                                        :color (egaf-style-get st :text-muted) :flex-shrink 0.0)))
+                         (egaf-hstack :gap 5.0 :align 'center
+                           (egaf-text (egaf-market-ui--fmt-price px dec)
+                                      :size (if compact-w-p 13.0 14.0) :font nfont :weight 'bold :color dcol)
+                           (egaf-text (egaf-market-ui--fmt-pct pct)
+                                      :size (if compact-w-p 10.5 11.0) :font nfont :weight 'bold :color dcol))))
+                     (when (> spark-w 0.0)
+                       (egaf-vector
+                        :key (format "flt-spark-%s" sym) :id 'mkt-float-spark
+                        :width spark-w :height (if short-h-p 22.0 42.0)
+                        :view-box 'pixel :flex-shrink 0.0
+                        :render
+                        (lambda (w h)
+                          (if (< (length closes) 2)
+                              (list (list :line :x1 2.0 :y1 (* 0.5 h) :x2 (- w 2.0) :y2 (* 0.5 h)
+                                          :stroke (egaf-style-get st :border-subtle) :line-width 1.0))
+                            (let* ((lo (apply #'min closes))
+                                   (hi (apply #'max closes))
+                                   (span (max 1e-6 (- hi lo)))
+                                   (cnt (length closes))
+                                   (base-y (- h 2.0))
+                                   (pts (cl-loop for v in closes for i from 0
+                                                 for x = (+ 2.0 (* (/ (float i) (1- cnt)) (- w 4.0)))
+                                                 for y = (- (- h 4.0) (* (/ (- v lo) span) (- h 8.0)))
+                                                 collect (list x y)))
+                                   (afill (egaf-color-alpha dcol 0.14))
+                                   (cmds nil))
+                              (cl-loop for tail on pts
+                                       while (cdr tail)
+                                       for p0 = (car tail)
+                                       for p1 = (cadr tail)
+                                       for x0 = (car p0) for y0 = (cadr p0)
+                                       for x1 = (car p1) for y1 = (cadr p1)
+                                       do (push (list :triangle :p0 (list x0 y0)
+                                                      :p1 (list x0 base-y) :p2 (list x1 base-y)
+                                                      :fill afill)
+                                                cmds)
+                                          (push (list :triangle :p0 (list x0 y0)
+                                                      :p1 (list x1 base-y) :p2 (list x1 y1)
+                                                      :fill afill)
+                                                cmds))
+                              (push (list :polyline :points pts
+                                          :stroke dcol :line-width 1.5)
+                                    cmds)
+                              (nreverse cmds)))))))
+                   ;; 3. Adaptive Watchlist Group Filter Strip
                    (egaf-hstack :id 'mkt-float-filter-bar
-                                :width 'fill :height 28.0 :padding '(0 8) :gap 3.5
+                                :width 'fill :height 28.0
+                                :padding (if compact-w-p '(0 5) '(0 8))
+                                :gap (if compact-w-p 2.0 3.5)
                                 :align 'center :overflow 'hidden
                                 :bg (egaf-style-get st :surface)
                                 :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
@@ -4111,45 +4441,42 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             lbl :key (format "ff-%s" fid)
                             :id (intern (format "mkt-ff-%s" fid))
                             :st st :active (equal eff-flt fid)
-                            :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 10.0
+                            :height 20.0 :pad-x (if compact-w-p 4.5 6.0)
+                            :radius 3.5 :font-size 10.0
                             :on-click (lambda (_e) (funcall set-flt fid)))))
-                       (append
-                        '((all . "全部")
-                          (holdings . "持仓")
-                          (cn . "沪深")
-                          (hkus . "港美"))
-                        (mapcar (lambda (g)
-                                  (cons (plist-get g :id)
-                                        (or (plist-get g :name) "分组")))
-                                vis-cgrps)))
-                      (list (egaf-spacer))
-                      (when ovf-cgrps
+                       vis-ftabs)
+                      (when ovf-ftabs
                         (list
-                         (egaf-box :id 'mkt-ff-more :width 20.0 :height 20.0 :radius 3.5
-                                   :align 'center :justify 'center :cursor 'hand
+                         (egaf-box :id 'mkt-ff-more :width 19.0 :height 20.0 :radius 3.5
+                                   :flex-shrink 0.0 :align 'center :justify 'center :cursor 'hand
                                    :hover (list :bg (egaf-style-get st :surface-hover))
                                    :on-click
                                    (lambda (ev)
                                      (egaf-ui-popup-menu
                                       fapp ev
                                       (mapcar
-                                       (lambda (g)
-                                         (let ((gid (plist-get g :id))
-                                               (gnm (or (plist-get g :name) "分组")))
-                                           (list (if (equal eff-flt gid)
-                                                     (format "✓ %s" gnm)
-                                                   gnm)
-                                                 (lambda (_e) (funcall set-flt gid)))))
-                                       ovf-cgrps)))
+                                       (lambda (p)
+                                         (let ((fid (car p))
+                                               (fnm (cdr p)))
+                                           (list (if (equal eff-flt fid)
+                                                     (format "✓ %s" fnm)
+                                                   fnm)
+                                                 (lambda (_e) (funcall set-flt fid)))))
+                                       ovf-ftabs)))
                            (egaf-text "⋯" :size 11.0
                                       :color (egaf-style-get st :text-secondary)))))
-                      (list
-                       (egaf-text (format "%d只" (length disp-rows))
-                                  :size 9.5 :font nfont :flex-shrink 0.0
-                                  :color (egaf-style-get st :text-muted)))))
-                   ;; 4. Comfortable Scrollable Watchlist with Live Tick Wash
+                      (list (egaf-spacer))
+                      (when (>= eff-vw 285.0)
+                        (list
+                         (egaf-text (format "%d只" (length disp-rows))
+                                    :size 9.5 :font nfont :flex-shrink 0.0
+                                    :color (egaf-style-get st :text-muted))))))
+                   ;; 4. Responsive Multi-Column Scrollable Watchlist with Live Tick Wash
                    (egaf-ui-data-table
-                    :key 'mkt-float-dt :id 'mkt-float-table :scroll-id 'mkt-float-scroll
+                    :key (cond ((>= eff-vw 515.0) 'mkt-float-dt-xl)
+                               (wide-float-p 'mkt-float-dt-wide)
+                               (t 'mkt-float-dt))
+                    :id 'mkt-float-table :scroll-id 'mkt-float-scroll
                     :flex 1.0 :row-height 30.0 :row-id :symbol :bind :selected-symbol
                     :rows disp-rows
                     :empty-title (if (eq eff-flt 'holdings)
@@ -4172,31 +4499,56 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                                      (egaf-market-ui-set-view-mode 'workstation app)
                                      (egaf-market-api-select-symbol app rsym)))
                     :columns
-                    `((:key :name :title "标的" :width (:minmax 96.0 (:fr 1))
-                       :render
-                       ,(lambda (v _r is-sel s)
-                          (egaf-box :width 'fill :height 28.0 :padding '(0 6)
-                                    :align 'start :justify 'center
-                            (egaf-text (or v "—")
-                                       :size 11.5 :weight (if is-sel 'bold 'medium)
-                                       :color (egaf-style-get s :text) :ellipsis t))))
-                      (:key :last :title "最新" :width 70.0 :align right :mono t
-                       :render
-                       ,(lambda (v r _sel _s)
-                          (egaf-box :width 'fill :height 28.0 :padding '(0 6)
-                                    :align 'end :justify 'center
-                            (egaf-text (egaf-market-ui--fmt-price v (plist-get r :decimals))
-                                       :size 11.0 :font nfont :weight 'medium
-                                       :color (egaf-market-ui--delta-color
-                                               fapp st (plist-get r :change_pct))))))
-                      (:key :change_pct :title "涨跌" :width 68.0 :align right :mono t
-                       :render
-                       ,(lambda (v _r _sel _s)
-                          (egaf-box :width 'fill :height 28.0 :padding '(0 6)
-                                    :align 'end :justify 'center
-                            (egaf-text (egaf-market-ui--fmt-pct v)
-                                       :size 11.0 :font nfont :weight 'bold
-                                       :color (egaf-market-ui--delta-color fapp st v)))))))
+                    (append
+                     (when wide-float-p
+                       `((:key :symbol :title "代码" :width 60.0 :mono t
+                          :render
+                          ,(lambda (v _r _sel s)
+                             (egaf-box :width 'fill :height 28.0 :padding '(0 5)
+                                       :align 'start :justify 'center
+                               (egaf-text (egaf-market-ui--short-code v)
+                                          :size 10.2 :font nfont
+                                          :color (egaf-style-get s :text-muted) :ellipsis t))))))
+                     `((:key :name :title "标的" :width (:minmax ,name-min-w (:fr 1))
+                        :render
+                        ,(lambda (v _r is-sel s)
+                           (egaf-box :width 'fill :height 28.0
+                                     :padding (if compact-w-p '(0 4) '(0 6))
+                                     :align 'start :justify 'center
+                             (egaf-text (or v "—")
+                                        :size (if compact-w-p 11.0 11.5)
+                                        :weight (if is-sel 'bold 'medium)
+                                        :color (egaf-style-get s :text) :ellipsis t))))
+                       (:key :last :title "最新" :width ,px-col-w :align right :mono t
+                        :render
+                        ,(lambda (v r _sel _s)
+                           (egaf-box :width 'fill :height 28.0
+                                     :padding (if compact-w-p '(0 4) '(0 6))
+                                     :align 'end :justify 'center
+                             (egaf-text (egaf-market-ui--fmt-price v (plist-get r :decimals))
+                                        :size (if compact-w-p 10.5 11.0) :font nfont :weight 'medium
+                                        :color (egaf-market-ui--delta-color
+                                                fapp st (plist-get r :change_pct))))))
+                       (:key :change_pct :title "涨跌" :width ,pct-col-w :align right :mono t
+                        :render
+                        ,(lambda (v _r _sel _s)
+                           (egaf-box :width 'fill :height 28.0
+                                     :padding (if compact-w-p '(0 4) '(0 6))
+                                     :align 'end :justify 'center
+                             (egaf-text (egaf-market-ui--fmt-pct v)
+                                        :size (if compact-w-p 10.5 11.0) :font nfont :weight 'bold
+                                        :color (egaf-market-ui--delta-color fapp st v))))))
+                     (when (>= eff-vw 515.0)
+                       `((:key :turnover_pct :title "换手%" :width 62.0 :align right :mono t
+                          :render
+                          ,(lambda (v _r _sel s)
+                             (egaf-box :width 'fill :height 28.0 :padding '(0 5)
+                                       :align 'end :justify 'center
+                               (egaf-text (if (and (numberp v) (> v 0))
+                                              (format "%.2f%%" v)
+                                            "—")
+                                          :size 10.5 :font nfont
+                                          :color (egaf-style-get s :text-secondary)))))))))
                    ;; 5. Restrained 24dp Single-Line Bottom Telemetry Strip (or 7dp clean pad when hidden)
                    (if slot-on
                        (let* ((open-slot-menu

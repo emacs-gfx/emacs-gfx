@@ -1398,7 +1398,9 @@ export function getDbStats(stateDir) {
     coverage_to: dailyAgg?.max_ts || '',
     ticks_entries: db.prepare('SELECT COUNT(*) AS c FROM ticks_cache').get()?.c ?? 0,
     symbol_meta_entries: db.prepare('SELECT COUNT(*) AS c FROM symbol_meta').get()?.c ?? 0,
-    f9_entries: db.prepare('SELECT COUNT(*) AS c FROM f9_cache').get()?.c ?? 0,
+    f9_entries:
+      (db.prepare('SELECT COUNT(*) AS c FROM f9_cache').get()?.c ?? 0) +
+      (db.prepare("SELECT COUNT(*) AS c FROM dataset_cache WHERE scope = 'f9'").get()?.c ?? 0),
     dataset_entries: db.prepare('SELECT COUNT(*) AS c FROM dataset_cache').get()?.c ?? 0,
     immutable_entries:
       db.prepare('SELECT COUNT(*) AS c FROM dataset_cache WHERE immutable = 1').get()?.c ?? 0,
@@ -1408,6 +1410,232 @@ export function getDbStats(stateDir) {
     ai_entries: db.prepare('SELECT COUNT(*) AS c FROM ai_analyses').get()?.c ?? 0,
     last_sync_date: getMeta(stateDir, 'last_sync_trade_date') || '',
     last_sync_at: getMeta(stateDir, 'last_sync_at') || '',
+    last_sync_summary: getMeta(stateDir, 'last_sync_summary') || '',
+  };
+}
+
+function fmtEpochYmdShanghai(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return new Date(n + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function isF9EligibleSym(sym = '') {
+  const s = String(sym || '').trim();
+  if (!s) return false;
+  if (/^(sh000|sz399|bj899)/i.test(s)) return false;
+  if (/^(nf_|hf_)/i.test(s)) return false;
+  if (/^yh_.*(=X|=F|\^)/i.test(s)) return false;
+  return /^(sh|sz|bj|hk)\d{5,6}$/i.test(s) || /^yh_[A-Za-z0-9.-]+$/.test(s);
+}
+
+export function getWarehouseCategoryStats(stateDir, targetSymbols = [], expectedDateFn = null) {
+  const db = openMarketDb(stateDir);
+  const expFor = (sym) =>
+    typeof expectedDateFn === 'function' ? expectedDateFn(sym) : fmtEpochYmdShanghai(Date.now());
+  const expCn = expFor('sh000001');
+  const targets = [...new Set((targetSymbols || []).filter(Boolean))];
+  const f9Targets = targets.filter(isF9EligibleSym);
+
+  const emptyCat = (wt = 0) => ({
+    symbols: 0,
+    rows: 0,
+    coverage_from: '',
+    coverage_to: '',
+    watch_synced: 0,
+    watch_total: wt,
+    last_sync_date: '',
+    last_sync_at: '',
+    up_to_date: false,
+  });
+  if (!db) {
+    return {
+      daily: emptyCat(targets.length),
+      min5_60: emptyCat(targets.length),
+      min1_intra: emptyCat(targets.length),
+      f9_finance: emptyCat(f9Targets.length),
+      market_review: emptyCat(1),
+    };
+  }
+
+  const dailySyms = new Set();
+  const dailyMaxBySym = new Map();
+  const dailyCntBySym = new Map();
+  let dailyRows = 0;
+  let dailyFrom = '';
+  let dailyTo = '';
+
+  const m560Syms = new Set();
+  const m560MaxBySym = new Map();
+  let m560Rows = 0;
+  let m560To = '';
+
+  const m1Syms = new Set();
+  const m1MaxBySym = new Map();
+  let m1Rows = 0;
+  let m1To = '';
+
+  const wms = db
+    .prepare(
+      "SELECT series_key, min_cursor, max_cursor, item_count FROM _egaf_watermarks WHERE scope = 'ohlcv' AND item_count > 0"
+    )
+    .all();
+  for (const r of wms) {
+    const parts = String(r.series_key || '').split(':');
+    const sym = parts[0] || '';
+    const per = parts[1] || '';
+    const cnt = Number(r.item_count) || 0;
+    const minYmd = String(r.min_cursor || '').slice(0, 10);
+    const maxYmd = String(r.max_cursor || '').slice(0, 10);
+    if (!sym || cnt <= 0) continue;
+
+    if (DAILY_PLUS_PERIODS.has(per)) {
+      dailyRows += cnt;
+      if (per === '1D') {
+        dailySyms.add(sym);
+        const prevMax = dailyMaxBySym.get(sym) || '';
+        if (maxYmd > prevMax) dailyMaxBySym.set(sym, maxYmd);
+        dailyCntBySym.set(sym, Math.max(cnt, dailyCntBySym.get(sym) || 0));
+        if (minYmd && (!dailyFrom || minYmd < dailyFrom)) dailyFrom = minYmd;
+        if (maxYmd && (!dailyTo || maxYmd > dailyTo)) dailyTo = maxYmd;
+      }
+    } else if (per === '5m' || per === '15m' || per === '30m' || per === '60m') {
+      m560Syms.add(sym);
+      m560Rows += cnt;
+      const prevMax = m560MaxBySym.get(sym) || '';
+      if (maxYmd > prevMax) m560MaxBySym.set(sym, maxYmd);
+      if (maxYmd && (!m560To || maxYmd > m560To)) m560To = maxYmd;
+    } else if (per === '1m' || per === '5d' || per === '1d') {
+      m1Syms.add(sym);
+      m1Rows += cnt;
+      const prevMax = m1MaxBySym.get(sym) || '';
+      if (maxYmd > prevMax) m1MaxBySym.set(sym, maxYmd);
+      if (maxYmd && (!m1To || maxYmd > m1To)) m1To = maxYmd;
+    }
+  }
+
+  let dailyWatchSynced = 0;
+  let m560WatchSynced = 0;
+  let m1WatchSynced = 0;
+  for (const sym of targets) {
+    const exp = expFor(sym);
+    if ((dailyMaxBySym.get(sym) || '') >= exp && (dailyCntBySym.get(sym) || 0) >= 30) {
+      dailyWatchSynced += 1;
+    }
+    if ((m560MaxBySym.get(sym) || '') >= exp) m560WatchSynced += 1;
+    if ((m1MaxBySym.get(sym) || '') >= exp) m1WatchSynced += 1;
+  }
+
+  // F9 Corporate Finance & Share Structure (`f9_cache` + `dataset_cache` `f9:<sym>` + `brief:<sym>`)
+  const f9Rows = db.prepare('SELECT symbol, updated_at FROM f9_cache').all();
+  const f9DsRows = db
+    .prepare("SELECT cache_key, updated_at FROM dataset_cache WHERE scope = 'f9' OR cache_key GLOB 'f9:*'")
+    .all();
+  const f9FreshCutoff = Date.now() - 7 * 86400 * 1000;
+  const f9AllSyms = new Set();
+  const f9FreshSet = new Set();
+  let f9MaxMs = 0;
+  for (const r of f9Rows) {
+    const ts = Number(r.updated_at) || 0;
+    if (ts > f9MaxMs) f9MaxMs = ts;
+    if (r.symbol) {
+      f9AllSyms.add(r.symbol);
+      if (ts >= f9FreshCutoff) f9FreshSet.add(r.symbol);
+    }
+  }
+  for (const r of f9DsRows) {
+    const ts = Number(r.updated_at) || 0;
+    if (ts > f9MaxMs) f9MaxMs = ts;
+    const ck = String(r.cache_key || '');
+    const sym = ck.startsWith('f9:') ? ck.slice(3) : '';
+    if (sym) {
+      f9AllSyms.add(sym);
+      if (ts >= f9FreshCutoff) f9FreshSet.add(sym);
+    }
+  }
+  const briefCnt =
+    db.prepare("SELECT COUNT(*) AS c FROM dataset_cache WHERE cache_key GLOB 'brief*'").get()?.c ?? 0;
+  let f9WatchSynced = 0;
+  for (const sym of f9Targets) {
+    if (f9FreshSet.has(sym)) f9WatchSynced += 1;
+  }
+  const f9CovTo = getMeta(stateDir, 'sync_date:f9_finance') || fmtEpochYmdShanghai(f9MaxMs);
+
+  // Market Boards, Breadth & Post-Market Review Archives (`dataset_cache`)
+  const revAgg = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt, MAX(trade_date) AS max_td, MAX(updated_at) AS max_ts FROM dataset_cache WHERE scope IN ('boards', 'review', 'screener', 'breadth') OR cache_key GLOB 'boards:*' OR cache_key GLOB 'review:*'"
+    )
+    .get();
+  const revCnt = Number(revAgg?.cnt) || 0;
+  const revMetaDate = getMeta(stateDir, 'sync_date:market_review') || '';
+  const revCovTo =
+    revMetaDate ||
+    String(revAgg?.max_td || '').slice(0, 10) ||
+    fmtEpochYmdShanghai(revAgg?.max_ts);
+
+  return {
+    daily: {
+      symbols: dailySyms.size,
+      rows: dailyRows,
+      coverage_from: dailyFrom,
+      coverage_to: dailyTo,
+      watch_synced: dailyWatchSynced,
+      watch_total: targets.length,
+      core_ready: dailySyms.size >= 250 && dailyTo >= expCn,
+      all_ready: dailySyms.size >= 4500 && dailyTo >= expCn,
+      last_sync_date: getMeta(stateDir, 'sync_date:daily') || dailyTo,
+      last_sync_at: getMeta(stateDir, 'sync_at:daily') || getMeta(stateDir, 'last_sync_at') || '',
+      up_to_date:
+        targets.length > 0 &&
+        (dailyWatchSynced >= targets.length ||
+          (Boolean(getMeta(stateDir, 'sync_date:daily') >= expCn) &&
+            dailyWatchSynced >= Math.floor(targets.length * 0.75))),
+    },
+    min5_60: {
+      symbols: m560Syms.size,
+      rows: m560Rows,
+      coverage_from: '',
+      coverage_to: m560To,
+      watch_synced: m560WatchSynced,
+      watch_total: targets.length,
+      last_sync_date: getMeta(stateDir, 'sync_date:min5_60') || m560To,
+      last_sync_at: getMeta(stateDir, 'sync_at:min5_60') || '',
+      up_to_date: targets.length > 0 && m560WatchSynced >= Math.max(1, Math.floor(targets.length * 0.85)),
+    },
+    min1_intra: {
+      symbols: m1Syms.size,
+      rows: m1Rows,
+      coverage_from: '',
+      coverage_to: m1To,
+      watch_synced: m1WatchSynced,
+      watch_total: targets.length,
+      last_sync_date: getMeta(stateDir, 'sync_date:min1_intra') || m1To,
+      last_sync_at: getMeta(stateDir, 'sync_at:min1_intra') || '',
+      up_to_date: targets.length > 0 && m1WatchSynced >= Math.max(1, Math.floor(targets.length * 0.85)),
+    },
+    f9_finance: {
+      symbols: f9AllSyms.size,
+      rows: f9AllSyms.size + Number(briefCnt),
+      coverage_from: '',
+      coverage_to: f9CovTo,
+      watch_synced: f9WatchSynced,
+      watch_total: f9Targets.length,
+      last_sync_date: f9CovTo,
+      last_sync_at: getMeta(stateDir, 'sync_at:f9_finance') || '',
+      up_to_date: f9Targets.length > 0 ? f9WatchSynced >= f9Targets.length : f9AllSyms.size > 0,
+    },
+    market_review: {
+      symbols: revCnt,
+      rows: revCnt,
+      coverage_from: '',
+      coverage_to: revCovTo,
+      watch_synced: revCovTo && revCovTo >= expCn && revCnt >= 1 ? 1 : 0,
+      watch_total: 1,
+      last_sync_date: revCovTo,
+      last_sync_at: getMeta(stateDir, 'sync_at:market_review') || '',
+      up_to_date: Boolean(revCovTo && revCovTo >= expCn && revCnt >= 1),
+    },
   };
 }
 

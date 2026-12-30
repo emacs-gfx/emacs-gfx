@@ -1106,12 +1106,23 @@ unreadable skinny slivers."
         (let* ((sync-run (egaf-get app :data-sync-running nil))
                (sync-prog (egaf-get app :data-sync-progress))
                (sync-pct (and sync-run sync-prog
-                              (min 100 (max 0 (or (plist-get sync-prog :pct) 0))))))
+                              (min 100 (max 0 (or (plist-get sync-prog :pct) 0)))))
+               (sync-st (egaf-get app :data-sync-status))
+               (needs-s (plist-get sync-st :needs_sync))
+               (last-d (or (plist-get sync-st :last_sync_date) ""))
+               (short-d (if (>= (length last-d) 10) (substring last-d 5 10) ""))
+               (btn-lbl (cond ((numberp sync-pct) (format "↓同步中 %d%%" sync-pct))
+                              (sync-run "↓数据同步中")
+                              (needs-s "↓盘后待补齐")
+                              ((not (string-empty-p short-d))
+                               (format "✓盘后数据 %s" short-d))
+                              (t "盘后数据中心"))))
           (egaf-market-ui--chip
-           (if (numberp sync-pct) (format "下载中 %d%%" sync-pct) "盘后下载")
-           :id 'mkt-scr-download-btn :st st :filled-idle t :active sync-run
+           btn-lbl
+           :id 'mkt-scr-download-btn :st st :filled-idle t
+           :active sync-run :gold needs-s
            :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.0
-           :tooltip "打开盘后数据下载中心（批量下载自选多周期 / 核心300 / 全市场A股日线至本地 SQLite）"
+           :tooltip "打开盘后数据下载与维护中心 (快捷键 b)"
            :on-click (lambda (_e) (egaf-market-ui-open-data-download app))))
         (unless (equal preset "cbond")
           (egaf-market-ui--chip
