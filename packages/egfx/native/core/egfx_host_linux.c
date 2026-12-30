@@ -1670,8 +1670,10 @@ struct egfx_host {
 	egfx_pacing_t want_pacing;
 	double want_fps;
 	double want_corner_radius;
+	double want_right_hit_inset;
 	int want_hole_count;
 	egfx_rect_t want_holes[EGFX_MAX_HOLES];
+	egfx_click_tracker_t x11_click_tracker;
 
 	/* Main-thread configure cache to skip redundant X11/Wayland/render wakeups */
 	bool has_last_cfg;
@@ -1993,6 +1995,15 @@ lx_wl_ptr_leave (void *data, struct wl_proxy *ptr, uint32_t serial,
 			egfx_mutex_lock(&h->surf->mu);
 			h->surf->mouse_down = false;
 			egfx_mutex_unlock(&h->surf->mu);
+			if (h->last_pointer_mode != EGFX_POINTER_PASS_THROUGH) {
+				egfx_input_event_t lev;
+				memset(&lev, 0, sizeof lev);
+				lev.type = EGFX_EV_POINTER_LEAVE;
+				lev.x = g_wl.last_sx + h->wl_sub_ox;
+				lev.y = g_wl.last_sy + h->wl_sub_oy;
+				lev.modifiers = lx_wl_current_mods();
+				egfx_surface_push_event(h->surf, &lev);
+			}
 		}
 		g_wl.focus_host = NULL;
 	}
@@ -2066,8 +2077,11 @@ lx_wl_ptr_button (void *data, struct wl_proxy *ptr, uint32_t serial,
 		g_wl.last_click_y = ev.y;
 		ev.clicks = g_wl.click_streak;
 		egfx_gamepad_mark_focused(h->surf);
-	} else if (g_wl.pressed_button == b) {
-		g_wl.pressed_button = 0u;
+	} else {
+		ev.clicks = (g_wl.last_click_btn == b && g_wl.click_streak > 0u)
+			? g_wl.click_streak : 1u;
+		if (g_wl.pressed_button == b)
+			g_wl.pressed_button = 0u;
 	}
 	egfx_mutex_lock(&h->surf->mu);
 	h->surf->mouse_x = ev.x;
@@ -2085,13 +2099,13 @@ lx_wl_ptr_axis (void *data, struct wl_proxy *ptr, uint32_t time,
 	if (!g_wl.focus_host)
 		return;
 	double v = (double) value / 256.0;
-	/* Match EGFX/X11/macOS sign convention: +dy = scroll up, +dx = scroll right. */
+	/* Match EGFX/macOS sign convention: +dy = scroll up, -dx = scroll right. */
 	if (axis == 0u) {
 		if (!g_wl.wheel_has_v120_y)
 			g_wl.wheel_dy -= v / 15.0;
 	} else if (axis == 1u) {
 		if (!g_wl.wheel_has_v120_x)
-			g_wl.wheel_dx += v / 15.0;
+			g_wl.wheel_dx -= v / 15.0;
 	}
 	g_wl.wheel_pending = true;
 	if (g_wl.seat_ver < 5u)
@@ -2124,7 +2138,7 @@ lx_wl_ptr_axis_discrete (void *data, struct wl_proxy *ptr, uint32_t axis, int32_
 		g_wl.wheel_has_v120_y = true;
 		g_wl.wheel_pending = true;
 	} else if (axis == 1u && !g_wl.wheel_has_v120_x) {
-		g_wl.wheel_dx = (double) discrete;
+		g_wl.wheel_dx = -(double) discrete;
 		g_wl.wheel_has_v120_x = true;
 		g_wl.wheel_pending = true;
 	}
@@ -2148,7 +2162,7 @@ lx_wl_ptr_axis_value120 (void *data, struct wl_proxy *ptr, uint32_t axis, int32_
 			g_wl.wheel_dx = 0.0;
 			g_wl.wheel_has_v120_x = true;
 		}
-		g_wl.wheel_dx += (double) value120 / 120.0;
+		g_wl.wheel_dx -= (double) value120 / 120.0;
 		g_wl.wheel_pending = true;
 	}
 }
@@ -2494,6 +2508,8 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_down = false;
 				egfx_mutex_unlock(&h->surf->mu);
+				ev.type = EGFX_EV_POINTER_LEAVE;
+				egfx_surface_push_event(h->surf, &ev);
 			}
 			continue;
 		}
@@ -2515,13 +2531,16 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 				ev.type = EGFX_EV_WHEEL;
 				if (b == 4) ev.dy = 1.0;
 				else if (b == 5) ev.dy = -1.0;
-				else if (b == 6) ev.dx = -1.0;
-				else if (b == 7) ev.dx = 1.0;
+				else if (b == 6) ev.dx = 1.0;
+				else if (b == 7) ev.dx = -1.0;
 				egfx_surface_push_event(h->surf, &ev);
 			} else if (b >= 1 && b <= 3) {
-				ev.type = (xev.type == LX_BUTTON_PRESS) ? EGFX_EV_POINTER_DOWN : EGFX_EV_POINTER_UP;
+				bool is_press = (xev.type == LX_BUTTON_PRESS);
+				ev.type = is_press ? EGFX_EV_POINTER_DOWN : EGFX_EV_POINTER_UP;
 				ev.code = b;
-				ev.clicks = (xev.type == LX_BUTTON_PRESS) ? 1u : 0u;
+				ev.clicks = egfx_click_tracker_feed(
+					&h->x11_click_tracker, b, is_press, ev.x, ev.y,
+					(uint64_t) xev.in.time, 400ULL, 6.0);
 				if (xev.type == LX_BUTTON_PRESS)
 					egfx_gamepad_mark_focused(h->surf);
 				if (xev.type == LX_BUTTON_PRESS
@@ -2562,7 +2581,8 @@ lx_drain_x11_events (egfx_host_t *h, egfx_pointer_mode_t pmode,
 
 static void
 lx_apply_x11_shapes (egfx_host_t *h, int cw, int ch, int sc,
-                     double corner_r, egfx_pointer_mode_t pmode,
+                     double corner_r, double right_hit_inset,
+                     egfx_pointer_mode_t pmode,
                      const egfx_rect_t *holes, int nholes)
 {
 	if (!g_lx.XShapeCombineRectangles || cw <= 0 || ch <= 0)
@@ -2610,7 +2630,10 @@ lx_apply_x11_shapes (egfx_host_t *h, int cw, int ch, int sc,
 		g_lx.XShapeCombineRectangles(h->xdpy, h->x_clip, LX_SHAPE_INPUT, 0, 0, NULL, 0, LX_SHAPE_SET, 0);
 		g_lx.XShapeCombineRectangles(h->xdpy, h->x_win,  LX_SHAPE_INPUT, 0, 0, NULL, 0, LX_SHAPE_SET, 0);
 	} else {
-		g_lx.XShapeCombineRectangles(h->xdpy, h->x_clip, LX_SHAPE_INPUT, 0, 0, &full, 1, LX_SHAPE_SET, 0);
+		int inset_px = right_hit_inset > 0.0 ? (int) llround(right_hit_inset * sc) : 0;
+		int in_w = (inset_px > 0 && cw > inset_px) ? (cw - inset_px) : cw;
+		XRectangle in_rect = { 0, 0, (unsigned short) in_w, (unsigned short) ch };
+		g_lx.XShapeCombineRectangles(h->xdpy, h->x_clip, LX_SHAPE_INPUT, 0, 0, &in_rect, 1, LX_SHAPE_SET, 0);
 		for (int i = 0; i < nholes; i++) {
 			XRectangle hr = {
 				(short) llround(holes[i].x * sc),
@@ -2847,6 +2870,7 @@ init_fail:
 		egfx_pointer_mode_t pmode = h->want_pointer_mode;
 		egfx_keyboard_mode_t kmode = h->want_keyboard_mode;
 		double cradius = h->want_corner_radius;
+		double rhit_inset = h->want_right_hit_inset;
 		int nholes = h->want_hole_count;
 		int wcursor = h->want_cursor_kind;
 		egfx_rect_t holes[EGFX_MAX_HOLES];
@@ -2883,7 +2907,7 @@ init_fail:
 					}
 					g_lx.XMoveResizeWindow(h->xdpy, h->x_clip, cx, cy, (unsigned int) cw, (unsigned int) ch);
 					g_lx.XMoveResizeWindow(h->xdpy, h->x_win, rx, ry, (unsigned int) rw, (unsigned int) rh);
-					lx_apply_x11_shapes(h, cw, ch, sc, cradius, pmode, holes, nholes);
+					lx_apply_x11_shapes(h, cw, ch, sc, cradius, rhit_inset, pmode, holes, nholes);
 					if (g_lx.XSelectInput) {
 						long evmask = 0;
 						if (pmode == EGFX_POINTER_HOVER)
@@ -4128,6 +4152,7 @@ egfx_host_configure (egfx_host_t *h,
 	h->want_pacing = cfg->pacing;
 	h->want_fps = cfg->max_fps;
 	h->want_corner_radius = cfg->corner_radius;
+	h->want_right_hit_inset = cfg->right_hit_inset;
 	h->want_hole_count = cfg->hole_count;
 	if (cfg->hole_count > 0)
 		memcpy(h->want_holes, cfg->holes, (size_t) cfg->hole_count * sizeof(egfx_rect_t));

@@ -85,7 +85,9 @@ void egfx_d2_set_subviewport (void *user, int fb_w, int fb_h, int vp_x, int vp_y
 int egfx_font_stack_parse (const char *spec, egfx_font_entry_t *out, int cap);
 bool egfx_font_is_mono_alias (const char *name);
 bool egfx_font_is_sans_alias (const char *name);
+bool egfx_font_is_serif_alias (const char *name);
 bool egfx_font_is_tabular_alias (const char *name);
+bool egfx_codepoint_is_cjk (uint32_t cp);
 void egfx_text_finalize_pixels (uint8_t *buf, int w, int h,
                                 bool is_bgra, bool premul,
                                 const float *fg_rgb,

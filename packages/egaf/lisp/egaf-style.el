@@ -200,8 +200,9 @@ Returns t in non-graphic headless/batch sessions for deterministic testing."
           (let* ((cjk-entry (assoc clean egaf-cjk-font-catalog))
                  (cands (cons clean (plist-get (cdr cjk-entry) :aliases)))
                  (hit (cl-some (lambda (nm)
-                                 (or (equal nm "SF Pro Text")
-                                     (equal nm "PingFang SC")
+                                 (or (and (eq system-type 'darwin)
+                                          (or (equal nm "SF Pro Text")
+                                              (equal nm "PingFang SC")))
                                      (ignore-errors
                                        (not (null (find-font (font-spec :family nm)))))))
                                cands)))
@@ -335,7 +336,7 @@ AXIS is `'latin' or `'cjk'."
      :dynamic emacs)
     (system
      :label "系统原生"
-     :hint "SF Pro × 苹方 / 平台现代 UI"
+     :hint "系统现代 UI × 原生中文"
      :latin "SF Pro Text"
      :cjk "PingFang SC"
      :font-sans nil

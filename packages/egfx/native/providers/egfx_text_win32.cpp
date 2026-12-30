@@ -75,6 +75,7 @@ struct w32_fmt_entry_t {
 	float primary_scale;
 	float secondary_scale;
 	float symbol_scale;
+	bool want_tabular;
 	IDWriteTextFormat *fmt;
 	uint64_t lru;
 };
@@ -157,15 +158,15 @@ w32_dwrite_once_init (PINIT_ONCE once, PVOID param, PVOID *ctx)
 			if (SUCCEEDED(fn(DWRITE_FACTORY_TYPE_SHARED, k_iid_dwrite_factory, &unk)) && unk) {
 				g_w32.dwrite = (IDWriteFactory *) unk;
 				g_w32.dwrite->GetSystemFontCollection(&g_w32.sys_coll, FALSE);
-				/* Linear gamma (1.0) + zero contrast boost matches CoreText/Cairo
-				   monochrome alpha masks so dark text on light themes never bloats. */
+				/* Balanced perceptual sRGB coverage (gamma 1.45) prevents thin washed-out
+				   light text on dark themes while keeping dark text on light themes crisp. */
 				g_w32.dwrite->CreateCustomRenderingParams(
-					1.0f, 0.0f, 0.0f,
+					1.45f, 0.2f, 0.0f,
 					DWRITE_PIXEL_GEOMETRY_FLAT,
 					DWRITE_RENDERING_MODE_NATURAL,
 					&g_w32.render_params_1x);
 				g_w32.dwrite->CreateCustomRenderingParams(
-					1.0f, 0.0f, 0.0f,
+					1.45f, 0.2f, 0.0f,
 					DWRITE_PIXEL_GEOMETRY_FLAT,
 					DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
 					&g_w32.render_params_hi);
@@ -282,11 +283,40 @@ w32_family_exists (IDWriteFontCollection *coll, const WCHAR *wname)
 	return SUCCEEDED(coll->FindFamilyName(wname, &idx, &exists)) && exists;
 }
 
+static bool
+w32_family_has_char (IDWriteFontCollection *coll, const WCHAR *wname, UINT32 ch)
+{
+	if (!coll || !wname || !wname[0])
+		return false;
+	UINT32 idx = 0;
+	BOOL exists = FALSE;
+	if (FAILED(coll->FindFamilyName(wname, &idx, &exists)) || !exists)
+		return false;
+	IDWriteFontFamily *fam = NULL;
+	if (FAILED(coll->GetFontFamily(idx, &fam)) || !fam)
+		return false;
+	IDWriteFont *font = NULL;
+	BOOL has = FALSE;
+	if (SUCCEEDED(fam->GetFirstMatchingFont(
+		              DWRITE_FONT_WEIGHT_NORMAL,
+		              DWRITE_FONT_STRETCH_NORMAL,
+		              DWRITE_FONT_STYLE_NORMAL, &font)) && font) {
+		if (FAILED(font->HasCharacter(ch, &has)))
+			has = FALSE;
+		font->Release();
+	}
+	fam->Release();
+	return has != FALSE;
+}
+
 static void
 w32_resolve_font_entry (const char *name, WCHAR *out, int cap)
 {
 	if (egfx_font_is_mono_alias(name)) {
 		wcsncpy(out, L"Consolas", (size_t) cap - 1);
+		out[cap - 1] = L'\0';
+	} else if (egfx_font_is_serif_alias(name)) {
+		wcsncpy(out, L"Georgia", (size_t) cap - 1);
 		out[cap - 1] = L'\0';
 	} else if (egfx_font_is_sans_alias(name)) {
 		wcsncpy(out, L"Segoe UI", (size_t) cap - 1);
@@ -296,16 +326,20 @@ w32_resolve_font_entry (const char *name, WCHAR *out, int cap)
 	}
 }
 
-static bool
-w32_is_cjk_bmp (WCHAR ch)
+static uint32_t
+w32_decode_utf16 (const WCHAR *wstr, UINT32 wlen, UINT32 i, UINT32 *out_units)
 {
-	/* Match CJK Radicals/Symbols/Kana/Unified Ideographs, Hangul Syllables,
-	   CJK Compatibility Ideographs, and Fullwidth Forms without touching
-	   UTF-16 surrogate pairs (Emoji), PUA icons, or variation selectors. */
-	return (ch >= 0x2E80u && ch <= 0x9FFFu)
-		|| (ch >= 0xAC00u && ch <= 0xD7AFu)
-		|| (ch >= 0xF900u && ch <= 0xFAFFu)
-		|| (ch >= 0xFF00u && ch <= 0xFFEFu);
+	WCHAR hi = wstr[i];
+	if (hi >= 0xD800u && hi <= 0xDBFFu && (i + 1u) < wlen) {
+		WCHAR lo = wstr[i + 1u];
+		if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+			*out_units = 2u;
+			return 0x10000u + (((uint32_t) (hi - 0xD800u) << 10)
+			                   | (uint32_t) (lo - 0xDC00u));
+		}
+	}
+	*out_units = 1u;
+	return (uint32_t) hi;
 }
 
 static bool
@@ -346,10 +380,32 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 	int nstack = egfx_font_stack_parse(family, stack, EGFX_FONT_STACK_MAX);
 	IDWriteFontCollection *sys_coll = g_w32.sys_coll;
 
+	bool want_tabular = false;
+	for (int i = 0; i < nstack; i++) {
+		if (egfx_font_is_tabular_alias(stack[i].name)) {
+			want_tabular = true;
+			break;
+		}
+	}
+
 	WCHAR primary[128] = L"Segoe UI";
 	float primary_scale = 1.0f;
 	int primary_idx = -1;
 	for (int i = 0; i < nstack; i++) {
+		/* Skip uninstalled explicit Apple UI names so explicit cross-platform
+		   candidates like "Segoe UI Variable" or "Inter" win before generic
+		   system fallback. */
+		bool apple_only = (strcmp(stack[i].name, "-apple-system") == 0
+		                   || strcmp(stack[i].name, "BlinkMacSystemFont") == 0
+		                   || strcmp(stack[i].name, "SF Pro") == 0
+		                   || strcmp(stack[i].name, "SF Pro Text") == 0
+		                   || strcmp(stack[i].name, "SF Pro Display") == 0);
+		if (apple_only && (i + 1) < nstack) {
+			WCHAR raw_apple[128] = { 0 };
+			w32_utf8_to_wide(stack[i].name, raw_apple, 128);
+			if (!sys_coll || !w32_family_exists(sys_coll, raw_apple))
+				continue;
+		}
 		WCHAR cand[128] = { 0 };
 		w32_resolve_font_entry(stack[i].name, cand, 128);
 		if (cand[0] && (!sys_coll || w32_family_exists(sys_coll, cand))) {
@@ -387,33 +443,42 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 		}
 	}
 
+	/* Select CJK secondary family ONLY when `primary' does not itself cover
+	   Unified Han Ideographs (`永' U+6C38), scanning specifically for the first
+	   installed family in `stack' that actually contains Han glyphs (so a 2nd
+	   Latin fallback like "Segoe UI" or "JetBrains Mono" never hijacks the CJK
+	   slot, and CJK-capable primary fonts like "Sarasa Mono SC" keep their own
+	   glyphs). */
+	bool primary_has_cjk = sys_coll && w32_family_has_char(sys_coll, primary, 0x6C38u);
 	WCHAR secondary[128] = { 0 };
 	float secondary_scale = 1.0f;
 	int secondary_idx = -1;
-	for (int i = (primary_idx >= 0 ? primary_idx + 1 : 1); i < nstack; i++) {
-		WCHAR cand[128] = { 0 };
-		w32_resolve_font_entry(stack[i].name, cand, 128);
-		if (cand[0] && (!sys_coll || w32_family_exists(sys_coll, cand))) {
-			wcsncpy(secondary, cand, 127);
-			secondary[127] = L'\0';
-			secondary_scale = stack[i].scale;
-			secondary_idx = i;
-			break;
+	if (!primary_has_cjk) {
+		for (int i = (primary_idx >= 0 ? primary_idx + 1 : 1); i < nstack; i++) {
+			WCHAR cand[128] = { 0 };
+			w32_resolve_font_entry(stack[i].name, cand, 128);
+			if (cand[0] && (!sys_coll || w32_family_has_char(sys_coll, cand, 0x6C38u))) {
+				wcsncpy(secondary, cand, 127);
+				secondary[127] = L'\0';
+				secondary_scale = stack[i].scale;
+				secondary_idx = i;
+				break;
+			}
 		}
 	}
 
 	WCHAR symbol[128] = { 0 };
 	float symbol_scale = 1.0f;
-	if (secondary_idx >= 0) {
-		for (int i = secondary_idx + 1; i < nstack; i++) {
-			WCHAR cand[128] = { 0 };
-			w32_resolve_font_entry(stack[i].name, cand, 128);
-			if (cand[0] && (!sys_coll || w32_family_exists(sys_coll, cand))) {
-				wcsncpy(symbol, cand, 127);
-				symbol[127] = L'\0';
-				symbol_scale = stack[i].scale;
-				break;
-			}
+	for (int i = (primary_idx >= 0 ? primary_idx + 1 : 1); i < nstack; i++) {
+		if (i == secondary_idx)
+			continue;
+		WCHAR cand[128] = { 0 };
+		w32_resolve_font_entry(stack[i].name, cand, 128);
+		if (cand[0] && (!sys_coll || w32_family_has_char(sys_coll, cand, 0x2191u /* '↑' */))) {
+			wcsncpy(symbol, cand, 127);
+			symbol[127] = L'\0';
+			symbol_scale = stack[i].scale;
+			break;
 		}
 	}
 
@@ -450,6 +515,7 @@ w32_get_cached_format_locked (const char *family, float sz, uint32_t flags)
 	dst->primary_scale = primary_scale;
 	dst->secondary_scale = secondary_scale;
 	dst->symbol_scale = symbol_scale;
+	dst->want_tabular = want_tabular;
 	dst->fmt = fmt;
 	dst->lru = tick;
 	return dst;
@@ -475,29 +541,50 @@ w32_create_layout_locked (const char *utf8, float size_px,
 	IDWriteTextLayout *layout = NULL;
 	HRESULT hr = g_w32.dwrite->CreateTextLayout(wstr, wlen, fe->fmt, 100000.0f, 10000.0f, &layout);
 
-	if (SUCCEEDED(hr) && layout && (fe->secondary[0] || fe->symbol[0])) {
-		UINT32 i = 0;
-		while (i < wlen) {
-			if (fe->secondary[0] && w32_is_cjk_bmp(wstr[i])) {
-				UINT32 start = i;
-				while (i < wlen && w32_is_cjk_bmp(wstr[i]))
-					i++;
-				DWRITE_TEXT_RANGE range = { start, i - start };
-				layout->SetFontFamilyName(fe->secondary, range);
-				if (fabsf(fe->secondary_scale - fe->primary_scale) > 0.01f)
-					layout->SetFontSize(sz * fe->secondary_scale, range);
-			} else if (fe->symbol[0] && w32_is_symbol_bmp(wstr[i])
-			           && (i + 1 >= wlen || wstr[i + 1] != 0xFE0Fu)) {
-				UINT32 start = i;
-				while (i < wlen && w32_is_symbol_bmp(wstr[i])
-				       && (i + 1 >= wlen || wstr[i + 1] != 0xFE0Fu))
-					i++;
-				DWRITE_TEXT_RANGE range = { start, i - start };
-				layout->SetFontFamilyName(fe->symbol, range);
-				if (fabsf(fe->symbol_scale - fe->primary_scale) > 0.01f)
-					layout->SetFontSize(sz * fe->symbol_scale, range);
-			} else {
-				i++;
+	if (SUCCEEDED(hr) && layout) {
+		if (fe->want_tabular && wlen > 0) {
+			IDWriteTypography *typo = NULL;
+			if (SUCCEEDED(g_w32.dwrite->CreateTypography(&typo)) && typo) {
+				DWRITE_FONT_FEATURE feat = { DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, 1u };
+				if (SUCCEEDED(typo->AddFontFeature(feat))) {
+					DWRITE_TEXT_RANGE all_r = { 0u, wlen };
+					layout->SetTypography(typo, all_r);
+				}
+				typo->Release();
+			}
+		}
+		if (fe->secondary[0] || fe->symbol[0]) {
+			UINT32 i = 0;
+			while (i < wlen) {
+				UINT32 step = 1u;
+				uint32_t cp = w32_decode_utf16(wstr, wlen, i, &step);
+				if (fe->secondary[0] && egfx_codepoint_is_cjk(cp)) {
+					UINT32 start = i;
+					i += step;
+					while (i < wlen) {
+						UINT32 s2 = 1u;
+						uint32_t cp2 = w32_decode_utf16(wstr, wlen, i, &s2);
+						if (!egfx_codepoint_is_cjk(cp2))
+							break;
+						i += s2;
+					}
+					DWRITE_TEXT_RANGE range = { start, i - start };
+					layout->SetFontFamilyName(fe->secondary, range);
+					if (fabsf(fe->secondary_scale - fe->primary_scale) > 0.01f)
+						layout->SetFontSize(sz * fe->secondary_scale, range);
+				} else if (fe->symbol[0] && step == 1u && w32_is_symbol_bmp(wstr[i])
+				           && (i + 1 >= wlen || wstr[i + 1] != 0xFE0Fu)) {
+					UINT32 start = i;
+					while (i < wlen && w32_is_symbol_bmp(wstr[i])
+					       && (i + 1 >= wlen || wstr[i + 1] != 0xFE0Fu))
+						i++;
+					DWRITE_TEXT_RANGE range = { start, i - start };
+					layout->SetFontFamilyName(fe->symbol, range);
+					if (fabsf(fe->symbol_scale - fe->primary_scale) > 0.01f)
+						layout->SetFontSize(sz * fe->symbol_scale, range);
+				} else {
+					i += step;
+				}
 			}
 		}
 	}

@@ -24,6 +24,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 enum {
 	LX_PANGO_SCALE            = 1024,
@@ -44,6 +45,12 @@ typedef struct {
 } lx_pango_rect_t;
 
 typedef struct {
+	const void *klass;
+	unsigned int start_index;
+	unsigned int end_index;
+} lx_pango_attr_t;
+
+typedef struct {
 	bool loaded;
 	bool has_text;
 	bool has_pixbuf;
@@ -60,6 +67,8 @@ typedef struct {
 	void *measure_fontmap;
 	void *measure_ctx;
 	void *font_opts;
+	char **family_names;
+	int family_count;
 
 	/* Pango + Cairo */
 	void *(*pango_cairo_font_map_new)(void);
@@ -80,8 +89,16 @@ typedef struct {
 	void  (*pango_font_description_free)(void *);
 	void  (*pango_layout_set_font_description)(void *, const void *);
 	void  (*pango_layout_set_text)(void *, const char *, int);
+	void  (*pango_layout_set_attributes)(void *, void *);
 	void  (*pango_layout_get_extents)(void *, lx_pango_rect_t *, lx_pango_rect_t *);
 	int   (*pango_layout_get_baseline)(void *);
+	void  (*pango_font_map_list_families)(void *, void ***, int *);
+	const char *(*pango_font_family_get_name)(void *);
+	void *(*pango_attr_list_new)(void);
+	void  (*pango_attr_list_insert)(void *, lx_pango_attr_t *);
+	void  (*pango_attr_list_unref)(void *);
+	lx_pango_attr_t *(*pango_attr_size_new_absolute)(int);
+	lx_pango_attr_t *(*pango_attr_font_features_new)(const char *);
 
 	void *(*cairo_image_surface_create)(int, int, int);
 	void *(*cairo_image_surface_create_from_png)(const char *);
@@ -109,6 +126,7 @@ typedef struct {
 	void  (*cairo_font_options_destroy)(void *);
 	void  (*g_object_unref)(void *);
 	void  (*g_error_free)(void *);
+	void  (*g_free)(void *);
 
 	/* GdkPixbuf */
 	void *(*gdk_pixbuf_get_file_info)(const char *, int *, int *);
@@ -185,8 +203,16 @@ lx_media_init_once (void)
 	LSYM(g_lxm.lib_pango, pango_font_description_free, "pango_font_description_free");
 	LSYM(g_lxm.lib_pango, pango_layout_set_font_description, "pango_layout_set_font_description");
 	LSYM(g_lxm.lib_pango, pango_layout_set_text, "pango_layout_set_text");
+	LSYM(g_lxm.lib_pango, pango_layout_set_attributes, "pango_layout_set_attributes");
 	LSYM(g_lxm.lib_pango, pango_layout_get_extents, "pango_layout_get_extents");
 	LSYM(g_lxm.lib_pango, pango_layout_get_baseline, "pango_layout_get_baseline");
+	LSYM(g_lxm.lib_pango, pango_font_map_list_families, "pango_font_map_list_families");
+	LSYM(g_lxm.lib_pango, pango_font_family_get_name, "pango_font_family_get_name");
+	LSYM(g_lxm.lib_pango, pango_attr_list_new, "pango_attr_list_new");
+	LSYM(g_lxm.lib_pango, pango_attr_list_insert, "pango_attr_list_insert");
+	LSYM(g_lxm.lib_pango, pango_attr_list_unref, "pango_attr_list_unref");
+	LSYM(g_lxm.lib_pango, pango_attr_size_new_absolute, "pango_attr_size_new_absolute");
+	LSYM(g_lxm.lib_pango, pango_attr_font_features_new, "pango_attr_font_features_new");
 
 	LSYM(g_lxm.lib_cairo, cairo_image_surface_create, "cairo_image_surface_create");
 	LSYM(g_lxm.lib_cairo, cairo_image_surface_create_from_png, "cairo_image_surface_create_from_png");
@@ -215,6 +241,7 @@ lx_media_init_once (void)
 
 	LSYM(g_lxm.lib_gobject, g_object_unref, "g_object_unref");
 	LSYM(g_lxm.lib_glib, g_error_free, "g_error_free");
+	LSYM(g_lxm.lib_glib, g_free, "g_free");
 
 	LSYM(g_lxm.lib_pixbuf, gdk_pixbuf_get_file_info, "gdk_pixbuf_get_file_info");
 	LSYM(g_lxm.lib_pixbuf, gdk_pixbuf_new_from_file, "gdk_pixbuf_new_from_file");
@@ -267,6 +294,31 @@ lx_media_init_once (void)
 						g_lxm.pango_cairo_context_set_font_options(
 							g_lxm.measure_ctx, g_lxm.font_opts);
 				}
+			}
+			if (g_lxm.pango_font_map_list_families
+			    && g_lxm.pango_font_family_get_name
+			    && g_lxm.g_free) {
+				void **fams = NULL;
+				int nfams = 0;
+				g_lxm.pango_font_map_list_families(g_lxm.measure_fontmap, &fams, &nfams);
+				if (fams && nfams > 0) {
+					g_lxm.family_names = calloc((size_t) nfams, sizeof(char *));
+					if (g_lxm.family_names) {
+						int kept = 0;
+						for (int i = 0; i < nfams; i++) {
+							const char *nm = fams[i]
+								? g_lxm.pango_font_family_get_name(fams[i]) : NULL;
+							if (nm && nm[0]) {
+								char *dup = strdup(nm);
+								if (dup)
+									g_lxm.family_names[kept++] = dup;
+							}
+						}
+						g_lxm.family_count = kept;
+					}
+				}
+				if (fams)
+					g_lxm.g_free(fams);
 			}
 			g_lxm.has_text = true;
 		}
@@ -339,14 +391,92 @@ lx_utf8_wants_emoji (const char *utf8)
 	return false;
 }
 
+static bool
+lx_family_installed (const char *name)
+{
+	if (!name || !name[0])
+		return false;
+	if (egfx_font_is_mono_alias(name)
+	    || egfx_font_is_serif_alias(name)
+	    || egfx_font_is_sans_alias(name)) {
+		/* Treat explicit Apple UI font names as uninstalled when probing real
+		   stack candidates so explicit Linux/cross-platform families win first. */
+		if (strcmp(name, "-apple-system") == 0
+		    || strcmp(name, "BlinkMacSystemFont") == 0
+		    || strcmp(name, "SF Pro") == 0
+		    || strcmp(name, "SF Pro Text") == 0
+		    || strcmp(name, "SF Pro Display") == 0)
+			return false;
+		return true;
+	}
+	if (!g_lxm.family_names || g_lxm.family_count <= 0)
+		return true;
+	for (int i = 0; i < g_lxm.family_count; i++) {
+		if (strcasecmp(g_lxm.family_names[i], name) == 0)
+			return true;
+	}
+	return false;
+}
+
+static uint32_t
+lx_decode_utf8 (const unsigned char *s, size_t len, size_t i, size_t *out_next)
+{
+	unsigned char c = s[i];
+	if (c < 0x80u) {
+		*out_next = i + 1u;
+		return (uint32_t) c;
+	}
+	if ((c & 0xE0u) == 0xC0u && (i + 1u) < len) {
+		*out_next = i + 2u;
+		return ((uint32_t) (c & 0x1Fu) << 6) | (uint32_t) (s[i + 1u] & 0x3Fu);
+	}
+	if ((c & 0xF0u) == 0xE0u && (i + 2u) < len) {
+		*out_next = i + 3u;
+		return ((uint32_t) (c & 0x0Fu) << 12)
+		     | ((uint32_t) (s[i + 1u] & 0x3Fu) << 6)
+		     | (uint32_t) (s[i + 2u] & 0x3Fu);
+	}
+	if ((c & 0xF8u) == 0xF0u && (i + 3u) < len) {
+		*out_next = i + 4u;
+		return ((uint32_t) (c & 0x07u) << 18)
+		     | ((uint32_t) (s[i + 1u] & 0x3Fu) << 12)
+		     | ((uint32_t) (s[i + 2u] & 0x3Fu) << 6)
+		     | (uint32_t) (s[i + 3u] & 0x3Fu);
+	}
+	*out_next = i + 1u;
+	return 0u;
+}
+
 static void *
 lx_make_font_desc (const char *family, float size_px, uint32_t flags,
-                   bool allow_emoji)
+                   bool allow_emoji, float *out_primary_scale,
+                   float *out_cjk_scale, bool *out_want_tabular)
 {
 	float sz = size_px > 4.0f ? size_px : 4.0f;
 	egfx_font_entry_t stack[EGFX_FONT_STACK_MAX];
 	int nstack = egfx_font_stack_parse(family, stack, EGFX_FONT_STACK_MAX);
-	float primary_scale = (nstack > 0) ? stack[0].scale : 1.0f;
+	float primary_scale = 1.0f;
+	int primary_idx = -1;
+	bool want_tabular = false;
+
+	for (int i = 0; i < nstack; i++) {
+		if (egfx_font_is_tabular_alias(stack[i].name))
+			want_tabular = true;
+		if (primary_idx < 0 && lx_family_installed(stack[i].name)) {
+			primary_scale = stack[i].scale;
+			primary_idx = i;
+		}
+	}
+	float cjk_scale = primary_scale;
+	for (int i = (primary_idx >= 0 ? primary_idx + 1 : 0); i < nstack; i++) {
+		if (fabsf(stack[i].scale - 1.0f) > 0.005f && lx_family_installed(stack[i].name)) {
+			cjk_scale = stack[i].scale;
+			break;
+		}
+	}
+	if (out_primary_scale) *out_primary_scale = primary_scale;
+	if (out_cjk_scale) *out_cjk_scale = cjk_scale;
+	if (out_want_tabular) *out_want_tabular = want_tabular;
 
 	/* Pango 1.50+ runs Unicode Emoji itemization before font matching: if an
 	   explicit color-emoji family (e.g. "Noto Color Emoji") appears in the
@@ -361,8 +491,18 @@ lx_make_font_desc (const char *family, float size_px, uint32_t flags,
 		const char *mapped = stack[i].name;
 		if (!allow_emoji && lx_family_is_emoji(mapped))
 			continue;
-		if (egfx_font_is_mono_alias(mapped))
+		if (strcmp(mapped, "-apple-system") == 0
+		    || strcmp(mapped, "BlinkMacSystemFont") == 0
+		    || strcmp(mapped, "SF Pro") == 0
+		    || strcmp(mapped, "SF Pro Text") == 0
+		    || strcmp(mapped, "SF Pro Display") == 0) {
+			if ((i + 1) < nstack)
+				continue;
+			mapped = "sans-serif";
+		} else if (egfx_font_is_mono_alias(mapped))
 			mapped = "monospace";
+		else if (egfx_font_is_serif_alias(mapped))
+			mapped = "serif";
 		else if (egfx_font_is_sans_alias(mapped))
 			mapped = "sans-serif";
 		size_t mlen = strlen(mapped);
@@ -411,6 +551,74 @@ lx_make_font_desc (const char *family, float size_px, uint32_t flags,
 	return desc;
 }
 
+static void
+lx_apply_layout_attrs (void *layout, const char *utf8, float size_px,
+                       float primary_scale, float cjk_scale, bool want_tabular)
+{
+	if (!layout || !utf8 || !utf8[0]
+	    || !g_lxm.pango_layout_set_attributes
+	    || !g_lxm.pango_attr_list_new
+	    || !g_lxm.pango_attr_list_insert
+	    || !g_lxm.pango_attr_list_unref)
+		return;
+	bool need_cjk = (g_lxm.pango_attr_size_new_absolute != NULL)
+		&& (fabsf(cjk_scale - primary_scale) > 0.01f);
+	bool need_tnum = want_tabular && (g_lxm.pango_attr_font_features_new != NULL);
+	if (!need_cjk && !need_tnum)
+		return;
+
+	size_t len = strlen(utf8);
+	void *alist = NULL;
+	if (need_tnum) {
+		alist = g_lxm.pango_attr_list_new();
+		if (alist) {
+			lx_pango_attr_t *fa = g_lxm.pango_attr_font_features_new("tnum=1");
+			if (fa) {
+				fa->start_index = 0u;
+				fa->end_index = (unsigned int) len;
+				g_lxm.pango_attr_list_insert(alist, fa);
+			}
+		}
+	}
+	if (need_cjk) {
+		const unsigned char *u = (const unsigned char *) utf8;
+		float sz = size_px > 4.0f ? size_px : 4.0f;
+		int abs_sz = (int) llround((double) (sz * cjk_scale) * (double) LX_PANGO_SCALE);
+		size_t i = 0;
+		while (i < len) {
+			size_t next = i + 1u;
+			uint32_t cp = lx_decode_utf8(u, len, i, &next);
+			if (egfx_codepoint_is_cjk(cp)) {
+				size_t start = i;
+				i = next;
+				while (i < len) {
+					size_t n2 = i + 1u;
+					uint32_t cp2 = lx_decode_utf8(u, len, i, &n2);
+					if (!egfx_codepoint_is_cjk(cp2))
+						break;
+					i = n2;
+				}
+				if (!alist)
+					alist = g_lxm.pango_attr_list_new();
+				if (alist) {
+					lx_pango_attr_t *sa = g_lxm.pango_attr_size_new_absolute(abs_sz);
+					if (sa) {
+						sa->start_index = (unsigned int) start;
+						sa->end_index = (unsigned int) i;
+						g_lxm.pango_attr_list_insert(alist, sa);
+					}
+				}
+			} else {
+				i = next;
+			}
+		}
+	}
+	if (alist) {
+		g_lxm.pango_layout_set_attributes(layout, alist);
+		g_lxm.pango_attr_list_unref(alist);
+	}
+}
+
 bool
 egfx_text_measure (const char *utf8, float size_px, const char *family,
                    uint32_t flags, float *out_w, float *out_h,
@@ -431,7 +639,10 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 	pthread_mutex_lock(&g_lx_text_mu);
 
 	void *layout = g_lxm.pango_layout_new(g_lxm.measure_ctx);
-	void *desc = lx_make_font_desc(family, size_px, flags, lx_utf8_wants_emoji(utf8));
+	float p_sc = 1.0f, cjk_sc = 1.0f;
+	bool want_tnum = false;
+	void *desc = lx_make_font_desc(family, size_px, flags, lx_utf8_wants_emoji(utf8),
+	                               &p_sc, &cjk_sc, &want_tnum);
 	if (!layout || !desc) {
 		if (desc) g_lxm.pango_font_description_free(desc);
 		if (layout) g_lxm.g_object_unref(layout);
@@ -441,6 +652,7 @@ egfx_text_measure (const char *utf8, float size_px, const char *family,
 
 	g_lxm.pango_layout_set_font_description(layout, desc);
 	g_lxm.pango_layout_set_text(layout, utf8, -1);
+	lx_apply_layout_attrs(layout, utf8, size_px, p_sc, cjk_sc, want_tnum);
 
 	lx_pango_rect_t ink = { 0, 0, 0, 0 };
 	lx_pango_rect_t log = { 0, 0, 0, 0 };
@@ -482,7 +694,10 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 
 	pthread_mutex_lock(&g_lx_text_mu);
 
-	void *desc = lx_make_font_desc(family, phys_sz, flags, lx_utf8_wants_emoji(utf8));
+	float p_sc = 1.0f, cjk_sc = 1.0f;
+	bool want_tnum = false;
+	void *desc = lx_make_font_desc(family, phys_sz, flags, lx_utf8_wants_emoji(utf8),
+	                               &p_sc, &cjk_sc, &want_tnum);
 	void *layout = desc ? g_lxm.pango_layout_new(g_lxm.measure_ctx) : NULL;
 	if (!desc || !layout) {
 		if (desc) g_lxm.pango_font_description_free(desc);
@@ -493,6 +708,7 @@ egfx_text_rasterize_glyph (const char *utf8, float size_px, float scale,
 
 	g_lxm.pango_layout_set_font_description(layout, desc);
 	g_lxm.pango_layout_set_text(layout, utf8, -1);
+	lx_apply_layout_attrs(layout, utf8, phys_sz, p_sc, cjk_sc, want_tnum);
 
 	lx_pango_rect_t ink = { 0, 0, 0, 0 };
 	lx_pango_rect_t log = { 0, 0, 0, 0 };

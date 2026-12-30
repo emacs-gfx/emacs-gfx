@@ -36,8 +36,8 @@
         (st (egaf-use-style)))
     (egaf-market-ui--render-toolbar app st (float (or vw 1280.0)))))
 
-(defun egaf-market--render (app st vw _vh)
-  "Render responsive `egaf-market' research & charting workstation for VW."
+(defun egaf-market--render (app st vw vh)
+  "Render responsive `egaf-market' research & charting workstation for VW x VH."
   (let* ((tab (egaf-get app :tab 'terminal))
          (pulse-pos (egaf-get app :pulse-position 'top))
          (ai-drawer-allowed (not (eq tab 'terminal)))
@@ -67,7 +67,7 @@
           ('review   (egaf-market-ui--render-review-tab app st vw))
           ('paper    (egaf-market-ui--render-paper-tab app st vw))
           ('settings (egaf-market-ui--render-settings-tab app st vw))
-          (_         (egaf-market-ui--render-terminal-tab app st vw))))
+          (_         (egaf-market-ui--render-terminal-tab app st vw vh))))
       (when (eq pulse-pos 'bottom)
         (egaf-market-pulse-tape :key 'pulse-tape-bot :vw vw :at-bottom t))
       (let* ((has-pins (or (consp (egaf-get app :pinned-symbols))

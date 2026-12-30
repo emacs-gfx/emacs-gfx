@@ -51,11 +51,11 @@
      :font-sans "JetBrains Mono, PragmataPro, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Noto Sans CJK SC"
      :font-mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas")
     (pragmata
-     :label "Pragmata+苹方"
-     :hint "PragmataPro × 苹方"
-     :menu "紧凑极客 · PragmataPro 窄幅高密度 × 苹方"
-     :font-sans "PragmataPro, PingFang SC, Source Han Sans SC, Noto Sans CJK SC"
-     :font-mono "PragmataPro, JetBrains Mono, PingFang SC, Menlo")
+     :label "Pragmata+黑体"
+     :hint "PragmataPro × 系统黑体"
+     :menu "紧凑极客 · PragmataPro 窄幅高密度 × 系统黑体"
+     :font-sans "PragmataPro, PingFang SC, HarmonyOS Sans SC, Microsoft YaHei UI, Source Han Sans SC, Noto Sans CJK SC"
+     :font-mono "PragmataPro, JetBrains Mono, PingFang SC, Microsoft YaHei UI, Menlo, Consolas")
     (emacs
      :label "跟随 Emacs"
      :hint "同步当前 Frame 字体"
@@ -63,9 +63,9 @@
      :dynamic emacs)
     (system
      :label "系统原生"
-     :hint "SF Pro × 苹方"
-     :menu "系统原生 · SF Pro 等宽数字 × 苹方"
-     :font-sans "SF Pro Text, -apple-system, Segoe UI Variable, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
+     :hint "系统现代 UI × 原生中文"
+     :menu "系统原生 · 等宽对齐数字 × 平台现代中文"
+     :font-sans "SF Pro Text, -apple-system, Segoe UI Variable, Segoe UI, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
      :font-mono "tabular"))
   "Curated typography stacks pairing aligned numerals with crisp CJK text.")
 

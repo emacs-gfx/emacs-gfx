@@ -128,4 +128,44 @@ void egfx_host_fsm_commit (egfx_host_fsm_t *fsm, const egfx_host_plan_t *plan);
    resolution rules.  Returns NULL on pass, or static failure description. */
 const char *egfx_host_fsm_selftest (void);
 
+/* Shared multi-click streak tracker so Win32, X11, and Wayland emit exact
+   double/triple-click counts on BOTH `POINTER_DOWN' and `POINTER_UP' matching
+   macOS `NSEvent.clickCount'. */
+typedef struct {
+	uint32_t last_button;
+	uint64_t last_down_ms;
+	double last_x, last_y;
+	uint32_t streak;
+} egfx_click_tracker_t;
+
+static inline uint32_t
+egfx_click_tracker_feed (egfx_click_tracker_t *tr, uint32_t button,
+                         bool is_down, double x, double y, uint64_t now_ms,
+                         uint64_t max_dt_ms, double max_dist)
+{
+	if (!tr || button == 0u)
+		return is_down ? 1u : 0u;
+	if (is_down) {
+		if (tr->last_button == button && tr->streak > 0u
+		    && now_ms >= tr->last_down_ms
+		    && (now_ms - tr->last_down_ms) <= max_dt_ms) {
+			double dx = x - tr->last_x;
+			double dy = y - tr->last_y;
+			if ((dx < 0.0 ? -dx : dx) <= max_dist
+			    && (dy < 0.0 ? -dy : dy) <= max_dist)
+				tr->streak++;
+			else
+				tr->streak = 1u;
+		} else {
+			tr->streak = 1u;
+		}
+		tr->last_button = button;
+		tr->last_down_ms = now_ms;
+		tr->last_x = x;
+		tr->last_y = y;
+		return tr->streak;
+	}
+	return (tr->last_button == button && tr->streak > 0u) ? tr->streak : 1u;
+}
+
 #endif /* EGFX_HOST_FSM_H */

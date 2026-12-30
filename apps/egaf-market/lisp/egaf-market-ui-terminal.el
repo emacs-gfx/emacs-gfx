@@ -3341,8 +3341,10 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
              :down-color dn-col
              :decimals (plist-get q :decimals))))))))
 
-(defun egaf-market-ui--render-terminal-tab (app st vw)
-  "Render responsive `看盘' cockpit: 264dp right dock or inline bottom panel."
+(defun egaf-market-ui--render-terminal-tab (app st vw &optional vh)
+  "Render responsive `看盘' cockpit: 264dp right dock or inline bottom panel.
+Guarantees a readable minimum chart stage height across all window heights and
+OS HiDPI scale factors (never crushing K-lines into overlapping strips)."
   (let* ((watch-open (egaf-get app :watch-open t))
          (f5-open (egaf-get app :f5-dock-open t))
          (f5-side-p (and f5-open (>= vw 1020.0)))
@@ -3358,7 +3360,41 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                           (min 260.0 (max 246.0 (round (* rem-w 0.236))))
                         236.0)
                     vw))
-         (chart-w (if horiz-watch-p (- rem-w watch-w) rem-w)))
+         (chart-w (if horiz-watch-p (- rem-w watch-w) rem-w))
+         (chrome-h (if (< vw 1060.0) 128.0 88.0))
+         (body-h (max 160.0 (- (float (or vh 820.0)) chrome-h)))
+         (intra-p (member (or (egaf-get app :period) "1D") '("1d" "5d")))
+         (min-chart-h (if intra-p 276.0 318.0))
+         (guard-chart
+          (lambda (cnode)
+            (if (< body-h min-chart-h)
+                (egaf-scroll :key 'term-cscroll :id 'mkt-term-short-scroll
+                             :scroll-id 'mkt-term-short-scroll
+                             :width 'fill :flex 1.0
+                  (egaf-box :key 'term-cscroll-box :width 'fill
+                            :height min-chart-h :flex-shrink 0.0
+                    cnode))
+              cnode)))
+         (stack-vertical
+          (lambda (cnode bnode split-key split-id base-ratio)
+            (if (>= body-h (+ min-chart-h 176.0))
+                (egaf-ui-split-pane
+                 cnode bnode
+                 :key split-key :id split-id
+                 :ratio (min 0.72 (max base-ratio (/ min-chart-h body-h)))
+                 :orientation 'vertical)
+              (egaf-scroll :key split-key :id split-id
+                           :scroll-id 'mkt-term-short-scroll
+                           :width 'fill :flex 1.0
+                (egaf-vstack :width 'fill :gap 0.0
+                  (egaf-box :key 'term-short-chart :width 'fill
+                            :height (max min-chart-h (round (* body-h 0.88)))
+                            :flex-shrink 0.0
+                            :border-bottom (list 1.0 (egaf-style-get st :border))
+                    cnode)
+                  (egaf-box :key 'term-short-bottom :width 'fill
+                            :height 256.0 :flex-shrink 0.0
+                    bnode)))))))
     (cond
      ;; 1. Desktop Wide (`vw >= 1020dp'): [Watchlist 246..260dp] | [Chart] | [F5 Dock 264dp]
      ((>= vw 1020.0)
@@ -3368,7 +3404,7 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
           (egaf-box :key 'term-watch-dock :width watch-w :height 'fill :flex-shrink 0.0
                     :border-right (list 1.0 (egaf-style-get st :border))
             (egaf-market-watchlist-pane :key 'watch-comp :watch-w watch-w)))
-        (egaf-market-ui--render-chart-stage app st chart-w)
+        (funcall guard-chart (egaf-market-ui--render-chart-stage app st chart-w))
         (when f5-side-p
           (egaf-market-f5-pane :key 'f5-dock-comp :dock-w f5-w))))
      ;; 2. Medium-Narrow (`740dp <= vw < 1020dp'):
@@ -3376,12 +3412,11 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
      ((>= vw 740.0)
       (let ((main-col
              (if f5-bottom-p
-                 (egaf-ui-split-pane
-                  (egaf-market-ui--render-chart-stage app st chart-w)
-                  (egaf-market-f5-pane :key 'f5-bottom-comp :in-bottom t)
-                  :key 'term-f5-vsplit :id 'mkt-term-f5-vsplit
-                  :ratio 0.58 :orientation 'vertical)
-               (egaf-market-ui--render-chart-stage app st chart-w))))
+                 (funcall stack-vertical
+                          (egaf-market-ui--render-chart-stage app st chart-w)
+                          (egaf-market-f5-pane :key 'f5-bottom-comp :in-bottom t)
+                          'term-f5-vsplit 'mkt-term-f5-vsplit 0.58)
+               (funcall guard-chart (egaf-market-ui--render-chart-stage app st chart-w)))))
         (if watch-open
             (egaf-hstack :key 'term-med :id 'mkt-term-split
                          :width 'fill :height 'fill :flex 1.0
@@ -3393,7 +3428,7 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
      ;; 3. Compact Narrow (`vw < 740dp', Eastmoney App Style):
      ;;    Full-Width Chart on Top | Inline Bottom Deck (`自选' <-> `五档 / 盘口 / AI', 0 popups!)
      ((not (or watch-open f5-open))
-      (egaf-market-ui--render-chart-stage app st vw))
+      (funcall guard-chart (egaf-market-ui--render-chart-stage app st vw)))
      (t
       (let* ((nb-mode (cond ((not watch-open) 'f5)
                             ((not f5-open) 'watch)
@@ -3451,11 +3486,10 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                   (if (eq nb-mode 'f5)
                       (egaf-market-f5-pane :key 'f5-bottom-comp :in-bottom t)
                     (egaf-market-watchlist-pane :key 'watch-comp-v :watch-w vw))))))
-        (egaf-ui-split-pane
-         (egaf-market-ui--render-chart-stage app st vw)
-         bottom-deck
-         :key 'term-vsplit :id 'mkt-term-split
-         :ratio 0.54 :orientation 'vertical))))))
+        (funcall stack-vertical
+                 (egaf-market-ui--render-chart-stage app st vw)
+                 bottom-deck
+                 'term-vsplit 'mkt-term-split 0.54))))))
 
 
 (provide 'egaf-market-ui-terminal)

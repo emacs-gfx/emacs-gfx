@@ -82,6 +82,13 @@ egfx_font_is_tabular_alias (const char *name)
 }
 
 bool
+egfx_font_is_serif_alias (const char *name)
+{
+	return name && (strcmp(name, "serif") == 0 ||
+	                strcmp(name, "ui-serif") == 0);
+}
+
+bool
 egfx_font_is_sans_alias (const char *name)
 {
 	return name && (strcmp(name, "sans") == 0 ||
@@ -90,7 +97,26 @@ egfx_font_is_sans_alias (const char *name)
 	                strcmp(name, "system") == 0 ||
 	                strcmp(name, "system-ui") == 0 ||
 	                strcmp(name, "default") == 0 ||
+	                strcmp(name, "-apple-system") == 0 ||
+	                strcmp(name, "BlinkMacSystemFont") == 0 ||
+	                strcmp(name, "SF Pro") == 0 ||
+	                strcmp(name, "SF Pro Text") == 0 ||
+	                strcmp(name, "SF Pro Display") == 0 ||
 	                egfx_font_is_tabular_alias(name));
+}
+
+bool
+egfx_codepoint_is_cjk (uint32_t cp)
+{
+	/* Match CJK Radicals/Symbols/Kana/Unified Ideographs, Hangul Syllables,
+	   CJK Compatibility Ideographs & Forms, Fullwidth Forms, and CJK Unified
+	   Ideographs Extensions B-I without touching Emoji or PUA icons. */
+	return (cp >= 0x2E80u && cp <= 0x9FFFu)
+		|| (cp >= 0xAC00u && cp <= 0xD7AFu)
+		|| (cp >= 0xF900u && cp <= 0xFAFFu)
+		|| (cp >= 0xFE30u && cp <= 0xFE6Fu)
+		|| (cp >= 0xFF00u && cp <= 0xFFEFu)
+		|| (cp >= 0x20000u && cp <= 0x323AFu);
 }
 
 void

@@ -672,11 +672,22 @@ swallowed by this boundary."
           (setq dir-ensured t))
         (setq spawned (1+ spawned))
         (cl-incf egaf--image-in-flight)
-        (let ((cur-url url)
-              (cur-dest dest)
-              (cur-tmp tmp))
+        (let* ((cur-url url)
+               (cur-dest dest)
+               (cur-tmp tmp)
+               (win-p (eq system-type 'windows-nt))
+               (ascii-stage
+                (if (and win-p (string-match-p "[^\000-\177]" cur-tmp))
+                    (expand-file-name
+                     (format "egaf-img-%d-%d.part" (emacs-pid) (random 1000000))
+                     (or (getenv "TEMP") "C:/Windows/Temp"))
+                  cur-tmp))
+               (curl-cmd
+                (append (list "curl" "-fsSL" "--max-time" "15")
+                        (when win-p (list "--ssl-no-revoke"))
+                        (list "-o" ascii-stage cur-url))))
           (egaf-process-run
-           (list "curl" "-fsSL" "--max-time" "15" "--noproxy" "*" "-o" cur-tmp cur-url)
+           curl-cmd
            :timeout 18.0
            :name "egaf-img-fetch"
            :callback
@@ -684,15 +695,19 @@ swallowed by this boundary."
              (setq egaf--image-in-flight (max 0 (1- egaf--image-in-flight)))
              (let ((ok (and (eq (plist-get res :status) 'exit)
                             (eql (plist-get res :exit) 0)
-                            (file-readable-p cur-tmp)
-                            (> (or (file-attribute-size (file-attributes cur-tmp)) 0) 64))))
+                            (file-readable-p ascii-stage)
+                            (> (or (file-attribute-size (file-attributes ascii-stage)) 0) 64))))
                (if ok
                    (progn
-                     (ignore-errors (rename-file cur-tmp cur-dest t))
+                     (ignore-errors
+                       (copy-file ascii-stage cur-dest t)
+                       (delete-file ascii-stage))
                      (puthash cur-url cur-dest egaf--image-resolved)
                      (remhash cur-url egaf--image-failed)
                      (egaf--image-notify-waiters cur-url cur-dest))
-                 (ignore-errors (delete-file cur-tmp))
+                 (ignore-errors (delete-file ascii-stage))
+                 (unless (equal ascii-stage cur-tmp)
+                   (ignore-errors (delete-file cur-tmp)))
                  (puthash cur-url (+ (float-time) 30.0) egaf--image-failed)
                  (egaf--image-notify-waiters cur-url nil)))
              (egaf--image-schedule-pump))))))

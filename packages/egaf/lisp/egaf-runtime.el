@@ -3588,6 +3588,22 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                   (unless (eq cur (egaf-app-last-cursor app))
                     (setf (egaf-app-last-cursor app) cur)
                     (egfx-set-cursor cv cur))))))
+          ;; Dismiss any active/armed `:tooltip' whose target node unmounted or
+          ;; moved out from under the pointer during tab navigation, scroll, or resize.
+          (when (or (egaf-app-tooltip-target-key app)
+                    (assq :tooltip (egaf-app-overlays app)))
+            (let* ((tkey (egaf-app-tooltip-target-key app))
+                   (px (egaf-app-last-pointer-x app))
+                   (py (egaf-app-last-pointer-y app))
+                   (has-pt (and (numberp px) (numberp py) (>= px 0.0) (>= py 0.0)))
+                   (tchain (and has-pt (egaf--hit-chain lbox px py)))
+                   (still-valid
+                    (and tkey
+                         (if has-pt
+                             (cl-some (lambda (lb) (equal (egaf-lbox-key lb) tkey)) tchain)
+                           (not (null (egaf--find-lbox-by-key lbox tkey)))))))
+              (unless still-valid
+                (egaf--clear-tooltip app t))))
           (let* ((trap (egaf--find-top-focus-trap lbox))
                  (was-trap (egaf-app-focus-trap-active app))
                  (foc-acc (list nil)))

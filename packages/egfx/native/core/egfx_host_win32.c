@@ -295,6 +295,8 @@ struct egfx_host {
 	double last_fps;
 	int last_hole_count;
 	egfx_rect_t last_holes[EGFX_MAX_HOLES];
+	double last_right_hit_inset;
+	egfx_click_tracker_t click_tracker;
 
 	w32_gpu_op_t *pending_gpu_op;
 	w32_grab_op_t *pending_grab_op;
@@ -396,8 +398,23 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_NCHITTEST:
 		if (h && h->native_container)
 			return HTCLIENT;
-		if (!h || atomic_load_explicit(&h->pointer_mode, memory_order_acquire) == EGFX_POINTER_PASS_THROUGH)
+		if (!h)
 			return HTTRANSPARENT;
+		{
+			int pmode = atomic_load_explicit(&h->pointer_mode, memory_order_acquire);
+			if (pmode == EGFX_POINTER_PASS_THROUGH || pmode == EGFX_POINTER_HOVER)
+				return HTTRANSPARENT;
+			if (h->last_right_hit_inset > 0.0) {
+				POINT pt = { (short) LOWORD(lp), (short) HIWORD(lp) };
+				RECT rc;
+				if (ScreenToClient(hwnd, &pt) && GetClientRect(hwnd, &rc)) {
+					double sc = h->scale > 0.0 ? h->scale : 1.0;
+					int inset_px = (int) llround(h->last_right_hit_inset * sc);
+					if (inset_px > 0 && pt.x >= rc.right - inset_px)
+						return HTTRANSPARENT;
+				}
+			}
+		}
 		return HTCLIENT;
 	case WM_MOUSEACTIVATE:
 		if (h && h->native_container) {
@@ -472,6 +489,16 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_down = false;
 				egfx_mutex_unlock(&h->surf->mu);
+				if (!h->native_container
+				    && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_PASS_THROUGH) {
+					egfx_input_event_t lev;
+					memset(&lev, 0, sizeof lev);
+					lev.type = EGFX_EV_POINTER_LEAVE;
+					lev.x = h->last_mx;
+					lev.y = h->last_my;
+					lev.modifiers = win32_mods();
+					egfx_surface_push_event(h->surf, &lev);
+				}
 			}
 		}
 		return 0;
@@ -557,7 +584,14 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				egfx_gamepad_mark_focused(h->surf);
 				ev.type = EGFX_EV_POINTER_DOWN;
 				ev.code = (msg == WM_LBUTTONDOWN) ? 1u : (msg == WM_MBUTTONDOWN) ? 2u : 3u;
-				ev.clicks = 1u;
+				{
+					double max_d = (double) (GetSystemMetrics(SM_CXDOUBLECLK) / 2 + 2) / sc;
+					if (max_d < 4.0) max_d = 4.0;
+					ev.clicks = egfx_click_tracker_feed(
+						&h->click_tracker, ev.code, true, ev.x, ev.y,
+						(uint64_t) GetTickCount64(),
+						(uint64_t) GetDoubleClickTime(), max_d);
+				}
 				int kmode = atomic_load_explicit(&h->keyboard_mode, memory_order_acquire);
 				/* Never post cross-thread `w32_focus_emacs_parent' (`SendNotifyMessageW'
 				   -> `SetFocus' on Emacs's GUI thread) during `EGFX_POINTER_CAPTURE'
@@ -585,6 +619,9 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				bool all_up = (wp & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON)) == 0;
 				ev.type = EGFX_EV_POINTER_UP;
 				ev.code = (msg == WM_LBUTTONUP) ? 1u : (msg == WM_MBUTTONUP) ? 2u : 3u;
+				ev.clicks = egfx_click_tracker_feed(
+					&h->click_tracker, ev.code, false, ev.x, ev.y,
+					(uint64_t) GetTickCount64(), 0ULL, 0.0);
 				egfx_mutex_lock(&h->surf->mu);
 				h->surf->mouse_x = ev.x;
 				h->surf->mouse_y = ev.y;
@@ -621,7 +658,7 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			if (msg == WM_MOUSEWHEEL)
 				ev.dy = (double) GET_WHEEL_DELTA_WPARAM(wp) / 120.0;
 			else
-				ev.dx = (double) GET_WHEEL_DELTA_WPARAM(wp) / 120.0;
+				ev.dx = -(double) GET_WHEEL_DELTA_WPARAM(wp) / 120.0;
 			ev.modifiers = win32_mods();
 			egfx_surface_push_event(h->surf, &ev);
 			return 0;
@@ -1791,6 +1828,7 @@ egfx_host_configure (egfx_host_t *h,
 	h->last_keyboard_mode = cfg->keyboard_mode;
 	h->last_pacing = cfg->pacing;
 	h->last_fps = cfg->max_fps;
+	h->last_right_hit_inset = cfg->right_hit_inset;
 	h->last_hole_count = cfg->hole_count;
 	if (cfg->hole_count > 0)
 		memcpy(h->last_holes, cfg->holes, (size_t) cfg->hole_count * sizeof(egfx_rect_t));
