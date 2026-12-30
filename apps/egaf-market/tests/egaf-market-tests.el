@@ -4547,5 +4547,140 @@ process.stdout.write(JSON.stringify({
         (egaf-db-close-all)
         (ignore-errors (delete-directory tmp-dir t))))))
 
+(ert-deftest egaf-market-test-local-db-all-indicators-and-multidecade-kline ()
+  "Verify C-SQLite local K-lines compute full MACD/KDJ/RSI/EMA, heal v11 watermarks, and paginate >1200 bars."
+  ;; Part A: Pure Elisp indicator parity & prefix stitching across 360-bar polls
+  (let* ((raw-bars
+          (cl-loop
+           for i from 0 below 120
+           for px = (+ 100.0 (* 12.0 (sin (* i 0.19))) (* i 0.15))
+           collect (list :day (format "2026-%02d-%02d" (+ 1 (/ i 28)) (+ 1 (mod i 28)))
+                         :full_time (format "2026-%02d-%02d" (+ 1 (/ i 28)) (+ 1 (mod i 28)))
+                         :open (- px 0.6)
+                         :high (+ px 1.4)
+                         :low (- px 1.2)
+                         :close px
+                         :volume (+ 50000 (* (mod i 9) 8000)))))
+         (enriched (egaf-market-api--enrich-local-bars raw-bars nil))
+         (tail (car (last enriched))))
+    (should (= (length enriched) 120))
+    (dolist (k '(:ma5 :ma10 :ma20 :ma60 :ema12 :ema26 :ema50
+                 :boll_mid :boll_up :boll_dn :vol_ma5 :vol_ma10 :vwap
+                 :macd_dif :macd_dea :macd_hist
+                 :kdj_k :kdj_d :kdj_j
+                 :rsi6 :rsi12 :rsi24))
+      (should (numberp (plist-get tail k))))
+    (should (< (abs (- (plist-get tail :macd_hist)
+                       (* 2.0 (- (plist-get tail :macd_dif)
+                                 (plist-get tail :macd_dea)))))
+               1e-6))
+    (should (< (abs (- (plist-get tail :kdj_j)
+                       (- (* 3.0 (plist-get tail :kdj_k))
+                          (* 2.0 (plist-get tail :kdj_d)))))
+               1e-6))
+    (should (< 0.0 (plist-get tail :rsi6) 100.0))
+    (should (< 0.0 (plist-get tail :rsi12) 100.0))
+    (should (< 0.0 (plist-get tail :rsi24) 100.0)))
+
+  ;; Stitch guard: 40-bar poll update must NOT clobber 120-bar panned history in cache
+  (let* ((full-bars
+          (cl-loop for i from 0 below 120
+                   for d = (format "2020-%02d-%02d" (+ 1 (/ i 25)) (+ 1 (mod i 25)))
+                   collect (list :day d :full_time d :open 10.0 :high 11.0 :low 9.5 :close (+ 10.0 (* i 0.01)))))
+         (poll-bars (last full-bars 45))
+         (old-kl (list :symbol "sh000001" :period "1D" :adj "qfq" :mode "candle"
+                       :exhausted t :bars full-bars))
+         (new-kl (list :symbol "sh000001" :period "1D" :adj "qfq" :mode "candle"
+                       :exhausted nil :bars poll-bars))
+         (stitched (egaf-market-api--stitch-kline-prefix old-kl new-kl)))
+    (should (= (length (plist-get stitched :bars)) 120))
+    (should (eq (plist-get stitched :exhausted) t)))
+
+  ;; Part B: Real SQLite v11 watermark healing + >2000-bar pagination + 1W/1M/1Y offline derivation
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (storage-mjs (expand-file-name "lib/storage.mjs" worker-dir))
+         (tmp-dir (make-temp-file "egaf-mkt-multidecade-" t)))
+    (when (and node-bin (file-exists-p storage-mjs) (egaf-db-available-p))
+      (unwind-protect
+          (let* ((db-mod (egaf-db-node-module))
+                 (process-environment
+                  (if (and (stringp db-mod) (file-exists-p db-mod))
+                      (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                    process-environment))
+                 (rc (egaf-market-test--run-node-mjs
+                      node-bin
+                      (format
+                       "import assert from 'node:assert/strict';
+                        import { openMarketDb, upsertOhlcvBars, queryOhlcvBars, getSeriesWatermark, closeAllDbs } from %S;
+                        const dir = %S;
+
+                        // Seed 2600 daily bars (~10+ years, 2016..2026) for sh000001
+                        const bars = [];
+                        let t = Date.UTC(2016, 0, 4);
+                        while (bars.length < 2600) {
+                          const dt = new Date(t);
+                          const wd = dt.getUTCDay();
+                          if (wd !== 0 && wd !== 6) {
+                            const ymd = dt.toISOString().slice(0, 10);
+                            const px = 3000 + Math.sin(bars.length * 0.05) * 300 + bars.length * 0.2;
+                            bars.push({
+                              day: ymd,
+                              full_time: ymd,
+                              open: Number((px - 8).toFixed(2)),
+                              high: Number((px + 15).toFixed(2)),
+                              low: Number((px - 14).toFixed(2)),
+                              close: Number(px.toFixed(2)),
+                              volume: 280000000,
+                              amount: 420000000000,
+                            });
+                          }
+                          t += 86400000;
+                        }
+                        upsertOhlcvBars(dir, 'sh000001', '1D', 'qfq', bars, { mode: 'candle', exhausted_head: true });
+                        const hitAll = queryOhlcvBars(dir, 'sh000001', '1D', 'qfq', { limit: 15000 });
+                        assert.equal(hitAll.bars.length, 2600);
+
+                        // Simulate legacy v10 poisoned 815-bar exhausted_head=1 on sh600519 and re-run v11 migration
+                        upsertOhlcvBars(dir, 'sh600519', '1D', 'qfq', bars.slice(-815), { mode: 'candle', exhausted_head: true });
+                        assert.equal(getSeriesWatermark(dir, 'sh600519', '1D', 'qfq').exhausted_head, true);
+                        const db = openMarketDb(dir);
+                        db.prepare(\"UPDATE _egaf_meta SET value = '10' WHERE key = 'schema_version'\").run();
+                        closeAllDbs();
+                        // Re-opening runs migration v11: heals <=1300-bar false exhausted_head while keeping 2600-bar true exhausted_head!
+                        assert.equal(getSeriesWatermark(dir, 'sh600519', '1D', 'qfq').exhausted_head, false);
+                        assert.equal(getSeriesWatermark(dir, 'sh000001', '1D', 'qfq').exhausted_head, true);
+                        closeAllDbs();"
+                       (egaf-market-test--file-url storage-mjs)
+                       tmp-dir))))
+            (should (eql rc 0))
+            (let ((egaf-market-state-dir tmp-dir)
+                  (egfx-default-backend 'metal))
+              ;; Default read loads 1200 bars and MUST NOT mark `:exhausted t' since 2600 bars exist!
+              (let* ((res1 (egaf-market-api--read-local-kline nil "sh000001" "1D" "qfq" nil))
+                     (kl1 (cdr res1))
+                     (b1 (plist-get kl1 :bars))
+                     (last1 (car (last b1))))
+                (should (= (length b1) 1200))
+                (should (null (plist-get kl1 :exhausted)))
+                (should (numberp (plist-get last1 :macd_dif)))
+                (should (numberp (plist-get last1 :macd_hist)))
+                (should (numberp (plist-get last1 :kdj_k)))
+                (should (numberp (plist-get last1 :rsi12)))
+                (should (numberp (plist-get (car b1) :ma60))))
+              ;; Extended read (max-bars 4000) loads all 2600 bars and marks `:exhausted t'
+              (let* ((res2 (egaf-market-api--read-local-kline nil "sh000001" "1D" "qfq" nil nil nil 4000))
+                     (kl2 (cdr res2)))
+                (should (= (length (plist-get kl2 :bars)) 2600))
+                (should (eq (plist-get kl2 :exhausted) t)))
+              ;; Offline 1W & 1Y aggregation straight from 1D SQLite rows with full MACD/KDJ/RSI
+              (let* ((kl-w (cdr (egaf-market-api--read-local-kline nil "sh000001" "1W" "qfq" nil)))
+                     (kl-y (cdr (egaf-market-api--read-local-kline nil "sh000001" "1Y" "qfq" nil))))
+                (should (> (length (plist-get kl-w :bars)) 450))
+                (should (>= (length (plist-get kl-y :bars)) 10))
+                (should (numberp (plist-get (car (last (plist-get kl-w :bars))) :macd_hist))))))
+        (egaf-db-close-all)
+        (ignore-errors (delete-directory tmp-dir t))))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

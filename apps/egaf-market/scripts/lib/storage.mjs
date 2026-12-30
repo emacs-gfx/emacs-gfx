@@ -561,6 +561,25 @@ const MARKET_MIGRATIONS = [
       }
     },
   },
+  {
+    version: 11,
+    up(db) {
+      // Heal false `exhausted_head = 1' watermarks written by legacy single-page
+      // 640/1023-bar upstream caps (e.g. `sh000001' stuck at `2023-07-14') while
+      // preserving 100% of stored OHLCV rows, holdings, notes, and F9 datasets.
+      db.exec(`
+        UPDATE _egaf_watermarks
+           SET exhausted_head = 0
+         WHERE scope = 'ohlcv'
+           AND exhausted_head = 1
+           AND (
+             (series_key GLOB '*:1D:*' AND item_count <= 1300)
+             OR (series_key GLOB '*:1W:*' AND item_count <= 1100)
+             OR (series_key GLOB '*:1M:*' AND item_count <= 650)
+           );
+      `);
+    },
+  },
 ];
 
 export function cnSessionInfo(nowMs = Date.now()) {
@@ -750,7 +769,7 @@ export function queryOhlcvBars(
   if (isIntraPeriod && wm?.meta?.mode === 'candle') {
     return { bars: [], watermark: null, mode: 'intraday', prev_close: null, exhausted_head: false, updated_at: 0 };
   }
-  const lim = Math.max(1, Math.min(5000, Number(limit) || 450));
+  const lim = Math.max(1, Math.min(20000, Number(limit) || 450));
   let rows;
   if (sinceTs && untilTs) {
     rows = db

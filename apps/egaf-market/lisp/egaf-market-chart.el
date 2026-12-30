@@ -44,12 +44,15 @@
                (max-off (max 0 (- total vis)))
                (next-off (min max-off (max 0 (+ (round cur-off) step)))))
           (egaf-set app :chart-offset-float (float next-off))
-          (unless (= next-off cur-off)
-            (egaf-batch
-              (egaf-set app :last-interact-ts (float-time))
-              (egaf-set app :chart-offset next-off))
-            (when (>= next-off (max 0 (- max-off 85)))
-              (egaf-market-api-extend-kline-history app))))))))
+          (if (not (= next-off cur-off))
+              (progn
+                (egaf-batch
+                  (egaf-set app :last-interact-ts (float-time))
+                  (egaf-set app :chart-offset next-off))
+                (when (>= next-off (max 0 (- max-off 85)))
+                  (egaf-market-api-extend-kline-history app)))
+            (when (and (> step 0) (not (plist-get kl :exhausted)))
+              (egaf-market-api-extend-kline-history app step))))))))
 
 (defun egaf-market-ui-chart-pan-smooth (app delta-bars-float)
   "Smoothly accumulate fractional trackpad pan DELTA-BARS-FLOAT on APP."
@@ -69,12 +72,16 @@
                (next-f (min (float max-off) (max 0.0 (+ cur-f (float delta-bars-float)))))
                (next-off (round next-f)))
           (egaf-set app :chart-offset-float next-f)
-          (unless (= next-off cur-off)
-            (egaf-batch
-              (egaf-set app :last-interact-ts (float-time))
-              (egaf-set app :chart-offset next-off))
-            (when (>= next-off (max 0 (- max-off 85)))
-              (egaf-market-api-extend-kline-history app))))))))
+          (if (not (= next-off cur-off))
+              (progn
+                (egaf-batch
+                  (egaf-set app :last-interact-ts (float-time))
+                  (egaf-set app :chart-offset next-off))
+                (when (>= next-off (max 0 (- max-off 85)))
+                  (egaf-market-api-extend-kline-history app)))
+            (when (and (> delta-bars-float 0.25) (not (plist-get kl :exhausted)))
+              (egaf-market-api-extend-kline-history
+               app (max 2 (round delta-bars-float))))))))))
 
 (defun egaf-market-ui-chart-zoom (app factor &optional anchor-ratio continuous-p)
   "Zoom visible K-line count on APP by FACTOR around ANCHOR-RATIO.
@@ -93,7 +100,7 @@ fractional zoom state so 1-bar adjustments feel smooth without jumpy steps."
                (cur-off (min (max 0 (- total cur-cnt))
                              (max 0 (round (or (egaf-untracked (egaf-get app :chart-offset)) 0)))))
                (ar (min 1.0 (max 0.0 (float (or anchor-ratio 0.85)))))
-               (max-bars (min 360 total))
+               (max-bars (min 640 total))
                (next-f (min (float max-bars) (max 18.0 (* cur-f (float factor)))))
                (raw-next (round next-f))
                (stepped (if (and (not continuous-p) (= raw-next cur-cnt))
@@ -334,25 +341,26 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                   :color (nth 2 tel) :ellipsis t))
      (when (and app (not intra-p))
        ;; Fixed-Width Viewport Pan & Zoom Controls (constant 5-button width -> 0px layout shift!)
-       (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
-         (funcall ctrl-btn 'mkt-chart-left "‹" "向左滑动看更早历史 K 线 (, / 按住拖拽 / 双指横滑)"
-                  (>= eff-off max-off)
-                  (lambda () (egaf-market-ui-chart-pan app nil)))
-         (funcall ctrl-btn 'mkt-chart-right "›" "向右滑动看后续 K 线 (.)"
-                  (<= eff-off 0)
-                  (lambda ()
-                    (let ((cnt (or (egaf-untracked (egaf-get app :chart-count)) 90)))
-                      (egaf-market-ui-chart-pan app (- (max 5 (round (* cnt 0.22))))))))
-         (funcall ctrl-btn 'mkt-chart-latest "▸|" "回到最新实时 K 线与默认缩放 (快捷键 0 / 双击图表)"
-                  (not panned-p)
-                  (lambda () (egaf-market-ui-chart-reset app))
-                  panned-p)
-         (funcall ctrl-btn 'mkt-chart-zoom-out "−" "缩小看更多 K 线 (- / 滚轮向下)"
-                  nil
-                  (lambda () (egaf-market-ui-chart-zoom app 1.24)))
-         (funcall ctrl-btn 'mkt-chart-zoom-in "+" "放大看细节 K 线 (= / 滚轮向上)"
-                  nil
-                  (lambda () (egaf-market-ui-chart-zoom app 0.80))))))))
+       (let ((exh-p (plist-get (egaf-get app :kline) :exhausted)))
+         (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
+           (funcall ctrl-btn 'mkt-chart-left "‹" "向左滑动看更早历史 K 线 (, / 按住拖拽 / 双指横滑)"
+                    (and (>= eff-off max-off) exh-p)
+                    (lambda () (egaf-market-ui-chart-pan app nil)))
+           (funcall ctrl-btn 'mkt-chart-right "›" "向右滑动看后续 K 线 (.)"
+                    (<= eff-off 0)
+                    (lambda ()
+                      (let ((cnt (or (egaf-untracked (egaf-get app :chart-count)) 90)))
+                        (egaf-market-ui-chart-pan app (- (max 5 (round (* cnt 0.22))))))))
+           (funcall ctrl-btn 'mkt-chart-latest "▸|" "回到最新实时 K 线与默认缩放 (快捷键 0 / 双击图表)"
+                    (not panned-p)
+                    (lambda () (egaf-market-ui-chart-reset app))
+                    panned-p)
+           (funcall ctrl-btn 'mkt-chart-zoom-out "−" "缩小看更多 K 线 (- / 滚轮向下)"
+                    nil
+                    (lambda () (egaf-market-ui-chart-zoom app 1.24)))
+           (funcall ctrl-btn 'mkt-chart-zoom-in "+" "放大看细节 K 线 (= / 滚轮向上)"
+                    nil
+                    (lambda () (egaf-market-ui-chart-zoom app 0.80)))))))))
 
 (egaf-defcomponent egaf-market-chart-indicator-bar (&key app main-ind sub-inds key)
   "Dedicated bottom indicator switcher (`主图' + `副图') — never crowds OHLCV readout."

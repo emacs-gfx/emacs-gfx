@@ -172,7 +172,19 @@ async function fetchTencentMinuteBars(sym, pcode, fetchLim) {
     .filter((b) => b.close !== null);
 }
 
-async function fetchTencentCandleFallback(sym, pcode, adjMode, fetchLim) {
+function markSeriesExhausted(arr, exhausted) {
+  if (Array.isArray(arr)) {
+    Object.defineProperty(arr, '_exhausted', {
+      value: Boolean(exhausted),
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return arr;
+}
+
+async function fetchTencentCandleFallback(sym, pcode, adjMode, fetchLim, { endDate = '' } = {}) {
   const hkIdxP = isHkIndexSym(sym);
   let tCode = toTencentKlineCode(sym);
   if (!tCode) return [];
@@ -185,47 +197,119 @@ async function fetchTencentCandleFallback(sym, pcode, adjMode, fetchLim) {
   const pMap = { '1D': 'day', '1W': 'week', '1M': 'month', '1Q': 'month', '1Y': 'month' };
   const tPer = pMap[pcode];
   if (!tPer) return [];
-  const fq =
-    hkIdxP || adjMode === 'none' || tCode.startsWith('sh000') || tCode.startsWith('sz399') || tCode.startsWith('hkHS')
-      ? ''
-      : adjMode === 'hfq'
-        ? 'hfq'
-        : 'qfq';
-  const lim =
-    pcode === '1Y'
-      ? Math.min(2000, Math.max(480, fetchLim * 12))
-      : pcode === '1Q'
-        ? Math.min(2000, fetchLim * 3)
-        : Math.min(2000, fetchLim);
-  const endpoint = hkIdxP
-    ? 'https://web.ifzq.gtimg.cn/appstock/app/kline/kline'
-    : tCode.startsWith('hk')
-      ? 'https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get'
-      : 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get';
-  const u = hkIdxP
-    ? `${endpoint}?param=${encodeURIComponent(tCode)},${tPer},,,${lim}`
-    : `${endpoint}?param=${encodeURIComponent(tCode)},${tPer},,,${lim},${fq}`;
-  const json = JSON.parse(await fetchText(u, { timeoutMs: 4200, retries: 0 }));
-  const node = json?.data?.[tCode];
-  const qtRow = node?.qt?.[tCode];
-  if (Array.isArray(qtRow) && qtRow[1]) rememberCanonicalName(sym, qtRow[1]);
-  const arr = node?.[`${fq}${tPer}`] || node?.[tPer] || [];
+  const isUnadjIdx =
+    hkIdxP ||
+    adjMode === 'none' ||
+    /^(sh000|sz399|bj899|hkHS)/i.test(tCode);
+  const fq = isUnadjIdx ? '' : adjMode === 'hfq' ? 'hfq' : 'qfq';
   const isHkEq = tCode.startsWith('hk') && !hkIdxP;
-  let rawBars = arr
-    .map((r) => ({
-      day: String(r[0] || '').slice(0, 10),
-      open: toNum(r[1]),
-      close: toNum(r[2]),
-      high: toNum(r[3]),
-      low: toNum(r[4]),
-      volume: hkIdxP ? 0 : normalizeProviderVolume(sym, r[5], 'tencent-kline'),
-      amount: hkIdxP
-        ? toNum(r[5], 0)
-        : isHkEq
-          ? (normalizeProviderAmount(sym, r[8], 'tencent-hk-kline') ?? 0)
-          : 0,
-    }))
-    .filter((b) => b.close !== null);
+  const wantRaw =
+    pcode === '1Y'
+      ? Math.min(16000, Math.max(480, fetchLim * 12))
+      : pcode === '1Q'
+        ? Math.min(16000, Math.max(360, fetchLim * 3))
+        : Math.min(16000, Math.max(60, Number(fetchLim) || 360));
+  const buildEndpoints = (useUnadjPath) =>
+    useUnadjPath
+      ? [
+          'https://web.ifzq.gtimg.cn/appstock/app/kline/kline',
+          'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/kline',
+        ]
+      : isHkEq
+        ? [
+            'https://web.ifzq.gtimg.cn/appstock/app/hkfqkline/get',
+            'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/hkfqkline/get',
+          ]
+        : [
+            'https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get',
+            'https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get',
+          ];
+
+  const fetchOnePage = async (startStr, endStr, pageLim, forceUnadj = false) => {
+    const effFq = forceUnadj ? '' : fq;
+    const useUnadjPath = forceUnadj || (!effFq && !isHkEq && !tCode.startsWith('us'));
+    const eps = buildEndpoints(useUnadjPath);
+    const paramTail = effFq ? `,${pageLim},${effFq}` : `,${pageLim}`;
+    let lastErr = null;
+    for (const ep of eps) {
+      const u = `${ep}?param=${encodeURIComponent(tCode)},${tPer},${startStr},${endStr}${paramTail}`;
+      try {
+        const json = JSON.parse(await fetchText(u, { timeoutMs: 4200, retries: 0 }));
+        const node = json?.data?.[tCode];
+        const qtRow = node?.qt?.[tCode];
+        if (Array.isArray(qtRow) && qtRow[1]) rememberCanonicalName(sym, qtRow[1]);
+        const arr = (effFq && node?.[`${effFq}${tPer}`]) || node?.[tPer] || node?.[`qfq${tPer}`] || [];
+        return Array.isArray(arr) ? arr : [];
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!forceUnadj && fq && !isHkEq && !tCode.startsWith('us')) {
+      return fetchOnePage(startStr, endStr, pageLim, true);
+    }
+    throw lastErr || new Error('Tencent K-line unavailable');
+  };
+
+  // Multi-page backward 640-bar date pagination back to IPO / 1990-12-19 with 1-day
+  // overlap verification (Tencent max single response is 640 bars).
+  const maxPages = Math.min(28, Math.max(1, Math.ceil(wantRaw / 600) + 1));
+  let cursorEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(endDate || '')) ? String(endDate) : '';
+  const byDay = new Map();
+  let trulyExhausted = false;
+
+  for (let page = 0; page < maxPages && byDay.size < wantRaw; page++) {
+    const rem = wantRaw - byDay.size + (page > 0 || cursorEnd ? 2 : 0);
+    const pageLim = Math.min(640, Math.max(80, rem));
+    const startStr = '';
+    let arr = [];
+    try {
+      arr = await fetchOnePage(startStr, cursorEnd, pageLim);
+    } catch (e) {
+      if (page === 0) throw e;
+      break;
+    }
+    if (!arr.length) {
+      if (page > 0 || cursorEnd) trulyExhausted = true;
+      break;
+    }
+    let addedCount = 0;
+    for (const r of arr) {
+      const d = String(r?.[0] || '').slice(0, 10);
+      const c = toNum(r?.[2]);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || c === null) continue;
+      if (!byDay.has(d)) {
+        byDay.set(d, {
+          day: d,
+          full_time: d,
+          open: toNum(r[1]),
+          close: c,
+          high: toNum(r[3]),
+          low: toNum(r[4]),
+          volume: hkIdxP ? 0 : normalizeProviderVolume(sym, r[5], 'tencent-kline'),
+          amount: hkIdxP
+            ? toNum(r[5], 0)
+            : isHkEq
+              ? (normalizeProviderAmount(sym, r[8], 'tencent-hk-kline') ?? 0)
+              : (toNum(r[8], 0) > 0 ? roundN(toNum(r[8], 0) * 1e4, 0) : 0),
+          turnover: !isUnadjIdx && !isHkEq && toNum(r[7], 0) > 0 ? toNum(r[7]) : undefined,
+        });
+        addedCount += 1;
+      }
+    }
+    const oldestDay = String(arr[0]?.[0] || '').slice(0, 10);
+    if (
+      arr.length < Math.min(pageLim, 640) - 30 ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(oldestDay) ||
+      (cursorEnd && (oldestDay >= cursorEnd || addedCount === 0))
+    ) {
+      trulyExhausted = true;
+      break;
+    }
+    if (byDay.size >= wantRaw) break;
+    cursorEnd = oldestDay;
+  }
+
+  let rawBars = [...byDay.values()].sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0));
   // Reject degenerate 1-bar US index stubs (e.g. `usINX`) so Eastmoney/Yahoo serves full history.
   if (fetchLim >= 25 && rawBars.length < 4 && (tCode.startsWith('us') || sym.includes('^'))) {
     return [];
@@ -233,7 +317,11 @@ async function fetchTencentCandleFallback(sym, pcode, adjMode, fetchLim) {
   if ((pcode === '1Q' || pcode === '1Y') && rawBars.length) {
     rawBars = aggregateDailyBars(rawBars, pcode);
   }
-  return rawBars;
+  if (rawBars.length > fetchLim) {
+    rawBars = rawBars.slice(-fetchLim);
+    trulyExhausted = false;
+  }
+  return markSeriesExhausted(rawBars, trulyExhausted);
 }
 
 function sanitizeBars(rawBars, sym = '', pcode = '1D', allowAuction = false) {
@@ -680,7 +768,7 @@ async function fetchKline(
   const adjMode = ['qfq', 'hfq', 'none'].includes(String(adj)) ? String(adj) : 'qfq';
   const indCfg = normalizeIndicatorConfig(indicator_cfg);
   const cfgSig = `${indCfg.ma.join(',')}|${indCfg.boll_n}|${indCfg.boll_k}`;
-  const lim = Math.min(2000, Math.max(60, Number(days) || 360));
+  const lim = Math.min(16000, Math.max(60, Number(days) || 360));
   const storeLim =
     pcode === '5d'
       ? Math.max(2000, lim)
@@ -770,23 +858,93 @@ async function fetchKline(
   // Settled historical data (`isLocalSeriesUpToDate`) returns immediately with ZERO bar network I/O;
   // when new trading days exist beyond `max_cursor`, serves local bars instantly and triggers only a
   // small delta tail fetch (`delta_only: true`).
-  const localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
-    limit: Math.max(storeLim + 65, lim + 65),
+  let localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
+    limit: Math.max(storeLim + 90, lim + 90),
     includeAuction: wantAuction,
   });
+  // Derive `1W / 1M / 1Q / 1Y' offline directly from complete `1D' rows in SQLite when `1D' is deeper/fresher
+  if (['1W', '1M', '1Q', '1Y'].includes(pcode)) {
+    const d1Hit = queryOhlcvBars(effStateDir, sym, '1D', adjMode, { limit: 20000 });
+    if (d1Hit.bars.length > 30 && isLocalSeriesUpToDate(d1Hit, sym, '1D', 60, false)) {
+      const aggBars = aggregateDailyBars(sanitizeBars(d1Hit.bars, sym, '1D'), pcode);
+      if (
+        aggBars.length > localHit.bars.length ||
+        (aggBars.length >= localHit.bars.length && d1Hit.exhausted_head && !localHit.exhausted_head)
+      ) {
+        upsertOhlcvBars(effStateDir, sym, pcode, adjMode, aggBars, {
+          mode: 'candle',
+          prev_close: d1Hit.prev_close,
+          exhausted_head: Boolean(d1Hit.exhausted_head),
+        });
+        localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
+          limit: Math.max(storeLim + 90, lim + 90),
+          includeAuction: false,
+        });
+      }
+    }
+  }
   const localHasAuction =
     !wantAuction ||
     (localHit.bars.length > 0 &&
       String(localHit.bars[0]?.day || '') >= '09:15' &&
       String(localHit.bars[0]?.day || '') < '09:30');
-  const localUpToDate =
+  let localUpToDate =
     !force_network &&
     localHasAuction &&
     localHit.bars.length > 0 &&
     isLocalSeriesUpToDate(localHit, sym, pcode, Math.min(lim, 120), wantAuction);
+  // Layer 1.5: Surgical multi-page head backfill when tail is already up-to-date in SQLite
+  // (`max_cursor == today') but user panned left or ran full-history sync (`bars.length < lim').
   if (
     localUpToDate &&
-    (localHit.bars.length >= Math.min(lim, 60) || localHit.exhausted_head || isIntra)
+    !isIntra &&
+    isDailyPlus &&
+    !localHit.exhausted_head &&
+    localHit.bars.length < lim &&
+    (/^(sh|sz|bj)\d{6}$/i.test(sym) || sym.startsWith('hk') || sym.startsWith('yh_'))
+  ) {
+    const minYmd = String(localHit.watermark?.min_cursor || localHit.bars[0]?.day || '').slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(minYmd)) {
+      try {
+        const needOlder = Math.max(120, lim - localHit.bars.length + 12);
+        const olderBars = sanitizeBars(
+          await fetchTencentCandleFallback(sym, pcode, adjMode, needOlder, { endDate: minYmd }),
+          sym,
+          pcode
+        );
+        if (olderBars.length) {
+          const olderExh = Boolean(olderBars._exhausted) || olderBars.length < needOlder - 40;
+          const upHead = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, olderBars, {
+            mode: 'candle',
+            prev_close: localHit.prev_close,
+            exhausted_head: olderExh,
+            allow_partial_drift_abort: true,
+          });
+          if (upHead.drift_need_full_refresh) {
+            localUpToDate = false;
+          } else {
+            localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
+              limit: Math.max(storeLim + 90, lim + 90),
+              includeAuction: wantAuction,
+            });
+          }
+        } else {
+          upsertOhlcvBars(effStateDir, sym, pcode, adjMode, localHit.bars.slice(-2), {
+            mode: 'candle',
+            prev_close: localHit.prev_close,
+            exhausted_head: true,
+          });
+          localHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
+            limit: Math.max(storeLim + 90, lim + 90),
+            includeAuction: wantAuction,
+          });
+        }
+      } catch { /* fall back to standard full pull below */ }
+    }
+  }
+  if (
+    localUpToDate &&
+    (localHit.bars.length >= lim || localHit.exhausted_head || isIntra)
   ) {
     const cleanDbBars = sanitizeBars(localHit.bars, sym, pcode, wantAuction);
     if (cleanDbBars.length) {
@@ -828,6 +986,8 @@ async function fetchKline(
       }
       const viewBars = cleanDbBars.slice(-storeLim);
       const patchedBars = patchBarsWithLiveQuote(viewBars, fastQ, localHit.mode, pcode, indCfg);
+      const totalStored = Number(localHit.watermark?.item_count) || cleanDbBars.length;
+      const viewExhausted = Boolean(localHit.exhausted_head) && patchedBars.length >= totalStored;
       const fastPrevClose =
         pcode === '5d'
           ? localHit.prev_close ?? viewBars[0]?.open ?? null
@@ -839,7 +999,7 @@ async function fetchKline(
         adj: adjMode,
         mode: localHit.mode,
         prev_close: fastPrevClose,
-        exhausted: !!localHit.exhausted_head,
+        exhausted: viewExhausted,
         from_local_db: true,
         up_to_date: upToDate,
         bars: patchedBars,
@@ -1393,9 +1553,11 @@ async function fetchKline(
           pcode === '1Y'
             ? 'max'
             : effYhSc === 240
-              ? isAgg || fetchLim > 520
-                ? '10y'
-                : '2y'
+              ? fetchLim > 2200
+                ? 'max'
+                : isAgg || fetchLim > 520
+                  ? '10y'
+                  : '2y'
               : effYhSc === 60
                 ? '3mo'
                 : effYhSc >= 15
@@ -1442,7 +1604,8 @@ async function fetchKline(
         }
       } else if (!isIntra && /^(sh|sz|bj)\d{6}$/.test(sym)) {
         const effSc = [5, 15, 30, 60, 240].includes(sc) ? sc : 240;
-        const url = `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${sym}&scale=${effSc}&ma=no&datalen=${fetchLim}`;
+        const sinaLim = Math.min(1023, Math.max(80, fetchLim));
+        const url = `https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData?symbol=${sym}&scale=${effSc}&ma=no&datalen=${sinaLim}`;
         const arr = JSON.parse(await fetchText(url, { headers: SINA_HEADERS })) || [];
         rawBars = arr
           .map((r) => ({
@@ -1455,6 +1618,7 @@ async function fetchKline(
             volume: normalizeProviderVolume(sym, r.volume, 'sina-kline'),
           }))
           .filter((b) => b.close !== null);
+        markSeriesExhausted(rawBars, rawBars.length > 0 && rawBars.length < Math.min(sinaLim - 25, 980));
       }
       if (isAgg) rawBars = aggregateDailyBars(rawBars, pcode);
       if (mode === 'intraday') {
@@ -1580,6 +1744,7 @@ async function fetchKline(
 
   let finalExhausted = Boolean(localHit.exhausted_head);
   if (bars.length) {
+    const providerExh = bars._exhausted;
     bars = sanitizeBars(bars, sym, pcode, wantAuction);
     if (mode === 'intraday') {
       ensureIntradayAvg(bars);
@@ -1596,7 +1761,9 @@ async function fetchKline(
       mode === 'candle' &&
       fetchedFromFullPull &&
       bars.length > 0 &&
-      bars.length < storeLim - 25;
+      (providerExh !== undefined
+        ? Boolean(providerExh)
+        : bars.length < Math.min(storeLim - 25, 960));
     let upRes = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, bars, {
       mode,
       prev_close: prevClose,
@@ -1606,10 +1773,15 @@ async function fetchKline(
     });
     // If delta overlap detected a `qfq`/`hfq` dividend/split shift, re-pull full adjusted series once!
     if (upRes.drift_need_full_refresh && mode === 'candle') {
-      const fullFetched = sanitizeBars(await runCandleFetch(storeLim + 65), sym, pcode);
+      const rawFull = await runCandleFetch(storeLim + 65);
+      const fullProvExh = rawFull?._exhausted;
+      const fullFetched = sanitizeBars(rawFull, sym, pcode);
       if (fullFetched.length) {
         fetchedFromFullPull = true;
-        const fullExh = fullFetched.length < storeLim - 25;
+        const fullExh =
+          fullProvExh !== undefined
+            ? Boolean(fullProvExh)
+            : fullFetched.length < Math.min(storeLim - 25, 960);
         upRes = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, fullFetched, {
           mode,
           prev_close: prevClose,
@@ -1619,7 +1791,7 @@ async function fetchKline(
       }
     }
     const mergedRowHit = queryOhlcvBars(effStateDir, sym, pcode, adjMode, {
-      limit: storeLim + 65,
+      limit: storeLim + 90,
       includeAuction: wantAuction,
     });
     if (mergedRowHit.bars.length) {
@@ -1630,7 +1802,8 @@ async function fetchKline(
         ensureIntradayAvg(mergedBars);
       }
       bars = mergedBars.slice(-storeLim);
-      finalExhausted = Boolean(mergedRowHit.exhausted_head);
+      const totStored = Number(mergedRowHit.watermark?.item_count) || mergedBars.length;
+      finalExhausted = Boolean(mergedRowHit.exhausted_head) && bars.length >= totStored;
     } else if (mode === 'candle') {
       enrichTechnicalIndicators(bars, indCfg);
       bars = bars.slice(-storeLim);
@@ -1893,16 +2066,26 @@ async function syncMarketDataWarehouse(
 
   activeWarehouseSyncPromise = (async () => {
     const t0 = Date.now();
+    const coreCnIndices = [
+      'sh000001', 'sz399001', 'sz399006', 'sh000688',
+      'sh000300', 'sh000016', 'sh000905', 'sh000852',
+    ];
     const watchSyms = [];
     const uniqSyms = [];
     const seen = new Set();
+    for (const idxSym of coreCnIndices) {
+      seen.add(idxSym);
+      uniqSyms.push(idxSym);
+    }
     for (const s of symbols || []) {
       try {
         const n = await resolveSymbol(s);
-        if (n && !seen.has(n)) {
-          seen.add(n);
-          uniqSyms.push(n);
-          watchSyms.push(n);
+        if (n) {
+          if (!watchSyms.includes(n)) watchSyms.push(n);
+          if (!seen.has(n)) {
+            seen.add(n);
+            uniqSyms.push(n);
+          }
         }
       } catch { /* skip */ }
     }
@@ -1921,16 +2104,21 @@ async function syncMarketDataWarehouse(
       Number(days) > 0
         ? Number(days)
         : effSpan === 'all'
-          ? 4000
+          ? 12000
           : effSpan === '3y'
-            ? 760
+            ? 820
             : effSpan === '1y'
-              ? 265
+              ? 280
               : effScope === 'watchlist'
-                ? 750
-                : 260;
+                ? 1200
+                : 640;
     const minBarFloor =
-      effSpan === 'all' ? 1600 : effSpan === '3y' ? 620 : effSpan === '1y' ? 210 : 80;
+      effSpan === 'all' ? 10000 : effSpan === '3y' ? 680 : effSpan === '1y' ? 220 : 220;
+    const isCoreBenchmarkIdx = (s) => /^(sh000|sz399|bj899)\d{3}$/i.test(String(s || ''));
+    const dailyTargetForSym = (s) =>
+      isCoreBenchmarkIdx(s) ? Math.max(12000, dailyDays) : dailyDays;
+    const dailyFloorForSym = (s) =>
+      isCoreBenchmarkIdx(s) ? Math.max(8500, minBarFloor) : minBarFloor;
     const conc = effScope === 'all_cn' ? 6 : effScope === 'core_indices' ? 5 : 4;
 
     // Build concrete step units across all checked Tongdaxin data categories
@@ -2014,8 +2202,11 @@ async function syncMarketDataWarehouse(
           if (t.kind === 'daily' && !force) {
             const wm = dailyWms.get(sym);
             const expYmd = latestExpectedTradeDate(sym);
+            const symFloor = dailyFloorForSym(sym);
             const enoughHead =
-              effSpan === 'all' ? Boolean(wm?.exhausted_head || (wm?.count || 0) >= minBarFloor) : (wm?.count || 0) >= minBarFloor;
+              effSpan === 'all' || isCoreBenchmarkIdx(sym)
+                ? Boolean(wm?.exhausted_head || (wm?.count || 0) >= symFloor)
+                : (wm?.count || 0) >= symFloor;
             if (wm && enoughHead && wm.last_day && wm.last_day >= expYmd && t.periods.length === 1) {
               skippedFresh += 1;
               done += 1;
@@ -2029,8 +2220,10 @@ async function syncMarketDataWarehouse(
             for (const pcode of t.periods || []) {
               if (cancelWarehouseSyncRequested) break;
               try {
+                const symFloor = dailyFloorForSym(sym);
+                const symDays = dailyTargetForSym(sym);
                 const wantCnt =
-                  pcode === '1D' ? minBarFloor : pcode === '1W' ? 12 : pcode === '1M' ? 6 : 16;
+                  pcode === '1D' ? symFloor : pcode === '1W' ? 12 : pcode === '1M' ? 6 : 16;
                 const limCheck = Math.max(500, wantCnt + 24);
                 const beforeBars = !force
                   ? getCachedBars(effStateDir, sym, pcode, 'qfq', 0, limCheck) ||
@@ -2047,7 +2240,7 @@ async function syncMarketDataWarehouse(
                 }
                 const kl = await fetchKline(sym, {
                   period: pcode,
-                  days: pcode === '1D' ? dailyDays : pcode === '1m' ? 120 : 360,
+                  days: pcode === '1D' ? symDays : pcode === '1m' ? 120 : 360,
                   adj: 'qfq',
                   include_f5: false,
                   state_dir: effStateDir,

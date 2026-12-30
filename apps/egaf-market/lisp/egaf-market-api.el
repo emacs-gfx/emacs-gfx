@@ -196,12 +196,55 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
              (hash-table-p (egaf-market-client-cache client)))
     (gethash key (egaf-market-client-cache client))))
 
+(defun egaf-market-api--stitch-kline-prefix (old-kl new-kl)
+  "Preserve deeper historical prefix from OLD-KL onto NEW-KL when continuous."
+  (let ((old-bars (and (consp old-kl) (plist-get old-kl :bars)))
+        (new-bars (and (consp new-kl) (plist-get new-kl :bars))))
+    (if (not (and (equal (plist-get old-kl :mode) "candle")
+                  (equal (plist-get new-kl :mode) "candle")
+                  (equal (plist-get old-kl :symbol) (plist-get new-kl :symbol))
+                  (equal (plist-get old-kl :period) (plist-get new-kl :period))
+                  (equal (plist-get old-kl :adj) (plist-get new-kl :adj))
+                  (> (length old-bars) (length new-bars))
+                  (> (length new-bars) 30)))
+        new-kl
+      (let* ((first-new (car new-bars))
+             (head-ts (or (plist-get first-new :full_time)
+                          (plist-get first-new :day) ""))
+             (head-c (plist-get first-new :close))
+             (prefix nil)
+             (overlap-b nil))
+        (when (not (string-empty-p head-ts))
+          (dolist (b old-bars)
+            (let ((bts (or (plist-get b :full_time) (plist-get b :day) "")))
+              (cond
+               ((string< bts head-ts) (push b prefix))
+               ((and (null overlap-b) (equal bts head-ts)) (setq overlap-b b))))))
+        (setq prefix (nreverse prefix))
+        (let* ((ov-c (and overlap-b (plist-get overlap-b :close)))
+               (drift-p (and (member (plist-get new-kl :adj) '("qfq" "hfq"))
+                             (numberp head-c) (> head-c 0)
+                             (numberp ov-c) (> ov-c 0)
+                             (> (/ (abs (- (float head-c) (float ov-c))) (float head-c))
+                                0.0015))))
+          (if (or (null prefix) drift-p)
+              new-kl
+            (let ((out (copy-sequence new-kl)))
+              (setq out (plist-put out :bars (append prefix new-bars)))
+              (when (plist-get old-kl :exhausted)
+                (setq out (plist-put out :exhausted t)))
+              out)))))))
+
 (defun egaf-market-api--cache-put (client key data)
   "Store DATA under KEY in CLIENT memory cache with bounded capacity."
   (when (and (egaf-market-client-p client)
              (hash-table-p (egaf-market-client-cache client))
              data)
-    (let ((tbl (egaf-market-client-cache client)))
+    (let* ((tbl (egaf-market-client-cache client))
+           (prev (and (stringp key) (string-prefix-p "kline:" key) (gethash key tbl)))
+           (eff-data (if prev
+                         (egaf-market-api--stitch-kline-prefix (cdr prev) data)
+                       data)))
       (when (> (hash-table-count tbl) 160)
         (let ((oldest-k nil)
               (oldest-ts 1e18))
@@ -210,7 +253,8 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
                        (setq oldest-ts (car v) oldest-k k)))
                    tbl)
           (when oldest-k (remhash oldest-k tbl))))
-      (puthash key (cons (float-time) data) tbl)))
+      (puthash key (cons (float-time) eff-data) tbl)
+      (setq data eff-data)))
   data)
 
 ;;;; Paths & Node Discovery
@@ -3321,7 +3365,7 @@ workspace lists without overwriting active symbol, period, or K-line."
                         app client symbol wave2 adj ind-preset ind-cfg nil)))))))))))
 
 (defun egaf-market-api--enrich-local-bars (bars ind-cfg)
-  "Compute fast O(N) rolling MA, BOLL, VOL-MA & VWAP on row-level SQLite BARS."
+  "Compute full O(N) MA, EMA, BOLL, VOL-MA, VWAP, MACD, KDJ & RSI on BARS."
   (let* ((vec (vconcat bars))
          (n (length vec))
          (ma-vec (or (plist-get ind-cfg :ma) [5 10 20 60]))
@@ -3332,34 +3376,123 @@ workspace lists without overwriting active symbol, period, or K-line."
          (boll-n (max 2 (or (plist-get ind-cfg :boll_n) 20)))
          (boll-k (float (or (plist-get ind-cfg :boll_k) 2.0)))
          (closes (make-vector n 0.0))
+         (highs (make-vector n 0.0))
+         (lows (make-vector n 0.0))
          (vols (make-vector n 0.0))
          (csum (make-vector (1+ n) 0.0))
-         (vsum (make-vector (1+ n) 0.0)))
+         (vsum (make-vector (1+ n) 0.0))
+         (k12 (/ 2.0 13.0))
+         (k26 (/ 2.0 27.0))
+         (k50 (/ 2.0 51.0))
+         (k9 (/ 2.0 10.0))
+         (ema12 nil)
+         (ema26 nil)
+         (ema50 nil)
+         (dea nil)
+         (kd-k 50.0)
+         (kd-d 50.0)
+         (ag6 0.0) (al6 0.0)
+         (ag12 0.0) (al12 0.0)
+         (ag24 0.0) (al24 0.0)
+         (vwap-date "")
+         (cum-pv 0.0)
+         (cum-v 0.0))
     (dotimes (i n)
       (let* ((b (aref vec i))
              (c (float (or (plist-get b :close) 0.0)))
-             (v (float (or (plist-get b :volume) 0.0))))
+             (h (float (or (plist-get b :high) c)))
+             (l (float (or (plist-get b :low) c)))
+             (v (max 0.0 (float (or (plist-get b :volume) 0.0)))))
         (aset closes i c)
+        (aset highs i h)
+        (aset lows i l)
         (aset vols i v)
         (aset csum (1+ i) (+ (aref csum i) c))
         (aset vsum (1+ i) (+ (aref vsum i) v))))
     (cl-labels
         ((ravg (ps idx win)
            (when (>= (1+ idx) win)
-             (/ (- (aref ps (1+ idx)) (aref ps (- (1+ idx) win))) (float win)))))
+             (/ (- (aref ps (1+ idx)) (aref ps (- (1+ idx) win))) (float win))))
+         (rsi-val (ag al)
+           (if (<= al 0.0)
+               (- 100.0 (/ 100.0 101.0))
+             (- 100.0 (/ 100.0 (+ 1.0 (/ ag al)))))))
       (dotimes (i n)
         (let* ((b (copy-sequence (aref vec i)))
                (c (aref closes i))
-               (h (float (or (plist-get b :high) c)))
-               (l (float (or (plist-get b :low) c)))
-               (bmid (ravg csum i boll-n)))
-          (setq b (plist-put b :ma5 (ravg csum i m1))
-                b (plist-put b :ma10 (ravg csum i m2))
-                b (plist-put b :ma20 (ravg csum i m3))
-                b (plist-put b :ma60 (ravg csum i m4))
-                b (plist-put b :vol_ma5 (ravg vsum i 5))
-                b (plist-put b :vol_ma10 (ravg vsum i 10))
-                b (plist-put b :vwap (/ (+ h l c) 3.0)))
+               (h (aref highs i))
+               (l (aref lows i))
+               (v (aref vols i))
+               (dt (let ((raw (or (plist-get b :full_time) (plist-get b :day) "")))
+                     (if (>= (length raw) 10) (substring raw 0 10) raw)))
+               (bmid (ravg csum i boll-n))
+               (rsi6 nil) (rsi12 nil) (rsi24 nil))
+          (when (and (>= (length dt) 5) (not (equal dt vwap-date)))
+            (setq vwap-date dt cum-pv 0.0 cum-v 0.0))
+          (let ((tp (/ (+ h l c) 3.0)))
+            (setq cum-pv (+ cum-pv (* tp v))
+                  cum-v (+ cum-v v))
+            (setq b (plist-put b :vwap (if (> cum-v 0.0) (/ cum-pv cum-v) c))))
+          (setq ema12 (if ema12 (+ (* c k12) (* ema12 (- 1.0 k12))) c)
+                ema26 (if ema26 (+ (* c k26) (* ema26 (- 1.0 k26))) c)
+                ema50 (if ema50 (+ (* c k50) (* ema50 (- 1.0 k50))) c))
+          (let* ((dif (- ema12 ema26))
+                 (_ (setq dea (if dea (+ (* dif k9) (* dea (- 1.0 k9))) dif)))
+                 (hist (* 2.0 (- dif dea)))
+                 (kd-st (max 0 (- i 8)))
+                 (hi -1e18)
+                 (lo 1e18))
+            (cl-loop for j from kd-st to i do
+                     (let ((hj (aref highs j))
+                           (lj (aref lows j)))
+                       (when (> hj hi) (setq hi hj))
+                       (when (< lj lo) (setq lo lj))))
+            (let ((rsv (if (> hi lo) (* 100.0 (/ (- c lo) (- hi lo))) 50.0)))
+              (setq kd-k (+ (* (/ 2.0 3.0) kd-k) (* (/ 1.0 3.0) rsv))
+                    kd-d (+ (* (/ 2.0 3.0) kd-d) (* (/ 1.0 3.0) kd-k))))
+            (when (> i 0)
+              (let* ((chg (- c (aref closes (1- i))))
+                     (gain (if (> chg 0.0) chg 0.0))
+                     (loss (if (< chg 0.0) (- chg) 0.0)))
+                (cond ((< i 6) (setq ag6 (+ ag6 gain) al6 (+ al6 loss)))
+                      ((= i 6) (setq ag6 (/ (+ ag6 gain) 6.0)
+                                     al6 (/ (+ al6 loss) 6.0)
+                                     rsi6 (rsi-val ag6 al6)))
+                      (t (setq ag6 (/ (+ (* ag6 5.0) gain) 6.0)
+                               al6 (/ (+ (* al6 5.0) loss) 6.0)
+                               rsi6 (rsi-val ag6 al6))))
+                (cond ((< i 12) (setq ag12 (+ ag12 gain) al12 (+ al12 loss)))
+                      ((= i 12) (setq ag12 (/ (+ ag12 gain) 12.0)
+                                      al12 (/ (+ al12 loss) 12.0)
+                                      rsi12 (rsi-val ag12 al12)))
+                      (t (setq ag12 (/ (+ (* ag12 11.0) gain) 12.0)
+                               al12 (/ (+ (* al12 11.0) loss) 12.0)
+                               rsi12 (rsi-val ag12 al12))))
+                (cond ((< i 24) (setq ag24 (+ ag24 gain) al24 (+ al24 loss)))
+                      ((= i 24) (setq ag24 (/ (+ ag24 gain) 24.0)
+                                      al24 (/ (+ al24 loss) 24.0)
+                                      rsi24 (rsi-val ag24 al24)))
+                      (t (setq ag24 (/ (+ (* ag24 23.0) gain) 24.0)
+                               al24 (/ (+ (* al24 23.0) loss) 24.0)
+                               rsi24 (rsi-val ag24 al24))))))
+            (setq b (plist-put b :ma5 (ravg csum i m1))
+                  b (plist-put b :ma10 (ravg csum i m2))
+                  b (plist-put b :ma20 (ravg csum i m3))
+                  b (plist-put b :ma60 (ravg csum i m4))
+                  b (plist-put b :ema12 ema12)
+                  b (plist-put b :ema26 ema26)
+                  b (plist-put b :ema50 ema50)
+                  b (plist-put b :vol_ma5 (ravg vsum i 5))
+                  b (plist-put b :vol_ma10 (ravg vsum i 10))
+                  b (plist-put b :macd_dif dif)
+                  b (plist-put b :macd_dea dea)
+                  b (plist-put b :macd_hist hist)
+                  b (plist-put b :kdj_k kd-k)
+                  b (plist-put b :kdj_d kd-d)
+                  b (plist-put b :kdj_j (- (* 3.0 kd-k) (* 2.0 kd-d)))
+                  b (plist-put b :rsi6 rsi6)
+                  b (plist-put b :rsi12 rsi12)
+                  b (plist-put b :rsi24 rsi24)))
           (when bmid
             (let ((sq 0.0))
               (dotimes (j boll-n)
@@ -4403,8 +4536,60 @@ ticks during midday lunch break, and rejects `> 8s'-old ticks during trading."
         (and (not (string< hhmm "09:30")) (not (string< "16:00" hhmm))))
        (t t)))))
 
-(defun egaf-market-api--read-local-kline (app symbol period adj ind-cfg &optional seed-quote seed-f5)
+(defun egaf-market-api--calendar-bucket-key (ymd period)
+  "Return calendar bucket key string for `YYYY-MM-DD' YMD and PERIOD."
+  (cond
+   ((equal period "1Y") (substring ymd 0 4))
+   ((equal period "1Q")
+    (let ((m (string-to-number (substring ymd 5 7))))
+      (format "%s-Q%d" (substring ymd 0 4) (1+ (/ (max 0 (1- m)) 3)))))
+   ((equal period "1W")
+    (let* ((y (string-to-number (substring ymd 0 4)))
+           (m (string-to-number (substring ymd 5 7)))
+           (d (string-to-number (substring ymd 8 10)))
+           (t0 (encode-time 0 0 12 d m y 0))
+           (dow (nth 6 (decode-time t0 0)))
+           (wd (mod (+ dow 6) 7))
+           (mon (decode-time (time-subtract t0 (seconds-to-time (* wd 86400))) 0)))
+      (format "%04d-%02d-%02d" (nth 5 mon) (nth 4 mon) (nth 3 mon))))
+   (t (substring ymd 0 7))))
+
+(defun egaf-market-api--aggregate-daily-rows (daily-rows period)
+  "Aggregate chronological `1D' SQLite DAILY-ROWS into `1W/1M/1Q/1Y' PERIOD rows."
+  (let ((acc nil)
+        (cur-key nil)
+        (cur nil))
+    (dolist (r daily-rows)
+      (let ((ts (or (nth 0 r) "")))
+        (when (>= (length ts) 10)
+          (let* ((ymd (substring ts 0 10))
+                 (bkey (egaf-market-api--calendar-bucket-key ymd period)))
+            (if (not (equal bkey cur-key))
+                (progn
+                  (when cur (push cur acc))
+                  (setq cur-key bkey
+                        cur (list ymd ymd
+                                  (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r)
+                                  (or (nth 6 r) 0.0) (or (nth 7 r) 0.0)
+                                  nil nil nil nil nil)))
+              (setf (nth 0 cur) ymd
+                    (nth 1 cur) ymd
+                    (nth 3 cur) (max (float (or (nth 3 cur) 0.0))
+                                     (float (or (nth 3 r) 0.0)))
+                    (nth 4 cur) (min (float (or (nth 4 cur) 1e18))
+                                     (float (or (nth 4 r) 1e18)))
+                    (nth 5 cur) (nth 5 r)
+                    (nth 6 cur) (+ (float (or (nth 6 cur) 0.0))
+                                   (float (or (nth 6 r) 0.0)))
+                    (nth 7 cur) (+ (float (or (nth 7 cur) 0.0))
+                                   (float (or (nth 7 r) 0.0)))))))))
+    (when cur (push cur acc))
+    (nreverse acc)))
+
+(defun egaf-market-api--read-local-kline (app symbol period adj ind-cfg
+                                              &optional seed-quote seed-f5 max-bars)
   "Read `(SYMBOL, PERIOD, ADJ)' from `market.sqlite' via C `egaf-db'.
+Optional MAX-BARS sets candle window size (default `1200').
 Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
   (when (and (egaf-db-available-p)
              (not (eq egfx-default-backend 'mock))
@@ -4420,9 +4605,11 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
         (condition-case nil
             (let* ((eff-per (or period "1D"))
                    (eff-adj (or adj "qfq"))
+                   (agg-per-p (member eff-per '("1W" "1M" "1Q" "1Y")))
+                   (candle-cap (min 16000 (max 360 (or max-bars 1200))))
                    (skey (format "%s:%s:%s" symbol eff-per eff-adj))
                    (wm (egaf-db-get-watermark db "ohlcv" skey))
-                   (row-lim (if (equal eff-per "5d") 2200 450))
+                   (row-lim (if (equal eff-per "5d") 2200 (+ candle-cap 90)))
                    (rows (egaf-db-query
                           db
                           (format
@@ -4432,9 +4619,42 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                             WHERE symbol = ? AND period = ? AND adj = ?
                             ORDER BY ts DESC LIMIT %d"
                            row-lim)
-                          (list symbol eff-per eff-adj))))
+                          (list symbol eff-per eff-adj)))
+                   (total-avail (or (plist-get wm :item-count) (length rows))))
               (when (consp rows)
-                (setq rows (nreverse rows))
+                (setq rows (nreverse rows)))
+              ;; Derive `1W/1M/1Q/1Y' offline directly from deeper/fresher `1D' SQLite rows
+              ;; whenever post-market warehouse sync populated `1D' rows.
+              (when agg-per-p
+                (let* ((d1-wm (egaf-db-get-watermark
+                               db "ohlcv" (format "%s:1D:%s" symbol eff-adj)))
+                       (d1-cnt (or (plist-get d1-wm :item-count) 0))
+                       (d1-max (or (plist-get d1-wm :max-cursor) ""))
+                       (cur-max (or (plist-get wm :max-cursor) ""))
+                       (mult (pcase eff-per ("1W" 6) ("1M" 24) ("1Q" 70) (_ 260))))
+                  (when (and (> d1-cnt 30)
+                             (or (null rows)
+                                 (string< cur-max d1-max)
+                                 (> (/ d1-cnt (max 1 mult)) (+ (length rows) 4))))
+                    (let ((d1-rows
+                           (egaf-db-query
+                            db
+                            (format
+                             "SELECT ts, day, open, high, low, close, volume, amount,
+                                     avg, turnover, amplitude, change_pct, change_amt
+                              FROM ohlcv_bars
+                              WHERE symbol = ? AND period = '1D' AND adj = ?
+                              ORDER BY ts DESC LIMIT %d"
+                             (min 20000 (* (+ candle-cap 30) mult)))
+                            (list symbol eff-adj))))
+                      (when (consp d1-rows)
+                        (let ((agg-rows (egaf-market-api--aggregate-daily-rows
+                                         (nreverse d1-rows) eff-per)))
+                          (when (>= (length agg-rows) (length rows))
+                            (setq rows agg-rows
+                                  wm d1-wm
+                                  total-avail (length agg-rows)))))))))
+              (when (consp rows)
                 (let ((want-auc (egaf-market-api-want-auction-p app symbol eff-per)))
                   (unless (member eff-per '("1D" "1W" "1M" "1Q" "1Y"))
                     (setq rows (cl-remove-if-not
@@ -4500,9 +4720,15 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                            (egaf-market-api--enrich-local-bars bars ind-cfg)
                                          (egaf-market-api--ensure-intraday-avg bars)))
                          (enriched (if (and (equal mode-str "candle")
-                                            (> (length raw-enriched) 360))
-                                       (last raw-enriched 360)
+                                            (> (length raw-enriched) candle-cap))
+                                       (last raw-enriched candle-cap)
                                      raw-enriched))
+                         (slice-exh-p
+                          (and (not (null (plist-get wm :exhausted-head)))
+                               (>= (length enriched) total-avail)
+                               (or (not (member eff-per '("1D" "1W" "1M")))
+                                   (<= total-avail 1300)
+                                   (> (length enriched) 1300))))
                          (tail-b (car (last enriched)))
                          (cname (or (car meta-row) (plist-get seed-quote :name) symbol))
                          (def-mkt (cond ((string-prefix-p "yh_" symbol) "US")
@@ -4569,7 +4795,7 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                       :adj eff-adj
                                       :mode mode-str
                                       :prev_close prev-c
-                                      :exhausted (plist-get wm :exhausted-head)
+                                      :exhausted slice-exh-p
                                       :from_local_db t
                                       :updated_sec upd-sec
                                       :bars enriched
@@ -4602,11 +4828,15 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                         (or (plist-get (car (last (plist-get (cdr sql-pair) :bars))) :full_time)
                             (plist-get (car (last (plist-get (cdr sql-pair) :bars))) :day)
                             "")))
+         (mem-len (if mem-ok (length (plist-get (cdr mem-ok) :bars)) 0))
+         (sql-len (if sql-pair (length (plist-get (cdr sql-pair) :bars)) 0))
          (use-sql (and sql-pair
                        (or (null mem-ok)
                            (string< mem-tail sql-tail)
                            (and (equal mem-tail sql-tail)
-                                (> sql-ts (or (car mem-ok) 0.0))))))
+                                (or (> sql-len mem-len)
+                                    (and (= sql-len mem-len)
+                                         (> sql-ts (or (car mem-ok) 0.0))))))))
          (cand-pl (if use-sql (cdr sql-pair) (cdr mem-ok)))
          (cand-ts (if use-sql sql-ts (or (car mem-ok) 0.0)))
          (valid-kl (and cand-pl
@@ -5437,8 +5667,10 @@ Optional SCOPE (`\"all\"', `\"watchlist\"', `\"symbol\"') and CATEGORY
                                         cur)))))
         (egaf-market-api-save-settings app)))))
 
-(defun egaf-market-api-extend-kline-history (app)
-  "Lazily fetch +450 older historical K-line bars when panning near left edge."
+(defun egaf-market-api-extend-kline-history (app &optional step-on-load)
+  "Extend historical K-line bars (up to 15000 bars) when panning left on APP.
+Reads directly from local SQLite when deeper bars exist, and backfills older
+pages from network otherwise; pans left by STEP-ON-LOAD when positive."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (kl (egaf-untracked (egaf-get app :kline)))
@@ -5447,40 +5679,79 @@ Optional SCOPE (`\"all\"', `\"watchlist\"', `\"symbol\"') and CATEGORY
            (sym (or (egaf-untracked (egaf-get app :selected-symbol)) (plist-get kl :symbol)))
            (per (or (plist-get kl :period) (egaf-untracked (egaf-get app :period)) "1D"))
            (adj (or (plist-get kl :adj) (egaf-untracked (egaf-get app :adj)) "qfq"))
-           (req-key (format "%s:%s:%s:%d" sym per adj cur-len)))
+           (ind-cfg (egaf-market-api-indicator-cfg app))
+           (next-days (min 15000 (+ (max 600 cur-len) (max 900 cur-len))))
+           (req-key (format "%s:%s:%s:%d" sym per adj cur-len))
+           (commit-ext
+            (lambda (ext-data)
+              (let ((new-bars (plist-get ext-data :bars)))
+                (when (and (> (length new-bars) cur-len)
+                           (equal (egaf-untracked (egaf-get app :selected-symbol))
+                                  (or (plist-get ext-data :symbol) sym))
+                           (equal (egaf-untracked (egaf-get app :period)) per))
+                  (egaf-market-api--cache-put
+                   client (egaf-market-api--kline-cache-key app sym per adj)
+                   (copy-sequence ext-data))
+                  (let ((cur-kl (egaf-untracked (egaf-get app :kline))))
+                    (if (consp cur-kl)
+                        (progn
+                          (plist-put cur-kl :bars new-bars)
+                          (plist-put cur-kl :exhausted
+                                     (not (null (plist-get ext-data :exhausted)))))
+                      (egaf-set app :kline ext-data)))
+                  (egaf-batch
+                    (egaf-set app :kline-bars new-bars)
+                    (when (and (numberp step-on-load) (> step-on-load 0))
+                      (let* ((cnt (or (egaf-untracked (egaf-get app :chart-count)) 90))
+                             (vis (min (length new-bars) (max 18 (round cnt))))
+                             (max-off (max 0 (- (length new-bars) vis)))
+                             (cur-off (or (egaf-untracked (egaf-get app :chart-offset)) 0))
+                             (noff (min max-off (+ (round cur-off) (round step-on-load)))))
+                        (egaf-set app :chart-offset noff)
+                        (egaf-set app :chart-offset-float (float noff))))))))))
       (when (and client sym
                  (not (member per '("1d" "5d")))
                  (not (plist-get kl :exhausted))
-                 (< cur-len 1850)
-                 (not (equal (egaf-market-client-ext-in-flight client) req-key)))
-        (setf (egaf-market-client-ext-in-flight client) req-key)
-        (let ((next-days (min 1950 (+ (max 360 cur-len) 480))))
-          (egaf-market-api-call
-           client "kline"
-           (list :symbol sym :period per :adj adj :days next-days)
-           (lambda (ok data _err)
-             (when (egaf-market-client-p client)
-               (setf (egaf-market-client-ext-in-flight client) nil))
-             (when (and ok (egaf-live-p app))
-               (let ((new-bars (plist-get data :bars)))
-                 (when (and (> (length new-bars) cur-len)
-                            (equal (egaf-untracked (egaf-get app :selected-symbol))
-                                   (plist-get data :symbol))
-                            (equal (egaf-untracked (egaf-get app :period)) per))
-                   (egaf-market-api--cache-put
-                    client (egaf-market-api--kline-cache-key app sym per adj)
-                    (copy-sequence data))
-                   ;; Update `:bars' in-place on `:kline' without dirtying root
-                   ;; watchlist/F5/toolbar, and notify ONLY `egaf-market-kline-chart'
-                   ;; via `:kline-bars'!
-                   (let ((cur-kl (egaf-untracked (egaf-get app :kline))))
-                     (if (consp cur-kl)
-                         (progn
-                           (plist-put cur-kl :bars new-bars)
-                           (when (plist-get data :exhausted)
-                             (plist-put cur-kl :exhausted t)))
-                       (egaf-set app :kline data)))
-                   (egaf-set app :kline-bars new-bars)))))))))))
+                 (< cur-len 14800))
+        ;; 1. Zero-IPC SQLite fast path when full/deeper history is already on disk
+        (let* ((sql-hit (egaf-market-api--read-local-kline
+                         app sym per adj ind-cfg
+                         (egaf-untracked (egaf-get app :live-quote))
+                         (egaf-untracked (egaf-get app :live-f5))
+                         next-days))
+               (sql-pl (and (car sql-hit) (cdr sql-hit)))
+               (sql-bars (plist-get sql-pl :bars))
+               (sql-extended-p (and sql-pl (> (length sql-bars) cur-len))))
+          (when sql-extended-p
+            (funcall commit-ext sql-pl)
+            (setq cur-len (length sql-bars)
+                  req-key (format "%s:%s:%s:%d" sym per adj cur-len)))
+          ;; 2. Network multi-page backward backfill when SQLite doesn't yet have `next-days'
+          (when (and (or (not sql-extended-p)
+                         (and (< cur-len (- next-days 60))
+                              (not (plist-get sql-pl :exhausted))))
+                     (not (and sql-pl (plist-get sql-pl :exhausted)))
+                     (not (equal (egaf-market-client-ext-in-flight client) req-key)))
+            (setf (egaf-market-client-ext-in-flight client) req-key)
+            (egaf-market-api-call
+             client "kline"
+             (list :symbol sym :period per :adj adj :days next-days
+                   :include_f5 :false
+                   :indicator_cfg ind-cfg)
+             (lambda (ok data _err)
+               (when (egaf-market-client-p client)
+                 (setf (egaf-market-client-ext-in-flight client) nil))
+               (when (and ok (egaf-live-p app))
+                 (if (> (length (plist-get data :bars)) cur-len)
+                     (funcall commit-ext data)
+                   (when (and (plist-get data :exhausted)
+                              (equal (egaf-untracked (egaf-get app :selected-symbol))
+                                     (plist-get data :symbol))
+                              (equal (egaf-untracked (egaf-get app :period)) per))
+                     (let ((cur-kl (egaf-untracked (egaf-get app :kline))))
+                       (when (consp cur-kl)
+                         (egaf-set app :kline
+                                   (plist-put (copy-sequence cur-kl) :exhausted t)))))))))))))))
 
 (defun egaf-market-api-load-overlay (app &optional overlay-sym)
   "Load or clear normalized comparison overlay K-lines for OVERLAY-SYM on APP."
