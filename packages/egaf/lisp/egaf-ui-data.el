@@ -412,7 +412,7 @@ modes, and numeric values (including formatted strings) sort numerically."
                                             multi-select selected-ids
                                             on-selection-change batch-actions
                                             (key-nav t)
-                                            filter filter-keys where
+                                            filter filter-keys where pinned-p
                                             tree-parent
                                             sort-by (sort-asc nil)
                                             on-sort on-select on-activate
@@ -512,30 +512,41 @@ modes, and numeric values (including formatted strings) sort numerically."
                               (or (null needle)
                                   (egaf-ui--dt-row-matches-p r needle f-keys))))
                        src-rows)))
-                   (step2
-                    (if (or controlled-sort (null eff-sort-by))
-                        step1
-                      (let* ((col (cl-find eff-sort-by columns
-                                           :key (lambda (c) (or (plist-get c :sort-key)
-                                                                (plist-get c :key)))))
-                             (ck (or (plist-get col :sort-value)
-                                     (plist-get col :key)
-                                     eff-sort-by))
-                             (pairs (mapcar (lambda (r)
-                                              (cons (egaf-ui--dt-row-get r ck) r))
-                                            step1))
-                             (all-num (cl-every (lambda (p) (numberp (car p))) pairs))
-                             (sorted
-                              (if all-num
+                   (sort-slice
+                    (lambda (slice)
+                      (if (or controlled-sort (null eff-sort-by) (null (cdr slice)))
+                          slice
+                        (let* ((col (cl-find eff-sort-by columns
+                                             :key (lambda (c) (or (plist-get c :sort-key)
+                                                                  (plist-get c :key)))))
+                               (ck (or (plist-get col :sort-value)
+                                       (plist-get col :key)
+                                       eff-sort-by))
+                               (pairs (mapcar (lambda (r)
+                                                (cons (egaf-ui--dt-row-get r ck) r))
+                                              slice))
+                               (all-num (cl-every (lambda (p) (numberp (car p))) pairs))
+                               (sorted
+                                (if all-num
+                                    (sort pairs
+                                          (if eff-sort-asc
+                                              (lambda (a b) (< (car a) (car b)))
+                                            (lambda (a b) (> (car a) (car b)))))
                                   (sort pairs
-                                        (if eff-sort-asc
-                                            (lambda (a b) (< (car a) (car b)))
-                                          (lambda (a b) (> (car a) (car b)))))
-                                (sort pairs
-                                      (lambda (a b)
-                                        (egaf-ui--dt-compare-dir
-                                         (car a) (car b) eff-sort-asc))))))
-                        (mapcar #'cdr sorted))))
+                                        (lambda (a b)
+                                          (egaf-ui--dt-compare-dir
+                                           (car a) (car b) eff-sort-asc))))))
+                          (mapcar #'cdr sorted)))))
+                   (step2
+                    (if (functionp pinned-p)
+                        (let (top-rows rest-rows)
+                          (dolist (r step1)
+                            (if (funcall pinned-p r)
+                                (push r top-rows)
+                              (push r rest-rows)))
+                          (append (nreverse top-rows)
+                                  (funcall sort-slice (nreverse rest-rows))))
+                      (funcall sort-slice step1)))
                    (step3
                     (if (and tree-parent has-tree-col (string-empty-p filter-q))
                         (egaf-ui--dt-build-tree step2 get-id tree-parent collapsed-ids)
@@ -545,7 +556,7 @@ modes, and numeric values (including formatted strings) sort numerically."
           (egaf-use-memo
            :base-rows
            (list rows where filter-raw filter-q controlled-sort
-                 eff-sort-by eff-sort-asc tree-parent has-tree-col collapsed-ids)
+                 eff-sort-by eff-sort-asc pinned-p tree-parent has-tree-col collapsed-ids)
            (lambda () (funcall compute-rows-fn rows))))
          (base-row-vec (egaf-use-memo :base-row-vec (list base-rows)
                                       (lambda () (vconcat base-rows))))

@@ -6002,5 +6002,130 @@ orthogonal nested scroll axes, and trackpad gesture/momentum latching."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-multi-input-popup-focus-pinned-rows-and-edge-wrap ()
+  "Verify multi-input popup focus routing, `:pinned-p' sort freeze, and `'edge' wrap."
+  ;; 1. Multi-input modal popup with `:input-id' must keep typing in whichever
+  ;;    editable input the user clicks or TABs to (never snapping back to `:input-id').
+  (let ((egfx-default-backend 'mock)
+        (pop nil))
+    (unwind-protect
+        (progn
+          (setq pop
+                (egaf-popup-open
+                 :name 'egaf-test-multi-in
+                 :backend 'mock
+                 :width 420 :height 260
+                 :input-id 'in-first
+                 :state '(:a "" :b "" :c "")
+                 :render
+                 (lambda (_papp _st _vw _vh)
+                   (egaf-vstack :width 'fill :height 'fill :padding 12.0 :gap 8.0
+                     (egaf-ui-input :bind :a :id 'in-first :width 'fill)
+                     (egaf-ui-textarea :bind :b :id 'in-second :width 'fill :height 56.0)
+                     (egaf-ui-input :bind :c :id 'in-third :width 'fill)))))
+          (let* ((papp (egaf-popup-app pop))
+                 (emap (egaf-popup-emulation-map pop))
+                 (type-str
+                  (lambda (s)
+                    (dolist (ch (string-to-list s))
+                      (let ((last-command-event ch)
+                            (cmd (or (lookup-key emap (vector ch))
+                                     (lookup-key emap [t]))))
+                        (call-interactively cmd))))))
+            (should (eq (egaf-app-focused-id papp) 'in-first))
+            (funcall type-str "top")
+            (should (equal (egaf-get papp :a) "top"))
+            ;; Click into `in-third' -> typing must go to `:c', NOT jump back to `:a'!
+            (egaf-app-click papp 'in-third)
+            (should (eq (egaf-app-focused-id papp) 'in-third))
+            (funcall type-str "科技组")
+            (let ((del-cmd (lookup-key emap (kbd "DEL"))))
+              (call-interactively del-cmd))
+            (should (equal (egaf-get papp :c) "科技"))
+            (should (equal (egaf-get papp :a) "top"))
+            ;; `TAB' cycles cleanly across popup editables
+            (call-interactively (lookup-key emap (kbd "TAB")))
+            (should (eq (egaf-app-focused-id papp) 'in-first))
+            (call-interactively (lookup-key emap (kbd "TAB")))
+            (should (eq (egaf-app-focused-id papp) 'in-second))
+            (funcall type-str "600519")
+            (should (equal (egaf-get papp :b) "600519"))))
+      (when (egaf-popup-live-p pop)
+        (egaf-popup-close pop))))
+
+  ;; 2. `egaf-ui-data-table' `:pinned-p' freezes pinned rows at top across column sorts,
+  ;;    and `:scroll-wrap 'edge' performs Tongdaxin boundary wrap without mid-swipe overshoot.
+  (let* ((egfx-default-backend 'mock)
+         (buf (get-buffer-create " *egaf-test-pin-edge*"))
+         (cap-wheel nil)
+         (rows (cl-loop for i from 1 to 20 collect
+                        (list :id (format "R%02d" i)
+                              :name (format "Row-%02d" i)
+                              :pct (if (= i 15) -9.5 (* (if (cl-oddp i) 1.0 -1.0) i))
+                              :pin (not (null (member i '(15 4)))))))
+         (app (cl-letf (((symbol-function 'egfx-canvas)
+                         (let ((orig (symbol-function 'egfx-canvas)))
+                           (lambda (&rest args)
+                             (setq cap-wheel (plist-get args :on-wheel))
+                             (apply orig args)))))
+                (egaf-app-open
+                 :name 'egaf-test-pin-edge-app
+                 :buffer buf :backend 'mock :width 480 :height 200
+                 :state (list :sel "R01" :rows rows)
+                 :render
+                 (lambda (a _st _vw _vh)
+                   (egaf-ui-data-table
+                    :id 't-pin-dt :scroll-id 't-pin-sc
+                    :scroll-wrap 'edge
+                    :row-id :id :bind :sel :row-height 30.0
+                    :rows (egaf-get a :rows)
+                    :pinned-p (lambda (r) (plist-get r :pin))
+                    :columns '((:key :name :title "Name" :width (:minmax 120.0 (:fr 1)))
+                               (:key :pct :sort-key pct :title "Pct" :width 90.0 :align right))))))))
+    (unwind-protect
+        (let* ((dt-r (egaf-layout-rect app 't-pin-dt))
+               (cx (+ (nth 0 dt-r) 80.0))
+               (cy (+ (nth 1 dt-r) 90.0)))
+          ;; Even before sorting, pinned rows (`R04' & `R15') float at rows 0 & 1!
+          (egaf-focus app 't-pin-dt)
+          (should (egaf-dispatch-key app "g"))
+          (should (equal (egaf-get app :sel) "R04"))
+          (should (egaf-dispatch-key app "j"))
+          (should (equal (egaf-get app :sel) "R15"))
+          (should (egaf-dispatch-key app "j"))
+          (should (equal (egaf-get app :sel) "R01"))
+          ;; Sort by `Pct' descending -> `R04' (+4) and `R15' (-9.5!) STILL stay frozen at rows 0 & 1,
+          ;; followed by `R19' (+19.0) at row 2!
+          (egaf-app-click app 't-pin-dt-sort-pct)
+          (egaf-scroll-to app 't-pin-sc 0.0 nil)
+          (egaf-focus app 't-pin-dt)
+          (should (egaf-dispatch-key app "g"))
+          (should (equal (egaf-get app :sel) "R04"))
+          (should (egaf-dispatch-key app "j"))
+          (should (equal (egaf-get app :sel) "R15"))
+          (should (egaf-dispatch-key app "j"))
+          (should (equal (egaf-get app :sel) "R19"))
+          ;; `'edge' scroll-wrap: at top (`sy = 0'), discrete wheel UP wraps to `max-sy'!
+          (egaf-scroll-to app 't-pin-sc 0.0 nil)
+          (should (= (cdr (egaf-scroll-offset app 't-pin-sc)) 0.0))
+          (funcall cap-wheel (list :type 'wheel :code 0 :x cx :y cy :dx 0.0 :dy 1.0))
+          (let ((max-sy (plist-get (egaf-scroll-metrics app 't-pin-sc) :max-scroll-y)))
+            (should (> max-sy 200.0))
+            (should (= (round (cdr (egaf-scroll-offset app 't-pin-sc))) (round max-sy)))
+            ;; At bottom (`sy = max-sy'), discrete wheel DOWN wraps back to `0.0'!
+            (funcall cap-wheel (list :type 'wheel :code 0 :x cx :y cy :dx 0.0 :dy -1.0))
+            (should (= (round (cdr (egaf-scroll-offset app 't-pin-sc))) 0))
+            ;; Mid-gesture trackpad swipe arriving at top clamps at `0.0' without overshooting,
+            ;; then a fresh trackpad gesture (`:phase begin') at `0.0' wraps to `max-sy'!
+            (egaf-scroll-to app 't-pin-sc 40.0 nil)
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'begin :x cx :y cy :dx 0.0 :dy 20.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :x cx :y cy :dx 0.0 :dy 50.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :x cx :y cy :dx 0.0 :dy 50.0))
+            (should (= (round (cdr (egaf-scroll-offset app 't-pin-sc))) 0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'begin :x cx :y cy :dx 0.0 :dy 25.0))
+            (should (= (round (cdr (egaf-scroll-offset app 't-pin-sc))) (round max-sy)))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

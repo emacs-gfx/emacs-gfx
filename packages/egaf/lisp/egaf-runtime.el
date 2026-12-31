@@ -2972,6 +2972,9 @@ never falls back to sibling or off-pointer scroll containers."
      (t
       '(:kind none)))))
 
+(defvar egaf--scroll-edge-clamp-table (make-hash-table :test #'equal)
+  "Timestamp table gating mid-swipe trackpad clamp in `:scroll-wrap' `'edge' mode.")
+
 (defun egaf--dispatch-wheel-target (app target lbox-root ev dx dy step-x step-y precise)
   "Apply wheel deltas `(DX, DY, STEP-X, STEP-Y)' to resolved TARGET on APP."
   (let ((root (egaf-app-lbox app)))
@@ -3003,10 +3006,46 @@ never falls back to sibling or off-pointer scroll containers."
                          (egaf--find-scroll-lbox root sid))))
          (when (egaf-lbox-p sc-lb)
            (let* ((axes (plist-get target :axes))
+                  (sprops (egaf-node-props (egaf-lbox-node sc-lb)))
+                  (wrap-mode (plist-get sprops :scroll-wrap))
+                  (max-sy (float (or (egaf-lbox-max-scroll-y sc-lb) 0.0)))
+                  (phase (plist-get ev :phase))
+                  (momentum (and (plist-get ev :momentum) t))
+                  (clamp-key (cons (egaf-app-name app) sid))
                   (cur-sx (float (or (egaf-lbox-scroll-x sc-lb) 0.0)))
                   (cur-sy (float (or (egaf-lbox-scroll-y sc-lb) 0.0)))
                   (eff-sx (if (memq axes '(both x)) (+ cur-sx step-x) cur-sx))
-                  (eff-sy (if (memq axes '(both y)) (+ cur-sy step-y) cur-sy)))
+                  (eff-sy
+                   (if (not (memq axes '(both y)))
+                       cur-sy
+                     (when (and (not momentum) (memq phase '(begin began end ended)))
+                       (remhash clamp-key egaf--scroll-edge-clamp-table))
+                     (if (and (eq wrap-mode 'edge) (> max-sy 0.5) (/= step-y 0.0))
+                         (let* ((now (float-time))
+                                (clamp-ts (gethash clamp-key egaf--scroll-edge-clamp-table))
+                                (swipe-locked
+                                 (or momentum
+                                     (and precise
+                                          (eq phase 'changed)
+                                          clamp-ts
+                                          (< (- now clamp-ts) 0.25)))))
+                           (cond
+                            ((and (< step-y 0.0) (<= cur-sy 0.5))
+                             (if swipe-locked
+                                 0.0
+                               (puthash clamp-key now egaf--scroll-edge-clamp-table)
+                               max-sy))
+                            ((and (> step-y 0.0) (>= cur-sy (- max-sy 0.5)))
+                             (if swipe-locked
+                                 max-sy
+                               (puthash clamp-key now egaf--scroll-edge-clamp-table)
+                               0.0))
+                            (t
+                             (let ((ny (+ cur-sy step-y)))
+                               (when (or (<= ny 0.0) (>= ny max-sy))
+                                 (puthash clamp-key now egaf--scroll-edge-clamp-table))
+                               (max 0.0 (min max-sy ny))))))
+                       (+ cur-sy step-y)))))
              (egaf-scroll-to-2d app sid eff-sx eff-sy nil sc-lb))))))))
 
 (defun egaf--handle-wheel (app ev)
