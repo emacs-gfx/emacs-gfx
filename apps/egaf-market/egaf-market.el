@@ -40,10 +40,130 @@
 ;; Directional price color convention (`cn' Red-Up/Green-Down or `intl' Green-Up/Red-Down).
 ;;
 ;; Variable: egaf-market-font-preset
-;; Financial typography preset (`quant', `pragmata', `wenkai', or `system').
+;; Financial typography preset symbol or `(egaf-typography-pair LATIN CJK)' plist.
+;;
+;; Variable: egaf-market-ui-scale
+;; UI zoom factor (`auto' or numeric scale multiplier `0.5..3.0').
+;;
+;; Variable: egaf-market-hero-layout
+;; Top quote header density (`standard' 2-row header or `sidebar' compact).
+;;
+;; Variable: egaf-market-benchmark-symbols
+;; Ordered list of benchmark/ETF/stock ticker symbols in the pulse bar.
+;;
+;; Variable: egaf-market-pulse-position
+;; Placement of the global benchmark & breadth strip (`top', `bottom', or `hidden').
+;;
+;; Variable: egaf-market-show-breadth
+;; Non-nil displays A-share advance/decline bar and total turnover in pulse bar.
+;;
+;; Variable: egaf-market-hover-open-overflow
+;; When non-nil, hovering over `+N' overflow pills opens the quote popover.
+;;
+;; Variable: egaf-market-scroll-wrap
+;; When non-nil, scrolling or stepping past table bottom/top wraps around.
+;;
+;; Variable: egaf-market-float-layout
+;; Composable `:vstack'/`:hstack' module tree for `egaf-market-float'.
+;;
+;; Variable: egaf-market-float-placement
+;; Corner symbol (`bottom-right', `top-right', `bottom-left', `top-left') or `(X . Y)'.
+;;
+;; Variable: egaf-market-float-size
+;; Custom `(WIDTH . HEIGHT)' in `dp' for `egaf-market-float', or nil for auto-fit.
+;;
+;; Variable: egaf-market-float-filter
+;; Default watchlist filter active in `egaf-market-float'.
+;;
+;; Variable: egaf-market-default-adj
+;; Default K-line price adjustment mode (`"qfq"', `"none"', or `"hfq"').
+;;
+;; Variable: egaf-market-main-indicator
+;; Default main-chart overlay indicator (`ma', `boll', `ema', `vwap', or custom ID).
+;;
+;; Variable: egaf-market-indicator-preset
+;; Moving-average & Bollinger period preset (`classic', `swing', or `fast').
+;;
+;; Variable: egaf-market-sub-indicators
+;; Ordered list of active stacked K-line subchart indicators (`vol', `macd', `kdj', `rsi').
+;;
+;; Variable: egaf-market-chart-bars
+;; Default visible candlestick count per screen (`18..640').
+;;
+;; Variable: egaf-market-show-auction
+;; CN `09:15-09:25' call auction visibility on `分时' (`auto', t, or nil).
+;;
+;; Variable: egaf-market-tick-order
+;; Intraday tick tape direction (`bottom' newest at bottom, `top' newest at top).
+;;
+;; Variable: egaf-market-watch-open
+;; Non-nil opens the watchlist pane by default in `egaf-market'.
+;;
+;; Variable: egaf-market-watch-dock
+;; Watchlist dock position (`left' sidebar or `bottom' below K-line chart).
+;;
+;; Variable: egaf-market-watch-columns
+;; Enabled column keys for wide/bottom/fullscreen watchlist tables.
+;;
+;; Variable: egaf-market-screener-columns
+;; Enabled column keys for the multi-factor stock screener table.
+;;
+;; Variable: egaf-market-f5-dock-open
+;; Non-nil opens the right `F5' orderbook & brief dock by default.
+;;
+;; Variable: egaf-market-pinned-symbols
+;; List of symbol strings pinned to the bottom-right statusbar strip.
 ;;
 ;; Variable: egaf-market-refresh-interval
 ;; Periodic market polling interval in seconds (float, default 5.0).
+;;
+;; Variable: egaf-market-paused
+;; When non-nil, start `egaf-market' with live polling/streaming paused.
+;;
+;; Variable: egaf-market-auto-sync-data
+;; Non-nil enables quiet background incremental K-line sync for watchlist symbols.
+;;
+;; Variable: egaf-market-post-market-remind
+;; Non-nil shows a gentle post-close reminder when local daily data is behind.
+;;
+;; Variable: egaf-market-alert-sound
+;; Non-nil rings Emacs bell when a price or technical alert triggers.
+;;
+;; Variable: egaf-market-alert-os-notify
+;; Non-nil sends a desktop OS notification when an alert triggers.
+;;
+;; Variable: egaf-market-alert-telegram
+;; Non-nil invokes `egaf-market-alert-push-command' when an alert triggers.
+;;
+;; Variable: egaf-market-ai-provider
+;; Active AI Copilot provider ID (`"deepseek"', `"openrouter"', `"local"', etc.).
+;;
+;; Variable: egaf-market-ai-base-url
+;; Custom OpenAI-compatible base URL for AI Copilot (empty uses provider default).
+;;
+;; Variable: egaf-market-ai-fast-model
+;; Fast streaming model ID for AI Copilot (empty uses provider default).
+;;
+;; Variable: egaf-market-ai-deep-model
+;; Deep reasoning model ID for AI Copilot (empty uses provider default).
+;;
+;; Variable: egaf-market-ai-style
+;; AI analyst perspective (`"balanced"', `"momentum"', `"value"', or `"risk"').
+;;
+;; Variable: egaf-market-ai-custom-prompt
+;; Optional extra user discipline/rules appended to AI Copilot system prompts.
+;;
+;; Variable: egaf-market-ai-include-holdings
+;; Non-nil injects current portfolio holdings into AI Copilot context.
+;;
+;; Variable: egaf-market-ai-include-notes
+;; Non-nil injects symbol research notes into AI Copilot context.
+;;
+;; Variable: egaf-market-ai-wide-panel
+;; Non-nil widens the AI Copilot reading pane.
+;;
+;; Variable: egaf-market-ai-risk-pct
+;; Single-trade maximum equity risk budget percentage (`0.1..5.0').
 ;;
 ;; Variable: egaf-market-sidebar-width
 ;; Width in character columns for `egaf-market-sidebar' (default 38).
@@ -52,7 +172,7 @@
 ;; Local directory storing SQLite market cache, snapshot, and `0600' credentials.
 ;;
 ;; Variable: egaf-market-sync-directory
-;; Optional cloud-drive sync directory for portable watchlist, holdings, notes & settings.
+;; Optional cloud-drive sync directory for dynamic watchlist, holdings, drawings, notes & alerts.
 ;;
 ;; Variable: egaf-market-node-program
 ;; Node.js 18+ executable name or path used for `scripts/market-worker.mjs'.
@@ -144,6 +264,16 @@
 ;; Function: egaf-market-register-screener (id label predicate)
 ;; Register a custom Screener preset ID with LABEL and row filter PREDICATE.
 ;;
+;; Function: egaf-market-register-float-module (id &rest props)
+;; Register a custom composable module ID (`:title', `:render', `:flex') for `egaf-market-float'.
+;;
+;; Function: egaf-market-format-elisp-config (&optional style include-all)
+;; Format current `egaf-market' settings as an idiomatic `use-package' or `setq' Elisp snippet.
+;;
+;; Function: egaf-market-copy-elisp-config (&optional style)
+;; Copy current `egaf-market' Elisp configuration snippet to the system clipboard.
+;;;###autoload (autoload 'egaf-market-copy-elisp-config "egaf-market-api" nil t)
+;;
 ;; Function: egaf-market-open-note (&optional symbol date-anchor)
 ;; Open the centered EGAF GPU research memo modal synced with K-line markers.
 ;;;###autoload (autoload 'egaf-market-open-note "egaf-market" nil t)
@@ -199,75 +329,6 @@
 (require 'egaf-market-ui)
 (require 'egaf-market-emacs)
 
-(defgroup egaf-market nil
-  "Graphical CN/HK/US & Options research, screening and charting workstation."
-  :group 'applications
-  :prefix "egaf-market-")
-
-(defcustom egaf-market-default-theme 'emacs
-  "Default visual appearance for `egaf-market' (`emacs', `dark', or `light')."
-  :type '(choice (const :tag "Follow Emacs Host Theme" emacs)
-                 (const :tag "Terminal Dark" dark)
-                 (const :tag "Paper Light" light))
-  :group 'egaf-market)
-
-(defcustom egaf-market-color-scheme 'cn
-  "Directional color convention (`cn' Red-Up/Green-Down or `intl')."
-  :type '(choice (const :tag "CN Red-Up / Green-Down" cn)
-                 (const :tag "Global Green-Up / Red-Down" intl))
-  :group 'egaf-market)
-
-(defcustom egaf-market-font-preset 'quant
-  "Typography preset pairing aligned numerals with crisp CJK sans or serif."
-  :type '(choice (const :tag "Quant Gothic (JetBrains Mono + Source Han Sans SC)" quant)
-                 (const :tag "Compact Coder (PragmataPro + PingFang SC)" pragmata)
-                 (const :tag "Warm Serif (PragmataPro + LXGW WenKai)" wenkai)
-                 (const :tag "System Native (SF Pro Tabular + PingFang SC)" system))
-  :group 'egaf-market)
-
-(defcustom egaf-market-refresh-interval 5.0
-  "Periodic quote and K-line polling interval in seconds."
-  :type 'number
-  :group 'egaf-market)
-
-(defcustom egaf-market-sidebar-width 38
-  "Side-window width in character columns for `egaf-market-sidebar'."
-  :type 'integer
-  :group 'egaf-market)
-
-(defcustom egaf-market-state-dir (locate-user-emacs-file "egaf-market")
-  "Local directory storing SQLite market cache, snapshot, and `0600' credentials."
-  :type 'directory
-  :group 'egaf-market)
-
-(defcustom egaf-market-sync-directory nil
-  "Optional cloud-drive directory (Nutstore / OneDrive / iCloud / Syncthing)
-storing lightweight portable user config and state (`settings.json',
-`watchlist.json', `watchlist_groups.json', `real_holdings.json', `ledger.json',
-`alerts.json', `drawings.json', `notes.json', and `notes/*.org') across devices,
-while keeping heavy `market.sqlite', `snapshot.json', and `0600' credentials
-strictly inside machine-local `egaf-market-state-dir'."
-  :type '(choice (const :tag "Local State Directory (No Cloud Sync)" nil)
-                 (directory :tag "Cloud Sync Directory"))
-  :group 'egaf-market)
-
-(defcustom egaf-market-alert-push-command nil
-  "Optional external push command or function for triggered market alerts.
-When a list of strings `(PROGRAM ARG...)', runs PROGRAM asynchronously with
-the formatted alert message appended as the final argument.  When a function,
-calls it with `(MESSAGE ALERT-PLIST)'."
-  :type '(choice (const :tag "None" nil)
-                 (repeat :tag "Command & Arguments" string)
-                 (function :tag "Custom Push Function"))
-  :group 'egaf-market)
-
-(defcustom egaf-market-node-program "node"
-  "Optional Node.js 18+ executable path (e.g. `node.exe' or `node').
-Leave as `\"node\"' for zero-config discovery or EGAF's managed portable
-runtime (`M-x egaf-nodejs-install')."
-  :type 'string
-  :group 'egaf-market)
-
 (defvar-keymap egaf-market-map
   :doc "User-customizable sparse keymap for `egaf-market' buffers."
   "?" #'egaf-market-dispatch
@@ -284,214 +345,13 @@ runtime (`M-x egaf-nodejs-install')."
   :type 'hook
   :group 'egaf-market)
 
-(defun egaf-market--saved-bool (saved key default)
-  "Read boolean KEY from SAVED plist (`:false' -> nil), falling back to DEFAULT."
-  (if (plist-member saved key)
-      (not (memq (plist-get saved key) '(nil :false)))
-    default))
-
 (defun egaf-market--initial-state ()
-  "Construct initial reactive state plist hydrated from `settings.json'."
+  "Construct initial reactive state plist from Elisp `defcustom's."
   (let* ((mock-p (eq egfx-default-backend 'mock))
-         (saved (egaf-market-api-load-settings))
-         (s-th (and (stringp (plist-get saved :theme))
-                    (intern (plist-get saved :theme))))
-         (th (cond ((memq s-th '(emacs dark light)) s-th)
-                   ((memq egaf-market-default-theme '(emacs dark light))
-                    egaf-market-default-theme)
-                   (t 'emacs)))
-         (raw-fp (plist-get saved :font_preset))
-         (s-fp (cond
-                ((and (stringp raw-fp) (string-prefix-p "pair:" raw-fp))
-                 (let ((parts (split-string (substring raw-fp 5) "|")))
-                   (egaf-typography-pair (or (nth 0 parts) "PragmataPro")
-                                         (or (nth 1 parts) "LXGW WenKai"))))
-                ((stringp raw-fp) (intern raw-fp))
-                (t nil)))
-         (fp (cond ((and (consp s-fp) (keywordp (car s-fp))) s-fp)
-                   ((and s-fp (assq s-fp egaf-market-ui-font-presets)) s-fp)
-                   ((assq egaf-market-font-preset egaf-market-ui-font-presets)
-                    egaf-market-font-preset)
-                   (t 'quant)))
-         (s-cs (and (stringp (plist-get saved :color_scheme))
-                    (intern (plist-get saved :color_scheme))))
-         (cs (cond ((memq s-cs '(cn intl)) s-cs)
-                   ((eq egaf-market-color-scheme 'intl) 'intl)
-                   (t 'cn)))
-         (s-usc (plist-get saved :ui_scale))
-         (ui-scale-spec
-          (cond
-           ((and (numberp s-usc) (>= s-usc 0.5) (<= s-usc 3.0))
-            (cons :fixed (float s-usc)))
-           ((and (stringp s-usc)
-                 (not (equal s-usc "auto"))
-                 (let ((v (string-to-number s-usc)))
-                   (and (> v 0)
-                        (let ((r (if (> v 10.0) (/ v 100.0) (float v))))
-                          (and (>= r 0.5) (<= r 3.0) r)))))
-            (let* ((v (string-to-number s-usc))
-                   (r (if (> v 10.0) (/ v 100.0) (float v))))
-              (cons :fixed r)))
-           (t 'auto)))
-         (ui-scale-draft
-          (if (and (consp ui-scale-spec) (eq (car ui-scale-spec) :fixed))
-              (format "%d" (round (* 100.0 (cdr ui-scale-spec))))
-            ""))
-         (s-bms (cl-delete-duplicates
-                 (delq nil
-                       (mapcar (lambda (s)
-                                 (and (stringp s)
-                                      (let ((ts (string-trim s)))
-                                        (and (not (string-empty-p ts)) ts))))
-                               (plist-get saved :benchmark_symbols)))
-                 :test #'equal :from-end t))
-         (bm-syms (or s-bms (copy-sequence egaf-market-api-default-benchmarks)))
-         (s-hlay (and (stringp (plist-get saved :hero_layout))
-                      (intern (plist-get saved :hero_layout))))
-         (hero-lay (if (memq s-hlay '(standard sidebar)) s-hlay 'standard))
-         (show-br (egaf-market--saved-bool saved :show_breadth t))
-         (s-ppos (and (stringp (plist-get saved :pulse_position))
-                      (intern (plist-get saved :pulse_position))))
-         (pulse-pos (if (memq s-ppos '(top bottom hidden)) s-ppos 'top))
-         (s-fplc (plist-get saved :float_placement))
-         (s-fpos (plist-get saved :float_pos))
-         (float-plc (cond
-                     ((and (equal s-fplc "custom")
-                           (listp s-fpos)
-                           (numberp (nth 0 s-fpos))
-                           (numberp (nth 1 s-fpos)))
-                      (cons (round (nth 0 s-fpos)) (round (nth 1 s-fpos))))
-                     ((and (stringp s-fplc)
-                           (memq (intern s-fplc) '(bottom-right top-right bottom-left top-left)))
-                      (intern s-fplc))
-                     (t 'bottom-right)))
-         (s-fflt (plist-get saved :float_filter))
-         (float-flt (cond
-                     ((and (stringp s-fflt) (string-prefix-p "grp:" s-fflt))
-                      (substring s-fflt 4))
-                     ((and (stringp s-fflt)
-                           (memq (intern s-fflt) '(all holdings cn hkus fut)))
-                      (intern s-fflt))
-                     (t 'all)))
-         (float-br (egaf-market--saved-bool saved :float_show_breadth nil))
-         (s-fslot (and (stringp (plist-get saved :float_bottom_slot))
-                       (intern (plist-get saved :float_bottom_slot))))
-         (float-slot (cond ((memq s-fslot '(pinned radar breadth none)) s-fslot)
-                           ((memq s-fslot '(holdings benchmarks)) 'pinned)
-                           (float-br 'breadth)
-                           (t 'pinned)))
-         (s-fsz (plist-get saved :float_size))
-         (float-sz (when (and (listp s-fsz)
-                              (numberp (nth 0 s-fsz))
-                              (numberp (nth 1 s-fsz))
-                              (>= (nth 0 s-fsz) 260)
-                              (>= (nth 1 s-fsz) 220))
-                     (cons (min 760 (round (nth 0 s-fsz)))
-                           (min 820 (round (nth 1 s-fsz))))))
-         (s-wdock (and (stringp (plist-get saved :watch_dock))
-                       (intern (plist-get saved :watch_dock))))
-         (watch-dock (if (memq s-wdock '(left bottom)) s-wdock 'left))
-         (s-wcols (delq nil
-                        (mapcar (lambda (x)
-                                  (cond ((symbolp x) x)
-                                        ((stringp x) (intern x))))
-                                (plist-get saved :watch_full_cols))))
-         (watch-cols (or s-wcols
-                         '(code name change_pct last change speed_pct
-                           turnover_pct vol_ratio main_inflow amount volume
-                           open high low amplitude_pct pe_dyn float_cap
-                           total_cap chg_5d chg_ytd industry)))
-         (s-scols (delq nil
-                        (mapcar (lambda (x)
-                                  (cond ((symbolp x) x)
-                                        ((stringp x) (intern x))))
-                                (plist-get saved :scr_cols))))
-         (scr-cols (or s-scols
-                       '(code name change_pct last change speed_pct
-                         turnover_pct vol_ratio main_inflow amount volume
-                         amplitude_pct open high low prev_close
-                         pe_ttm pb roe float_cap total_cap
-                         chg_5d ytd_pct industry in_watchlist)))
-         (auto-sync (egaf-market--saved-bool saved :auto_sync_data t))
-         (post-remind (egaf-market--saved-bool saved :post_market_remind t))
-         (s-adj (let ((raw (plist-get saved :adj)))
-                  (if (equal raw "") "none" raw)))
-         (adj (if (member s-adj '("qfq" "none" "hfq")) s-adj "qfq"))
-         (s-mi (and (stringp (plist-get saved :main_ind))
-                    (intern (plist-get saved :main_ind))))
-         (main-ind (if (memq s-mi '(ma boll ema vwap)) s-mi 'ma))
-         (s-ip (and (stringp (plist-get saved :indicator_preset))
-                    (intern (plist-get saved :indicator_preset))))
-         (ind-preset (if (memq s-ip '(classic swing fast)) s-ip 'classic))
-         (s-si (and (stringp (plist-get saved :sub_ind))
-                    (intern (plist-get saved :sub_ind))))
-         (s-sis (delq nil
-                      (mapcar (lambda (x)
-                                (let ((sym (cond ((symbolp x) x)
-                                                 ((stringp x) (intern x)))))
-                                  (and (memq sym '(vol macd kdj rsi)) sym)))
-                              (plist-get saved :sub_inds))))
-         (sub-inds (cond ((consp s-sis) (cl-delete-duplicates s-sis))
-                         ((memq s-si '(vol macd kdj rsi)) (list s-si))
-                         (t '(vol macd))))
-         (sub-ind (or (car sub-inds) 'vol))
-         (s-tord (and (stringp (plist-get saved :tick_order))
-                      (intern (plist-get saved :tick_order))))
-         (tick-ord (if (memq s-tord '(bottom top)) s-tord 'bottom))
-         (s-cnt (plist-get saved :chart_count))
-         (cnt (if (and (numberp s-cnt) (>= s-cnt 18) (<= s-cnt 360))
-                  (round s-cnt)
-                90))
-         (w-open (egaf-market--saved-bool saved :watch_open t))
-         (s-auc (plist-get saved :show_auction))
-         (show-auc (cond ((equal s-auc "on") t)
-                         ((equal s-auc "off") nil)
-                         ((eq s-auc t) t)
-                         ((eq s-auc :false) nil)
-                         (t 'auto)))
-         (pinned-syms (cl-remove-if-not
-                       (lambda (x) (and (stringp x) (not (string-empty-p x))))
-                       (plist-get saved :pinned_symbols)))
-         (f5-open (egaf-market--saved-bool saved :f5_dock_open t))
-         (al-sound (egaf-market--saved-bool saved :alert_sound nil))
-         (al-os (egaf-market--saved-bool saved :alert_os_notify t))
-         (al-tg (egaf-market--saved-bool saved :alert_telegram nil))
-         (s-aiprov (plist-get saved :ai_provider))
-         (ai-prov (if (and (stringp s-aiprov) (assoc s-aiprov egaf-market-api-ai-providers))
-                      s-aiprov
-                    "deepseek"))
-         (ai-def-pl (cdr (assoc ai-prov egaf-market-api-ai-providers)))
-         (s-aiurl (plist-get saved :ai_base_url))
-         (ai-url (if (and (stringp s-aiurl) (not (string-empty-p (string-trim s-aiurl))))
-                     (string-trim s-aiurl)
-                   (plist-get ai-def-pl :base-url)))
-         (s-aifast (plist-get saved :ai_fast_model))
-         (ai-fast (if (and (stringp s-aifast) (not (string-empty-p (string-trim s-aifast))))
-                      (string-trim s-aifast)
-                    (plist-get ai-def-pl :fast)))
-         (s-aideep (plist-get saved :ai_deep_model))
-         (ai-deep (if (and (stringp s-aideep) (not (string-empty-p (string-trim s-aideep))))
-                      (string-trim s-aideep)
-                    (plist-get ai-def-pl :deep)))
-         (s-aistyle (plist-get saved :ai_style))
-         (ai-style (if (and (stringp s-aistyle) (assoc s-aistyle egaf-market-api-ai-styles))
-                       s-aistyle
-                     "balanced"))
-         (ai-cprompt (if (stringp (plist-get saved :ai_custom_prompt))
-                         (plist-get saved :ai_custom_prompt)
-                       ""))
-         (ai-inc-hold (egaf-market--saved-bool saved :ai_include_holdings nil))
-         (ai-inc-note (egaf-market--saved-bool saved :ai_include_notes t))
-         (ai-wide (egaf-market--saved-bool saved :ai_wide nil))
-         (s-airisk (plist-get saved :ai_risk_pct))
-         (ai-risk (if (and (numberp s-airisk) (>= s-airisk 0.1) (<= s-airisk 5.0))
-                      (float s-airisk)
-                    1.0))
-         (s-iv (plist-get saved :refresh_interval))
-         (iv (if (and (numberp s-iv) (>= s-iv 2.0))
-                 (float s-iv)
-               (max 2.0 (float (or egaf-market-refresh-interval 5.0)))))
-         (paused (egaf-market--saved-bool saved :paused nil))
+         (prefs (egaf-market-api-read-prefs-state))
+         (bm-syms (plist-get prefs :benchmark-symbols))
+         (adj (plist-get prefs :adj))
+         (ind-preset (plist-get prefs :indicator-preset))
          (client (egaf-market-client-create :mock-p mock-p))
          (raw-snap (unless mock-p (egaf-market-api-load-snapshot)))
          (snap
@@ -522,8 +382,6 @@ runtime (`M-x egaf-nodejs-install')."
                      (t (< snap-age 15.0)))))
               (if snap-quotes-fresh-p
                   raw-snap
-                ;; Strip stale pre-session / pre-lunch prices so startup NEVER flashes
-                ;; yesterday's or 2-hour-old prices before live bootstrap arrives!
                 (let ((clean (copy-sequence raw-snap))
                       (strip-row
                        (lambda (r)
@@ -580,9 +438,6 @@ runtime (`M-x egaf-nodejs-install')."
                        (egaf-market-api--strip-stale-session-f5
                         init-sym raw-init-f5
                         (and (not closed-or-lunch-p) (not (car raw-init-f5-pair))))))))
-         ;; First-Frame Truth on startup: hydrate SQLite `ohlcv_bars' ONLY if it is
-         ;; already current at the active exchange clock (e.g. settled lunch / post-close),
-         ;; never flashing a partial morning or prior-day chart that jumps 200ms later!
          (init-kl
           (if mock-p
               snap-kl
@@ -614,158 +469,115 @@ runtime (`M-x egaf-nodejs-install')."
                          (cdr (egaf-market-api--read-local-dock-ticks init-sym)))))
          (init-ai (unless mock-p
                     (egaf-market-api--read-local-ai (format "stock:%s" init-sym)))))
-    (list :client client
-          :owns-client t
-          :sync-dir (egaf-market-api-sync-dir)
-          :theme th
-          :font-preset fp
-          :color-scheme cs
-          :ui-scale-spec ui-scale-spec
-          :ui-scale-draft ui-scale-draft
-          :tab 'terminal
-          :prev-tab 'terminal
-          :hero-layout hero-lay
-          :benchmark-symbols bm-syms
-          :show-breadth show-br
-          :pulse-position pulse-pos
-          :float-placement float-plc
-          :float-filter float-flt
-          :float-show-breadth (eq float-slot 'breadth)
-          :float-bottom-slot float-slot
-          :float-size float-sz
-          :float-open nil
-          :view-mode 'workstation
-          :auto-sync-data auto-sync
-          :post-market-remind post-remind
-          :data-sync-status nil
-          :data-sync-running nil
-          :data-sync-progress nil
-          :data-sync-scope "watchlist"
-          :data-sync-datasets '("daily" "min5_60" "f9_finance")
-          :data-sync-span "incremental"
-          :data-sync-force nil
-          :data-sync-last-result nil
-          :data-sync-reminded-date nil
-          :f1-loading nil
-          :f1-data nil
-          :f5-loading nil
-          :brief-loading nil
-          :dock-ticks-loading nil
-          :tick-order tick-ord
-          :f5-tick-offset 0
-          :dock-ticks-sym init-sym
-          :dock-ticks init-dticks
-          :refresh-interval iv
-          :watch-open w-open
-          :watch-dock watch-dock
-          :watch-maximized nil
-          :watch-full-cols watch-cols
-          :scr-cols scr-cols
-          :radar-scope "all"
-          :radar-category "all"
-          :show-auction show-auc
-          :pinned-symbols pinned-syms
-          :pinned-quotes nil
-          :f5-dock-open f5-open
-          :f5-dock-wide nil
-          :f5-drawer-open nil
-          :f5-sub 'orderbook
-          :pankou-sub 'mustread
-          :concepts-expanded nil
-          :stock-brief init-brief
-          :radar-items nil
-          :watch-filter 'all
-          :watchlist-groups (plist-get init-dash :watchlist_groups)
-          :alerts (plist-get init-dash :alerts)
-          :alert-history nil
-          :alert-sound al-sound
-          :alert-os-notify al-os
-          :alert-telegram al-tg
-          :db-stats nil
-          :boards-sub 'industry
-          :board-kind "industry"
-          :review-sub 'telegraph
-          :review-only-imp nil
-          :review-tele-query ""
-          :review-loading nil
-          :review-data init-rev
-          :account-sub 'positions
-          :paper-mode 'real
-          :real-sub 'holdings
-          :real-holdings (plist-get init-dash :real_holdings)
-          :paused paused
-          :is-snapshot (and (not mock-p) (not (null (or snap init-kl))))
-          :loading (and (not mock-p) (null snap) (null init-kl))
-          :query ""
-          :period init-per
-          :last-candle-period (if (member init-per '("1d" "5d")) "1D" init-per)
-          :adj adj
-          :main-ind main-ind
-          :indicator-preset ind-preset
-          :sub-ind sub-ind
-          :sub-inds sub-inds
-          :show-cyq nil
-          :sync-cursor-day nil
-          :backtest-open nil
-          :backtest-preset "ma_cross"
-          :backtest-data nil
-          :backtest-loading nil
-          :chart-layout '1x1
-          :grid-focus 0
-          :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
-          :grid-klines (list init-kl nil nil nil)
-          :overlay-symbol nil
-          :overlay-kline nil
-          :draw-tool nil
-          :draw-anchor nil
-          :ruler-active nil
-          :ruler-a nil
-          :ruler-b nil
-          :chart-offset 0
-          :chart-offset-float 0.0
-          :chart-count cnt
-          :chart-count-float (float cnt)
-          :default-chart-count cnt
-          :last-interact-ts 0.0
-          :selected-symbol init-sym
-          :selected-pos-id "T101"
-          :benchmarks (plist-get init-dash :benchmarks)
-          :watchlist (plist-get init-dash :watchlist)
-          :kline init-kl
-          :kline-bars (plist-get init-kl :bars)
-          :live-quote (plist-get init-kl :quote)
-          :live-f5 init-f5
-          :price-flash nil
-          :tick-dir nil
-          :stream-mode "poll"
-          :live-simulating nil
-          :sectors (or (plist-get init-dash :sectors) (plist-get init-boards :sectors))
-          :breadth (or (plist-get init-dash :breadth) (plist-get init-boards :breadth))
-          :portfolio (plist-get init-dash :portfolio)
-          :updated-at (or (plist-get init-dash :updated_at) "—")
-          :scr-preset "cn_inflow"
-          :scr-board-code nil
-          :scr-board-name nil
-          :scr-mcap "all"
-          :scr-pe "all"
-          :scr-chg "all"
-          :scr-turn "all"
-          :scr-loading nil
-          :scr-data init-scr
-          :scr-ai-query ""
-          :scr-ai-tags nil
-          :scr-ai-loading nil
-          :ai-provider ai-prov
-          :ai-base-url ai-url
-          :ai-fast-model ai-fast
-          :ai-deep-model ai-deep
-          :ai-style ai-style
-          :ai-custom-prompt ai-cprompt
-          :ai-include-holdings ai-inc-hold
-          :ai-include-notes ai-inc-note
-          :ai-wide ai-wide
-          :ai-risk-pct ai-risk
-          :ai-mode "standard"
+    (append
+     (list :client client
+           :owns-client t
+           :sync-dir (egaf-market-api-sync-dir)
+           :prefs-rev 0
+           :tab 'terminal
+           :prev-tab 'terminal
+           :float-open nil
+           :view-mode 'workstation
+           :data-sync-status nil
+           :data-sync-running nil
+           :data-sync-progress nil
+           :data-sync-scope "watchlist"
+           :data-sync-datasets '("daily" "min5_60" "f9_finance")
+           :data-sync-span "incremental"
+           :data-sync-force nil
+           :data-sync-last-result nil
+           :data-sync-reminded-date nil
+           :f1-loading nil
+           :f1-data nil
+           :f5-loading nil
+           :brief-loading nil
+           :dock-ticks-loading nil
+           :f5-tick-offset 0
+           :dock-ticks-sym init-sym
+           :dock-ticks init-dticks)
+     prefs
+     (list :watch-maximized nil
+           :radar-scope "all"
+           :radar-category "all"
+           :pinned-quotes nil
+           :f5-dock-wide nil
+           :f5-drawer-open nil
+           :f5-sub 'orderbook
+           :pankou-sub 'mustread
+           :concepts-expanded nil
+           :stock-brief init-brief
+           :radar-items nil
+           :watch-filter 'all
+           :watchlist-groups (plist-get init-dash :watchlist_groups)
+           :alerts (plist-get init-dash :alerts)
+           :alert-history nil
+           :db-stats nil
+           :boards-sub 'industry
+           :board-kind "industry"
+           :review-sub 'telegraph
+           :review-only-imp nil
+           :review-tele-query ""
+           :review-loading nil
+           :review-data init-rev
+           :account-sub 'positions
+           :paper-mode 'real
+           :real-sub 'holdings
+           :real-holdings (plist-get init-dash :real_holdings)
+           :is-snapshot (and (not mock-p) (not (null (or snap init-kl))))
+           :loading (and (not mock-p) (null snap) (null init-kl))
+           :query ""
+           :period init-per
+           :last-candle-period (if (member init-per '("1d" "5d")) "1D" init-per)
+           :show-cyq nil
+           :sync-cursor-day nil
+           :backtest-open nil
+           :backtest-preset "ma_cross"
+           :backtest-data nil
+           :backtest-loading nil
+           :chart-layout '1x1
+           :grid-focus 0
+           :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
+           :grid-klines (list init-kl nil nil nil)
+           :overlay-symbol nil
+           :overlay-kline nil
+           :draw-tool nil
+           :draw-anchor nil
+           :ruler-active nil
+           :ruler-a nil
+           :ruler-b nil
+           :chart-offset 0
+           :chart-offset-float 0.0
+           :chart-count-float (float (or (plist-get prefs :chart-count) 90))
+           :last-interact-ts 0.0
+           :selected-symbol init-sym
+           :selected-pos-id "T101"
+           :benchmarks (plist-get init-dash :benchmarks)
+           :watchlist (plist-get init-dash :watchlist)
+           :kline init-kl
+           :kline-bars (plist-get init-kl :bars)
+           :live-quote (plist-get init-kl :quote)
+           :live-f5 init-f5
+           :price-flash nil
+           :tick-dir nil
+           :stream-mode "poll"
+           :live-simulating nil
+           :sectors (or (plist-get init-dash :sectors) (plist-get init-boards :sectors))
+           :breadth (or (plist-get init-dash :breadth) (plist-get init-boards :breadth))
+           :portfolio (plist-get init-dash :portfolio)
+           :updated-at (or (plist-get init-dash :updated_at) "—")
+           :scr-preset "cn_inflow"
+           :scr-board-code nil
+           :scr-board-name nil
+           :scr-mcap "all"
+           :scr-pe "all"
+           :scr-chg "all"
+           :scr-turn "all"
+           :scr-loading nil
+           :scr-data init-scr
+           :scr-ai-query ""
+           :scr-ai-tags nil
+           :scr-ai-loading nil
+           :ai-mode "standard"
           :ai-ref-price (plist-get init-ai :ref_price)
           :ai-drawer-open nil
           :ai-status nil
@@ -821,7 +633,7 @@ runtime (`M-x egaf-nodejs-install')."
           :ticket-qty "100"
           :ticket-stop ""
           :ticket-target ""
-          :ticket-reason "")))
+          :ticket-reason ""))))
 
 (defun egaf-market--bootstrap (app &optional force-probe)
   "Start or recover live market bootstrap on APP once Node.js 18+ is ready."

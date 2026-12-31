@@ -12,7 +12,6 @@ const DEFAULT_WATCHLIST = [
 ];
 
 const PORTABLE_SYNC_FILES = [
-  'settings.json',
   'watchlist.json',
   'watchlist_groups.json',
   'alerts.json',
@@ -124,7 +123,6 @@ function stateFiles(stateDir) {
   const portableDir = resolveSyncDir(stateDir);
   return {
     syncDir: portableDir,
-    settings: path.join(portableDir, 'settings.json'),
     watchlist: path.join(portableDir, 'watchlist.json'),
     groups: path.join(portableDir, 'watchlist_groups.json'),
     alerts: path.join(portableDir, 'alerts.json'),

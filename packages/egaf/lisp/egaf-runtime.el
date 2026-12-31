@@ -2870,6 +2870,9 @@ silently dropping the user's click."
                              (egaf--handle-double-click
                               app (append (list :type 'double-click :clicks clks) ev)))))))))))))))))))
 
+(defvar egaf--scroll-edge-times (make-hash-table :test #'equal)
+  "Timestamp when each `scroll-id' clamped onto top/bottom during precise wheel.")
+
 (defun egaf--handle-wheel (app ev)
   "Route 2D wheel EV (`:dx', `:dy', Shift+wheel) to deepest scroll container."
   (when (egaf-live-p app)
@@ -2924,10 +2927,42 @@ silently dropping the user's click."
                          (sid (or (plist-get props :scroll-id)
                                   (egaf-node-key node)
                                   (egaf-lbox-id sc-lb)
-                                  (egaf-lbox-key sc-lb))))
+                                  (egaf-lbox-key sc-lb)))
+                         (cur-sx (or (egaf-lbox-scroll-x sc-lb) 0.0))
+                         (cur-sy (or (egaf-lbox-scroll-y sc-lb) 0.0))
+                         (max-sy (or (egaf-lbox-max-scroll-y sc-lb) 0.0))
+                         (wrap-p (and (plist-get props :scroll-wrap) (> max-sy 0.5)))
+                         (now (float-time))
+                         (next-sy
+                          (cond
+                           ((and wrap-p (>= cur-sy (- max-sy 0.5)) (> step-y 1.5))
+                            (if (or (not precise)
+                                    (>= (- now (or (gethash sid egaf--scroll-edge-times) 0.0))
+                                        0.14))
+                                (progn
+                                  (remhash sid egaf--scroll-edge-times)
+                                  0.0)
+                              (puthash sid now egaf--scroll-edge-times)
+                              max-sy))
+                           ((and wrap-p (<= cur-sy 0.5) (< step-y -1.5))
+                            (if (or (not precise)
+                                    (>= (- now (or (gethash sid egaf--scroll-edge-times) 0.0))
+                                        0.14))
+                                (progn
+                                  (remhash sid egaf--scroll-edge-times)
+                                  max-sy)
+                              (puthash sid now egaf--scroll-edge-times)
+                              0.0))
+                           (t
+                            (let ((ny (+ cur-sy step-y)))
+                              (when (and wrap-p precise
+                                         (or (and (< cur-sy (- max-sy 0.5)) (>= ny (- max-sy 0.5)))
+                                             (and (> cur-sy 0.5) (<= ny 0.5))))
+                                (puthash sid now egaf--scroll-edge-times))
+                              ny)))))
                     (egaf-scroll-to-2d app sid
-                                       (+ (or (egaf-lbox-scroll-x sc-lb) 0.0) step-x)
-                                       (+ (or (egaf-lbox-scroll-y sc-lb) 0.0) step-y)
+                                       (+ cur-sx step-x)
+                                       next-sy
                                        nil sc-lb)))))))))))
 
 ;;;; Minimal Skin-Agnostic Overlay Slot Host (Styled Overlays Live in `egaf-ui')
@@ -3663,8 +3698,8 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                           :props (egaf-node-props styled-tree)
                           :children (append (egaf-node-children styled-tree) ov-nodes)))
                         (t
-                         (egaf-box :key 'egaf-overlay-host :width 'fill :height 'fill
-                                   styled-tree ov-nodes))))
+                         (egaf-zstack :key 'egaf-overlay-host :width 'fill :height 'fill
+                                      styled-tree ov-nodes))))
              (concrete (and (egaf-node-p full-raw)
                             (egaf--reconcile-root
                              full-raw root-ctx app (egaf-app-instances app)

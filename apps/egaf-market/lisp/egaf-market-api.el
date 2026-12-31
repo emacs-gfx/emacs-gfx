@@ -20,17 +20,347 @@
 (require 'subr-x)
 (require 'egaf)
 
-(defvar egaf-market-state-dir)
-(defvar egaf-market-sync-directory)
-(defvar egaf-market-node-program)
-(defvar egaf-market-alert-push-command)
+(declare-function egaf-market-ui-apply-font-preset "egaf-market-ui-core"
+                  (app preset &optional silent))
+(declare-function egaf-market-ui--sync-float "egaf-market-ui-modals"
+                  (&optional source-app quote))
+(declare-function egaf-market-ui-float-active-p "egaf-market-ui-modals" ())
+(declare-function egaf-market-ui--resize-float-to-layout "egaf-market-ui-modals"
+                  (&optional app))
 
 (defvar egaf-market-persist-in-mock nil
-  "When non-nil, read and write `settings.json' even under `'mock' backend.")
+  "When non-nil, write local state snapshots even under `'mock' backend.")
 
 (defconst egaf-market-api-default-benchmarks
   '("sh000001" "sh000300" "sz399006" "hkHSTECH" "yh_^IXIC" "hf_GC" "yh_USDCNH=X")
   "Default global and A-share benchmark symbols shown in the top ticker bar.")
+
+(defconst egaf-market-api-default-watch-columns
+  '(code name change_pct last change speed_pct
+    turnover_pct vol_ratio main_inflow amount volume
+    open high low amplitude_pct pe_dyn float_cap
+    total_cap chg_5d chg_ytd industry)
+  "Default 22-column symbol order for expanded Tongdaxin watchlist view.")
+
+(defconst egaf-market-api-default-screener-columns
+  '(code name change_pct last change speed_pct
+    turnover_pct vol_ratio main_inflow amount volume
+    amplitude_pct open high low prev_close
+    pe_ttm pb roe float_cap total_cap
+    chg_5d ytd_pct industry in_watchlist)
+  "Default 25-column symbol order for multi-factor screener view.")
+
+(defconst egaf-market-api-ai-providers
+  '(("deepseek"   :label "DeepSeek"        :base-url "https://api.deepseek.com/v1"
+                  :fast "deepseek-chat"    :deep "deepseek-reasoner"       :env "DEEPSEEK_API_KEY")
+    ("openrouter" :label "OpenRouter"      :base-url "https://openrouter.ai/api/v1"
+                  :fast "deepseek/deepseek-chat" :deep "deepseek/deepseek-r1" :env "OPENROUTER_API_KEY")
+    ("local"      :label "本地 DGX/Ollama" :base-url "http://127.0.0.1:11434/v1"
+                  :fast "qwen2.5:14b"      :deep "deepseek-r1:32b"         :env "LOCAL_LLM_API_KEY")
+    ("openai"     :label "OpenAI"          :base-url "https://api.openai.com/v1"
+                  :fast "gpt-4o-mini"      :deep "gpt-4o"                  :env "OPENAI_API_KEY")
+    ("anthropic"  :label "Claude"          :base-url "https://api.anthropic.com/v1"
+                  :fast "claude-3-5-haiku-latest" :deep "claude-sonnet-4-20250514" :env "ANTHROPIC_API_KEY")
+    ("gemini"     :label "Gemini"          :base-url "https://generativelanguage.googleapis.com/v1beta/openai"
+                  :fast "gemini-2.5-flash" :deep "gemini-2.5-pro"          :env "GEMINI_API_KEY")
+    ("custom"     :label "自定义兼容"      :base-url "https://api.deepseek.com/v1"
+                  :fast "deepseek-chat"    :deep "deepseek-reasoner"       :env "OPENAI_API_KEY"))
+  "Catalog of built-in AI provider presets and default fast/deep model pairs.")
+
+(defconst egaf-market-api-ai-styles
+  '(("balanced" . "均衡客观")
+    ("momentum" . "趋势与资金")
+    ("value"    . "基本面估值")
+    ("risk"     . "风控优先"))
+  "Research perspective presets injected into the AI analyst system prompt.")
+
+;;;; Single-Source Elisp Preferences (`defcustom' <-> Visual Settings Page)
+
+(defgroup egaf-market nil
+  "Graphical CN/HK/US & Options research, screening and charting workstation."
+  :group 'applications
+  :prefix "egaf-market-")
+
+(defcustom egaf-market-default-theme 'emacs
+  "Default visual appearance for `egaf-market' (`emacs', `dark', or `light')."
+  :type '(choice (const :tag "Follow Emacs Host Theme" emacs)
+                 (const :tag "Terminal Dark" dark)
+                 (const :tag "Paper Light" light))
+  :group 'egaf-market)
+
+(defcustom egaf-market-color-scheme 'cn
+  "Directional color convention (`cn' Red-Up/Green-Down or `intl')."
+  :type '(choice (const :tag "CN Red-Up / Green-Down" cn)
+                 (const :tag "Global Green-Up / Red-Down" intl))
+  :group 'egaf-market)
+
+(defcustom egaf-market-font-preset 'quant
+  "Typography preset symbol or `(egaf-typography-pair LATIN CJK)' plist."
+  :type 'sexp
+  :group 'egaf-market)
+
+(defcustom egaf-market-ui-scale 'auto
+  "UI zoom factor (`auto' or numeric scale multiplier `0.5..3.0')."
+  :type '(choice (const :tag "Auto DPI & Host Font Scale" auto)
+                 (number :tag "Fixed Zoom Factor (0.5..3.0)"))
+  :group 'egaf-market)
+
+(defcustom egaf-market-hero-layout 'standard
+  "Top quote header density (`standard' 2-row header or `sidebar' compact)."
+  :type '(choice (const :tag "Standard Two-Row Header" standard)
+                 (const :tag "Compact Header (Metrics in F5 Dock)" sidebar))
+  :group 'egaf-market)
+
+(defcustom egaf-market-benchmark-symbols
+  (copy-sequence egaf-market-api-default-benchmarks)
+  "Ordered list of benchmark/ETF/stock ticker symbols in the pulse bar."
+  :type '(repeat string)
+  :group 'egaf-market)
+
+(defcustom egaf-market-pulse-position 'top
+  "Placement of the global benchmark & breadth strip (`top', `bottom', `hidden')."
+  :type '(choice (const :tag "Top Bar" top)
+                 (const :tag "Above Bottom Statusbar" bottom)
+                 (const :tag "Hidden" hidden))
+  :group 'egaf-market)
+
+(defcustom egaf-market-show-breadth t
+  "Non-nil displays A-share advance/decline bar and total turnover in pulse bar."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-hover-open-overflow nil
+  "When non-nil, hovering over `+N' overflow pills opens the quote popover."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-scroll-wrap nil
+  "When non-nil, scrolling or stepping past table bottom/top wraps around."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-float-layout '(hero watchlist)
+  "Composable vertical & horizontal module tree for `egaf-market-float'.
+May be a flat list of module symbols (stacked vertically), or nested
+`(:vstack CHILD ...)' and `(:hstack CHILD ...)' forms.  Built-in module IDs:
+`hero', `watchlist', `breadth', `radar', `holdings', `indices', `pinned',
+plus any custom module registered via `egaf-market-register-float-module'."
+  :type 'sexp
+  :group 'egaf-market)
+
+(defcustom egaf-market-float-placement 'bottom-right
+  "Corner (`bottom-right', `top-right', `bottom-left', `top-left') or `(X . Y)'."
+  :type 'sexp
+  :group 'egaf-market)
+
+(defcustom egaf-market-float-size nil
+  "Custom `(WIDTH . HEIGHT)' in `dp' for `egaf-market-float', or nil for auto-fit."
+  :type '(choice (const :tag "Auto-Fit Active Float Layout" nil)
+                 (cons :tag "Custom (WIDTH . HEIGHT) in dp" integer integer))
+  :group 'egaf-market)
+
+(defcustom egaf-market-float-filter 'all
+  "Default watchlist filter in `egaf-market-float' (`all', `holdings', etc.)."
+  :type 'sexp
+  :group 'egaf-market)
+
+(defcustom egaf-market-default-adj "qfq"
+  "Default K-line price adjustment mode (`\"qfq\"', `\"none\"', or `\"hfq\"')."
+  :type '(choice (const :tag "Forward Adjusted (前复权)" "qfq")
+                 (const :tag "Unadjusted (不复权)" "none")
+                 (const :tag "Backward Adjusted (后复权)" "hfq"))
+  :group 'egaf-market)
+
+(defcustom egaf-market-main-indicator 'ma
+  "Default main-chart overlay indicator (`ma', `boll', `ema', `vwap', etc.)."
+  :type 'symbol
+  :group 'egaf-market)
+
+(defcustom egaf-market-indicator-preset 'classic
+  "Moving-average & Bollinger period preset (`classic', `swing', or `fast')."
+  :type '(choice (const :tag "Classic 5/10/20/60" classic)
+                 (const :tag "Swing 5/20/60/120" swing)
+                 (const :tag "Short-Term 5/13/34/55" fast))
+  :group 'egaf-market)
+
+(defcustom egaf-market-sub-indicators '(vol macd)
+  "Active stacked K-line subchart indicators (`vol', `macd', `kdj', `rsi')."
+  :type '(repeat symbol)
+  :group 'egaf-market)
+
+(defcustom egaf-market-chart-bars 90
+  "Default visible candlestick count per screen (`18..640')."
+  :type 'integer
+  :group 'egaf-market)
+
+(defcustom egaf-market-show-auction 'auto
+  "CN `09:15-09:25' call auction visibility on `分时' (`auto', t, or nil)."
+  :type '(choice (const :tag "Auto During 09:15-09:30" auto)
+                 (const :tag "Always Show" t)
+                 (const :tag "Hide" nil))
+  :group 'egaf-market)
+
+(defcustom egaf-market-tick-order 'bottom
+  "Intraday tick tape direction (`bottom' newest at bottom, `top' newest at top)."
+  :type '(choice (const :tag "Newest Tick at Bottom" bottom)
+                 (const :tag "Newest Tick at Top" top))
+  :group 'egaf-market)
+
+(defcustom egaf-market-watch-open t
+  "Non-nil opens the watchlist pane by default in `egaf-market'."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-watch-dock 'left
+  "Watchlist dock position (`left' sidebar or `bottom' below K-line chart)."
+  :type '(choice (const :tag "Left Sidebar" left)
+                 (const :tag "Bottom Deck Below Chart" bottom))
+  :group 'egaf-market)
+
+(defcustom egaf-market-watch-columns
+  (copy-sequence egaf-market-api-default-watch-columns)
+  "Enabled column keys for wide/bottom/fullscreen watchlist tables."
+  :type '(repeat symbol)
+  :group 'egaf-market)
+
+(defcustom egaf-market-screener-columns
+  (copy-sequence egaf-market-api-default-screener-columns)
+  "Enabled column keys for the multi-factor stock screener table."
+  :type '(repeat symbol)
+  :group 'egaf-market)
+
+(defcustom egaf-market-f5-dock-open t
+  "Non-nil opens the right `F5' orderbook & brief dock by default."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-pinned-symbols nil
+  "List of symbol strings pinned to the bottom-right statusbar strip."
+  :type '(repeat string)
+  :group 'egaf-market)
+
+(defcustom egaf-market-refresh-interval 5.0
+  "Periodic quote and K-line polling interval in seconds."
+  :type 'number
+  :group 'egaf-market)
+
+(defcustom egaf-market-paused nil
+  "When non-nil, start `egaf-market' with live polling/streaming paused."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-auto-sync-data t
+  "Non-nil enables quiet background incremental K-line sync for watchlist symbols."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-post-market-remind t
+  "Non-nil shows a gentle post-close reminder when local daily data is behind."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-alert-sound nil
+  "Non-nil rings Emacs bell when a price or technical alert triggers."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-alert-os-notify t
+  "Non-nil sends a desktop OS notification when an alert triggers."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-alert-telegram nil
+  "Non-nil invokes `egaf-market-alert-push-command' when an alert triggers."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-provider "deepseek"
+  "Active AI Copilot provider ID (e.g. `\"deepseek\"' or `\"openrouter\"')."
+  :type 'string
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-base-url ""
+  "Custom OpenAI-compatible base URL for AI Copilot (empty uses provider default)."
+  :type 'string
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-fast-model ""
+  "Fast streaming model ID for AI Copilot (empty uses provider default)."
+  :type 'string
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-deep-model ""
+  "Deep reasoning model ID for AI Copilot (empty uses provider default)."
+  :type 'string
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-style "balanced"
+  "AI analyst perspective (`\"balanced\"', `\"momentum\"', `\"value\"', or `\"risk\"')."
+  :type 'string
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-custom-prompt ""
+  "Optional extra user discipline/rules appended to AI Copilot system prompts."
+  :type 'string
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-include-holdings nil
+  "Non-nil injects current portfolio holdings into AI Copilot context."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-include-notes t
+  "Non-nil injects symbol research notes into AI Copilot context."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-wide-panel nil
+  "Non-nil widens the AI Copilot reading pane."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-ai-risk-pct 1.0
+  "Single-trade maximum equity risk budget percentage (`0.1..5.0')."
+  :type 'number
+  :group 'egaf-market)
+
+(defcustom egaf-market-sidebar-width 38
+  "Side-window width in character columns for `egaf-market-sidebar'."
+  :type 'integer
+  :group 'egaf-market)
+
+(defcustom egaf-market-state-dir (locate-user-emacs-file "egaf-market")
+  "Local directory storing SQLite market cache, snapshot, and `0600' credentials."
+  :type 'directory
+  :group 'egaf-market)
+
+(defcustom egaf-market-sync-directory nil
+  "Optional cloud-drive directory (Nutstore / OneDrive / iCloud / Syncthing)
+storing the 5 dynamic personal trading datasets (`watchlist.json',
+`watchlist_groups.json', `real_holdings.json', `ledger.json', `alerts.json',
+`drawings.json', `notes.json', and `notes/*.org') across devices.
+Heavy `market.sqlite' history, `snapshot.json', and `0600' secrets stay strictly
+machine-local in `egaf-market-state-dir', while UI preferences live in Elisp."
+  :type '(choice (const :tag "Local State Directory (No Cloud Sync)" nil)
+                 (directory :tag "Cloud Sync Directory"))
+  :group 'egaf-market)
+
+(defcustom egaf-market-alert-push-command nil
+  "Optional external push command or function for triggered market alerts.
+When a list of strings `(PROGRAM ARG...)', runs PROGRAM asynchronously with
+the formatted alert message appended as the final argument.  When a function,
+calls it with `(MESSAGE ALERT-PLIST)'."
+  :type '(choice (const :tag "None" nil)
+                 (repeat :tag "Command & Arguments" string)
+                 (function :tag "Custom Push Function"))
+  :group 'egaf-market)
+
+(defcustom egaf-market-node-program "node"
+  "Optional Node.js 18+ executable path (e.g. `node.exe' or `node').
+Leave as `\"node\"' for zero-config discovery or EGAF's managed portable
+runtime (`M-x egaf-nodejs-install')."
+  :type 'string
+  :group 'egaf-market)
 
 (defconst egaf-market-api-benchmark-catalog
   '(("sh000001"    :name "上证指数"   :group "A股核心" :market "CN-IDX" :last 3412.68  :change 22.14   :change_pct 0.65)
@@ -90,6 +420,9 @@
 (defvar egaf-market--custom-screeners nil
   "Alist of user-registered screener presets `(ID . (:label L :predicate FN))'.")
 
+(defvar egaf-market--custom-float-modules nil
+  "Alist of user-registered composable modules for `egaf-market-float'.")
+
 (defun egaf-market-register-indicator (id label fn &optional color)
   "Register custom main-chart indicator ID with LABEL and compute FN.
 FN receives `(BAR-VEC)' and returns a vector or list of numeric price values
@@ -112,6 +445,34 @@ PREDICATE is called with each screener ROW plist and returns non-nil to keep."
           (append (assoc-delete-all str-id egaf-market--custom-screeners)
                   (list entry)))
     str-id))
+
+(defun egaf-market-register-float-module (id &rest props)
+  "Register composable float module ID with PROPS for `egaf-market-float'.
+PROPS accepts `:title' (string), `:render' (`(lambda (app st vw vh) -> node)' or
+`(lambda (ctx-plist) -> node)'), `:flex' (number or nil), `:min-height' (dp),
+and `:on-enable' (`(lambda (app))')."
+  (let* ((sym-id (if (symbolp id) id (intern (format "%s" id))))
+         (render-fn (plist-get props :render))
+         (title (or (plist-get props :title)
+                    (plist-get props :label)
+                    (symbol-name sym-id))))
+    (unless (functionp render-fn)
+      (error "egaf-market-register-float-module: `:render' must be a function"))
+    (let ((entry (cons sym-id
+                       (list :id sym-id
+                             :title (format "%s" title)
+                             :render render-fn
+                             :flex (plist-get props :flex)
+                             :min-height (float (or (plist-get props :min-height) 84.0))
+                             :on-enable (plist-get props :on-enable)
+                             :custom t))))
+      (setq egaf-market--custom-float-modules
+            (append (assq-delete-all sym-id egaf-market--custom-float-modules)
+                    (list entry)))
+      (when (and (fboundp 'egaf-market-ui-float-active-p)
+                 (egaf-market-ui-float-active-p))
+        (egaf-market-ui--sync-float))
+      sym-id)))
 
 (cl-defstruct (egaf-market-client (:constructor egaf-market-client-create))
   proc
@@ -532,10 +893,12 @@ a strictly local cache directory while routing portable JSON/Org files there."
       (error nil))))
 
 (defconst egaf-market-api--portable-sync-files
-  '("settings.json" "watchlist.json" "watchlist_groups.json"
+  '("watchlist.json" "watchlist_groups.json"
     "alerts.json" "drawings.json" "notes.json"
     "real_holdings.json" "ledger.json")
-  "Lightweight portable user files safe for multi-device cloud synchronization.")
+  "Dynamic personal trading datasets synced via `egaf-market-sync-directory'.
+UI preferences live strictly in Elisp `defcustom' variables, while
+`market.sqlite', `snapshot.json', and `0600' secrets stay machine-local.")
 
 (defun egaf-market-api--seed-portable-files (src-dir dst-dir)
   "Copy missing portable user files from SRC-DIR into DST-DIR non-destructively."
@@ -593,164 +956,525 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     (not (or (equal sdir pdir)
              (ignore-errors (file-equal-p sdir pdir))))))
 
-(defun egaf-market-api--settings-file ()
-  "Return absolute path to persisted UI preferences `settings.json'."
-  (expand-file-name "settings.json" (egaf-market-api-sync-dir)))
+(defconst egaf-market-api--preference-vars
+  '(egaf-market-default-theme
+    egaf-market-color-scheme
+    egaf-market-font-preset
+    egaf-market-ui-scale
+    egaf-market-hero-layout
+    egaf-market-benchmark-symbols
+    egaf-market-pulse-position
+    egaf-market-show-breadth
+    egaf-market-hover-open-overflow
+    egaf-market-scroll-wrap
+    egaf-market-float-layout
+    egaf-market-float-placement
+    egaf-market-float-size
+    egaf-market-float-filter
+    egaf-market-default-adj
+    egaf-market-main-indicator
+    egaf-market-indicator-preset
+    egaf-market-sub-indicators
+    egaf-market-chart-bars
+    egaf-market-show-auction
+    egaf-market-tick-order
+    egaf-market-watch-open
+    egaf-market-watch-dock
+    egaf-market-watch-columns
+    egaf-market-screener-columns
+    egaf-market-f5-dock-open
+    egaf-market-pinned-symbols
+    egaf-market-refresh-interval
+    egaf-market-paused
+    egaf-market-auto-sync-data
+    egaf-market-post-market-remind
+    egaf-market-alert-sound
+    egaf-market-alert-os-notify
+    egaf-market-alert-telegram
+    egaf-market-ai-provider
+    egaf-market-ai-base-url
+    egaf-market-ai-fast-model
+    egaf-market-ai-deep-model
+    egaf-market-ai-style
+    egaf-market-ai-custom-prompt
+    egaf-market-ai-include-holdings
+    egaf-market-ai-include-notes
+    egaf-market-ai-wide-panel
+    egaf-market-ai-risk-pct
+    egaf-market-mode-line-style
+    egaf-market-sidebar-width
+    egaf-market-sync-directory)
+  "Ordered public Elisp `defcustom' variables synchronized with UI settings.")
 
-(defun egaf-market-api-load-settings ()
-  "Load persisted interactive UI preferences plist from `settings.json'."
-  (when (or (not (eq egfx-default-backend 'mock))
-            egaf-market-persist-in-mock)
-    (let ((file (egaf-market-api--settings-file)))
-      (when (file-readable-p file)
-        (condition-case nil
-            (with-temp-buffer
-              (let ((coding-system-for-read 'utf-8))
-                (insert-file-contents file))
-              (json-parse-buffer :object-type 'plist
-                                 :array-type 'list
-                                 :null-object nil
-                                 :false-object :false))
-          (error nil))))))
+(defvar egaf-market-api--syncing-vars nil
+  "Non-nil while propagating APP UI edits into `egaf-market-*' Elisp variables.")
+
+(defvar egaf-market-api--watcher-timer nil
+  "Micro-coalesced timer applying external `setq'/`custom' edits onto live apps.")
+
+(defvar egaf-market-api--watcher-dirty-vars nil
+  "List of `egaf-market-*' symbols mutated externally via Elisp `setq'.")
+
+(defun egaf-market-api--normalize-ui-scale-spec (raw)
+  "Normalize `egaf-market-ui-scale' value RAW into `'auto' or `(:fixed . RATIO)'."
+  (cond
+   ((and (consp raw) (memq (car raw) '(:fixed fixed))
+         (numberp (cdr raw)) (>= (cdr raw) 0.5) (<= (cdr raw) 3.0))
+    (cons :fixed (/ (float (round (* (cdr raw) 1000.0))) 1000.0)))
+   ((and (numberp raw) (> raw 0))
+    (let ((r (if (> raw 10.0) (/ (float raw) 100.0) (float raw))))
+      (if (and (>= r 0.5) (<= r 3.0))
+          (cons :fixed (/ (float (round (* r 1000.0))) 1000.0))
+        'auto)))
+   (t 'auto)))
+
+(defun egaf-market-api-read-prefs-state ()
+  "Construct normalized preference state plist directly from Elisp `defcustom's."
+  (let* ((th (if (memq egaf-market-default-theme '(emacs dark light))
+                 egaf-market-default-theme
+               'emacs))
+         (fp (or egaf-market-font-preset 'quant))
+         (cs (if (memq egaf-market-color-scheme '(cn intl))
+                 egaf-market-color-scheme
+               'cn))
+         (ui-scale-spec (egaf-market-api--normalize-ui-scale-spec egaf-market-ui-scale))
+         (ui-scale-draft
+          (if (and (consp ui-scale-spec) (eq (car ui-scale-spec) :fixed))
+              (format "%d" (round (* 100.0 (cdr ui-scale-spec))))
+            ""))
+         (bms (or (cl-delete-duplicates
+                   (delq nil
+                         (mapcar (lambda (s)
+                                   (and (stringp s)
+                                        (let ((ts (string-trim s)))
+                                          (and (not (string-empty-p ts)) ts))))
+                                 egaf-market-benchmark-symbols))
+                   :test #'equal :from-end t)
+                  (copy-sequence egaf-market-api-default-benchmarks)))
+         (hero-lay (if (memq egaf-market-hero-layout '(standard sidebar))
+                       egaf-market-hero-layout
+                     'standard))
+         (pulse-pos (if (memq egaf-market-pulse-position '(top bottom hidden))
+                        egaf-market-pulse-position
+                      'top))
+         (f-plc (if (or (memq egaf-market-float-placement
+                              '(bottom-right top-right bottom-left top-left))
+                        (and (consp egaf-market-float-placement)
+                             (numberp (car egaf-market-float-placement))
+                             (numberp (cdr egaf-market-float-placement))))
+                    egaf-market-float-placement
+                  'bottom-right))
+         (f-sz (when (and (consp egaf-market-float-size)
+                          (numberp (car egaf-market-float-size))
+                          (numberp (cdr egaf-market-float-size))
+                          (>= (car egaf-market-float-size) 240)
+                          (>= (cdr egaf-market-float-size) 200))
+                 (cons (min 1280 (round (car egaf-market-float-size)))
+                       (min 960 (round (cdr egaf-market-float-size))))))
+         (f-flt (if (or (memq egaf-market-float-filter '(all holdings cn hkus fut))
+                        (stringp egaf-market-float-filter))
+                    egaf-market-float-filter
+                  'all))
+         (f-lay (or egaf-market-float-layout '(hero watchlist)))
+         (adj (if (member egaf-market-default-adj '("qfq" "none" "hfq"))
+                  egaf-market-default-adj
+                "qfq"))
+         (main-ind (if (symbolp egaf-market-main-indicator)
+                       egaf-market-main-indicator
+                     'ma))
+         (ind-preset (if (memq egaf-market-indicator-preset '(classic swing fast))
+                         egaf-market-indicator-preset
+                       'classic))
+         (sub-inds (or (cl-delete-duplicates
+                        (cl-remove-if-not
+                         (lambda (x) (memq x '(vol macd kdj rsi)))
+                         (if (listp egaf-market-sub-indicators)
+                             egaf-market-sub-indicators
+                           '(vol macd))))
+                       '(vol macd)))
+         (tick-ord (if (memq egaf-market-tick-order '(bottom top))
+                       egaf-market-tick-order
+                     'bottom))
+         (cnt (if (and (numberp egaf-market-chart-bars)
+                       (>= egaf-market-chart-bars 18)
+                       (<= egaf-market-chart-bars 640))
+                  (round egaf-market-chart-bars)
+                90))
+         (show-auc (cond ((eq egaf-market-show-auction t) t)
+                         ((null egaf-market-show-auction) nil)
+                         (t 'auto)))
+         (wdock (if (memq egaf-market-watch-dock '(left bottom))
+                    egaf-market-watch-dock
+                  'left))
+         (wcols (or (and (consp egaf-market-watch-columns)
+                         (copy-sequence egaf-market-watch-columns))
+                    (copy-sequence egaf-market-api-default-watch-columns)))
+         (scols (or (and (consp egaf-market-screener-columns)
+                         (copy-sequence egaf-market-screener-columns))
+                    (copy-sequence egaf-market-api-default-screener-columns)))
+         (pins (cl-remove-if-not
+                (lambda (x) (and (stringp x) (not (string-empty-p x))))
+                egaf-market-pinned-symbols))
+         (ai-prov (if (and (stringp egaf-market-ai-provider)
+                           (assoc egaf-market-ai-provider egaf-market-api-ai-providers))
+                      egaf-market-ai-provider
+                    "deepseek"))
+         (ai-def (cdr (assoc ai-prov egaf-market-api-ai-providers)))
+         (ai-url (if (and (stringp egaf-market-ai-base-url)
+                          (not (string-empty-p (string-trim egaf-market-ai-base-url))))
+                     (string-trim egaf-market-ai-base-url)
+                   (plist-get ai-def :base-url)))
+         (ai-fast (if (and (stringp egaf-market-ai-fast-model)
+                           (not (string-empty-p (string-trim egaf-market-ai-fast-model))))
+                      (string-trim egaf-market-ai-fast-model)
+                    (plist-get ai-def :fast)))
+         (ai-deep (if (and (stringp egaf-market-ai-deep-model)
+                           (not (string-empty-p (string-trim egaf-market-ai-deep-model))))
+                      (string-trim egaf-market-ai-deep-model)
+                    (plist-get ai-def :deep)))
+         (ai-style (if (and (stringp egaf-market-ai-style)
+                            (assoc egaf-market-ai-style egaf-market-api-ai-styles))
+                       egaf-market-ai-style
+                     "balanced"))
+         (ai-risk (if (and (numberp egaf-market-ai-risk-pct)
+                           (>= egaf-market-ai-risk-pct 0.1)
+                           (<= egaf-market-ai-risk-pct 5.0))
+                      (float egaf-market-ai-risk-pct)
+                    1.0))
+         (iv (max 2.0 (float (or (and (numberp egaf-market-refresh-interval)
+                                      egaf-market-refresh-interval)
+                                 5.0)))))
+    (list :theme th
+          :font-preset fp
+          :color-scheme cs
+          :ui-scale-spec ui-scale-spec
+          :ui-scale-draft ui-scale-draft
+          :hero-layout hero-lay
+          :benchmark-symbols bms
+          :show-breadth (not (null egaf-market-show-breadth))
+          :hover-open-overflow (not (null egaf-market-hover-open-overflow))
+          :scroll-wrap (not (null egaf-market-scroll-wrap))
+          :pulse-position pulse-pos
+          :float-layout f-lay
+          :float-placement f-plc
+          :float-size f-sz
+          :float-filter f-flt
+          :adj adj
+          :main-ind main-ind
+          :indicator-preset ind-preset
+          :sub-inds sub-inds
+          :sub-ind (car sub-inds)
+          :tick-order tick-ord
+          :chart-count cnt
+          :default-chart-count cnt
+          :show-auction show-auc
+          :watch-open (not (null egaf-market-watch-open))
+          :watch-dock wdock
+          :watch-full-cols wcols
+          :scr-cols scols
+          :f5-dock-open (not (null egaf-market-f5-dock-open))
+          :pinned-symbols pins
+          :refresh-interval iv
+          :paused (not (null egaf-market-paused))
+          :auto-sync-data (not (null egaf-market-auto-sync-data))
+          :post-market-remind (not (null egaf-market-post-market-remind))
+          :alert-sound (not (null egaf-market-alert-sound))
+          :alert-os-notify (not (null egaf-market-alert-os-notify))
+          :alert-telegram (not (null egaf-market-alert-telegram))
+          :ai-provider ai-prov
+          :ai-base-url ai-url
+          :ai-fast-model ai-fast
+          :ai-deep-model ai-deep
+          :ai-style ai-style
+          :ai-custom-prompt (if (stringp egaf-market-ai-custom-prompt)
+                                egaf-market-ai-custom-prompt
+                              "")
+          :ai-include-holdings (not (null egaf-market-ai-include-holdings))
+          :ai-include-notes (not (null egaf-market-ai-include-notes))
+          :ai-wide (not (null egaf-market-ai-wide-panel))
+          :ai-risk-pct ai-risk)))
 
 (defun egaf-market-api-save-settings (app)
-  "Persist interactive UI preferences from APP atomically to `settings.json'."
-  (when (and (egaf-live-p app)
-             (or (not (eq egfx-default-backend 'mock))
-                 egaf-market-persist-in-mock))
-    (condition-case nil
-        (let* ((dir (egaf-market-api-sync-dir))
-               (file (expand-file-name "settings.json" dir))
-               (tmp (format "%s.tmp.%d" file (emacs-pid)))
-               (bms (or (egaf-untracked (egaf-get app :benchmark-symbols))
-                        egaf-market-api-default-benchmarks))
-               (payload
-                (list :version 1
-                      :theme (symbol-name (or (egaf-untracked (egaf-get app :theme)) 'emacs))
-                      :color_scheme (symbol-name (or (egaf-untracked (egaf-get app :color-scheme)) 'cn))
-                      :font_preset (let ((fp (or (egaf-untracked (egaf-get app :font-preset)) 'quant)))
-                                     (cond
-                                      ((and (consp fp) (plist-get fp :latin) (plist-get fp :cjk))
-                                       (format "pair:%s|%s" (plist-get fp :latin) (plist-get fp :cjk)))
-                                      ((symbolp fp) (symbol-name fp))
-                                      (t "quant")))
-                      :ui_scale (let ((sc (egaf-untracked (egaf-get app :ui-scale-spec))))
-                                  (cond
-                                   ((and (consp sc) (memq (car sc) '(:fixed fixed))
-                                         (numberp (cdr sc)) (> (cdr sc) 0))
-                                    (/ (float (round (* (cdr sc) 1000.0))) 1000.0))
-                                   ((and (numberp sc) (> sc 0))
-                                    (/ (float (round (* sc 1000.0))) 1000.0))
-                                   (t "auto")))
-                      :hero_layout (symbol-name (or (egaf-untracked (egaf-get app :hero-layout)) 'standard))
-                      :benchmark_symbols (vconcat bms)
-                      :show_breadth (if (egaf-untracked (egaf-get app :show-breadth t)) t :false)
-                      :adj (or (egaf-untracked (egaf-get app :adj)) "qfq")
-                      :main_ind (symbol-name (or (egaf-untracked (egaf-get app :main-ind)) 'ma))
-                      :indicator_preset (symbol-name (or (egaf-untracked (egaf-get app :indicator-preset)) 'classic))
-                      :sub_ind (symbol-name (or (egaf-untracked (egaf-get app :sub-ind)) 'vol))
-                      :sub_inds (vconcat
-                                 (mapcar #'symbol-name
-                                         (or (egaf-untracked (egaf-get app :sub-inds))
-                                             (list (or (egaf-untracked (egaf-get app :sub-ind)) 'vol)))))
-                      :tick_order (symbol-name (or (egaf-untracked (egaf-get app :tick-order)) 'bottom))
-                      :chart_count (round (or (egaf-untracked (egaf-get app :default-chart-count))
-                                              (egaf-untracked (egaf-get app :chart-count))
-                                              90))
-                      :watch_open (if (egaf-untracked (egaf-get app :watch-open t)) t :false)
-                      :watch_dock (symbol-name (or (egaf-untracked (egaf-get app :watch-dock)) 'left))
-                      :watch_full_cols (vconcat
-                                        (mapcar #'symbol-name
-                                                (or (egaf-untracked (egaf-get app :watch-full-cols))
-                                                    '(code name change_pct last change speed_pct
-                                                      turnover_pct vol_ratio main_inflow amount volume
-                                                      open high low amplitude_pct pe_dyn float_cap
-                                                      total_cap chg_5d chg_ytd industry))))
-                      :scr_cols (vconcat
-                                 (mapcar #'symbol-name
-                                         (or (egaf-untracked (egaf-get app :scr-cols))
-                                             '(code name change_pct last change speed_pct
-                                               turnover_pct vol_ratio main_inflow amount volume
-                                               amplitude_pct open high low prev_close
-                                               pe_ttm pb roe float_cap total_cap
-                                               chg_5d ytd_pct industry in_watchlist))))
-                      :f5_dock_open (if (egaf-untracked (egaf-get app :f5-dock-open t)) t :false)
-                      :pulse_position (symbol-name (or (egaf-untracked (egaf-get app :pulse-position)) 'top))
-                      :float_placement (let ((fp (egaf-untracked (egaf-get app :float-placement))))
-                                         (cond ((consp fp) "custom")
-                                               ((symbolp fp) (symbol-name fp))
-                                               (t "bottom-right")))
-                      :float_pos (let ((fp (egaf-untracked (egaf-get app :float-placement))))
-                                   (if (and (consp fp) (numberp (car fp)) (numberp (cdr fp)))
-                                       (vector (round (car fp)) (round (cdr fp)))
-                                     []))
-                      :float_size (let ((fsz (egaf-untracked (egaf-get app :float-size))))
-                                    (if (and (consp fsz) (numberp (car fsz)) (numberp (cdr fsz)))
-                                        (vector (round (car fsz)) (round (cdr fsz)))
-                                      []))
-                      :float_filter (let ((ff (egaf-untracked (egaf-get app :float-filter))))
-                                      (cond ((stringp ff) (concat "grp:" ff))
-                                            ((symbolp ff) (symbol-name ff))
-                                            (t "all")))
-                      :float_bottom_slot (symbol-name
-                                          (or (egaf-untracked (egaf-get app :float-bottom-slot))
-                                              (if (egaf-untracked (egaf-get app :float-show-breadth nil))
-                                                  'breadth
-                                                'none)))
-                      :float_show_breadth (if (or (eq (egaf-untracked (egaf-get app :float-bottom-slot)) 'breadth)
-                                                  (egaf-untracked (egaf-get app :float-show-breadth nil)))
-                                              t :false)
-                      :auto_sync_data (if (egaf-untracked (egaf-get app :auto-sync-data t)) t :false)
-                      :post_market_remind (if (egaf-untracked (egaf-get app :post-market-remind t)) t :false)
-                      :alert_sound (if (egaf-untracked (egaf-get app :alert-sound nil)) t :false)
-                      :alert_os_notify (if (egaf-untracked (egaf-get app :alert-os-notify t)) t :false)
-                      :alert_telegram (if (egaf-untracked (egaf-get app :alert-telegram nil)) t :false)
-                      :ai_provider (or (egaf-untracked (egaf-get app :ai-provider)) "deepseek")
-                      :ai_base_url (or (egaf-untracked (egaf-get app :ai-base-url)) "https://api.deepseek.com/v1")
-                      :ai_fast_model (or (egaf-untracked (egaf-get app :ai-fast-model)) "deepseek-chat")
-                      :ai_deep_model (or (egaf-untracked (egaf-get app :ai-deep-model)) "deepseek-reasoner")
-                      :ai_style (or (egaf-untracked (egaf-get app :ai-style)) "balanced")
-                      :ai_custom_prompt (or (egaf-untracked (egaf-get app :ai-custom-prompt)) "")
-                      :ai_include_holdings (if (egaf-untracked (egaf-get app :ai-include-holdings nil)) t :false)
-                      :ai_include_notes (if (egaf-untracked (egaf-get app :ai-include-notes t)) t :false)
-                      :ai_wide (if (egaf-untracked (egaf-get app :ai-wide nil)) t :false)
-                      :ai_risk_pct (float (or (egaf-untracked (egaf-get app :ai-risk-pct)) 1.0))
-                      :show_auction (let ((sa (egaf-untracked (egaf-get app :show-auction 'auto))))
-                                      (cond ((eq sa t) "on")
-                                            ((null sa) "off")
-                                            (t "auto")))
-                      :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))
-                      :refresh_interval (float (or (egaf-untracked (egaf-get app :refresh-interval)) 5.0))
-                      :paused (if (egaf-untracked (egaf-get app :paused nil)) t :false))))
-          (make-directory dir t)
-          (with-temp-buffer
-            (insert (json-serialize payload) "\n")
-            (let ((coding-system-for-write 'utf-8-unix))
-              (write-region (point-min) (point-max) tmp nil 'silent)))
-          (ignore-errors (set-file-modes tmp #o600))
-          (rename-file tmp file t))
-      (error nil))))
-
-(defvar egaf-market-api--save-timers (make-hash-table :test #'eq :weakness 'key)
-  "Coalesced timers for non-blocking `settings.json' writes in live GUI mode.")
+  "Synchronize interactive UI preferences from APP into Elisp `defcustom' vars.
+Single source of truth: updates live `egaf-market-*' Elisp variables in memory
+with zero `settings.json' file writes."
+  (when (egaf-live-p app)
+    (let* ((egaf-market-api--syncing-vars t)
+           (sc (egaf-untracked (egaf-get app :ui-scale-spec)))
+           (scale-val (cond
+                       ((and (consp sc) (memq (car sc) '(:fixed fixed))
+                             (numberp (cdr sc)) (> (cdr sc) 0))
+                        (/ (float (round (* (cdr sc) 1000.0))) 1000.0))
+                       ((and (numberp sc) (> sc 0))
+                        (/ (float (round (* sc 1000.0))) 1000.0))
+                       (t 'auto)))
+           (prov (or (egaf-untracked (egaf-get app :ai-provider)) "deepseek"))
+           (pdef (cdr (assoc prov egaf-market-api-ai-providers)))
+           (burl (or (egaf-untracked (egaf-get app :ai-base-url)) ""))
+           (fmod (or (egaf-untracked (egaf-get app :ai-fast-model)) ""))
+           (dmod (or (egaf-untracked (egaf-get app :ai-deep-model)) "")))
+      (set 'egaf-market-default-theme (or (egaf-untracked (egaf-get app :theme)) 'emacs))
+      (set 'egaf-market-color-scheme (or (egaf-untracked (egaf-get app :color-scheme)) 'cn))
+      (set 'egaf-market-font-preset (or (egaf-untracked (egaf-get app :font-preset)) 'quant))
+      (set 'egaf-market-ui-scale scale-val)
+      (set 'egaf-market-hero-layout (or (egaf-untracked (egaf-get app :hero-layout)) 'standard))
+      (set 'egaf-market-benchmark-symbols
+           (copy-sequence (or (egaf-untracked (egaf-get app :benchmark-symbols))
+                              egaf-market-api-default-benchmarks)))
+      (set 'egaf-market-pulse-position (or (egaf-untracked (egaf-get app :pulse-position)) 'top))
+      (set 'egaf-market-show-breadth (not (null (egaf-untracked (egaf-get app :show-breadth t)))))
+      (set 'egaf-market-hover-open-overflow
+           (not (null (egaf-untracked (egaf-get app :hover-open-overflow nil)))))
+      (set 'egaf-market-scroll-wrap
+           (not (null (egaf-untracked (egaf-get app :scroll-wrap nil)))))
+      (set 'egaf-market-float-layout
+           (or (egaf-untracked (egaf-get app :float-layout)) '(hero watchlist)))
+      (set 'egaf-market-float-placement
+           (or (egaf-untracked (egaf-get app :float-placement)) 'bottom-right))
+      (set 'egaf-market-float-size (egaf-untracked (egaf-get app :float-size)))
+      (set 'egaf-market-float-filter (or (egaf-untracked (egaf-get app :float-filter)) 'all))
+      (set 'egaf-market-default-adj (or (egaf-untracked (egaf-get app :adj)) "qfq"))
+      (set 'egaf-market-main-indicator (or (egaf-untracked (egaf-get app :main-ind)) 'ma))
+      (set 'egaf-market-indicator-preset
+           (or (egaf-untracked (egaf-get app :indicator-preset)) 'classic))
+      (set 'egaf-market-sub-indicators
+           (copy-sequence (or (egaf-untracked (egaf-get app :sub-inds))
+                              (list (or (egaf-untracked (egaf-get app :sub-ind)) 'vol)))))
+      (set 'egaf-market-tick-order (or (egaf-untracked (egaf-get app :tick-order)) 'bottom))
+      (set 'egaf-market-chart-bars
+           (round (or (egaf-untracked (egaf-get app :default-chart-count))
+                      (egaf-untracked (egaf-get app :chart-count))
+                      90)))
+      (set 'egaf-market-show-auction (egaf-untracked (egaf-get app :show-auction 'auto)))
+      (set 'egaf-market-watch-open (not (null (egaf-untracked (egaf-get app :watch-open t)))))
+      (set 'egaf-market-watch-dock (or (egaf-untracked (egaf-get app :watch-dock)) 'left))
+      (set 'egaf-market-watch-columns
+           (copy-sequence (or (egaf-untracked (egaf-get app :watch-full-cols))
+                              egaf-market-api-default-watch-columns)))
+      (set 'egaf-market-screener-columns
+           (copy-sequence (or (egaf-untracked (egaf-get app :scr-cols))
+                              egaf-market-api-default-screener-columns)))
+      (set 'egaf-market-f5-dock-open (not (null (egaf-untracked (egaf-get app :f5-dock-open t)))))
+      (set 'egaf-market-pinned-symbols
+           (copy-sequence (egaf-untracked (egaf-get app :pinned-symbols))))
+      (set 'egaf-market-refresh-interval
+           (float (or (egaf-untracked (egaf-get app :refresh-interval)) 5.0)))
+      (set 'egaf-market-paused (not (null (egaf-untracked (egaf-get app :paused nil)))))
+      (set 'egaf-market-auto-sync-data
+           (not (null (egaf-untracked (egaf-get app :auto-sync-data t)))))
+      (set 'egaf-market-post-market-remind
+           (not (null (egaf-untracked (egaf-get app :post-market-remind t)))))
+      (set 'egaf-market-alert-sound
+           (not (null (egaf-untracked (egaf-get app :alert-sound nil)))))
+      (set 'egaf-market-alert-os-notify
+           (not (null (egaf-untracked (egaf-get app :alert-os-notify t)))))
+      (set 'egaf-market-alert-telegram
+           (not (null (egaf-untracked (egaf-get app :alert-telegram nil)))))
+      (set 'egaf-market-ai-provider prov)
+      (set 'egaf-market-ai-base-url
+           (if (equal burl (plist-get pdef :base-url)) "" burl))
+      (set 'egaf-market-ai-fast-model
+           (if (equal fmod (plist-get pdef :fast)) "" fmod))
+      (set 'egaf-market-ai-deep-model
+           (if (equal dmod (plist-get pdef :deep)) "" dmod))
+      (set 'egaf-market-ai-style (or (egaf-untracked (egaf-get app :ai-style)) "balanced"))
+      (set 'egaf-market-ai-custom-prompt
+           (or (egaf-untracked (egaf-get app :ai-custom-prompt)) ""))
+      (set 'egaf-market-ai-include-holdings
+           (not (null (egaf-untracked (egaf-get app :ai-include-holdings nil)))))
+      (set 'egaf-market-ai-include-notes
+           (not (null (egaf-untracked (egaf-get app :ai-include-notes t)))))
+      (set 'egaf-market-ai-wide-panel
+           (not (null (egaf-untracked (egaf-get app :ai-wide nil)))))
+      (set 'egaf-market-ai-risk-pct
+           (float (or (egaf-untracked (egaf-get app :ai-risk-pct)) 1.0)))
+      ;; Bump `:prefs-rev' so any open Settings Elisp preview re-renders immediately
+      (egaf-set app :prefs-rev (1+ (or (egaf-untracked (egaf-get app :prefs-rev)) 0)))))
+  t)
 
 (defun egaf-market-api-save-settings-async (app)
-  "Schedule coalesced `egaf-market-api-save-settings' (sync in batch/tests)."
-  (if (or noninteractive
-          egaf-market-persist-in-mock
-          (eq egfx-default-backend 'mock))
-      (egaf-market-api-save-settings app)
-    (when (and app (egaf-live-p app))
-      (when-let* ((old (gethash app egaf-market-api--save-timers)))
-        (when (timerp old) (ignore-errors (cancel-timer old))))
-      (puthash app
-               (run-at-time
-                0.15 nil
-                (lambda ()
-                  (remhash app egaf-market-api--save-timers)
-                  (when (egaf-live-p app)
-                    (egaf-market-api-save-settings app))))
-               egaf-market-api--save-timers))))
+  "Synchronize APP preferences into live Elisp `defcustom' variables."
+  (egaf-market-api-save-settings app))
+
+(defun egaf-market-api-sync-app-from-vars (&optional target-app changed-vars)
+  "Propagate live Elisp `defcustom' values onto mounted `egaf-market' app(s)."
+  (let ((prefs (egaf-market-api-read-prefs-state))
+        (apps (if (egaf-live-p target-app)
+                  (list target-app)
+                (delq nil (list (egaf-app-find 'egaf-market)
+                                (egaf-app-find 'egaf-market-sidebar))))))
+    (dolist (app apps)
+      (when (egaf-live-p app)
+        (egaf-batch
+          (cl-loop for (k v) on prefs by #'cddr do
+                   (unless (and (eq k :chart-count)
+                                changed-vars
+                                (not (memq 'egaf-market-chart-bars changed-vars)))
+                     (unless (equal (egaf-untracked (egaf-get app k)) v)
+                       (egaf-set app k v))))
+          (egaf-set app :sync-dir (egaf-market-api-sync-dir))
+          (egaf-set app :prefs-rev (1+ (or (egaf-untracked (egaf-get app :prefs-rev)) 0))))
+        (when (or (null changed-vars) (memq 'egaf-market-default-theme changed-vars))
+          (egaf-set-palette app (plist-get prefs :theme)))
+        (when (and (or (null changed-vars) (memq 'egaf-market-font-preset changed-vars))
+                   (fboundp 'egaf-market-ui-apply-font-preset))
+          (egaf-market-ui-apply-font-preset app (plist-get prefs :font-preset) t))
+        (when (or (null changed-vars) (memq 'egaf-market-ui-scale changed-vars))
+          (egaf-set-scale app (plist-get prefs :ui-scale-spec)))
+        (when (and (memq 'egaf-market-benchmark-symbols changed-vars)
+                   (not (eq (egaf-app-name app) 'egaf-market-sidebar)))
+          (egaf-market-api-refresh-benchmarks app (plist-get prefs :benchmark-symbols)))))
+    (when (and (fboundp 'egaf-market-ui-float-active-p)
+               (egaf-market-ui-float-active-p))
+      (egaf-market-ui--sync-float)
+      (when (and (or (null changed-vars)
+                     (memq 'egaf-market-float-layout changed-vars)
+                     (memq 'egaf-market-float-size changed-vars)
+                     (memq 'egaf-market-float-placement changed-vars))
+                 (fboundp 'egaf-market-ui--resize-float-to-layout))
+        (egaf-market-ui--resize-float-to-layout (egaf-app-find 'egaf-market))))))
+
+(defun egaf-market-api--pref-var-watcher (sym newval operation where)
+  "Variable watcher syncing external `setq'/`custom' edits of SYM to live UI."
+  (when (and (not egaf-market-api--syncing-vars)
+             (null where)
+             (memq operation '(set let unlet)))
+    (if (and noninteractive (eq operation 'set))
+        (let ((egaf-market-api--syncing-vars t))
+          (cl-progv (list sym) (list newval)
+            (egaf-market-api-sync-app-from-vars nil (list sym))))
+      (cl-pushnew sym egaf-market-api--watcher-dirty-vars :test #'eq)
+      (unless (timerp egaf-market-api--watcher-timer)
+        (setq egaf-market-api--watcher-timer
+              (run-at-time
+               0 nil
+               (lambda ()
+                 (setq egaf-market-api--watcher-timer nil)
+                 (let ((dirty egaf-market-api--watcher-dirty-vars))
+                   (setq egaf-market-api--watcher-dirty-vars nil)
+                   (egaf-market-api-sync-app-from-vars nil dirty)))))))))
+
+(dolist (v egaf-market-api--preference-vars)
+  (when (and (fboundp 'add-variable-watcher) (boundp v))
+    (remove-variable-watcher v #'egaf-market-api--pref-var-watcher)
+    (add-variable-watcher v #'egaf-market-api--pref-var-watcher)))
+
+(defun egaf-market-api--standard-value (sym)
+  "Return declared `defcustom' standard default value of SYM."
+  (let ((sv (get sym 'standard-value)))
+    (if (consp sv)
+        (ignore-errors (eval (car sv) t))
+      (symbol-value sym))))
+
+(defun egaf-market-api--quote-elisp-val (val)
+  "Format Lisp value VAL into clean idiomatic Elisp literal text."
+  (let ((print-quoted t)
+        (print-length nil)
+        (print-level nil))
+    (cond
+     ((or (null val) (eq val t) (numberp val) (stringp val) (keywordp val))
+      (prin1-to-string val))
+     ((or (symbolp val) (consp val))
+      (concat "'" (prin1-to-string val)))
+     (t (prin1-to-string val)))))
+
+(defun egaf-market-api-customized-alist (&optional include-all)
+  "Return `((VAR . VAL) ...)' for all customized `egaf-market-*' preferences.
+When INCLUDE-ALL is non-nil, includes variables still at their default value."
+  (let ((out nil))
+    (dolist (v egaf-market-api--preference-vars)
+      (when (boundp v)
+        (let ((cur (symbol-value v))
+              (def (egaf-market-api--standard-value v)))
+          (when (or include-all (not (equal cur def)))
+            (push (cons v cur) out)))))
+    (nreverse out)))
+
+(defun egaf-market-format-elisp-config (&optional style include-all)
+  "Generate idiomatic Elisp configuration snippet reflecting current settings.
+STYLE may be `'use-package' (default) or `'setq'.  When INCLUDE-ALL is non-nil,
+emits every preference variable even if unchanged from its default."
+  (let ((pairs (egaf-market-api-customized-alist include-all)))
+    (pcase style
+      ('setq
+       (if (null pairs)
+           ";; 当前所有选项均为默认值，直接加载即可：\n(require 'egaf-market)"
+         (concat
+          "(setq "
+          (mapconcat
+           (lambda (p)
+             (format "%s %s" (car p) (egaf-market-api--quote-elisp-val (cdr p))))
+           pairs
+           "\n      ")
+          ")")))
+      (_
+       (if (null pairs)
+           "(use-package egaf-market)"
+         (concat
+          "(use-package egaf-market\n  :custom\n"
+          (mapconcat
+           (lambda (p)
+             (format "  (%s %s)" (car p) (egaf-market-api--quote-elisp-val (cdr p))))
+           pairs
+           "\n")
+          ")"))))))
+
+(defun egaf-market-copy-elisp-config (&optional style)
+  "Copy `egaf-market' Elisp config (`use-package' or `setq') to clipboard."
+  (interactive)
+  (when-let* ((app (egaf-app-find 'egaf-market)))
+    (when (egaf-live-p app)
+      (egaf-market-api-save-settings app)))
+  (let* ((eff-style (if (eq style 'setq) 'setq 'use-package))
+         (cnt (length (egaf-market-api-customized-alist nil)))
+         (code (egaf-market-format-elisp-config eff-style nil)))
+    (kill-new code)
+    (if-let* ((app (egaf-app-find 'egaf-market))
+              ((egaf-live-p app)))
+        (egaf-ui-notify
+         app
+         (if (> cnt 0)
+             (format "✓ 已复制 %d 项 %s 配置，可直接粘贴至 init.el"
+                     cnt (if (eq eff-style 'setq) "setq" "use-package :custom"))
+           "✓ 当前均为默认配置，已复制基础 use-package 模板")
+         :variant 'success :duration 2.8 :placement 'top-center)
+      (message "已复制 %d 项 egaf-market Elisp 配置到剪贴板" cnt))
+    code))
+
+(defun egaf-market-api-reset-all-preferences (&optional app)
+  "Restore all `egaf-market-*' preference variables to their standard defaults."
+  (let ((egaf-market-api--syncing-vars t))
+    (dolist (v egaf-market-api--preference-vars)
+      (when (and (boundp v) (not (eq v 'egaf-market-sync-directory)))
+        (set v (copy-tree (egaf-market-api--standard-value v) t)))))
+  (egaf-market-api-sync-app-from-vars app egaf-market-api--preference-vars))
+
+(defun egaf-market-api-save-to-custom-file (&optional app)
+  "Save non-default `egaf-market-*' variables into Emacs `custom-file'."
+  (when (egaf-live-p app)
+    (egaf-market-api-save-settings app))
+  (let ((cfile (or custom-file user-init-file))
+        (pairs (egaf-market-api-customized-alist nil)))
+    (cond
+     ((null cfile)
+      (when (egaf-live-p app)
+        (egaf-ui-notify app "当前未配置 custom-file，请点击「复制 use-package 配置」粘贴至 init.el"
+                        :variant 'warning :placement 'top-center))
+      nil)
+     ((null pairs)
+      (when (egaf-live-p app)
+        (egaf-ui-notify app "当前全部为默认配置，无需写入 custom-file"
+                        :variant 'info :placement 'top-center))
+      t)
+     (t
+      (dolist (p pairs)
+        (customize-mark-to-save (car p)))
+      (custom-save-all)
+      (when (egaf-live-p app)
+        (egaf-ui-notify app (format "✓ 已将 %d 项个性化变量写入 %s"
+                                    (length pairs) (abbreviate-file-name cfile))
+                        :variant 'success :placement 'top-center))
+      t))))
 
 (defconst egaf-market-api--mock-custom-etfs
   '(("sh510300" :name "沪深300ETF"  :market "CN" :decimals 3 :last 3.986 :change 0.038 :change_pct 0.96)
@@ -2491,19 +3215,20 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
 
 (defun egaf-market-api-set-sync-directory (app next-dir)
   "Switch portable sync directory on APP to NEXT-DIR (or nil for local default).
-Seeds missing portable files into NEXT-DIR, hot-reloads existing cloud-synced
-preferences/watchlists/holdings/alerts/notes, and keeps `market.sqlite' local."
+Seeds missing dynamic trading files into NEXT-DIR, hot-reloads watchlists,
+holdings, alerts, drawings, and notes, and keeps `market.sqlite' local."
   (when (egaf-live-p app)
     (let* ((sdir (directory-file-name (egaf-market-api--state-dir)))
            (clean (egaf-market-api--normalize-sync-dir next-dir))
            (custom-p (and clean (not (ignore-errors (file-equal-p clean sdir)))))
            (eff-dir (if custom-p clean ""))
-           (client (egaf-untracked (egaf-get app :client)))
-           (had-remote-settings
-            (and custom-p (file-readable-p (expand-file-name "settings.json" clean)))))
-      (setq egaf-market-sync-directory (when custom-p clean))
+           (client (egaf-untracked (egaf-get app :client))))
+      (let ((egaf-market-api--syncing-vars t))
+        (set 'egaf-market-sync-directory (when custom-p clean)))
       (egaf-market-api--write-sync-config-dir eff-dir)
-      (egaf-set app :sync-dir (if custom-p clean sdir))
+      (egaf-batch
+        (egaf-set app :sync-dir (if custom-p clean sdir))
+        (egaf-set app :prefs-rev (1+ (or (egaf-untracked (egaf-get app :prefs-rev)) 0))))
       (if (and client (not (egaf-market-client-mock-p client)))
           (egaf-market-api-call
            client "sync_dir_set" (list :sync_dir eff-dir)
@@ -2514,26 +3239,6 @@ preferences/watchlists/holdings/alerts/notes, and keeps `market.sqlite' local."
                                    :variant 'danger :placement 'top-center)
                  (let ((rdir (or (plist-get data :sync_dir) (egaf-market-api-sync-dir))))
                    (egaf-set app :sync-dir rdir)
-                   (if had-remote-settings
-                       (when-let* ((saved (egaf-market-api-load-settings)))
-                         (when-let* ((sth (and (stringp (plist-get saved :theme))
-                                               (intern (plist-get saved :theme)))))
-                           (when (memq sth '(emacs dark light))
-                             (egaf-set app :theme sth)
-                             (egaf-set-palette app sth)))
-                         (when-let* ((scs (and (stringp (plist-get saved :color_scheme))
-                                               (intern (plist-get saved :color_scheme)))))
-                           (when (memq scs '(cn intl))
-                             (egaf-set app :color-scheme scs)))
-                         (when-let* ((shl (and (stringp (plist-get saved :hero_layout))
-                                               (intern (plist-get saved :hero_layout)))))
-                           (when (memq shl '(standard sidebar))
-                             (egaf-set app :hero-layout shl)))
-                         (when-let* ((bms (plist-get saved :benchmark_symbols)))
-                           (egaf-set app :benchmark-symbols bms))
-                         (when (plist-member saved :pinned_symbols)
-                           (egaf-set app :pinned-symbols (plist-get saved :pinned_symbols))))
-                     (egaf-market-api-save-settings app))
                    (when (fboundp 'egaf-market--bootstrap)
                      (funcall 'egaf-market--bootstrap app))
                    (egaf-ui-notify
@@ -2541,8 +3246,6 @@ preferences/watchlists/holdings/alerts/notes, and keeps `market.sqlite' local."
                             (format "已启用多端同步目录: %s" (abbreviate-file-name rdir))
                           "已恢复为本机默认存储目录")
                     :variant 'success :placement 'top-center))))))
-        (unless had-remote-settings
-          (egaf-market-api-save-settings app))
         (egaf-ui-notify
          app (if custom-p
                  (format "已启用多端同步目录: %s" (abbreviate-file-name clean))
@@ -6684,30 +7387,6 @@ Invokes CALLBACK with `(OK DATA ERR)'."
                            :variant 'warning :placement 'top-center)))))))
 
 ;;;; Integrated AI Research Copilot API, Streaming Ingest & `< 0.5 ms' SQLite Recall
-
-(defconst egaf-market-api-ai-providers
-  '(("deepseek"   :label "DeepSeek"        :base-url "https://api.deepseek.com/v1"
-                  :fast "deepseek-chat"    :deep "deepseek-reasoner"       :env "DEEPSEEK_API_KEY")
-    ("openrouter" :label "OpenRouter"      :base-url "https://openrouter.ai/api/v1"
-                  :fast "deepseek/deepseek-chat" :deep "deepseek/deepseek-r1" :env "OPENROUTER_API_KEY")
-    ("local"      :label "本地 DGX/Ollama" :base-url "http://127.0.0.1:11434/v1"
-                  :fast "qwen2.5:14b"      :deep "deepseek-r1:32b"         :env "LOCAL_LLM_API_KEY")
-    ("openai"     :label "OpenAI"          :base-url "https://api.openai.com/v1"
-                  :fast "gpt-4o-mini"      :deep "gpt-4o"                  :env "OPENAI_API_KEY")
-    ("anthropic"  :label "Claude"          :base-url "https://api.anthropic.com/v1"
-                  :fast "claude-3-5-haiku-latest" :deep "claude-sonnet-4-20250514" :env "ANTHROPIC_API_KEY")
-    ("gemini"     :label "Gemini"          :base-url "https://generativelanguage.googleapis.com/v1beta/openai"
-                  :fast "gemini-2.5-flash" :deep "gemini-2.5-pro"          :env "GEMINI_API_KEY")
-    ("custom"     :label "自定义兼容"      :base-url "https://api.deepseek.com/v1"
-                  :fast "deepseek-chat"    :deep "deepseek-reasoner"       :env "OPENAI_API_KEY"))
-  "Catalog of built-in AI provider presets and default fast/deep model pairs.")
-
-(defconst egaf-market-api-ai-styles
-  '(("balanced" . "均衡客观")
-    ("momentum" . "趋势与资金")
-    ("value"    . "基本面估值")
-    ("risk"     . "风控优先"))
-  "Research perspective presets injected into the AI analyst system prompt.")
 
 (defvar egaf-market-api--ai-seq 0
   "Monotonic request counter isolating concurrent or superseded AI streams.")

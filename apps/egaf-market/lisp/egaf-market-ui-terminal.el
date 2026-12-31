@@ -102,6 +102,112 @@ native GPU and `'mock' modes) with memoization."
       (egaf-set app :tab 'terminal))
     (egaf-market-api-select-symbol app sym)))
 
+(defvar egaf-market-ui--ovf-close-timer nil
+  "Delayed hover-leave close timer for anchored `+N' quote overflow popovers.")
+
+(defvar egaf-market-ui--ovf-open-anchor nil
+  "Active `+N' overflow anchor (`mkt-bm-more' or `mkt-sb-pin-more'), or nil.")
+
+(defun egaf-market-ui--cancel-ovf-close-timer ()
+  "Cancel any pending `+N' overflow popover close timer."
+  (when (timerp egaf-market-ui--ovf-close-timer)
+    (cancel-timer egaf-market-ui--ovf-close-timer)
+    (setq egaf-market-ui--ovf-close-timer nil)))
+
+(defun egaf-market-ui--close-quote-overflow-popover (app &optional anchor-only)
+  "Dismiss active `+N' quote overflow popover on APP."
+  (egaf-market-ui--cancel-ovf-close-timer)
+  (when (or (null anchor-only) (eq egaf-market-ui--ovf-open-anchor anchor-only))
+    (setq egaf-market-ui--ovf-open-anchor nil)
+    (when (egaf-live-p app)
+      (egaf-overlay-clear app :popup))))
+
+(defun egaf-market-ui--schedule-ovf-close (app anchor-id &optional delay)
+  "Schedule smooth hover-leave close of `+N' overflow ANCHOR-ID on APP."
+  (egaf-market-ui--cancel-ovf-close-timer)
+  (setq egaf-market-ui--ovf-close-timer
+        (run-at-time
+         (float (or delay 0.20)) nil
+         (lambda ()
+           (setq egaf-market-ui--ovf-close-timer nil)
+           (egaf-market-ui--close-quote-overflow-popover app anchor-id)))))
+
+(defun egaf-market-ui--open-quote-overflow-popover (app anchor-id rows &optional placement via-hover)
+  "Open semantic red/green quote overflow popover anchored to ANCHOR-ID on APP.
+When VIA-HOVER is non-nil, omits full-viewport backdrop so pointer hover never
+flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
+  (when (and (egaf-live-p app) (consp rows))
+    (egaf-market-ui--cancel-ovf-close-timer)
+    (if (and (not via-hover)
+             (eq egaf-market-ui--ovf-open-anchor anchor-id)
+             (assq :popup (egaf-app-overlays app)))
+        (egaf-market-ui--close-quote-overflow-popover app)
+      (setq egaf-market-ui--ovf-open-anchor anchor-id)
+      (egaf-overlay-set
+       app :popup
+       (lambda (ov-st _vw _vh)
+         (let ((nfont (egaf-market-ui--num-font ov-st))
+               (sel-sym (egaf-untracked (egaf-get app :selected-symbol))))
+           (egaf-portal
+            :key (format "mkt-ovf-%s" anchor-id)
+            :anchor anchor-id
+            :placement (or placement 'bottom-start)
+            :offset 5.0 :flip t :z 165
+            :on-dismiss (unless via-hover
+                          (lambda (_ev)
+                            (egaf-market-ui--close-quote-overflow-popover app)))
+            (egaf-vstack
+             :id 'mkt-ovf-card
+             :width 248.0 :padding 5.0 :gap 2.0
+             :bg (plist-get ov-st :surface-elevated)
+             :border (list 1.0 (plist-get ov-st :border-strong))
+             :radius 7.0
+             :shadow (or (plist-get ov-st :shadow-popover) 'md)
+             :on-click #'ignore
+             :on-hover
+             (when via-hover
+               (lambda (hev)
+                 (if (eq (plist-get hev :type) 'hover-enter)
+                     (egaf-market-ui--cancel-ovf-close-timer)
+                   (egaf-market-ui--schedule-ovf-close app anchor-id 0.18))))
+             (cl-loop
+              for r in rows
+              for idx from 0
+              collect
+              (let* ((sym (plist-get r :symbol))
+                     (nm (replace-regexp-in-string
+                          "指数\\'" "" (or (plist-get r :name) sym "")))
+                     (px (plist-get r :last))
+                     (dec (plist-get r :decimals))
+                     (pct (plist-get r :change_pct))
+                     (dcol (egaf-market-ui--delta-color app ov-st pct))
+                     (act (equal sym sel-sym)))
+                (egaf-hstack
+                 :key (format "ovf-r-%s" sym)
+                 :id (intern (format "mkt-ovf-row-%d" idx))
+                 :width 'fill :height 27.0 :padding '(0 9) :gap 8.0
+                 :align 'center :radius 5.0 :cursor 'hand
+                 :bg (when act (plist-get ov-st :accent-soft))
+                 :hover (list :bg (plist-get ov-st :surface-hover))
+                 :on-click (lambda (_e)
+                             (egaf-market-ui--close-quote-overflow-popover app)
+                             (egaf-market-ui-jump-to-symbol app sym))
+                 (egaf-text nm
+                            :id (intern (format "mkt-ovf-nm-%d" idx))
+                            :flex 1.0 :size 11.5
+                            :weight (if act 'bold 'medium)
+                            :color (plist-get ov-st :text)
+                            :ellipsis t)
+                 (egaf-text (egaf-market-ui--fmt-price px dec)
+                            :id (intern (format "mkt-ovf-px-%d" idx))
+                            :size 11.5 :font nfont :weight 'bold
+                            :color dcol :ellipsis nil)
+                 (egaf-box :width 60.0 :align 'end :justify 'center
+                   (egaf-text (egaf-market-ui--fmt-pct pct)
+                              :id (intern (format "mkt-ovf-pct-%d" idx))
+                              :size 11.0 :font nfont :weight 'bold
+                              :color dcol :ellipsis nil)))))))))))))
+
 (defun egaf-market-ui-prompt-add-benchmark (app)
   "Open native GPU prompt to add any ETF, stock, index, or futures to top bar."
   (egaf-ui-prompt
@@ -299,28 +405,26 @@ native GPU and `'mock' modes) with memoization."
                       :size (if tight-bm 10.0 10.5) :font nfont :color col :ellipsis nil))))
       vis-bms)
      (when ovf-bms
-       (egaf-box :key 'bm-more :id 'mkt-bm-more
-                 :height 20.0 :padding '(0 6) :radius 3.5 :flex-shrink 0.0
-                 :align 'center :justify 'center :cursor 'hand
-                 :hover (list :bg (egaf-style-get st :surface-hover))
-                 :tooltip (format "查看其余 %d 项已配置指数/ETF" (length ovf-bms))
-                 :on-click
-                 (lambda (ev)
-                   (egaf-ui-popup-menu
-                    app ev
-                    (mapcar
-                     (lambda (bm)
-                       (let ((sym (plist-get bm :symbol))
-                             (nm (replace-regexp-in-string
-                                  "指数\\'" "" (or (plist-get bm :name) "")))
-                             (px (egaf-market-ui--fmt-price (plist-get bm :last) (plist-get bm :decimals)))
-                             (pct (egaf-market-ui--fmt-pct (plist-get bm :change_pct))))
-                         (list (format "%s  %s  %s" nm px pct)
-                               (lambda (_e) (egaf-market-ui-jump-to-symbol app sym)))))
-                     ovf-bms)))
-         (egaf-text (format "+%d" (length ovf-bms))
-                    :size 10.0 :font nfont :weight 'medium
-                    :color (egaf-style-get st :text-muted) :ellipsis nil)))
+       (let ((ovf-plc (if at-bottom 'top-end 'bottom-start)))
+         (egaf-box :key 'bm-more :id 'mkt-bm-more
+                   :height 20.0 :padding '(0 6) :radius 3.5 :flex-shrink 0.0
+                   :align 'center :justify 'center :cursor 'hand
+                   :hover (list :bg (egaf-style-get st :surface-hover))
+                   :tooltip (format "查看其余 %d 项已配置指数/ETF" (length ovf-bms))
+                   :on-hover
+                   (lambda (hev)
+                     (when (egaf-untracked (egaf-get app :hover-open-overflow nil))
+                       (if (eq (plist-get hev :type) 'hover-enter)
+                           (egaf-market-ui--open-quote-overflow-popover
+                            app 'mkt-bm-more ovf-bms ovf-plc t)
+                         (egaf-market-ui--schedule-ovf-close app 'mkt-bm-more 0.22))))
+                   :on-click
+                   (lambda (_ev)
+                     (egaf-market-ui--open-quote-overflow-popover
+                      app 'mkt-bm-more ovf-bms ovf-plc nil))
+           (egaf-text (format "+%d" (length ovf-bms))
+                      :size 10.0 :font nfont :weight 'medium
+                      :color (egaf-style-get st :text-muted) :ellipsis nil))))
      (egaf-spacer)
      (when br-mode
        (egaf-hstack
@@ -3684,20 +3788,17 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                :align 'center :justify 'center :cursor 'hand
                :hover (list :bg (egaf-style-get st :surface-hover))
                :tooltip (format "查看其余 %d 只钉选/持仓标的" (length ovf-rows))
+               :on-hover
+               (lambda (hev)
+                 (when (egaf-untracked (egaf-get app :hover-open-overflow nil))
+                   (if (eq (plist-get hev :type) 'hover-enter)
+                       (egaf-market-ui--open-quote-overflow-popover
+                        app 'mkt-sb-pin-more ovf-rows 'top-end t)
+                     (egaf-market-ui--schedule-ovf-close app 'mkt-sb-pin-more 0.22))))
                :on-click
-               (lambda (ev)
-                 (egaf-ui-popup-menu
-                  app ev
-                  (mapcar
-                   (lambda (r)
-                     (let ((s (plist-get r :symbol))
-                           (nm (or (plist-get r :name) "")))
-                       (list (format "%s  %s  %s"
-                                     nm
-                                     (egaf-market-ui--fmt-price (plist-get r :last) (plist-get r :decimals))
-                                     (egaf-market-ui--fmt-pct (plist-get r :change_pct)))
-                             (lambda (_e) (egaf-market-ui-jump-to-symbol app s)))))
-                   ovf-rows)))
+               (lambda (_ev)
+                 (egaf-market-ui--open-quote-overflow-popover
+                  app 'mkt-sb-pin-more ovf-rows 'top-end nil))
                (egaf-text (format "+%d" (length ovf-rows))
                           :size 10.0 :font nfont :weight 'medium
                           :color (egaf-style-get st :text-muted) :ellipsis nil)))))))

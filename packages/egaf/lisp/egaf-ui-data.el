@@ -424,12 +424,17 @@ modes, and numeric values (including formatted strings) sort numerically."
                                             (zebra t) (resizable t)
                                             empty-title empty-subtitle
                                             (scroll-id 'egaf-dt-scroll)
+                                            (scroll-wrap 'inherit)
                                             dom-collection dom-title dom-editable
                                             dom-format-row on-dom-commit
                                             key id style)
   "Production virtualized, sortable, column-resizable, tree-capable data table."
   (let* ((app (egaf-use-app))
          (st (egaf-ui--st style))
+         (eff-wrap (if (eq scroll-wrap 'inherit)
+                       (or (egaf-use-context :scroll-wrap nil)
+                           (and (egaf-app-p app) (egaf-get app :scroll-wrap nil)))
+                     scroll-wrap))
          (vw (car (egaf-use-viewport)))
          (num-fnt (egaf-ui--num-font st))
          (col-id (or dom-collection id key scroll-id 'table))
@@ -668,6 +673,8 @@ modes, and numeric values (including formatted strings) sort numerically."
             (let ((cur (funcall live-sel-idx)))
               (funcall select-index
                        (cond
+                        ((and eff-wrap cur (> nrows 0) (= (abs delta) 1))
+                         (mod (+ cur delta nrows) nrows))
                         (cur (+ cur delta))
                         ((>= delta 0) 0)
                         (t (max 0 (1- nrows))))))))
@@ -922,6 +929,7 @@ modes, and numeric values (including formatted strings) sort numerically."
      (egaf-scroll
       :key (format "%s-body" (or key scroll-id))
       :id scroll-id :scroll-id scroll-id
+      :scroll-wrap eff-wrap
       :width 'fill :height 'fill :flex 1.0
       :show-scrollbar t
       :on-scroll on-scroll

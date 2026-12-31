@@ -72,5 +72,6 @@ make autoloads
 - `M-x egaf-market-open-note`（窗口内 `n`）：居中 GPU 盘面随手记与 K 线时间轴锚点弹窗
 - `M-x egaf-market-ai`（窗口内 `A`） / `M-x egaf-market-configure-ai`：伴随式 AI 投研副驾（单股诊股、多股 PK 横向裁决、自然语言选股、盘后主线复盘、实盘持仓诊断与多轮追问）与模型配置（内置 `DeepSeek`、`OpenRouter`、本地 `DGX/Ollama/vLLM`、`OpenAI`、`Claude`、`Gemini` 预设，密钥以 `0600` 权限存 `ai.json`）
 - `M-x egaf-market-check-env`（窗口内 `D`）：居中 GPU 运行环境与新浪/东财/腾讯/美股多源延迟诊断
+- `M-x egaf-market-copy-elisp-config`：设置页所有可视化偏好与 `egaf-market-*` Elisp `defcustom` 同源双向实时同步，支持一键导出 `use-package :custom` 或 `setq` 配置片段；小浮窗支持 `egaf-market-float-layout` 横竖自由叠放与 `egaf-market-register-float-module` 自定义模块扩展，另提供 `egaf-market-hover-open-overflow`（`+N` 悬停展开红绿涨跌弹层，默认关闭）与 `egaf-market-scroll-wrap`（表格首尾循环滚动，默认关闭）
 - `M-x egaf-market-mode-line-mode`：在 `mode-line` 实时展示当前活跃标的现价与盈亏
 - 窗口内高频单键：`1` 至 `7` 切工作区、`<f1>` 成交明细、`<f2>` 分价表、`<f3>` 上证指数、`<f4>` 深证成指、`<f5>` 分时↔日K 切换、`<f9>`/`<f10>` F9 深度资料、`O` 期权台、`S` 偏好设置、`M` 角落浮窗、`A` AI 投研副驾、`I` 自选导入导出、`[`/`]` 切周期、`m`/`i` 切主副图指标、`y` 筹码峰、`d` 趋势画线、`r` 区间测距尺、`v` 多图同屏、`,`/`.` 横滑历史、`-`/`=`/`0` 缩放与回最新、`c` 红绿涨跌配色、`F` 金融字体预设、`t` 切换主题、`C-x C-q` 原位文本编排自选与实盘持仓

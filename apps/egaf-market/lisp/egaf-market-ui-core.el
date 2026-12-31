@@ -889,9 +889,13 @@ automatically positioned left or right of X inside bounds W x H."
            (row-h (nth 4 spec))
            (cur (egaf-untracked (egaf-get app sel-key)))
            (n (length rows))
+           (wrap-p (egaf-untracked (egaf-get app :scroll-wrap nil)))
            (idx (or (cl-position cur rows :test #'equal :key (lambda (r) (plist-get r id-key))) -1))
-           (nxt (if (< idx 0) (if (>= delta 0) 0 (1- n))
-                  (min (1- n) (max 0 (+ idx delta)))))
+           (nxt (cond ((<= n 0) 0)
+                      ((< idx 0) (if (>= delta 0) 0 (1- n)))
+                      ((and wrap-p (= (abs delta) 1))
+                       (mod (+ idx delta n) n))
+                      (t (min (1- n) (max 0 (+ idx delta))))))
            (row (nth nxt rows))
            (rid (and row (plist-get row id-key))))
       (when rid
@@ -899,7 +903,8 @@ automatically positioned left or right of X inside bounds W x H."
             (egaf-market-api-select-symbol app rid)
           (egaf-set app sel-key rid))
         (ignore-errors
-          (egaf-scroll-to app scroll-id (* (max 0 (- nxt 3)) row-h)))))))
+          (egaf-scroll-to app scroll-id
+                          (if (zerop nxt) 0.0 (* (max 0 (- nxt 3)) row-h))))))))
 
 (defun egaf-market-ui-activate-list (app)
   "Activate currently selected row in the active workspace table (`RET')."

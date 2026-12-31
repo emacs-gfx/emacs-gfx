@@ -76,6 +76,7 @@ make autoloads
 ;; M-x egaf-market-ai               ;; Open/run data-grounded AI Research Copilot (stock/PK/screener/review/portfolio)
 ;; M-x egaf-market-configure-ai     ;; Configure AI provider API Key (0600 ai.json) or open AI engine settings
 ;; M-x egaf-market-check-env        ;; Open centered GPU runtime & source latency diagnostics
+;; M-x egaf-market-copy-elisp-config ;; Copy live preferences as `use-package :custom` or `setq` Elisp
 ;; M-x egaf-market-mode-line-mode   ;; Display live active quote & PnL in global-mode-string
 ```
 
@@ -93,10 +94,27 @@ make autoloads
 | `c` / `F` / `t` / `g` / `SPC` | Toggle Red-Up/Green-Up colors, cycle financial typography, cycle theme, refresh, pause polling |
 | `C-s` / `M-w` / `C-x C-q` | Spatial GPU buffer search (`isearch`/`swiper`/`avy`), structured copy, and live buffer editing |
 
-## 4. Programmable Elisp API
+## 4. Elisp Single-Source Preferences, Composable Float & Programmable API
+
+All visual settings on the Settings (`S`) page share a single source of truth with public `egaf-market-*` `defcustom` variables: clicking controls updates live Elisp variables in memory (`M-x egaf-market-copy-elisp-config` exports a minimal `use-package :custom` or `setq` block for `init.el`), and mutating `egaf-market-*` in Elisp updates the mounted GUI live.
 
 ```elisp
 (require 'egaf-market)
+
+;; Composable vertical & horizontal float layout + opt-in overflow hover & circular table scroll:
+(setq egaf-market-float-layout '(:hstack (:vstack hero breadth holdings)
+                                         (:vstack watchlist radar))
+      egaf-market-hover-open-overflow nil
+      egaf-market-scroll-wrap nil)
+
+;; Register a custom composable card for `egaf-market-float`:
+(egaf-market-register-float-module 'alpha-card
+  :title "Alpha Signal"
+  :min-height 68.0
+  :render (lambda (_fapp st _vw _vh)
+            (egaf-hstack :width 'fill :padding '(4 10) :justify 'between :align 'center
+              (egaf-text "Factor Score" :size 10.5 :color (egaf-style-get st :text-secondary))
+              (egaf-text "88.5" :size 11.0 :weight 'bold :color (egaf-style-get st :accent)))))
 
 ;; Pure-data headless queries:
 (egaf-app-query 'egaf-market :summary)

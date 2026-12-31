@@ -1432,103 +1432,297 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
         (egaf-market-api-refresh-benchmarks app next)))))
 
 (defun egaf-market-ui-reset-settings (app)
-  "Restore all interactive preferences on APP back to factory defaults."
+  "Restore all interactive Elisp preferences on APP back to standard defaults."
   (let ((def-bms (copy-sequence egaf-market-api-default-benchmarks)))
+    (egaf-market-api-reset-all-preferences app)
     (egaf-batch
-      (egaf-set app :color-scheme 'cn)
-      (egaf-set app :hero-layout 'standard)
-      (egaf-set app :benchmark-symbols def-bms)
-      (egaf-set app :show-breadth t)
-      (egaf-set app :pulse-position 'top)
-      (egaf-set app :float-placement 'bottom-right)
-      (egaf-set app :float-size nil)
-      (egaf-set app :float-bottom-slot 'none)
-      (egaf-set app :float-show-breadth nil)
-      (egaf-set app :auto-sync-data t)
-      (egaf-set app :adj "qfq")
-      (egaf-set app :main-ind 'ma)
-      (egaf-set app :indicator-preset 'classic)
-      (egaf-set app :sub-ind 'vol)
-      (egaf-set app :default-chart-count 90)
-      (egaf-set app :chart-count 90)
-      (egaf-set app :watch-open t)
-      (egaf-set app :watch-dock 'left)
       (egaf-set app :watch-maximized nil)
-      (egaf-set app :f5-dock-open t)
-      (egaf-set app :alert-sound nil)
-      (egaf-set app :alert-os-notify t)
-      (egaf-set app :alert-telegram nil)
-      (egaf-set app :ai-provider "deepseek")
-      (egaf-set app :ai-base-url "https://api.deepseek.com/v1")
-      (egaf-set app :ai-fast-model "deepseek-chat")
-      (egaf-set app :ai-deep-model "deepseek-reasoner")
-      (egaf-set app :ai-style "balanced")
-      (egaf-set app :ai-custom-prompt "")
-      (egaf-set app :ai-include-holdings nil)
-      (egaf-set app :ai-include-notes t)
-      (egaf-set app :ai-wide nil)
-      (egaf-set app :ui-scale-spec 'auto)
-      (egaf-set app :ui-scale-draft "")
-      (egaf-set app :refresh-interval 5.0)
-      (egaf-set app :paused nil))
+      (egaf-set app :ui-scale-draft ""))
     (egaf-set-scale app 'inherit)
     (egaf-market-ui-set-theme app 'emacs)
     (egaf-market-ui-apply-font-preset app 'quant t)
-    (egaf-market-api-save-settings app)
     (egaf-market-api-refresh-benchmarks app def-bms)
-    (egaf-ui-notify app "已恢复默认偏好设置并保存"
-                 :variant 'success :placement 'top-center)))
+    (egaf-ui-notify app "已恢复全部 Elisp 偏好变量为默认值"
+                    :variant 'success :placement 'top-center)))
 
 (defconst egaf-market-ui--float-width 344
-  "Logical width in `dp' of the modeless companion mini-monitor.")
+  "Default single-column logical width in `dp' of `egaf-market-float'.")
 
 (defconst egaf-market-ui--float-height 341
-  "Logical height in `dp' of the mini-monitor (6 rows + 7dp bottom margin).")
+  "Default `(hero watchlist)' logical height in `dp' of `egaf-market-float'.")
 
-(defconst egaf-market-ui--float-breadth-card-height 96
-  "Additional height in `dp' when a bottom telemetry slot is shown in float.")
+(defconst egaf-market-ui--builtin-float-modules
+  '((hero      :title "当前标的走势" :short "走势"     :flex nil  :nat-h 58)
+    (breadth   :title "涨跌分布图"   :short "涨跌分布" :flex nil  :nat-h 122)
+    (watchlist :title "自选行情表"   :short "自选表"   :flex 1.35 :nat-h 246)
+    (radar     :title "主力异动流"   :short "主力异动" :flex 0.95 :nat-h 142)
+    (holdings  :title "持仓盈亏卡"   :short "持仓盈亏" :flex nil  :nat-h 88)
+    (indices   :title "全球指数网格" :short "全球指数" :flex nil  :nat-h 96)
+    (pinned    :title "钉选盯盘条"   :short "钉选标的" :flex nil  :nat-h 64))
+  "Built-in composable module descriptors for `egaf-market-float'.")
 
-(defun egaf-market-ui--norm-float-slot (slot)
-  "Normalize float bottom SLOT to `pinned', `radar', `breadth', or `none'."
-  (pcase slot
-    ((or 'pinned 'holdings 'benchmarks) 'pinned)
-    ('radar 'radar)
-    ('breadth 'breadth)
-    (_ 'none)))
+(defun egaf-market-ui--float-module-catalog ()
+  "Return merged `(ID . PLIST)' catalog of built-in and user float modules."
+  (let ((out (copy-sequence egaf-market-ui--builtin-float-modules)))
+    (dolist (ent egaf-market--custom-float-modules)
+      (setq out (append (assq-delete-all (car ent) out) (list ent))))
+    out))
 
-(defun egaf-market-ui--float-effective-height (&optional slot-or-bool)
-  "Return default height in `dp' for float mini-monitor given SLOT-OR-BOOL."
-  (let ((on-p (and slot-or-bool (not (eq slot-or-bool 'none)))))
-    (+ egaf-market-ui--float-height (if on-p 24 0))))
+(defun egaf-market-ui--float-module-spec (mod-id)
+  "Return descriptor plist for float module MOD-ID, or nil if unregistered."
+  (and (symbolp mod-id)
+       (not (keywordp mod-id))
+       (cdr (assq mod-id (egaf-market-ui--float-module-catalog)))))
 
-(defun egaf-market-ui--float-effective-dims (&optional app-or-fapp slot-override)
-  "Return `(WIDTH . HEIGHT)' in `dp' for float popup, honoring `:float-size'."
-  (let* ((raw-slot (or slot-override
-                       (and (egaf-live-p app-or-fapp)
-                            (egaf-untracked (egaf-get app-or-fapp :float-bottom-slot)))
-                       (and (egaf-live-p app-or-fapp)
-                            (egaf-untracked (egaf-get app-or-fapp :bottom-slot)))
-                       (and (egaf-live-p app-or-fapp)
-                            (egaf-untracked (egaf-get app-or-fapp :show-breadth))
-                            'breadth)
-                       'pinned))
-         (slot (egaf-market-ui--norm-float-slot raw-slot))
-         (on-p (not (eq slot 'none)))
+(defun egaf-market-ui--normalize-float-node (spec)
+  "Recursively normalize float layout node SPEC into `:vstack'/`:hstack'/symbol."
+  (cond
+   ((null spec) nil)
+   ((and (symbolp spec) (egaf-market-ui--float-module-spec spec))
+    spec)
+   ((and (consp spec) (memq (car spec) '(:hstack hstack)))
+    (let ((cols nil))
+      (dolist (c (cdr spec))
+        (let ((nc (egaf-market-ui--normalize-float-node c)))
+          (cond
+           ((null nc) nil)
+           ((and (consp nc) (eq (car nc) :hstack))
+            (dolist (sub (cdr nc)) (push sub cols)))
+           ((symbolp nc)
+            (push (list :vstack nc) cols))
+           (t (push nc cols)))))
+      (setq cols (nreverse cols))
+      (cond ((null cols) nil)
+            ((= (length cols) 1) (car cols))
+            (t (cons :hstack cols)))))
+   ((consp spec)
+    (let ((raw-kids (if (memq (car spec) '(:vstack vstack)) (cdr spec) spec))
+          (items nil))
+      (dolist (c raw-kids)
+        (let ((nc (egaf-market-ui--normalize-float-node c)))
+          (cond
+           ((null nc) nil)
+           ((and (consp nc) (eq (car nc) :vstack))
+            (dolist (sub (cdr nc)) (push sub items)))
+           (t (push nc items)))))
+      (setq items (nreverse items))
+      (cond ((null items) nil)
+            ((and (= (length items) 1)
+                  (consp (car items))
+                  (eq (caar items) :hstack))
+             (car items))
+            (t (cons :vstack items)))))
+   (t nil)))
+
+(defun egaf-market-ui--normalize-float-layout (spec)
+  "Normalize `egaf-market-float-layout' SPEC into a valid `:vstack'/`:hstack' tree."
+  (let ((norm (egaf-market-ui--normalize-float-node spec)))
+    (cond
+     ((null norm) '(:vstack hero watchlist))
+     ((symbolp norm) (list :vstack norm))
+     (t norm))))
+
+(defun egaf-market-ui--compact-float-layout-spec (spec)
+  "Format normalized layout SPEC into idiomatic Elisp value for `defcustom'."
+  (let ((tree (egaf-market-ui--normalize-float-layout spec)))
+    (if (and (eq (car tree) :vstack)
+             (cl-every #'symbolp (cdr tree)))
+        (copy-sequence (cdr tree))
+      tree)))
+
+(defun egaf-market-ui--float-layout-modules (spec)
+  "Return ordered deduplicated list of active module symbols inside SPEC."
+  (let ((acc nil))
+    (cl-labels ((walk (node)
+                  (cond
+                   ((symbolp node)
+                    (when (egaf-market-ui--float-module-spec node)
+                      (cl-pushnew node acc :test #'eq)))
+                   ((consp node)
+                    (dolist (c (cdr node)) (walk c))))))
+      (walk (egaf-market-ui--normalize-float-layout spec)))
+    (nreverse acc)))
+
+(defun egaf-market-ui--float-layout-horizontal-p (spec)
+  "Return non-nil when normalized float layout SPEC arranges columns via `:hstack'."
+  (eq (car (egaf-market-ui--normalize-float-layout spec)) :hstack))
+
+(defun egaf-market-ui--float-build-layout (mods horiz-p)
+  "Build compact float layout from ordered module list MODS and HORIZ-P."
+  (let ((clean (cl-delete-duplicates
+                (cl-remove-if-not #'egaf-market-ui--float-module-spec mods)
+                :test #'eq :from-end t)))
+    (unless clean (setq clean '(hero watchlist)))
+    (if (or (not horiz-p) (<= (length clean) 1))
+        clean
+      ;; Pair overview/telemetry cards in left column and streaming tables in right column
+      (let* ((right-pref (cl-remove-if-not (lambda (m) (memq m '(watchlist radar))) clean))
+             (left-pref (cl-remove-if (lambda (m) (memq m '(watchlist radar))) clean)))
+        (if (and left-pref right-pref)
+            (list :hstack
+                  (cons :vstack left-pref)
+                  (cons :vstack right-pref))
+          (let* ((mid (ceiling (length clean) 2))
+                 (c1 (seq-take clean mid))
+                 (c2 (nthcdr mid clean)))
+            (list :hstack
+                  (cons :vstack c1)
+                  (cons :vstack c2))))))))
+
+(defun egaf-market-ui--float-remove-from-tree (node target)
+  "Return copy of normalized tree NODE with module symbol TARGET removed."
+  (cond
+   ((eq node target) nil)
+   ((symbolp node) node)
+   ((consp node)
+    (let ((kids (delq nil (mapcar (lambda (c)
+                                    (egaf-market-ui--float-remove-from-tree c target))
+                                  (cdr node)))))
+      (cond ((null kids) nil)
+            ((and (eq (car node) :hstack) (= (length kids) 1)) (car kids))
+            (t (cons (car node) kids)))))
+   (t nil)))
+
+(defun egaf-market-ui--float-layout-toggle-module (spec mod-id)
+  "Toggle MOD-ID inside float layout SPEC, or return nil if last active module."
+  (let* ((tree (egaf-market-ui--normalize-float-layout spec))
+         (mods (egaf-market-ui--float-layout-modules tree))
+         (on-p (memq mod-id mods)))
+    (cond
+     ((and on-p (<= (length mods) 1)) nil)
+     (on-p
+      (egaf-market-ui--compact-float-layout-spec
+       (egaf-market-ui--float-remove-from-tree tree mod-id)))
+     ((eq (car tree) :hstack)
+      ;; Append new module into the shorter column (or right column for tables)
+      (let* ((cols (mapcar (lambda (c)
+                             (if (and (consp c) (eq (car c) :vstack))
+                                 (copy-sequence (cdr c))
+                               (list c)))
+                           (cdr tree)))
+             (target-idx
+              (if (memq mod-id '(watchlist radar))
+                  (1- (length cols))
+                (let ((best-i 0)
+                      (best-len (length (car cols)))
+                      (i 0))
+                  (dolist (col cols)
+                    (when (< (length col) best-len)
+                      (setq best-i i best-len (length col)))
+                    (setq i (1+ i)))
+                  best-i)))
+             (next-cols
+              (cl-loop for col in cols for i from 0
+                       collect (cons :vstack
+                                     (if (= i target-idx)
+                                         (append col (list mod-id))
+                                       col)))))
+        (cons :hstack next-cols)))
+     (t
+      (let* ((cat-order (mapcar #'car (egaf-market-ui--float-module-catalog)))
+             (combined (append mods (list mod-id)))
+             (sorted (sort (copy-sequence combined)
+                           (lambda (a b)
+                             (< (or (cl-position a cat-order) 999)
+                                (or (cl-position b cat-order) 999))))))
+        sorted)))))
+
+(defun egaf-market-ui--float-tree-dims (node)
+  "Compute natural `(WIDTH . BODY-HEIGHT)' in `dp' for normalized float NODE."
+  (cond
+   ((symbolp node)
+    (let* ((sp (egaf-market-ui--float-module-spec node))
+           (nh (round (or (plist-get sp :nat-h)
+                          (plist-get sp :min-height)
+                          96))))
+      (cons (if (eq node 'breadth) 356 egaf-market-ui--float-width) nh)))
+   ((and (consp node) (eq (car node) :hstack))
+    (let* ((cdims (mapcar #'egaf-market-ui--float-tree-dims (cdr node)))
+           (ncols (max 1 (length cdims)))
+           (tot-w (min 1080 (+ (* 332 ncols) (if (> ncols 2) 0 16))))
+           (max-h (max 256 (apply #'max 220 (mapcar #'cdr cdims)))))
+      (cons tot-w max-h)))
+   ((consp node)
+    (let* ((cdims (mapcar #'egaf-market-ui--float-tree-dims (cdr node)))
+           (max-w (apply #'max egaf-market-ui--float-width (mapcar #'car cdims)))
+           (sum-h (min 740 (apply #'+ 0 (mapcar #'cdr cdims)))))
+      (cons max-w sum-h)))
+   (t (cons egaf-market-ui--float-width 304))))
+
+(defun egaf-market-ui--float-effective-dims (&optional app-or-fapp layout-override)
+  "Return `(WIDTH . HEIGHT)' in `dp' for float popup honoring `:float-size'."
+  (let* ((raw-lay (or layout-override
+                      (and (egaf-live-p app-or-fapp)
+                           (or (egaf-untracked (egaf-get app-or-fapp :float-layout))
+                               (egaf-untracked (egaf-get app-or-fapp :layout))))
+                      egaf-market-float-layout
+                      '(hero watchlist)))
+         (tree (egaf-market-ui--normalize-float-layout raw-lay))
+         (ncols (if (eq (car tree) :hstack) (max 2 (length (cdr tree))) 1))
+         (min-w (if (> ncols 1) (* 268 ncols) 250))
+         (tdims (egaf-market-ui--float-tree-dims tree))
+         (nat-w (max min-w (car tdims)))
+         ;; +37 dp accounts for 36dp titlebar + border/padding (304 + 37 = 341dp default!)
+         (nat-h (min 860 (max 228 (+ 37 (cdr tdims)))))
          (csz (and (egaf-live-p app-or-fapp)
                    (or (egaf-untracked (egaf-get app-or-fapp :float-size))
                        (egaf-untracked (egaf-get app-or-fapp :custom-size)))))
          (w (if (and (consp csz) (numberp (car csz)))
-                (max 268 (min 760 (round (car csz))))
-              egaf-market-ui--float-width))
-         (base-h (egaf-market-ui--float-effective-height on-p))
+                (max min-w (min 1180 (round (car csz))))
+              nat-w))
          (h (if (and (consp csz) (numberp (cdr csz)))
-                (max 228 (min 840 (round (cdr csz))))
-              base-h)))
+                (max 220 (min 920 (round (cdr csz))))
+              nat-h)))
     (cons w h)))
 
+(defun egaf-market-ui--ensure-float-module-data (app layout-spec)
+  "Trigger non-blocking data loads on APP for modules active in LAYOUT-SPEC."
+  (when (egaf-live-p app)
+    (let ((mods (egaf-market-ui--float-layout-modules layout-spec)))
+      (when (memq 'breadth mods)
+        (egaf-market-api-load-breadth app))
+      (when (memq 'radar mods)
+        (egaf-market-api-load-radar app))
+      (dolist (m mods)
+        (when-let* ((sp (egaf-market-ui--float-module-spec m))
+                    (fn (plist-get sp :on-enable)))
+          (when (functionp fn)
+            (ignore-errors (funcall fn app))))))))
+
+(defun egaf-market-ui--resize-float-to-layout (&optional app)
+  "Resize open `egaf-market-float' popup cleanly to fit its current layout."
+  (when (egaf-market-ui-float-active-p)
+    (let* ((fpop egaf-market-ui--float-popup)
+           (fapp (and fpop (egaf-popup-app fpop)))
+           (src (if (egaf-live-p app) app fapp))
+           (dims (egaf-market-ui--float-effective-dims src))
+           (plc (and (egaf-live-p fapp)
+                     (egaf-untracked (egaf-get fapp :placement)))))
+      (egaf-popup-resize fpop (car dims) (cdr dims) plc))))
+
+(defun egaf-market-ui--apply-float-layout (app next-spec &optional reset-custom-size)
+  "Apply composable float layout NEXT-SPEC to APP and live `egaf-market-float'."
+  (let ((compact (egaf-market-ui--compact-float-layout-spec next-spec)))
+    (when (egaf-live-p app)
+      (egaf-batch
+        (egaf-set app :float-layout compact)
+        (when reset-custom-size
+          (egaf-set app :float-size nil)))
+      (egaf-market-api-save-settings app)
+      (egaf-market-ui--ensure-float-module-data app compact))
+    (when (egaf-market-ui-float-active-p)
+      (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+        (when (egaf-live-p fapp)
+          (egaf-batch
+            (egaf-set fapp :layout compact)
+            (when reset-custom-size
+              (egaf-set fapp :custom-size nil)))))
+      (egaf-market-ui--resize-float-to-layout app))))
+
 (defun egaf-market-ui--render-settings-tab (app st vw)
-  "Render interactive, live-persisted Preferences & Customization page."
-  (let* ((nfont (egaf-market-ui--num-font st))
+  "Render interactive Elisp-backed Preferences & Customization page."
+  (let* ((_prefs-rev (egaf-get app :prefs-rev 0))
+         (nfont (egaf-market-ui--num-font st))
          (scheme (egaf-get app :color-scheme 'cn))
          (theme (egaf-get app :theme 'emacs))
          (fpreset (egaf-get app :font-preset 'quant))
@@ -1554,6 +1748,16 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
          (up-col (egaf-market-ui--up-color app st))
          (dn-col (egaf-market-ui--down-color app st))
          (ui-pct (round (* 100.0 (float (or (egaf-use-context :ui-scale 1.0) 1.0)))))
+         (cust-pairs (egaf-market-api-customized-alist nil))
+         (cust-cnt (length cust-pairs))
+         (elisp-code (egaf-market-format-elisp-config 'use-package nil))
+         (elisp-lines (split-string elisp-code "\n"))
+         (elisp-preview
+          (if (> (length elisp-lines) 14)
+              (concat (string-join (seq-take elisp-lines 13) "\n")
+                      (format "\n  ;; … 其余 %d 项已省略，点击右上角复制完整配置\n)"
+                              (- (length elisp-lines) 14)))
+            elisp-code))
          (pad-x (cond ((< vw 620.0) 12.0)
                       ((< vw 980.0) 20.0)
                       (t 32.0))))
@@ -1565,14 +1769,19 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
      (egaf-box :width 'fill :align 'center
        (egaf-vstack :width 'fill :max-width 880.0 :gap 18.0
          ;; Page Banner
-         (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0 :wrap t
-           (egaf-vstack :gap 3.0
+         (egaf-hstack :width 'fill :justify 'between :align 'center :gap 12.0
+                      :wrap (< vw 580.0)
+           (egaf-vstack :flex 1.0 :gap 3.0
              (egaf-hstack :gap 8.0 :align 'center
-               (egaf-text "偏好设置与实时界面定制" :size 16.0 :weight 'bold
+               (egaf-text "偏好设置与 Elisp 同源配置" :size 16.0 :weight 'bold
                           :color (egaf-style-get st :text))
                (egaf-market-ui--meta-sep st 12.0)
-               (egaf-market-ui--meta-label "自动保存" :variant 'accent :size 11.0 :weight 'medium :style st))
-             (egaf-text "所有改动即时反映在上方行情条与看盘视图中，并自动持久化至本地 settings.json，无需编写 Emacs 配置。"
+               (egaf-market-ui--meta-label
+                (if (> cust-cnt 0)
+                    (format "已定制 %d 项 Elisp 变量" cust-cnt)
+                  "与 defcustom 实时同源")
+                :variant 'accent :size 11.0 :weight 'medium :style st))
+             (egaf-text "可视化点选与 Emacs Elisp 变量同源双向同步：界面修改即时生效并可一键复制 use-package / setq 代码写入 init.el，无需同步额外设置文件。"
                         :size 11.5 :color (egaf-style-get st :text-muted) :wrap t))
            (egaf-hstack :gap 8.0 :align 'center :flex-shrink 0.0
              (egaf-ui-button "恢复默认设置" :id 'mkt-set-reset-all :variant 'ghost :size 'xs
@@ -1581,6 +1790,32 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                           :on-click (lambda (_e)
                                       (egaf-market-ui-switch-tab
                                        app (or (egaf-untracked (egaf-get app :prev-tab)) 'terminal))))))
+
+         ;; Section 0: Elisp Single Source of Truth Live Preview & One-Click Export
+         (egaf-ui-settings-section
+          "Elisp 同源个性化代码 · 一键复制与双向同步"
+          :id 'mkt-sec-elisp :style st
+          :subtitle "在下方修改任意选项会实时生成最小化 Elisp 配置；在 init.el 中通过 :custom 或 setq 修改 egaf-market-* 变量也会实时同步回当前界面"
+          :right
+          (egaf-hstack :gap 6.0 :align 'center :wrap t
+            (egaf-ui-button
+             "复制 use-package 配置" :id 'mkt-set-copy-use-package :variant 'primary :size 'xs
+             :on-click (lambda (_e) (egaf-market-copy-elisp-config 'use-package)))
+            (egaf-ui-button
+             "复制 setq 代码" :id 'mkt-set-copy-setq :variant 'secondary :size 'xs
+             :on-click (lambda (_e) (egaf-market-copy-elisp-config 'setq)))
+            (egaf-ui-button
+             "写入 custom-file" :id 'mkt-set-save-custom :variant 'ghost :size 'xs
+             :on-click (lambda (_e) (egaf-market-api-save-to-custom-file app))))
+          (egaf-vstack :width 'fill :padding '(11 16) :gap 6.0
+                       :bg (egaf-style-get st :bg-subtle)
+            (egaf-text elisp-preview
+                       :id 'mkt-set-elisp-preview
+                       :size 11.0 :font nfont
+                       :color (if (> cust-cnt 0)
+                                  (egaf-style-get st :text)
+                                (egaf-style-get st :text-muted))
+                       :wrap t)))
 
          ;; Section 1: Appearance, Price Color Convention & Financial Typography
          (egaf-ui-settings-section
@@ -1884,43 +2119,65 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                          (egaf-market-api-save-settings app)))
            :description "在顶部行情条最右侧显示沪深京上涨/下跌家数比例条与两市实时总成交额"
            :style st)
-          (let ((fslot (egaf-market-ui--norm-float-slot
-                        (egaf-get app :float-bottom-slot
-                                  (if (egaf-get app :float-show-breadth nil) 'breadth 'pinned)))))
+          (egaf-ui-settings-row
+           "鼠标悬停自动展开 +N 溢出报价卡片"
+           (egaf-ui-toggle
+            :bind :hover-open-overflow :id 'mkt-set-hover-ovf :style st
+            :on-change (lambda (_v)
+                         (egaf-market-api-save-settings app)))
+           :description "开启后鼠标移入顶部指数条或底栏钉选的 +N 按钮自动弹出红绿涨跌报价卡片（默认关闭，点击展开；对应 egaf-market-hover-open-overflow）"
+           :style st)
+          (let* ((flay (egaf-get app :float-layout '(hero watchlist)))
+                 (fmods (egaf-market-ui--float-layout-modules flay))
+                 (fhoriz (egaf-market-ui--float-layout-horizontal-p flay))
+                 (fcat (egaf-market-ui--float-module-catalog)))
             (egaf-ui-settings-row
-             "盯盘小浮窗最底部单行状态栏"
-             (egaf-hstack :gap 6.0 :align 'center :wrap t
-               (cl-loop
-                for pair in '((pinned  . "持仓与钉选指标 (默认)")
-                              (radar   . "主力异动快讯")
-                              (breadth . "两市涨跌与成交")
-                              (none    . "隐藏底栏"))
-                collect
-                (let ((k (car pair))
-                      (lbl (cdr pair)))
-                  (egaf-market-ui--chip
-                   lbl :id (intern (format "mkt-set-fslot-%s" k)) :st st
-                   :active (eq fslot k) :filled-idle t
-                   :height 26.0 :pad-x 9.5 :radius 5.0 :font-size 11.0
-                   :on-click
-                   (lambda (_e)
-                     (egaf-batch
-                       (egaf-set app :float-bottom-slot k)
-                       (egaf-set app :float-show-breadth (eq k 'breadth)))
-                     (egaf-market-api-save-settings app)
-                     (when (eq k 'radar) (egaf-market-api-load-radar app))
-                     (when (egaf-market-ui-float-active-p)
-                       (let* ((fpop egaf-market-ui--float-popup)
-                              (fapp (egaf-popup-app fpop))
-                              (dims (egaf-market-ui--float-effective-dims app k)))
-                         (when (egaf-live-p fapp)
-                           (egaf-batch
-                             (egaf-set fapp :bottom-slot k)
-                             (egaf-set fapp :show-breadth (eq k 'breadth))))
-                         (egaf-popup-resize
-                          fpop (car dims) (cdr dims)
-                          (egaf-untracked (egaf-get fapp :placement))))))))))
-             :description "浮窗上下左右及四个角均支持像普通窗口一样直接拖拉调整宽高；底栏仅占最底部一行，也可在浮窗底栏直接右键切换"
+             "盯盘小浮窗自由组合模块与横竖叠放"
+             (egaf-vstack :gap 6.0 :align 'end
+               (egaf-hstack :gap 5.0 :align 'center :justify 'end :wrap t
+                 (mapcar
+                  (lambda (ent)
+                    (let* ((mid (car ent))
+                           (pl (cdr ent))
+                           (lbl (or (plist-get pl :short) (plist-get pl :title) (symbol-name mid)))
+                           (on-p (not (null (memq mid fmods)))))
+                      (egaf-market-ui--chip
+                       (if on-p (concat "✓ " lbl) lbl)
+                       :id (intern (format "mkt-set-fmod-%s" mid)) :st st
+                       :active on-p :filled-idle t
+                       :height 25.0 :pad-x 9.0 :radius 5.0 :font-size 10.8
+                       :on-click
+                       (lambda (_e)
+                         (let* ((cur (egaf-untracked (egaf-get app :float-layout '(hero watchlist))))
+                                (nxt (egaf-market-ui--float-layout-toggle-module cur mid)))
+                           (if nxt
+                               (egaf-market-ui--apply-float-layout app nxt)
+                             (egaf-ui-notify app "盯盘浮窗至少保留 1 个显示模块"
+                                             :variant 'warning :placement 'top-center)))))))
+                  fcat))
+               (egaf-hstack :gap 5.0 :align 'center :justify 'end :wrap t
+                 (egaf-market-ui--chip
+                  "竖向自由叠放 (:vstack)" :id 'mkt-set-flay-vstack :st st
+                  :active (not fhoriz) :filled-idle t
+                  :height 24.0 :pad-x 9.0 :radius 4.5 :font-size 10.5
+                  :on-click
+                  (lambda (_e)
+                    (let ((ms (egaf-market-ui--float-layout-modules
+                               (egaf-untracked (egaf-get app :float-layout '(hero watchlist))))))
+                      (egaf-market-ui--apply-float-layout
+                       app (egaf-market-ui--float-build-layout ms nil) t))))
+                 (egaf-market-ui--chip
+                  "双栏横向并排 (:hstack)" :id 'mkt-set-flay-hstack :st st
+                  :active fhoriz :filled-idle t
+                  :height 24.0 :pad-x 9.0 :radius 4.5 :font-size 10.5
+                  :on-click
+                  (lambda (_e)
+                    (let* ((ms (egaf-market-ui--float-layout-modules
+                                (egaf-untracked (egaf-get app :float-layout '(hero watchlist)))))
+                           (eff-ms (if (>= (length ms) 2) ms (append ms '(breadth)))))
+                      (egaf-market-ui--apply-float-layout
+                       app (egaf-market-ui--float-build-layout eff-ms t) t))))))
+             :description "支持竖向多卡片叠放、双栏横向并排及 egaf-market-register-float-module 自定义扩展模块（对应 egaf-market-float-layout）"
              :style st)))
 
          ;; Section 3: K-Line Charting, Technical Indicators & Default Pane Layout
@@ -2146,6 +2403,14 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                           (egaf-update app :f5-dock-open #'not)
                           (egaf-market-api-save-settings app))))
            :description "窄分屏下右侧 F5 盘口会自动转为按需滑出抽屉，保证自选股与主图绝不挤压截断"
+           :style st)
+          (egaf-ui-settings-row
+           "数据表格首尾循环滚动"
+           (egaf-ui-toggle
+            :bind :scroll-wrap :id 'mkt-set-scroll-wrap :style st
+            :on-change (lambda (_v)
+                         (egaf-market-api-save-settings app)))
+           :description "开启后自选、选股、板块、期权、持仓与浮窗列表滚到底部继续滚动自动回到顶部（默认关闭；对应 egaf-market-scroll-wrap）"
            :style st))
 
          ;; Section 4: Polling Cadence, Local Data & Optional Broker Bridge
@@ -2350,7 +2615,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                               (egaf-market-api-set-sync-directory app nil)))))
              :badge (if custom-sync-p "云同步开启" "本机默认")
              :description
-             (format "当前同步目录: %s (同步自选/分组/实盘持仓/预警/画线/随手记/偏好配置；大容量 market.sqlite 缓存保留在本机 %s)"
+             (format "当前同步目录: %s (仅同步自选/分组/实盘持仓/模拟账本/预警/画线/随手记 5 类个人动态交易数据；界面偏好由 Elisp 同源管理，大容量 market.sqlite 保留在本机 %s)"
                      (abbreviate-file-name sync-dir)
                      (abbreviate-file-name local-dir))
              :style st))
@@ -2375,7 +2640,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                           ((plist-get ninfo :ok)
                            (format "Node %s" (or (plist-get ninfo :version) "18+")))
                           (t "需 Node 18+"))
-             :description (format "存储目录: %s (settings / watchlist / real_holdings / snapshot.json)"
+             :description (format "本机状态目录: %s (market.sqlite / snapshot.json / 0600 凭据)"
                                   (abbreviate-file-name (egaf-market-api--state-dir)))
              :style st)))
 
@@ -3854,12 +4119,22 @@ INITIAL-MODE selects `import' (default) or `export'."
           (ignore-errors (egfx-refresh)))))))
 
 (defun egaf-market-ui--float-header-icon (kind color &optional accent-col)
-  "Render `14x14 dp' vector icon KIND (`breadth', `corner', `expand', `close')."
+  "Render `14x14 dp' float titlebar icon KIND in COLOR and ACCENT-COL."
   (egaf-vector
    :width 14.0 :height 14.0 :view-box 'pixel :pointer-events 'none
    :render
    (lambda (_w _h)
      (pcase kind
+       ('modules
+        (let ((ac (or accent-col color)))
+          (list (list :rect :x 1.6 :y 1.6 :w 4.6 :h 4.6 :radius 1.1
+                      :stroke color :line-width 1.25)
+                (list :rect :x 7.8 :y 1.6 :w 4.6 :h 4.6 :radius 1.1
+                      :fill ac)
+                (list :rect :x 1.6 :y 7.8 :w 4.6 :h 4.6 :radius 1.1
+                      :stroke color :line-width 1.25)
+                (list :rect :x 7.8 :y 7.8 :w 4.6 :h 4.6 :radius 1.1
+                      :stroke color :line-width 1.25))))
        ('breadth
         (let ((ac (or accent-col color)))
           (list (list :rect :x 1.6 :y 6.8 :w 2.5 :h 5.6 :radius 0.8 :fill ac)
@@ -3960,13 +4235,12 @@ INITIAL-MODE selects `import' (default) or `export'."
             (egaf-set fapp :radar-items (egaf-untracked (egaf-get main :radar-items)))
             (egaf-set fapp :pinned-symbols (egaf-untracked (egaf-get main :pinned-symbols)))
             (egaf-set fapp :pinned-quotes (egaf-untracked (egaf-get main :pinned-quotes)))
-            (let ((mslot (egaf-market-ui--norm-float-slot
-                          (or (egaf-untracked (egaf-get main :float-bottom-slot))
-                              (if (egaf-untracked (egaf-get main :float-show-breadth nil))
-                                  'breadth
-                                'pinned)))))
-              (egaf-set fapp :bottom-slot mslot)
-              (egaf-set fapp :show-breadth (eq mslot 'breadth)))
+            (egaf-set fapp :layout
+                      (or (egaf-untracked (egaf-get main :float-layout))
+                          egaf-market-float-layout
+                          '(hero watchlist)))
+            (egaf-set fapp :scroll-wrap
+                      (not (null (egaf-untracked (egaf-get main :scroll-wrap nil)))))
             (egaf-set fapp :watchlist new-wl)
             (egaf-set fapp :watchlist-groups (egaf-untracked (egaf-get main :watchlist-groups)))
             (egaf-set fapp :real-holdings (egaf-untracked (egaf-get main :real-holdings)))
@@ -3995,8 +4269,756 @@ INITIAL-MODE selects `import' (default) or `export'."
           (egaf-set m :view-mode 'closed)))))
   nil)
 
+(defun egaf-market-ui--float-open-modules-menu (app fapp ev)
+  "Open composable module & orientation menu on floating companion FAPP."
+  (let* ((cur-lay (or (egaf-untracked (egaf-get fapp :layout))
+                      (and (egaf-live-p app)
+                           (egaf-untracked (egaf-get app :float-layout)))
+                      egaf-market-float-layout
+                      '(hero watchlist)))
+         (mods (egaf-market-ui--float-layout-modules cur-lay))
+         (horiz-p (egaf-market-ui--float-layout-horizontal-p cur-lay))
+         (cat (egaf-market-ui--float-module-catalog))
+         (custom-sz (or (egaf-untracked (egaf-get fapp :custom-size))
+                        (and (egaf-live-p app)
+                             (egaf-untracked (egaf-get app :float-size))))))
+    (egaf-ui-popup-menu
+     fapp ev
+     (append
+      (mapcar
+       (lambda (ent)
+         (let* ((mid (car ent))
+                (pl (cdr ent))
+                (ttl (or (plist-get pl :title) (symbol-name mid)))
+                (on-p (memq mid mods)))
+           (list (format "%s %s" (if on-p "✓" "  ") ttl)
+                 (lambda (_e)
+                   (let ((nxt (egaf-market-ui--float-layout-toggle-module cur-lay mid)))
+                     (if nxt
+                         (egaf-market-ui--apply-float-layout app nxt)
+                       (when (egaf-live-p app)
+                         (egaf-ui-notify app "盯盘浮窗至少保留 1 个显示模块"
+                                         :variant 'warning :placement 'top-center))))))))
+       cat)
+      `(separator
+        (,(format "%s 竖向自由叠放 (:vstack)" (if (not horiz-p) "●" "  "))
+         ,(lambda (_e)
+            (egaf-market-ui--apply-float-layout
+             app (egaf-market-ui--float-build-layout mods nil) t)))
+        (,(format "%s 双栏横向并排 (:hstack)" (if horiz-p "●" "  "))
+         ,(lambda (_e)
+            (let ((eff-ms (if (>= (length mods) 2) mods (append mods '(breadth)))))
+              (egaf-market-ui--apply-float-layout
+               app (egaf-market-ui--float-build-layout eff-ms t) t))))
+        ,@(when custom-sz
+            `(("自适应当前模块布局尺寸"
+               ,(lambda (_e)
+                  (egaf-market-ui--apply-float-layout app cur-lay t)))))
+        separator
+        ("恢复默认精简浮窗 (走势 + 自选)"
+         ,(lambda (_e)
+            (egaf-market-ui--apply-float-layout app '(hero watchlist) t))))))))
+
+(defun egaf-market-ui--float-module-header (app title right-nodes mod-id can-remove st)
+  "Render quiet 22dp read-only module header with optional subtle `×' dismiss."
+  (egaf-hstack :width 'fill :height 22.0 :padding '(0 8) :gap 5.0
+               :justify 'between :align 'center :overflow 'hidden :flex-shrink 0.0
+    (egaf-text title :size 10.2 :weight 'bold
+               :color (egaf-style-get st :text-secondary) :ellipsis t)
+    (egaf-hstack :gap 5.0 :align 'center :flex-shrink 0.0
+      right-nodes
+      (when can-remove
+        (egaf-box :id (intern (format "mkt-fmod-close-%s" mod-id))
+                  :width 16.0 :height 16.0 :radius 3.5
+                  :align 'center :justify 'center :cursor 'hand
+                  :hover (list :bg (egaf-style-get st :surface-hover))
+                  :tooltip (format "从浮窗隐藏「%s」" title)
+                  :on-click
+                  (lambda (_e)
+                    (let* ((cur (or (and (egaf-live-p app)
+                                         (egaf-untracked (egaf-get app :float-layout)))
+                                    egaf-market-float-layout
+                                    '(hero watchlist)))
+                           (nxt (egaf-market-ui--float-layout-toggle-module cur mod-id)))
+                      (when nxt
+                        (egaf-market-ui--apply-float-layout app nxt))))
+          (egaf-text "×" :size 10.5 :color (egaf-style-get st :text-muted)))))))
+
+(defun egaf-market-ui--float-synth-buckets (fbr)
+  "Return 9/11-bucket rise-fall list from FBR (synthesizing fallback if empty)."
+  (let ((raw (plist-get fbr :buckets)))
+    (if (consp raw)
+        (if (equal (plist-get (car raw) :dir) "down")
+            (reverse raw)
+          raw)
+      (let* ((up-n (max 0 (or (plist-get fbr :up) 1860)))
+             (fl-n (max 0 (or (plist-get fbr :flat) 110)))
+             (dn-n (max 0 (or (plist-get fbr :down) 2940)))
+             (lu (max 0 (or (plist-get fbr :limit_up) (round (* up-n 0.03)))))
+             (ld (max 0 (or (plist-get fbr :limit_down) (round (* dn-n 0.02)))))
+             (u-rem (max 0 (- up-n lu)))
+             (d-rem (max 0 (- dn-n ld))))
+        (list (list :short "涨停" :count lu :dir "up" :extreme t)
+              (list :short ">5%"  :count (round (* u-rem 0.11)) :dir "up")
+              (list :short "2-5"  :count (round (* u-rem 0.29)) :dir "up")
+              (list :short "0-2"  :count (- u-rem (round (* u-rem 0.11)) (round (* u-rem 0.29))) :dir "up")
+              (list :short "平"   :count fl-n :dir "flat")
+              (list :short "0-2"  :count (- d-rem (round (* d-rem 0.12)) (round (* d-rem 0.31))) :dir "down")
+              (list :short "2-5"  :count (round (* d-rem 0.31)) :dir "down")
+              (list :short ">5%"  :count (round (* d-rem 0.12)) :dir "down")
+              (list :short "跌停" :count ld :dir "down" :extreme t))))))
+
+(defun egaf-market-ui--float-naturally-flex-p (node)
+  "Return non-nil when float tree NODE contains at least one natural flex module."
+  (cond
+   ((symbolp node)
+    (let ((sp (egaf-market-ui--float-module-spec node)))
+      (not (null (plist-get sp :flex)))))
+   ((consp node)
+    (cl-some #'egaf-market-ui--float-naturally-flex-p (cdr node)))
+   (t nil)))
+
+(defun egaf-market-ui--render-float-leaf (mod-id ctx col-vw col-vh force-flex has-border-b)
+  "Render single float module leaf MOD-ID within column width COL-VW."
+  (let* ((app (plist-get ctx :app))
+         (fapp (plist-get ctx :fapp))
+         (st (plist-get ctx :st))
+         (nfont (plist-get ctx :nfont))
+         (up-col (plist-get ctx :up-col))
+         (dn-col (plist-get ctx :dn-col))
+         (can-remove (> (plist-get ctx :module-count) 1))
+         (compact-w-p (< col-vw 305.0))
+         (ultra-narrow-p (< col-vw 260.0))
+         (wide-col-p (>= col-vw 435.0))
+         (short-h-p (< col-vh 245.0))
+         (bdr-b (when has-border-b
+                  (list 1.0 (egaf-style-get st :border-subtle)))))
+    (pcase mod-id
+      ('hero
+       (let* ((wl (egaf-get fapp :watchlist))
+              (sym (or (egaf-get fapp :selected-symbol) "sh601899"))
+              (kl (egaf-get fapp :kline))
+              (kl-ok (equal (plist-get kl :symbol) sym))
+              (bars (and kl-ok (seq-take (last (or (egaf-get fapp :kline-bars)
+                                                   (plist-get kl :bars))
+                                               48)
+                                         48)))
+              (q (or (and (equal (plist-get (egaf-get fapp :live-quote) :symbol) sym)
+                          (egaf-get fapp :live-quote))
+                     (and kl-ok (plist-get kl :quote))
+                     (cl-find sym wl :test #'equal :key (lambda (r) (plist-get r :symbol)))))
+              (nm (or (plist-get q :name) sym))
+              (px (plist-get q :last))
+              (dec (plist-get q :decimals))
+              (pct (or (plist-get q :change_pct) 0.0))
+              (dcol (egaf-market-ui--delta-color fapp st pct))
+              (closes (delq nil (mapcar (lambda (b) (plist-get b :close)) bars)))
+              (spark-w (cond (ultra-narrow-p 0.0)
+                             ((< col-vw 315.0) 76.0)
+                             ((< col-vw 385.0) 114.0)
+                             (t (min 196.0 (float (round (* col-vw 0.36))))))))
+         (egaf-hstack :key 'fmod-hero :id 'mkt-float-mod-hero
+                      :width 'fill
+                      :height (unless force-flex (if short-h-p 34.0 58.0))
+                      :flex (when force-flex 1.0)
+                      :padding (if compact-w-p '(4 8) '(6 10)) :gap 6.0
+                      :justify 'between :align 'center :overflow 'hidden
+                      :flex-shrink 0.0
+                      :bg (egaf-style-get st :bg-subtle)
+                      :border-bottom bdr-b
+           (if short-h-p
+               (egaf-hstack :flex 1.0 :gap 5.0 :align 'center :overflow 'hidden
+                 (egaf-text nm :size 11.5 :weight 'bold
+                            :color (egaf-style-get st :text) :ellipsis t)
+                 (egaf-text (egaf-market-ui--fmt-price px dec)
+                            :size 12.0 :font nfont :weight 'bold :color dcol
+                            :flex-shrink 0.0)
+                 (egaf-text (egaf-market-ui--fmt-pct pct)
+                            :size 10.5 :font nfont :weight 'bold :color dcol
+                            :flex-shrink 0.0))
+             (egaf-vstack :flex 1.0 :gap 2.0 :justify 'center :overflow 'hidden
+               (egaf-hstack :gap 5.0 :align 'center :overflow 'hidden
+                 (egaf-text nm :size (if compact-w-p 11.5 12.5) :weight 'bold
+                            :color (egaf-style-get st :text) :ellipsis t)
+                 (unless ultra-narrow-p
+                   (egaf-text (egaf-market-ui--short-code sym) :size 9.5 :font nfont
+                              :color (egaf-style-get st :text-muted) :flex-shrink 0.0)))
+               (egaf-hstack :gap 5.0 :align 'center
+                 (egaf-text (egaf-market-ui--fmt-price px dec)
+                            :size (if compact-w-p 13.0 14.0) :font nfont :weight 'bold :color dcol)
+                 (egaf-text (egaf-market-ui--fmt-pct pct)
+                            :size (if compact-w-p 10.5 11.0) :font nfont :weight 'bold :color dcol))))
+           (when (> spark-w 0.0)
+             (egaf-vector
+              :key (format "flt-spark-%s" sym) :id 'mkt-float-spark
+              :width spark-w :height (if short-h-p 22.0 42.0)
+              :view-box 'pixel :flex-shrink 0.0
+              :render
+              (lambda (w h)
+                (if (< (length closes) 2)
+                    (list (list :line :x1 2.0 :y1 (* 0.5 h) :x2 (- w 2.0) :y2 (* 0.5 h)
+                                :stroke (egaf-style-get st :border-subtle) :line-width 1.0))
+                  (let* ((lo (apply #'min closes))
+                         (hi (apply #'max closes))
+                         (span (max 1e-6 (- hi lo)))
+                         (cnt (length closes))
+                         (base-y (- h 2.0))
+                         (pts (cl-loop for v in closes for i from 0
+                                       for x = (+ 2.0 (* (/ (float i) (1- cnt)) (- w 4.0)))
+                                       for y = (- (- h 4.0) (* (/ (- v lo) span) (- h 8.0)))
+                                       collect (list x y)))
+                         (afill (egaf-color-alpha dcol 0.14))
+                         (cmds nil))
+                    (cl-loop for tail on pts
+                             while (cdr tail)
+                             for p0 = (car tail)
+                             for p1 = (cadr tail)
+                             for x0 = (car p0) for y0 = (cadr p0)
+                             for x1 = (car p1) for y1 = (cadr p1)
+                             do (push (list :triangle :p0 (list x0 y0)
+                                            :p1 (list x0 base-y) :p2 (list x1 base-y)
+                                            :fill afill)
+                                      cmds)
+                                (push (list :triangle :p0 (list x0 y0)
+                                            :p1 (list x1 base-y) :p2 (list x1 y1)
+                                            :fill afill)
+                                      cmds))
+                    (push (list :polyline :points pts
+                                :stroke dcol :line-width 1.5)
+                          cmds)
+                    (nreverse cmds)))))))))
+
+      ('breadth
+       (let* ((fbr (egaf-get fapp :breadth))
+              (up-n (or (plist-get fbr :up) 0))
+              (fl-n (or (plist-get fbr :flat) 0))
+              (dn-n (or (plist-get fbr :down) 0))
+              (turn-yi (or (plist-get fbr :turnover_yi) 0))
+              (buckets (egaf-market-ui--float-synth-buckets fbr)))
+         (egaf-vstack :key 'fmod-breadth :id 'mkt-float-mod-breadth
+                      :width 'fill
+                      :height (unless force-flex 118.0)
+                      :flex (when force-flex 1.0)
+                      :min-height 96.0
+                      :flex-shrink 0.0 :overflow 'hidden
+                      :bg (egaf-style-get st :surface)
+                      :border-bottom bdr-b
+           (egaf-market-ui--float-module-header
+            app "涨跌分布"
+            (append
+             (list (egaf-text (format "▲%d" up-n) :size 9.8 :font nfont :weight 'bold :color up-col)
+                   (egaf-text (format "平%d" fl-n) :size 9.5 :font nfont
+                              :color (egaf-style-get st :text-muted))
+                   (egaf-text (format "▼%d" dn-n) :size 9.8 :font nfont :weight 'bold :color dn-col))
+             (when (and (>= col-vw 325.0) (> turn-yi 0))
+               (list (egaf-market-ui--meta-sep st 9.0)
+                     (egaf-text (format "%d亿" (round turn-yi))
+                                :size 9.5 :font nfont
+                                :color (egaf-style-get st :text-secondary)))))
+            'breadth can-remove st)
+           (egaf-vector
+            :key 'fmod-breadth-vec :id 'mkt-float-breadth-vec
+            :width 'fill :flex 1.0 :view-box 'pixel
+            :render
+            (lambda (w h)
+              (let* ((n (max 1 (length buckets)))
+                     (pad-x 8.0)
+                     (pad-t 15.0)
+                     (pad-b 16.0)
+                     (pw (max 48.0 (- w (* 2.0 pad-x))))
+                     (ph (max 24.0 (- h pad-t pad-b)))
+                     (base-y (+ pad-t ph))
+                     (step (/ pw (float n)))
+                     (bw (max 7.0 (min 24.0 (* step 0.62))))
+                     (vmax (max 1.0 (float (apply #'max 1
+                                                  (mapcar (lambda (b) (or (plist-get b :count) 0))
+                                                          buckets)))))
+                     (muted (egaf-style-get st :text-muted))
+                     (sec-c (egaf-style-get st :text-secondary))
+                     (dense-x (< step 26.0))
+                     (cmds (list (list :line :x1 pad-x :y1 base-y :x2 (+ pad-x pw) :y2 base-y
+                                       :stroke (egaf-style-get st :border-subtle)
+                                       :line-width 1.0))))
+                (cl-loop
+                 for b in buckets for i from 0
+                 for cnt = (or (plist-get b :count) 0)
+                 for dir = (or (plist-get b :dir) "flat")
+                 for col = (cond ((equal dir "up") up-col)
+                                 ((equal dir "down") dn-col)
+                                 (t muted))
+                 for cx = (+ pad-x (* i step) (* 0.5 step))
+                 for frac = (if (> cnt 0) (expt (/ (float cnt) vmax) 0.78) 0.0)
+                 for bh = (if (> cnt 0) (max 3.0 (* ph frac)) 1.5)
+                 for by = (- base-y bh)
+                 for show-lbl = (or (not dense-x)
+                                    (= i 0) (= i (1- n))
+                                    (equal dir "flat")
+                                    (= (mod i 2) 0))
+                 do (push (list :rect :x (- cx (* 0.5 bw)) :y by :w bw :h bh :radius 2.2
+                                :fill (egaf-color-alpha col 0.84))
+                          cmds)
+                    (when (and (> cnt 0) (or (not dense-x) (>= step 21.0)))
+                      (push (list :text :x cx :y (max 7.5 (- by 3.0))
+                                  :text (format "%d" cnt)
+                                  :size (if (< step 28.0) 8.2 9.0) :font nfont
+                                  :color (if (equal dir "flat") sec-c col)
+                                  :align 'center :valign 'bottom)
+                            cmds))
+                    (when show-lbl
+                      (push (list :text :x cx :y (- h 5.0)
+                                  :text (or (plist-get b :short) (plist-get b :label) "")
+                                  :size 8.4 :font nfont :color muted
+                                  :align 'center :valign 'middle)
+                            cmds)))
+                (nreverse cmds)))))))
+
+      ('watchlist
+       (let* ((wl (egaf-get fapp :watchlist))
+              (groups (egaf-get fapp :watchlist-groups))
+              (real-h (egaf-get fapp :real-holdings))
+              (flt (egaf-get fapp :filter 'all))
+              (flashes (egaf-get fapp :watch-flashes))
+              (dark-p (egaf-style-get st :dark))
+              (custom-grps
+               (cl-remove-if
+                (lambda (g)
+                  (or (equal (plist-get g :id) "core")
+                      (string-match-p "持仓" (or (plist-get g :name) ""))))
+                groups))
+              (eff-flt
+               (if (and (stringp flt)
+                        (not (cl-find flt custom-grps :test #'equal
+                                      :key (lambda (g) (plist-get g :id)))))
+                   'all
+                 flt))
+              (disp-rows (egaf-market-ui--float-filter-rows wl eff-flt groups real-h))
+              (all-flt-tabs
+               (append
+                '((all . "全部")
+                  (holdings . "持仓")
+                  (cn . "沪深")
+                  (hkus . "港美"))
+                (mapcar (lambda (g)
+                          (cons (plist-get g :id) (or (plist-get g :name) "分组")))
+                        custom-grps)))
+              (max-flt-tabs (cond ((< col-vw 268.0) 3)
+                                  ((< col-vw 315.0) 4)
+                                  ((< col-vw 365.0) 5)
+                                  ((< col-vw 430.0) 6)
+                                  (t 8)))
+              (vis-ftabs (let ((head (seq-take all-flt-tabs max-flt-tabs)))
+                           (if (or (assoc eff-flt head)
+                                   (null (assoc eff-flt all-flt-tabs)))
+                               head
+                             (append (butlast head)
+                                     (list (assoc eff-flt all-flt-tabs))))))
+              (ovf-ftabs (cl-remove-if (lambda (p) (member p vis-ftabs)) all-flt-tabs))
+              (px-col-w (cond (ultra-narrow-p 54.0)
+                              (compact-w-p 60.0)
+                              (wide-col-p 74.0)
+                              (t 68.0)))
+              (pct-col-w (cond (ultra-narrow-p 56.0)
+                               (compact-w-p 60.0)
+                               (wide-col-p 72.0)
+                               (t 66.0)))
+              (name-min-w (if compact-w-p 72.0 88.0))
+              (set-flt
+               (lambda (next-f)
+                 (egaf-set fapp :filter next-f)
+                 (when (egaf-live-p app)
+                   (egaf-set app :float-filter next-f)
+                   (egaf-market-api-save-settings-async app)))))
+         (egaf-vstack :key 'fmod-watchlist :id 'mkt-float-mod-watchlist
+                      :width 'fill :flex 1.35 :min-height 118.0 :overflow 'hidden
+                      :border-bottom bdr-b
+           (egaf-hstack :id 'mkt-float-filter-bar
+                        :width 'fill :height 28.0
+                        :padding (if compact-w-p '(0 5) '(0 8))
+                        :gap (if compact-w-p 2.0 3.5)
+                        :align 'center :overflow 'hidden :flex-shrink 0.0
+                        :bg (egaf-style-get st :surface)
+                        :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+             (append
+              (mapcar
+               (lambda (pair)
+                 (let ((fid (car pair))
+                       (lbl (cdr pair)))
+                   (egaf-market-ui--chip
+                    lbl :key (format "ff-%s" fid)
+                    :id (intern (format "mkt-ff-%s" fid))
+                    :st st :active (equal eff-flt fid)
+                    :height 20.0 :pad-x (if compact-w-p 4.5 6.0)
+                    :radius 3.5 :font-size 10.0
+                    :on-click (lambda (_e) (funcall set-flt fid)))))
+               vis-ftabs)
+              (when ovf-ftabs
+                (list
+                 (egaf-box :id 'mkt-ff-more :width 19.0 :height 20.0 :radius 3.5
+                           :flex-shrink 0.0 :align 'center :justify 'center :cursor 'hand
+                           :hover (list :bg (egaf-style-get st :surface-hover))
+                           :on-click
+                           (lambda (ev)
+                             (egaf-ui-popup-menu
+                              fapp ev
+                              (mapcar
+                               (lambda (p)
+                                 (let ((fid (car p))
+                                       (fnm (cdr p)))
+                                   (list (if (equal eff-flt fid)
+                                             (format "✓ %s" fnm)
+                                           fnm)
+                                         (lambda (_e) (funcall set-flt fid)))))
+                               ovf-ftabs)))
+                   (egaf-text "⋯" :size 11.0 :color (egaf-style-get st :text-secondary)))))
+              (list (egaf-spacer))
+              (when (>= col-vw 285.0)
+                (list
+                 (egaf-text (format "%d只" (length disp-rows))
+                            :size 9.5 :font nfont :flex-shrink 0.0
+                            :color (egaf-style-get st :text-muted))))))
+           (egaf-ui-data-table
+            :key (cond ((>= col-vw 515.0) 'mkt-float-dt-xl)
+                       (wide-col-p 'mkt-float-dt-wide)
+                       (t 'mkt-float-dt))
+            :id 'mkt-float-table :scroll-id 'mkt-float-scroll
+            :flex 1.0 :row-height 30.0 :row-id :symbol :bind :selected-symbol
+            :rows disp-rows
+            :empty-title (if (eq eff-flt 'holdings)
+                             "当前暂无持仓标的"
+                           "该分组暂无自选标的")
+            :row-bg
+            (lambda (row _sel _idx _s)
+              (when-let* ((fl (and flashes (assoc (plist-get row :symbol) flashes))))
+                (let ((base (if (eq (nth 1 fl) 'up) up-col dn-col))
+                      (st-n (or (nth 2 fl) 1)))
+                  (egaf-color-alpha base (if (= st-n 2)
+                                             (if dark-p 0.14 0.10)
+                                           (if dark-p 0.06 0.04))))))
+            :on-select (lambda (row _id _idx)
+                         (let ((rsym (plist-get row :symbol)))
+                           (egaf-set fapp :selected-symbol rsym)
+                           (egaf-market-api-select-symbol app rsym)))
+            :on-activate (lambda (row _id _idx)
+                           (let ((rsym (plist-get row :symbol)))
+                             (egaf-market-ui-set-view-mode 'workstation app)
+                             (egaf-market-api-select-symbol app rsym)))
+            :columns
+            (append
+             (when wide-col-p
+               `((:key :symbol :title "代码" :width 60.0 :mono t
+                  :render
+                  ,(lambda (v _r _sel s)
+                     (egaf-box :width 'fill :height 28.0 :padding '(0 5)
+                               :align 'start :justify 'center
+                       (egaf-text (egaf-market-ui--short-code v)
+                                  :size 10.2 :font nfont
+                                  :color (egaf-style-get s :text-muted) :ellipsis t))))))
+             `((:key :name :title "标的" :width (:minmax ,name-min-w (:fr 1))
+                :render
+                ,(lambda (v _r is-sel s)
+                   (egaf-box :width 'fill :height 28.0
+                             :padding (if compact-w-p '(0 4) '(0 6))
+                             :align 'start :justify 'center
+                     (egaf-text (or v "—")
+                                :size (if compact-w-p 11.0 11.5)
+                                :weight (if is-sel 'bold 'medium)
+                                :color (egaf-style-get s :text) :ellipsis t))))
+               (:key :last :title "最新" :width ,px-col-w :align right :mono t
+                :render
+                ,(lambda (v r _sel _s)
+                   (egaf-box :width 'fill :height 28.0
+                             :padding (if compact-w-p '(0 4) '(0 6))
+                             :align 'end :justify 'center
+                     (egaf-text (egaf-market-ui--fmt-price v (plist-get r :decimals))
+                                :size (if compact-w-p 10.5 11.0) :font nfont :weight 'medium
+                                :color (egaf-market-ui--delta-color
+                                        fapp st (plist-get r :change_pct))))))
+               (:key :change_pct :title "涨跌" :width ,pct-col-w :align right :mono t
+                :render
+                ,(lambda (v _r _sel _s)
+                   (egaf-box :width 'fill :height 28.0
+                             :padding (if compact-w-p '(0 4) '(0 6))
+                             :align 'end :justify 'center
+                     (egaf-text (egaf-market-ui--fmt-pct v)
+                                :size (if compact-w-p 10.5 11.0) :font nfont :weight 'bold
+                                :color (egaf-market-ui--delta-color fapp st v))))))
+             (when (>= col-vw 515.0)
+               `((:key :turnover_pct :title "换手%" :width 62.0 :align right :mono t
+                  :render
+                  ,(lambda (v _r _sel s)
+                     (egaf-box :width 'fill :height 28.0 :padding '(0 5)
+                               :align 'end :justify 'center
+                       (egaf-text (if (and (numberp v) (> v 0))
+                                      (format "%.2f%%" v)
+                                    "—")
+                                  :size 10.5 :font nfont
+                                  :color (egaf-style-get s :text-secondary))))))))))))
+
+      ('radar
+       (let ((fradar (egaf-get fapp :radar-items)))
+         (egaf-vstack :key 'fmod-radar :id 'mkt-float-mod-radar
+                      :width 'fill :flex 0.95 :min-height 96.0 :overflow 'hidden
+                      :bg (egaf-style-get st :surface)
+                      :border-bottom bdr-b
+           (egaf-market-ui--float-module-header
+            app "主力异动"
+            (list (egaf-text (format "%d条" (length fradar))
+                             :size 9.5 :font nfont
+                             :color (egaf-style-get st :text-muted)))
+            'radar can-remove st)
+           (if (null fradar)
+               (egaf-box :width 'fill :flex 1.0 :align 'center :justify 'center
+                 (egaf-text "正在监听盘口大单与封板异动…"
+                            :size 10.0 :color (egaf-style-get st :text-muted)))
+             (egaf-scroll :key 'fmod-radar-scr :id 'mkt-float-radar-scroll
+                          :scroll-id 'mkt-float-radar-scroll
+                          :scroll-wrap (egaf-get fapp :scroll-wrap nil)
+                          :width 'fill :flex 1.0
+               (egaf-vstack :width 'fill :padding '(1 6 4 6) :gap 1.0
+                 (cl-loop
+                  for r in (seq-take fradar 24)
+                  for ri from 0
+                  collect
+                  (let* ((rsym (plist-get r :symbol))
+                         (rnm (or (plist-get r :name) rsym "—"))
+                         (rtag (or (plist-get r :tag) "异动"))
+                         (rdet (or (plist-get r :detail) ""))
+                         (rcol (if (plist-get r :bull) up-col dn-col)))
+                    (egaf-hstack :key (format "frad-%d-%s" ri rsym)
+                                 :width 'fill :height 23.0 :padding '(0 4) :gap 5.0
+                                 :align 'center :radius 3.5 :cursor 'hand :overflow 'hidden
+                                 :hover (list :bg (egaf-style-get st :surface-hover))
+                                 :on-click
+                                 (lambda (_e)
+                                   (when rsym
+                                     (egaf-set fapp :selected-symbol rsym)
+                                     (egaf-market-api-select-symbol app rsym)))
+                      (egaf-text (or (plist-get r :time) "")
+                                 :size 9.5 :font nfont :flex-shrink 0.0
+                                 :color (egaf-style-get st :text-muted))
+                      (egaf-text rnm :flex 1.0 :size 10.5 :weight 'medium
+                                 :color (egaf-style-get st :text) :ellipsis t)
+                      (egaf-text rtag :size 9.8 :weight 'bold :color rcol :flex-shrink 0.0)
+                      (unless compact-w-p
+                        (egaf-text rdet :size 9.5 :font nfont :color rcol
+                                   :flex-shrink 0.0 :ellipsis nil)))))))))))
+
+      ('holdings
+       (let* ((real-h (egaf-get fapp :real-holdings))
+              (pf (egaf-get fapp :portfolio))
+              (items (or (plist-get real-h :items) (plist-get pf :positions)))
+              (day-pnl (or (plist-get real-h :today_pnl_cny)
+                           (plist-get pf :day_pnl) 0.0))
+              (tot-pnl (or (plist-get real-h :total_pnl_cny)
+                           (plist-get pf :unrealized_pnl) 0.0))
+              (day-col (egaf-market-ui--delta-color fapp st day-pnl))
+              (tot-col (egaf-market-ui--delta-color fapp st tot-pnl)))
+         (egaf-vstack :key 'fmod-holdings :id 'mkt-float-mod-holdings
+                      :width 'fill
+                      :flex (when force-flex 1.0)
+                      :padding '(0 0 6 0) :gap 4.0 :overflow 'hidden :flex-shrink 0.0
+                      :bg (egaf-style-get st :surface)
+                      :border-bottom bdr-b
+           (egaf-market-ui--float-module-header
+            app "持仓盈亏"
+            (list (egaf-text (format "%d只" (length items))
+                             :size 9.5 :font nfont
+                             :color (egaf-style-get st :text-muted)))
+            'holdings can-remove st)
+           (egaf-hstack :width 'fill :padding '(0 10) :gap 12.0 :align 'center :justify 'between
+             (egaf-hstack :gap 5.0 :align 'center
+               (egaf-text "今日" :size 9.8 :color (egaf-style-get st :text-muted))
+               (egaf-text (format "%s%s"
+                                  (if (>= day-pnl 0) "+" "")
+                                  (egaf-market-ui--fmt-compact day-pnl))
+                          :size 11.5 :font nfont :weight 'bold :color day-col))
+             (egaf-hstack :gap 5.0 :align 'center
+               (egaf-text "浮盈" :size 9.8 :color (egaf-style-get st :text-muted))
+               (egaf-text (format "%s%s"
+                                  (if (>= tot-pnl 0) "+" "")
+                                  (egaf-market-ui--fmt-compact tot-pnl))
+                          :size 11.5 :font nfont :weight 'bold :color tot-col)))
+           (when (consp items)
+             (egaf-vstack :width 'fill :padding '(0 8) :gap 1.0
+               (mapcar
+                (lambda (it)
+                  (let* ((isym (plist-get it :symbol))
+                         (inm (or (plist-get it :name) isym "—"))
+                         (ipct (or (plist-get it :today_pct)
+                                   (plist-get it :change_pct) 0.0))
+                         (ipnl (or (plist-get it :pnl_cny)
+                                   (plist-get it :unrealized_pnl) 0.0))
+                         (icol (egaf-market-ui--delta-color fapp st ipct)))
+                    (egaf-hstack :width 'fill :height 20.0 :padding '(0 4) :gap 6.0
+                                 :align 'center :radius 3.0 :cursor 'hand
+                                 :hover (list :bg (egaf-style-get st :surface-hover))
+                                 :on-click (lambda (_e)
+                                             (when isym
+                                               (egaf-set fapp :selected-symbol isym)
+                                               (egaf-market-api-select-symbol app isym)))
+                      (egaf-text inm :flex 1.0 :size 10.2
+                                 :color (egaf-style-get st :text) :ellipsis t)
+                      (egaf-text (egaf-market-ui--fmt-pct ipct)
+                                 :size 9.8 :font nfont :weight 'bold :color icol)
+                      (egaf-text (format "%s%s"
+                                         (if (>= ipnl 0) "+" "")
+                                         (egaf-market-ui--fmt-compact ipnl))
+                                 :size 9.8 :font nfont
+                                 :color (egaf-market-ui--delta-color fapp st ipnl)))))
+                (seq-take items 3)))))))
+
+      ('indices
+       (let ((bms (seq-take (egaf-get fapp :benchmarks) (if (>= col-vw 380.0) 6 4))))
+         (egaf-vstack :key 'fmod-indices :id 'mkt-float-mod-indices
+                      :width 'fill
+                      :flex (when force-flex 1.0)
+                      :padding '(0 0 6 0) :gap 3.0 :overflow 'hidden :flex-shrink 0.0
+                      :bg (egaf-style-get st :surface)
+                      :border-bottom bdr-b
+           (egaf-market-ui--float-module-header
+            app "全球指数" nil 'indices can-remove st)
+           (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 4.0 :width 'fill :padding '(0 8)
+             (mapcar
+              (lambda (bm)
+                (let* ((bsym (plist-get bm :symbol))
+                       (bnm (replace-regexp-in-string
+                             "指数\\'" "" (or (plist-get bm :name) bsym "")))
+                       (bpct (plist-get bm :change_pct))
+                       (bcol (egaf-market-ui--delta-color fapp st bpct)))
+                  (egaf-hstack :height 22.0 :padding '(0 5) :gap 4.0
+                               :justify 'between :align 'center :radius 3.5 :cursor 'hand
+                               :bg (egaf-style-get st :bg-subtle)
+                               :hover (list :bg (egaf-style-get st :surface-hover))
+                               :on-click (lambda (_e)
+                                           (egaf-set fapp :selected-symbol bsym)
+                                           (egaf-market-api-select-symbol app bsym))
+                    (egaf-text bnm :size 9.8
+                               :color (egaf-style-get st :text-secondary) :ellipsis t)
+                    (egaf-text (egaf-market-ui--fmt-pct bpct)
+                               :size 9.8 :font nfont :weight 'bold :color bcol
+                               :flex-shrink 0.0))))
+              bms)))))
+
+      ('pinned
+       (let* ((fpins (egaf-get fapp :pinned-symbols))
+              (fpin-qs (egaf-get fapp :pinned-quotes))
+              (wl (egaf-get fapp :watchlist))
+              (all-bms (egaf-get fapp :benchmarks))
+              (pin-rows
+               (or (cl-loop
+                    for ps in fpins
+                    for pq = (or (cl-find ps fpin-qs :test #'equal
+                                          :key (lambda (r) (plist-get r :symbol)))
+                                 (cl-find ps wl :test #'equal
+                                          :key (lambda (r) (plist-get r :symbol)))
+                                 (cl-find ps all-bms :test #'equal
+                                          :key (lambda (r) (plist-get r :symbol))))
+                    when pq collect pq)
+                   (seq-take wl 2))))
+         (egaf-vstack :key 'fmod-pinned :id 'mkt-float-mod-pinned
+                      :width 'fill
+                      :flex (when force-flex 1.0)
+                      :padding '(0 0 6 0) :gap 2.0 :overflow 'hidden :flex-shrink 0.0
+                      :bg (egaf-style-get st :surface)
+                      :border-bottom bdr-b
+           (egaf-market-ui--float-module-header
+            app "钉选盯盘" nil 'pinned can-remove st)
+           (if (null pin-rows)
+               (egaf-box :width 'fill :height 24.0 :padding '(0 10) :justify 'center
+                 (egaf-text "在自选列表或底栏右键可钉选常驻标的"
+                            :size 9.5 :color (egaf-style-get st :text-muted)))
+             (egaf-vstack :width 'fill :padding '(0 8) :gap 1.0
+               (mapcar
+                (lambda (pr)
+                  (let* ((psym (plist-get pr :symbol))
+                         (pnm (or (plist-get pr :name) psym "—"))
+                         (ppct (plist-get pr :change_pct))
+                         (pcol (egaf-market-ui--delta-color fapp st ppct)))
+                    (egaf-hstack :width 'fill :height 21.0 :padding '(0 4) :gap 6.0
+                                 :align 'center :radius 3.0 :cursor 'hand
+                                 :hover (list :bg (egaf-style-get st :surface-hover))
+                                 :on-click (lambda (_e)
+                                             (egaf-set fapp :selected-symbol psym)
+                                             (egaf-market-api-select-symbol app psym))
+                      (egaf-text pnm :flex 1.0 :size 10.2
+                                 :color (egaf-style-get st :text) :ellipsis t)
+                      (egaf-text (egaf-market-ui--fmt-price
+                                  (plist-get pr :last) (plist-get pr :decimals))
+                                 :size 10.0 :font nfont :weight 'medium :color pcol)
+                      (egaf-text (egaf-market-ui--fmt-pct ppct)
+                                 :size 9.8 :font nfont :weight 'bold :color pcol))))
+                (seq-take pin-rows 4)))))))
+
+      (_ ;; User-registered custom float module (`egaf-market-register-float-module')
+       (when-let* ((mspec (egaf-market-ui--float-module-spec mod-id))
+                   (rfn (plist-get mspec :render)))
+         (let* ((ttl (or (plist-get mspec :title) (symbol-name mod-id)))
+                (mflex (or (plist-get mspec :flex) (when force-flex 1.0)))
+                (arity (ignore-errors (func-arity rfn)))
+                (max-a (and (consp arity) (cdr arity)))
+                (body (if (and (numberp max-a) (= max-a 1))
+                          (funcall rfn (list :app app :float-app fapp :style st
+                                             :width col-vw :height col-vh))
+                        (funcall rfn fapp st col-vw col-vh))))
+           (egaf-vstack :key (format "fmod-cust-%s" mod-id)
+                        :id (intern (format "mkt-float-mod-%s" mod-id))
+                        :width 'fill :flex mflex
+                        :min-height (float (or (plist-get mspec :min-height) 64.0))
+                        :overflow 'hidden :border-bottom bdr-b
+             (egaf-market-ui--float-module-header
+              app ttl nil mod-id can-remove st)
+             body)))))))
+
+(defun egaf-market-ui--render-float-tree (node ctx col-vw col-vh)
+  "Recursively render normalized `:vstack'/`:hstack' float tree NODE."
+  (cond
+   ((symbolp node)
+    (egaf-market-ui--render-float-leaf node ctx col-vw col-vh t nil))
+   ((and (consp node) (eq (car node) :hstack))
+    (let* ((cols (cdr node))
+           (ncols (max 1 (length cols)))
+           (sub-w (/ (float col-vw) ncols))
+           (bdr (egaf-style-get (plist-get ctx :st) :border-subtle)))
+      (egaf-hstack :key 'flt-root-hstack :id 'mkt-float-hstack
+                   :width 'fill :flex 1.0 :overflow 'hidden
+        (cl-loop for c in cols
+                 for idx from 0
+                 collect
+                 (egaf-vstack :key (format "flt-hcol-%d" idx)
+                              :id (intern (format "mkt-float-col-%d" idx))
+                              :flex 1.0 :height 'fill :overflow 'hidden
+                              :border-right (when (< idx (1- ncols))
+                                              (list 1.0 bdr))
+                   (egaf-market-ui--render-float-tree c ctx sub-w col-vh))))))
+   ((consp node)
+    (let* ((kids (cdr node))
+           (nkids (length kids))
+           (has-nat-flex (cl-some #'egaf-market-ui--float-naturally-flex-p kids))
+           ;; When a column contains only fixed cards (e.g. `(:vstack hero breadth)'),
+           ;; let the primary chart/card stretch cleanly so zero dead blank space remains!
+           (stretch-target
+            (unless has-nat-flex
+              (or (cl-find-if (lambda (k) (memq k '(breadth indices holdings pinned)))
+                              kids)
+                  (car (last kids))))))
+      (egaf-vstack :key 'flt-vstack :width 'fill :flex 1.0 :overflow 'hidden
+        (cl-loop for k in kids
+                 for idx from 0
+                 for last-p = (= idx (1- nkids))
+                 collect
+                 (if (symbolp k)
+                     (egaf-market-ui--render-float-leaf
+                      k ctx col-vw col-vh (eq k stretch-target) (not last-p))
+                   (egaf-box :key (format "flt-vsub-%d" idx)
+                             :width 'fill :flex 1.0 :overflow 'hidden
+                             :border-bottom (unless last-p
+                                              (list 1.0 (egaf-style-get (plist-get ctx :st)
+                                                                        :border-subtle)))
+                     (egaf-market-ui--render-float-tree k ctx col-vw col-vh)))))))
+   (t nil)))
+
 (defun egaf-market-ui--mount-float-popup (app)
-  "Mount or re-show the modeless GPU companion mini-monitor for APP.
+  "Mount or re-show the modeless composable GPU companion mini-monitor for APP.
 Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
@@ -4019,15 +5041,13 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                         ((equal wf "core") 'holdings)
                         ((or (memq wf '(all cn hkus fut)) (stringp wf)) wf)
                         (t 'all))))
-           (init-slot (egaf-market-ui--norm-float-slot
-                       (or (egaf-untracked (egaf-get app :float-bottom-slot))
-                           (if (egaf-untracked (egaf-get app :float-show-breadth nil))
-                               'breadth
-                             'pinned))))
-           (show-fbr (eq init-slot 'breadth))
-           (init-dims (egaf-market-ui--float-effective-dims app init-slot))
+           (init-lay (or (egaf-untracked (egaf-get app :float-layout))
+                         egaf-market-float-layout
+                         '(hero watchlist)))
+           (init-dims (egaf-market-ui--float-effective-dims app init-lay))
            (drag-box (list nil))
            (safe-buf (egaf-market-ui--fallback-non-market-buffer (egaf-app-buffer app)))
+           (_ (egaf-market-ui--ensure-float-module-data app init-lay))
            (pop
             (with-current-buffer safe-buf
               (egaf-popup-open
@@ -4035,10 +5055,10 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                :parent-frame pframe
                :modeless t
                :resizable t
-               :min-width 268
-               :min-height 228
-               :max-width 760
-               :max-height 840
+               :min-width 250
+               :min-height 215
+               :max-width 1180
+               :max-height 920
                :on-resize
                (lambda (_p nw nh plc phase)
                  (when (eq phase 'end)
@@ -4077,9 +5097,9 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                                  (egaf-set app :view-mode 'closed)))))
                :state (list :placement place
                             :filter init-flt
-                            :bottom-slot init-slot
+                            :layout init-lay
+                            :scroll-wrap (not (null (egaf-untracked (egaf-get app :scroll-wrap nil))))
                             :custom-size (egaf-untracked (egaf-get app :float-size))
-                            :show-breadth show-fbr
                             :breadth (egaf-untracked (egaf-get app :breadth))
                             :radar-items (egaf-untracked (egaf-get app :radar-items))
                             :pinned-symbols (egaf-untracked (egaf-get app :pinned-symbols))
@@ -4097,585 +5117,203 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             :color-scheme (egaf-untracked (egaf-get app :color-scheme 'cn))
                             :updated-at (egaf-untracked (egaf-get app :updated-at "—")))
                :render
-             (lambda (fapp st vw vh)
-               (let* ((eff-vw (float (or vw 364.0)))
-                      (eff-vh (float (or vh 390.0)))
-                      (compact-w-p (< eff-vw 305.0))
-                      (ultra-narrow-p (< eff-vw 260.0))
-                      (wide-float-p (>= eff-vw 435.0))
-                      (short-h-p (< eff-vh 245.0))
-                      (nfont (egaf-market-ui--num-font st))
-                      (up-col (egaf-market-ui--up-color fapp st))
-                      (dn-col (egaf-market-ui--down-color fapp st))
-                      (all-bms (egaf-get fapp :benchmarks))
-                      (bm-limit (cond ((>= eff-vw 440.0) 3)
-                                      ((>= eff-vw 325.0) 2)
-                                      ((>= eff-vw 240.0) 1)
-                                      (t 0)))
-                      (bms (seq-take all-bms bm-limit))
-                      (bslot (egaf-market-ui--norm-float-slot
-                              (or (egaf-get fapp :bottom-slot)
-                                  (if (egaf-get fapp :show-breadth nil) 'breadth 'pinned))))
-                      (slot-on (not (eq bslot 'none)))
-                      (fbr (egaf-get fapp :breadth))
-                      (fradar (egaf-get fapp :radar-items))
-                      (fpins (egaf-get fapp :pinned-symbols))
-                      (fpin-qs (egaf-get fapp :pinned-quotes))
-                      (wl (egaf-get fapp :watchlist))
-                      (groups (egaf-get fapp :watchlist-groups))
-                      (real-h (egaf-get fapp :real-holdings))
-                      (cur-plc (egaf-get fapp :placement 'bottom-right))
-                      (set-slot
-                       (lambda (next-slot)
-                         (let ((plc (egaf-untracked (egaf-get fapp :placement))))
-                           (egaf-batch
-                             (egaf-set fapp :bottom-slot next-slot)
-                             (egaf-set fapp :show-breadth (eq next-slot 'breadth)))
-                           (when (egaf-live-p app)
-                             (egaf-batch
-                               (egaf-set app :float-bottom-slot next-slot)
-                               (egaf-set app :float-show-breadth (eq next-slot 'breadth)))
-                             (egaf-market-api-save-settings-async app)
-                             (when (eq next-slot 'radar)
-                               (egaf-market-api-load-radar app)))
-                           (when (egaf-market-ui-float-active-p)
-                             (let ((dims (egaf-market-ui--float-effective-dims fapp next-slot)))
-                               (egaf-popup-resize
-                                egaf-market-ui--float-popup
-                                (car dims) (cdr dims) plc))))))
-                      (flt (egaf-get fapp :filter 'all))
-                      (custom-grps
-                       (cl-remove-if
-                        (lambda (g)
-                          (or (equal (plist-get g :id) "core")
-                              (string-match-p "持仓" (or (plist-get g :name) ""))))
-                        groups))
-                      (eff-flt
-                       (if (and (stringp flt)
-                                (not (cl-find flt custom-grps :test #'equal
-                                              :key (lambda (g) (plist-get g :id)))))
-                           'all
-                         flt))
-                      (disp-rows (egaf-market-ui--float-filter-rows
-                                  wl eff-flt groups real-h))
-                      (all-flt-tabs
-                       (append
-                        '((all . "全部")
-                          (holdings . "持仓")
-                          (cn . "沪深")
-                          (hkus . "港美"))
-                        (mapcar (lambda (g)
-                                  (cons (plist-get g :id)
-                                        (or (plist-get g :name) "分组")))
-                                custom-grps)))
-                      (max-flt-tabs (cond ((< eff-vw 268.0) 3)
-                                          ((< eff-vw 315.0) 4)
-                                          ((< eff-vw 365.0) 5)
-                                          ((< eff-vw 430.0) 6)
-                                          (t 8)))
-                      (vis-ftabs (let ((head (seq-take all-flt-tabs max-flt-tabs)))
-                                   (if (or (assoc eff-flt head)
-                                           (null (assoc eff-flt all-flt-tabs)))
-                                       head
-                                     (append (butlast head)
-                                             (list (assoc eff-flt all-flt-tabs))))))
-                      (ovf-ftabs (cl-remove-if (lambda (p) (member p vis-ftabs)) all-flt-tabs))
-                      (spark-w (cond (ultra-narrow-p 0.0)
-                                     ((< eff-vw 315.0) 76.0)
-                                     ((< eff-vw 385.0) 114.0)
-                                     (t (min 196.0 (float (round (* eff-vw 0.36)))))))
-                      (px-col-w (cond (ultra-narrow-p 54.0)
-                                      (compact-w-p 60.0)
-                                      (wide-float-p 74.0)
-                                      (t 68.0)))
-                      (pct-col-w (cond (ultra-narrow-p 56.0)
-                                       (compact-w-p 60.0)
-                                       (wide-float-p 72.0)
-                                       (t 66.0)))
-                      (name-min-w (if compact-w-p 72.0 88.0))
-                      (set-flt
-                       (lambda (next-f)
-                         (egaf-set fapp :filter next-f)
-                         (when (egaf-live-p app)
-                           (egaf-set app :float-filter next-f)
-                           (egaf-market-api-save-settings-async app))))
-                      (flashes (egaf-get fapp :watch-flashes))
-                      (dark-p (egaf-style-get st :dark))
-                      (sym (or (egaf-get fapp :selected-symbol) "sh601899"))
-                      (kl (egaf-get fapp :kline))
-                      (kl-ok (equal (plist-get kl :symbol) sym))
-                      (bars (and kl-ok (seq-take (last (or (egaf-get fapp :kline-bars)
-                                                           (plist-get kl :bars))
-                                                       48)
-                                                 48)))
-                      (q (or (and (equal (plist-get (egaf-get fapp :live-quote) :symbol) sym)
-                                  (egaf-get fapp :live-quote))
-                             (and kl-ok (plist-get kl :quote))
-                             (cl-find sym wl :test #'equal :key (lambda (r) (plist-get r :symbol)))))
-                      (nm (or (plist-get q :name) sym))
-                      (px (plist-get q :last))
-                      (dec (plist-get q :decimals))
-                      (pct (or (plist-get q :change_pct) 0.0))
-                      (dcol (egaf-market-ui--delta-color fapp st pct))
-                      (closes (delq nil (mapcar (lambda (b) (plist-get b :close)) bars)))
-                      (frame-bdr (egaf-color-mix (egaf-style-get st :bg)
-                                                 (egaf-style-get st :text-muted)
-                                                 (if dark-p 0.58 0.46))))
-                 (egaf-zstack :width 'fill :height 'fill :bg frame-bdr
-                   (egaf-vstack :width 'fill :height 'fill :padding 1.5
-                                :bg (egaf-style-get st :surface) :overflow 'hidden
-                   ;; 1. Draggable Title Bar (Compact Benchmarks + Comfortable 28x26 Action Buttons)
-                   (egaf-hstack :width 'fill :height 36.0 :padding '(0 8) :gap 6.0
-                                :justify 'between :align 'center
-                                :bg (egaf-style-get st :surface-chrome)
-                                :border-bottom (list 1.0 (egaf-style-get st :border))
-                     ;; Left+Center Drag Handle Zone
-                     (egaf-hstack :id 'mkt-float-drag-bar
-                                  :flex 1.0 :height 36.0 :gap 6.0 :align 'center
-                                  :overflow 'hidden :cursor 'hand
-                                  :tooltip "按住拖动浮窗到任意位置"
-                                  :on-drag
-                                  (lambda (ev)
-                                    (when-let* ((fpop egaf-market-ui--float-popup))
-                                      (let ((phase (plist-get ev :phase))
-                                            (cf (egaf-popup-frame fpop)))
-                                        (pcase phase
-                                          ('start
-                                           (setcar drag-box
-                                                   (list (float (or (plist-get ev :start-x)
-                                                                    (plist-get ev :x) 0.0))
-                                                         (float (or (plist-get ev :start-y)
-                                                                    (plist-get ev :y) 0.0)))))
-                                          ((or 'move 'end)
-                                           (let* ((anc (or (car drag-box) '(0.0 0.0)))
-                                                  (sx0 (nth 0 anc))
-                                                  (sy0 (nth 1 anc))
-                                                  (cur-fpos (or (and cf (frame-live-p cf) (frame-position cf))
-                                                                (and (consp (egaf-popup-placement fpop))
-                                                                     (egaf-popup-placement fpop))
-                                                                '(40 . 40)))
-                                                  (sc (max 0.5 (egaf-scale (egaf-popup-parent-frame fpop)
-                                                                           (egaf-app-scale-spec fapp))))
-                                                  (ex (plist-get ev :x))
-                                                  (ey (plist-get ev :y))
-                                                  (nx (if (numberp ex)
-                                                          (+ (car cur-fpos)
-                                                             (round (* (- (float ex) sx0) sc)))
-                                                        (+ (car cur-fpos)
-                                                           (round (* (float (or (plist-get ev :dx) 0.0)) sc)))))
-                                                  (ny (if (numberp ey)
-                                                          (+ (cdr cur-fpos)
-                                                             (round (* (- (float ey) sy0) sc)))
-                                                        (+ (cdr cur-fpos)
-                                                           (round (* (float (or (plist-get ev :dy) 0.0)) sc)))))
-                                                  (clamped (egaf-popup-move fpop nx ny)))
-                                             (when (eq phase 'end)
-                                               (setcar drag-box nil)
-                                               (when clamped
-                                                 (egaf-set fapp :placement clamped)
-                                                 (when (egaf-live-p app)
-                                                   (egaf-set app :float-placement clamped)
-                                                   (egaf-market-api-save-settings-async app))))))))))
-                       ;; Subtle 6-dot drag grip
-                       (egaf-vector :width 7.0 :height 14.0 :view-box 'pixel
-                                    :flex-shrink 0.0 :pointer-events 'none
-                                    :render
-                                    (lambda (_w _h)
-                                      (let ((gc (egaf-style-get st :text-subtle))
-                                            (dots nil))
-                                        (dolist (dy '(3.0 7.0 11.0))
-                                          (dolist (dx '(1.8 5.2))
-                                            (push (list :circle :cx dx :cy dy :r 1.05 :fill gc) dots)))
-                                        dots)))
-                       (if bms
-                           (mapcar
-                            (lambda (bm)
-                              (let ((bcol (egaf-market-ui--delta-color fapp st (plist-get bm :change_pct)))
-                                    (bsym (plist-get bm :symbol)))
-                                (egaf-hstack :gap 3.0 :align 'center :cursor 'hand
-                                             :on-click (lambda (_e)
-                                                         (egaf-market-api-select-symbol app bsym))
-                                  (egaf-text (replace-regexp-in-string
-                                              "指数\\'" "" (or (plist-get bm :name) ""))
-                                             :size 10.0 :color (egaf-style-get st :text-secondary))
-                                  (egaf-text (egaf-market-ui--fmt-pct (plist-get bm :change_pct))
-                                             :size 10.0 :font nfont :weight 'bold :color bcol))))
-                            bms)
-                         (egaf-text "盯盘浮窗" :size 11.0 :weight 'bold
-                                    :color (egaf-style-get st :text))))
-                     ;; Right Action Buttons (3 clean 28x26 icon controls: Corner / Expand / Close)
-                     (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
-                       (egaf-box :id 'mkt-float-corner :width 28.0 :height 26.0 :radius 5.0
-                                 :align 'center :justify 'center :cursor 'hand
-                                 :bg (egaf-style-get st :surface-2)
-                                 :border (list 1.0 (egaf-style-get st :border))
-                                 :hover (list :bg (egaf-style-get st :surface-hover)
-                                              :border (list 1.0 (egaf-style-get st :border-strong)))
-                                 :tooltip "四角停靠"
-                                 :on-click
-                                 (lambda (_e)
-                                   (let* ((order '(bottom-right top-right bottom-left top-left))
-                                          (cur (egaf-untracked (egaf-get fapp :placement)))
-                                          (pos (cl-position cur order))
-                                          (nxt (if pos
-                                                   (nth (mod (1+ pos) 4) order)
-                                                 'bottom-right)))
-                                     (egaf-set fapp :placement nxt)
-                                     (when (egaf-live-p app)
-                                       (egaf-set app :float-placement nxt)
-                                       (egaf-market-api-save-settings-async app))
-                                     (when (egaf-market-ui-float-active-p)
-                                       (let ((dims (egaf-market-ui--float-effective-dims fapp)))
-                                         (egaf-popup-resize
-                                          egaf-market-ui--float-popup
-                                          (car dims) (cdr dims) nxt)))))
-                         (egaf-market-ui--float-header-icon
-                          'corner
-                          (egaf-style-get st :text-secondary)
-                          (if (symbolp cur-plc)
-                              (egaf-style-get st :accent)
-                            (egaf-style-get st :text-muted))))
-                       (egaf-box :id 'mkt-float-expand :width 28.0 :height 26.0 :radius 5.0
-                                 :align 'center :justify 'center :cursor 'hand
-                                 :bg (egaf-style-get st :surface-2)
-                                 :border (list 1.0 (egaf-style-get st :border))
-                                 :hover (list :bg (egaf-style-get st :surface-hover)
-                                              :border (list 1.0 (egaf-style-get st :border-strong)))
-                                 :tooltip "展开看盘"
-                                 :on-click (lambda (_e)
-                                             (egaf-market-ui-set-view-mode 'workstation app))
-                         (egaf-market-ui--float-header-icon
-                          'expand (egaf-style-get st :text-secondary)))
-                       (egaf-box :id 'mkt-float-close :width 28.0 :height 26.0 :radius 5.0
-                                 :align 'center :justify 'center :cursor 'hand
-                                 :bg (egaf-style-get st :surface-2)
-                                 :border (list 1.0 (egaf-style-get st :border))
-                                 :hover (list :bg (egaf-style-get st :danger-soft)
-                                              :border (list 1.0 (egaf-style-get st :danger)))
-                                 :tooltip "关闭浮窗"
-                                 :on-click (lambda (_e)
-                                             (egaf-market-ui-set-view-mode 'closed app))
-                         (egaf-market-ui--float-header-icon
-                          'close (egaf-style-get st :text-secondary)))))
-                   ;; 2. Responsive Active Ticker Mini Sparkline Strip
-                   (egaf-hstack :width 'fill :height (if short-h-p 34.0 58.0)
-                                :padding (if compact-w-p '(4 8) '(6 10)) :gap 6.0
-                                :justify 'between :align 'center :overflow 'hidden
-                                :bg (egaf-style-get st :bg-subtle)
-                                :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                     (if short-h-p
-                         (egaf-hstack :flex 1.0 :gap 5.0 :align 'center :overflow 'hidden
-                           (egaf-text nm :size 11.5 :weight 'bold
-                                      :color (egaf-style-get st :text) :ellipsis t)
-                           (egaf-text (egaf-market-ui--fmt-price px dec)
-                                      :size 12.0 :font nfont :weight 'bold :color dcol
-                                      :flex-shrink 0.0)
-                           (egaf-text (egaf-market-ui--fmt-pct pct)
-                                      :size 10.5 :font nfont :weight 'bold :color dcol
-                                      :flex-shrink 0.0))
-                       (egaf-vstack :flex 1.0 :gap 2.0 :justify 'center :overflow 'hidden
-                         (egaf-hstack :gap 5.0 :align 'center :overflow 'hidden
-                           (egaf-text nm :size (if compact-w-p 11.5 12.5) :weight 'bold
-                                      :color (egaf-style-get st :text) :ellipsis t)
-                           (unless ultra-narrow-p
-                             (egaf-text (egaf-market-ui--short-code sym) :size 9.5 :font nfont
-                                        :color (egaf-style-get st :text-muted) :flex-shrink 0.0)))
-                         (egaf-hstack :gap 5.0 :align 'center
-                           (egaf-text (egaf-market-ui--fmt-price px dec)
-                                      :size (if compact-w-p 13.0 14.0) :font nfont :weight 'bold :color dcol)
-                           (egaf-text (egaf-market-ui--fmt-pct pct)
-                                      :size (if compact-w-p 10.5 11.0) :font nfont :weight 'bold :color dcol))))
-                     (when (> spark-w 0.0)
-                       (egaf-vector
-                        :key (format "flt-spark-%s" sym) :id 'mkt-float-spark
-                        :width spark-w :height (if short-h-p 22.0 42.0)
-                        :view-box 'pixel :flex-shrink 0.0
-                        :render
-                        (lambda (w h)
-                          (if (< (length closes) 2)
-                              (list (list :line :x1 2.0 :y1 (* 0.5 h) :x2 (- w 2.0) :y2 (* 0.5 h)
-                                          :stroke (egaf-style-get st :border-subtle) :line-width 1.0))
-                            (let* ((lo (apply #'min closes))
-                                   (hi (apply #'max closes))
-                                   (span (max 1e-6 (- hi lo)))
-                                   (cnt (length closes))
-                                   (base-y (- h 2.0))
-                                   (pts (cl-loop for v in closes for i from 0
-                                                 for x = (+ 2.0 (* (/ (float i) (1- cnt)) (- w 4.0)))
-                                                 for y = (- (- h 4.0) (* (/ (- v lo) span) (- h 8.0)))
-                                                 collect (list x y)))
-                                   (afill (egaf-color-alpha dcol 0.14))
-                                   (cmds nil))
-                              (cl-loop for tail on pts
-                                       while (cdr tail)
-                                       for p0 = (car tail)
-                                       for p1 = (cadr tail)
-                                       for x0 = (car p0) for y0 = (cadr p0)
-                                       for x1 = (car p1) for y1 = (cadr p1)
-                                       do (push (list :triangle :p0 (list x0 y0)
-                                                      :p1 (list x0 base-y) :p2 (list x1 base-y)
-                                                      :fill afill)
-                                                cmds)
-                                          (push (list :triangle :p0 (list x0 y0)
-                                                      :p1 (list x1 base-y) :p2 (list x1 y1)
-                                                      :fill afill)
-                                                cmds))
-                              (push (list :polyline :points pts
-                                          :stroke dcol :line-width 1.5)
-                                    cmds)
-                              (nreverse cmds)))))))
-                   ;; 3. Adaptive Watchlist Group Filter Strip
-                   (egaf-hstack :id 'mkt-float-filter-bar
-                                :width 'fill :height 28.0
-                                :padding (if compact-w-p '(0 5) '(0 8))
-                                :gap (if compact-w-p 2.0 3.5)
-                                :align 'center :overflow 'hidden
-                                :bg (egaf-style-get st :surface)
-                                :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-                     (append
-                      (mapcar
-                       (lambda (pair)
-                         (let ((fid (car pair))
-                               (lbl (cdr pair)))
-                           (egaf-market-ui--chip
-                            lbl :key (format "ff-%s" fid)
-                            :id (intern (format "mkt-ff-%s" fid))
-                            :st st :active (equal eff-flt fid)
-                            :height 20.0 :pad-x (if compact-w-p 4.5 6.0)
-                            :radius 3.5 :font-size 10.0
-                            :on-click (lambda (_e) (funcall set-flt fid)))))
-                       vis-ftabs)
-                      (when ovf-ftabs
-                        (list
-                         (egaf-box :id 'mkt-ff-more :width 19.0 :height 20.0 :radius 3.5
-                                   :flex-shrink 0.0 :align 'center :justify 'center :cursor 'hand
-                                   :hover (list :bg (egaf-style-get st :surface-hover))
-                                   :on-click
-                                   (lambda (ev)
-                                     (egaf-ui-popup-menu
-                                      fapp ev
-                                      (mapcar
-                                       (lambda (p)
-                                         (let ((fid (car p))
-                                               (fnm (cdr p)))
-                                           (list (if (equal eff-flt fid)
-                                                     (format "✓ %s" fnm)
-                                                   fnm)
-                                                 (lambda (_e) (funcall set-flt fid)))))
-                                       ovf-ftabs)))
-                           (egaf-text "⋯" :size 11.0
-                                      :color (egaf-style-get st :text-secondary)))))
-                      (list (egaf-spacer))
-                      (when (>= eff-vw 285.0)
-                        (list
-                         (egaf-text (format "%d只" (length disp-rows))
-                                    :size 9.5 :font nfont :flex-shrink 0.0
-                                    :color (egaf-style-get st :text-muted))))))
-                   ;; 4. Responsive Multi-Column Scrollable Watchlist with Live Tick Wash
-                   (egaf-ui-data-table
-                    :key (cond ((>= eff-vw 515.0) 'mkt-float-dt-xl)
-                               (wide-float-p 'mkt-float-dt-wide)
-                               (t 'mkt-float-dt))
-                    :id 'mkt-float-table :scroll-id 'mkt-float-scroll
-                    :flex 1.0 :row-height 30.0 :row-id :symbol :bind :selected-symbol
-                    :rows disp-rows
-                    :empty-title (if (eq eff-flt 'holdings)
-                                     "当前暂无持仓标的"
-                                   "该分组暂无自选标的")
-                    :row-bg
-                    (lambda (row _sel _idx _s)
-                      (when-let* ((fl (and flashes (assoc (plist-get row :symbol) flashes))))
-                        (let ((base (if (eq (nth 1 fl) 'up) up-col dn-col))
-                              (st-n (or (nth 2 fl) 1)))
-                          (egaf-color-alpha base (if (= st-n 2)
-                                                     (if dark-p 0.14 0.10)
-                                                   (if dark-p 0.06 0.04))))))
-                    :on-select (lambda (row _id _idx)
-                                 (let ((rsym (plist-get row :symbol)))
-                                   (egaf-set fapp :selected-symbol rsym)
-                                   (egaf-market-api-select-symbol app rsym)))
-                    :on-activate (lambda (row _id _idx)
-                                   (let ((rsym (plist-get row :symbol)))
-                                     (egaf-market-ui-set-view-mode 'workstation app)
-                                     (egaf-market-api-select-symbol app rsym)))
-                    :columns
-                    (append
-                     (when wide-float-p
-                       `((:key :symbol :title "代码" :width 60.0 :mono t
-                          :render
-                          ,(lambda (v _r _sel s)
-                             (egaf-box :width 'fill :height 28.0 :padding '(0 5)
-                                       :align 'start :justify 'center
-                               (egaf-text (egaf-market-ui--short-code v)
-                                          :size 10.2 :font nfont
-                                          :color (egaf-style-get s :text-muted) :ellipsis t))))))
-                     `((:key :name :title "标的" :width (:minmax ,name-min-w (:fr 1))
-                        :render
-                        ,(lambda (v _r is-sel s)
-                           (egaf-box :width 'fill :height 28.0
-                                     :padding (if compact-w-p '(0 4) '(0 6))
-                                     :align 'start :justify 'center
-                             (egaf-text (or v "—")
-                                        :size (if compact-w-p 11.0 11.5)
-                                        :weight (if is-sel 'bold 'medium)
-                                        :color (egaf-style-get s :text) :ellipsis t))))
-                       (:key :last :title "最新" :width ,px-col-w :align right :mono t
-                        :render
-                        ,(lambda (v r _sel _s)
-                           (egaf-box :width 'fill :height 28.0
-                                     :padding (if compact-w-p '(0 4) '(0 6))
-                                     :align 'end :justify 'center
-                             (egaf-text (egaf-market-ui--fmt-price v (plist-get r :decimals))
-                                        :size (if compact-w-p 10.5 11.0) :font nfont :weight 'medium
-                                        :color (egaf-market-ui--delta-color
-                                                fapp st (plist-get r :change_pct))))))
-                       (:key :change_pct :title "涨跌" :width ,pct-col-w :align right :mono t
-                        :render
-                        ,(lambda (v _r _sel _s)
-                           (egaf-box :width 'fill :height 28.0
-                                     :padding (if compact-w-p '(0 4) '(0 6))
-                                     :align 'end :justify 'center
-                             (egaf-text (egaf-market-ui--fmt-pct v)
-                                        :size (if compact-w-p 10.5 11.0) :font nfont :weight 'bold
-                                        :color (egaf-market-ui--delta-color fapp st v))))))
-                     (when (>= eff-vw 515.0)
-                       `((:key :turnover_pct :title "换手%" :width 62.0 :align right :mono t
-                          :render
-                          ,(lambda (v _r _sel s)
-                             (egaf-box :width 'fill :height 28.0 :padding '(0 5)
-                                       :align 'end :justify 'center
-                               (egaf-text (if (and (numberp v) (> v 0))
-                                              (format "%.2f%%" v)
-                                            "—")
-                                          :size 10.5 :font nfont
-                                          :color (egaf-style-get s :text-secondary)))))))))
-                   ;; 5. Restrained 24dp Single-Line Bottom Telemetry Strip (or 7dp clean pad when hidden)
-                   (if slot-on
-                       (let* ((open-slot-menu
-                               (lambda (ev)
-                                 (egaf-stop-propagation ev)
-                                 (egaf-ui-popup-menu
-                                  fapp ev
-                                  (mapcar
-                                   (lambda (pair)
-                                     (let ((sk (car pair))
-                                           (slbl (cdr pair)))
-                                       (list (if (eq bslot sk)
-                                                 (concat "✓ " slbl)
-                                               (concat "   " slbl))
-                                             (lambda (_e) (funcall set-slot sk)))))
-                                   '((pinned  . "底栏显示：持仓与钉选指标")
-                                     (radar   . "底栏显示：主力异动快讯")
-                                     (breadth . "底栏显示：两市涨跌与成交")
-                                     (none    . "隐藏浮窗底栏")))))))
-                         (egaf-hstack :id 'mkt-float-bottom-bar
-                                      :width 'fill :height 24.0 :padding '(0 8) :gap 6.0
-                                      :align 'center :overflow 'hidden :flex-shrink 0.0
+               (lambda (fapp st vw vh)
+                 (let* ((eff-vw (float (or vw 364.0)))
+                        (eff-vh (float (or vh 390.0)))
+                        (compact-w-p (< eff-vw 305.0))
+                        (btn-w (if compact-w-p 24.0 28.0))
+                        (btn-h (if compact-w-p 23.0 26.0))
+                        (nfont (egaf-market-ui--num-font st))
+                        (up-col (egaf-market-ui--up-color fapp st))
+                        (dn-col (egaf-market-ui--down-color fapp st))
+                        (all-bms (egaf-get fapp :benchmarks))
+                        (bm-limit (cond ((>= eff-vw 480.0) 3)
+                                        ((>= eff-vw 368.0) 2)
+                                        ((>= eff-vw 248.0) 1)
+                                        (t 0)))
+                        (bms (seq-take all-bms bm-limit))
+                        (cur-plc (egaf-get fapp :placement 'bottom-right))
+                        (raw-lay (or (egaf-get fapp :layout) '(hero watchlist)))
+                        (norm-tree (egaf-market-ui--normalize-float-layout raw-lay))
+                        (act-mods (egaf-market-ui--float-layout-modules norm-tree))
+                        (multi-mod-p (or (> (length act-mods) 2)
+                                         (egaf-market-ui--float-layout-horizontal-p norm-tree)))
+                        (dark-p (egaf-style-get st :dark))
+                        (frame-bdr (egaf-color-mix (egaf-style-get st :bg)
+                                                   (egaf-style-get st :text-muted)
+                                                   (if dark-p 0.58 0.46)))
+                        (ctx (list :app app
+                                   :fapp fapp
+                                   :st st
+                                   :nfont nfont
+                                   :up-col up-col
+                                   :dn-col dn-col
+                                   :module-count (length act-mods))))
+                   (egaf-zstack :width 'fill :height 'fill :bg frame-bdr
+                       (egaf-vstack :width 'fill :height 'fill :padding 1.5
+                                    :bg (egaf-style-get st :surface) :overflow 'hidden
+                         ;; 1. Draggable Title Bar (Compact Benchmarks + 4 Pure Icon Controls)
+                         (egaf-hstack :width 'fill :height 36.0
+                                      :padding (if compact-w-p '(0 6) '(0 8))
+                                      :gap (if compact-w-p 4.0 6.0)
+                                      :justify 'between :align 'center :flex-shrink 0.0
                                       :bg (egaf-style-get st :surface-chrome)
-                                      :border-top (list 1.0 (egaf-style-get st :border-subtle))
-                                      :on-context-menu open-slot-menu
-                           (pcase bslot
-                             ('radar
-                              (let ((r0 (car fradar)))
-                                (if r0
-                                    (let* ((rsym (plist-get r0 :symbol))
-                                           (rnm (or (plist-get r0 :name) rsym ""))
-                                           (rtag (or (plist-get r0 :tag) "异动"))
-                                           (rcol (if (plist-get r0 :bull) up-col dn-col)))
-                                      (list
-                                       (egaf-hstack :flex 1.0 :gap 5.0 :align 'center :cursor 'hand
-                                                    :overflow 'hidden
-                                                    :on-click (lambda (_e)
-                                                                (when rsym
-                                                                  (egaf-set fapp :selected-symbol rsym)
-                                                                  (egaf-market-api-select-symbol app rsym)))
-                                         (egaf-text (or (plist-get r0 :time) "")
-                                                    :size 9.2 :font nfont
-                                                    :color (egaf-style-get st :text-muted))
-                                         (egaf-text rnm :size 9.8 :weight 'medium
-                                                    :color (egaf-style-get st :text) :ellipsis t)
-                                         (egaf-text rtag :size 9.5 :weight 'bold :color rcol)
-                                         (egaf-text (or (plist-get r0 :detail) "")
-                                                    :size 9.2 :font nfont :color rcol :ellipsis t))))
-                                  (list
-                                   (egaf-text "主力异动同步中…（右键切换底栏内容）"
-                                              :size 9.5 :color (egaf-style-get st :text-muted)
-                                              :ellipsis t)))))
-                             ('breadth
-                              (let* ((up-n (or (plist-get fbr :up) 0))
-                                     (dn-n (or (plist-get fbr :down) 0))
-                                     (turn-yi (or (plist-get fbr :turnover_yi) 0)))
-                                (list
-                                 (egaf-text (format "▲%d" up-n) :size 9.8 :font nfont :color up-col)
-                                 (egaf-text (format "▼%d" dn-n) :size 9.8 :font nfont :color dn-col)
-                                 (egaf-spacer)
-                                 (when (> turn-yi 0)
-                                   (egaf-text (format "两市 %d亿" (round turn-yi))
-                                              :size 9.5 :font nfont
-                                              :color (egaf-style-get st :text-secondary))))))
-                             (_ ;; `'pinned' (default: real-holdings today PnL + pinned/extra tickers)
-                              (let* ((rh-cnt (or (plist-get real-h :count) 0))
-                                     (day-pnl (and (> rh-cnt 0) (plist-get real-h :today_pnl_cny)))
-                                     (pin-rows
-                                      (or (cl-loop
-                                           for ps in fpins
-                                           for pq = (or (cl-find ps fpin-qs :test #'equal
-                                                                 :key (lambda (r) (plist-get r :symbol)))
-                                                        (cl-find ps wl :test #'equal
-                                                                 :key (lambda (r) (plist-get r :symbol)))
-                                                        (cl-find ps all-bms :test #'equal
-                                                                 :key (lambda (r) (plist-get r :symbol))))
-                                           when pq collect pq)
-                                          (seq-take (nthcdr 2 all-bms) 2))))
-                                (append
-                                 (when (numberp day-pnl)
-                                   (list
-                                    (egaf-text "持仓" :size 9.5 :color (egaf-style-get st :text-muted))
-                                    (egaf-text (format "%s%s"
-                                                       (if (>= day-pnl 0) "+" "")
-                                                       (egaf-market-ui--fmt-compact day-pnl))
-                                               :size 9.8 :font nfont :weight 'bold
-                                               :color (egaf-market-ui--delta-color fapp st day-pnl))
-                                    (when pin-rows
-                                      (egaf-market-ui--meta-sep st 9.5))))
-                                 (if (consp pin-rows)
-                                     (cl-loop
-                                      for pr in (seq-take pin-rows 2)
-                                      for pi from 0
-                                      append
-                                      (let* ((psym (plist-get pr :symbol))
-                                             (pnm (replace-regexp-in-string
-                                                   "指数\\'" ""
-                                                   (or (plist-get pr :name) psym "")))
-                                             (ppct (plist-get pr :change_pct))
-                                             (pcol (egaf-market-ui--delta-color fapp st ppct)))
-                                        (append
-                                         (when (> pi 0)
-                                           (list (egaf-market-ui--meta-sep st 9.5)))
-                                         (list
-                                          (egaf-hstack :gap 3.0 :align 'center :cursor 'hand
-                                                       :on-click (lambda (_e)
-                                                                   (egaf-set fapp :selected-symbol psym)
-                                                                   (egaf-market-api-select-symbol app psym))
-                                            (egaf-text pnm :size 9.5
-                                                       :color (egaf-style-get st :text-secondary)
-                                                       :ellipsis t)
-                                            (egaf-text (egaf-market-ui--fmt-pct ppct)
-                                                       :size 9.5 :font nfont :weight 'bold
-                                                       :color pcol))))))
-                                   (unless (numberp day-pnl)
-                                     (list
-                                      (egaf-text "右键自选可钉选底栏指标 · 右键此处切换内容"
-                                                 :size 9.2 :color (egaf-style-get st :text-muted)
-                                                 :ellipsis t))))))))))
-                     (egaf-box :id 'mkt-float-bottom-pad
-                               :width 'fill :height 7.0 :margin-top -1.0 :flex-shrink 0.0
-                               :bg (egaf-style-get st :surface))))
-                   ;; 6. Unclipped clean perimeter frame border (zero corner glyphs; 8-edge resize via egaf-popup)
-                   (egaf-box :id 'mkt-float-border
-                             :width 'fill :height 'fill
-                             :border (list 1.5 frame-bdr)
-                             :pointer-events 'none))))))))
+                                      :border-bottom (list 1.0 (egaf-style-get st :border))
+                           (egaf-hstack :id 'mkt-float-drag-bar
+                                        :flex 1.0 :height 36.0 :gap 6.0 :align 'center
+                                        :overflow 'hidden :cursor 'hand
+                                        :tooltip "按住拖动浮窗到任意位置"
+                                        :on-drag
+                                        (lambda (ev)
+                                          (when-let* ((fpop egaf-market-ui--float-popup))
+                                            (let ((phase (plist-get ev :phase))
+                                                  (cf (egaf-popup-frame fpop)))
+                                              (pcase phase
+                                                ('start
+                                                 (setcar drag-box
+                                                         (list (float (or (plist-get ev :start-x)
+                                                                          (plist-get ev :x) 0.0))
+                                                               (float (or (plist-get ev :start-y)
+                                                                          (plist-get ev :y) 0.0)))))
+                                                ((or 'move 'end)
+                                                 (let* ((anc (or (car drag-box) '(0.0 0.0)))
+                                                        (sx0 (nth 0 anc))
+                                                        (sy0 (nth 1 anc))
+                                                        (cur-fpos (or (and cf (frame-live-p cf) (frame-position cf))
+                                                                      (and (consp (egaf-popup-placement fpop))
+                                                                           (egaf-popup-placement fpop))
+                                                                      '(40 . 40)))
+                                                        (sc (max 0.5 (egaf-scale (egaf-popup-parent-frame fpop)
+                                                                                 (egaf-app-scale-spec fapp))))
+                                                        (ex (plist-get ev :x))
+                                                        (ey (plist-get ev :y))
+                                                        (nx (if (numberp ex)
+                                                                (+ (car cur-fpos)
+                                                                   (round (* (- (float ex) sx0) sc)))
+                                                              (+ (car cur-fpos)
+                                                                 (round (* (float (or (plist-get ev :dx) 0.0)) sc)))))
+                                                        (ny (if (numberp ey)
+                                                                (+ (cdr cur-fpos)
+                                                                   (round (* (- (float ey) sy0) sc)))
+                                                              (+ (cdr cur-fpos)
+                                                                 (round (* (float (or (plist-get ev :dy) 0.0)) sc)))))
+                                                        (clamped (egaf-popup-move fpop nx ny)))
+                                                   (when (eq phase 'end)
+                                                     (setcar drag-box nil)
+                                                     (when clamped
+                                                       (egaf-set fapp :placement clamped)
+                                                       (when (egaf-live-p app)
+                                                         (egaf-set app :float-placement clamped)
+                                                         (egaf-market-api-save-settings-async app))))))))))
+                             (egaf-vector :width 7.0 :height 14.0 :view-box 'pixel
+                                          :flex-shrink 0.0 :pointer-events 'none
+                                          :render
+                                          (lambda (_w _h)
+                                            (let ((gc (egaf-style-get st :text-subtle))
+                                                  (dots nil))
+                                              (dolist (dy '(3.0 7.0 11.0))
+                                                (dolist (dx '(1.8 5.2))
+                                                  (push (list :circle :cx dx :cy dy :r 1.05 :fill gc) dots)))
+                                              dots)))
+                             (if bms
+                                 (mapcar
+                                  (lambda (bm)
+                                    (let ((bcol (egaf-market-ui--delta-color fapp st (plist-get bm :change_pct)))
+                                          (bsym (plist-get bm :symbol)))
+                                      (egaf-hstack :gap 3.0 :align 'center :cursor 'hand
+                                                   :on-click (lambda (_e)
+                                                               (egaf-market-api-select-symbol app bsym))
+                                        (egaf-text (replace-regexp-in-string
+                                                    "指数\\'" "" (or (plist-get bm :name) ""))
+                                                   :size 10.0 :color (egaf-style-get st :text-secondary)
+                                                   :ellipsis nil)
+                                        (egaf-text (egaf-market-ui--fmt-pct (plist-get bm :change_pct))
+                                                   :size 10.0 :font nfont :weight 'bold :color bcol
+                                                   :ellipsis nil))))
+                                  bms)
+                               (egaf-text "盯盘浮窗" :size 11.0 :weight 'bold
+                                          :color (egaf-style-get st :text) :ellipsis t)))
+                           ;; Right Action Buttons: Modules / Corner / Expand / Close
+                           (egaf-hstack :gap (if compact-w-p 3.0 4.0) :align 'center :flex-shrink 0.0
+                             (egaf-box :id 'mkt-float-modules :width btn-w :height btn-h :radius 5.0
+                                       :align 'center :justify 'center :cursor 'hand
+                                       :bg (egaf-style-get st :surface-2)
+                                       :border (list 1.0 (egaf-style-get st :border))
+                                       :hover (list :bg (egaf-style-get st :surface-hover)
+                                                    :border (list 1.0 (egaf-style-get st :border-strong)))
+                                       :tooltip "自由组合叠放模块与横竖布局"
+                                       :on-click (lambda (ev)
+                                                   (egaf-market-ui--float-open-modules-menu app fapp ev))
+                               (egaf-market-ui--float-header-icon
+                                'modules
+                                (egaf-style-get st :text-secondary)
+                                (if multi-mod-p
+                                    (egaf-style-get st :accent)
+                                  (egaf-style-get st :text-muted))))
+                             (egaf-box :id 'mkt-float-corner :width btn-w :height btn-h :radius 5.0
+                                       :align 'center :justify 'center :cursor 'hand
+                                       :bg (egaf-style-get st :surface-2)
+                                       :border (list 1.0 (egaf-style-get st :border))
+                                       :hover (list :bg (egaf-style-get st :surface-hover)
+                                                    :border (list 1.0 (egaf-style-get st :border-strong)))
+                                       :tooltip "四角停靠"
+                                       :on-click
+                                       (lambda (_e)
+                                         (let* ((order '(bottom-right top-right bottom-left top-left))
+                                                (cur (egaf-untracked (egaf-get fapp :placement)))
+                                                (pos (cl-position cur order))
+                                                (nxt (if pos
+                                                         (nth (mod (1+ pos) 4) order)
+                                                       'bottom-right)))
+                                           (egaf-set fapp :placement nxt)
+                                           (when (egaf-live-p app)
+                                             (egaf-set app :float-placement nxt)
+                                             (egaf-market-api-save-settings-async app))
+                                           (when (egaf-market-ui-float-active-p)
+                                             (let ((dims (egaf-market-ui--float-effective-dims fapp)))
+                                               (egaf-popup-resize
+                                                egaf-market-ui--float-popup
+                                                (car dims) (cdr dims) nxt)))))
+                               (egaf-market-ui--float-header-icon
+                                'corner
+                                (egaf-style-get st :text-secondary)
+                                (if (symbolp cur-plc)
+                                    (egaf-style-get st :accent)
+                                  (egaf-style-get st :text-muted))))
+                             (egaf-box :id 'mkt-float-expand :width btn-w :height btn-h :radius 5.0
+                                       :align 'center :justify 'center :cursor 'hand
+                                       :bg (egaf-style-get st :surface-2)
+                                       :border (list 1.0 (egaf-style-get st :border))
+                                       :hover (list :bg (egaf-style-get st :surface-hover)
+                                                    :border (list 1.0 (egaf-style-get st :border-strong)))
+                                       :tooltip "展开看盘"
+                                       :on-click (lambda (_e)
+                                                   (egaf-market-ui-set-view-mode 'workstation app))
+                               (egaf-market-ui--float-header-icon
+                                'expand (egaf-style-get st :text-secondary)))
+                             (egaf-box :id 'mkt-float-close :width btn-w :height btn-h :radius 5.0
+                                       :align 'center :justify 'center :cursor 'hand
+                                       :bg (egaf-style-get st :surface-2)
+                                       :border (list 1.0 (egaf-style-get st :border))
+                                       :hover (list :bg (egaf-style-get st :danger-soft)
+                                                    :border (list 1.0 (egaf-style-get st :danger)))
+                                       :tooltip "关闭浮窗"
+                                       :on-click (lambda (_e)
+                                                   (egaf-market-ui-set-view-mode 'closed app))
+                               (egaf-market-ui--float-header-icon
+                                'close (egaf-style-get st :text-secondary)))))
+                         ;; 2. Composable Vertical & Horizontal Module Tree
+                         (egaf-market-ui--render-float-tree
+                          norm-tree ctx (- eff-vw 3.0) (- eff-vh 46.0))
+                         ;; 3. 7dp Bottom Breathing Pad
+                         (egaf-box :id 'mkt-float-bottom-pad
+                                   :width 'fill :height 7.0 :margin-top -1.0 :flex-shrink 0.0
+                                   :bg (egaf-style-get st :surface)))
+                       ;; 4. Clean Perimeter Frame Border (8-edge OS resize via egaf-popup)
+                       (egaf-box :id 'mkt-float-border
+                                 :width 'fill :height 'fill
+                                 :border (list 1.5 frame-bdr)
+                                 :pointer-events 'none))))))))
       (setq egaf-market-ui--float-popup pop)
       (egaf-batch
         (egaf-set app :float-open t)

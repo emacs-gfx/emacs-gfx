@@ -435,6 +435,7 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 (should (eq (egaf-get app :color-scheme) 'intl))
                 (click-id 'mkt-set-font-wenkai)
                 (should (eq (egaf-get app :font-preset) 'wenkai))
+                (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-bm-sh000688)
                 (click-id 'mkt-set-bm-sh000688)
                 (should (member "sh000688" (egaf-get app :benchmark-symbols)))
                 (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-cnt-140)
@@ -485,11 +486,12 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                     (should (>= (nth 2 r-f5) 480.0)))
                   (click-id 'mkt-nbot-watch)))
             (ignore-errors (egaf-popup-destroy 'egaf-market-omnibox))
+            (egaf-market-api-reset-all-preferences)
             (when (buffer-live-p buf)
               (kill-buffer buf))))))))
 
 (ert-deftest egaf-market-test-settings-json-persistence ()
-  "Verify interactive Settings page persists `settings.json' across restarts."
+  "Verify interactive Settings page syncs Elisp `defcustom's with zero `settings.json'."
   (let* ((egfx-default-backend 'mock)
          (egaf-motion-enabled nil)
          (tmp-dir (make-temp-file "egaf-market-settings-test-" t))
@@ -507,7 +509,14 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (egaf-app-click app1 'mkt-set-font-pragmata)
                   (egaf-app-click app1 'mkt-set-bm-sh000688)
                   (egaf-app-click app1 'mkt-set-cnt-140)
-                  (should (file-exists-p (expand-file-name "settings.json" tmp-dir))))
+                  (should-not (file-exists-p (expand-file-name "settings.json" tmp-dir)))
+                  (should (eq egaf-market-color-scheme 'intl))
+                  (should (eq egaf-market-font-preset 'pragmata))
+                  (should (member "sh000688" egaf-market-benchmark-symbols))
+                  (should (= egaf-market-chart-bars 140))
+                  (let ((snippet (egaf-market-format-elisp-config 'use-package)))
+                    (should (string-match-p "egaf-market-color-scheme 'intl" snippet))
+                    (should (string-match-p "egaf-market-chart-bars 140" snippet))))
               (when (buffer-live-p buf1) (kill-buffer buf1))))
           ;; Verify `0 ms` cold-boot `snapshot.json' was written on unmount and round-trips losslessly!
           (should (file-exists-p (expand-file-name "snapshot.json" tmp-dir)))
@@ -515,7 +524,7 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
             (should (equal (plist-get snap :selected_symbol) "sh601899"))
             (should (consp (plist-get snap :watchlist)))
             (should (consp (plist-get (plist-get snap :kline) :bars))))
-          ;; Cold-open a brand new `egaf-market' instance and verify hydration!
+          ;; Cold-open a brand new `egaf-market' instance and verify hydration from Elisp `defcustom's!
           (let* ((buf2 (egaf-market))
                  (app2 (and buf2 (egaf-buffer-app buf2))))
             (unwind-protect
@@ -528,6 +537,7 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (should (= (egaf-get app2 :chart-count) 140))
                   (should (= (egaf-get app2 :default-chart-count) 140)))
               (when (buffer-live-p buf2) (kill-buffer buf2)))))
+      (egaf-market-api-reset-all-preferences)
       (ignore-errors (delete-directory tmp-dir t)))))
 
 (ert-deftest egaf-market-test-docked-sidebar ()
@@ -2592,13 +2602,15 @@ process.stdout.write(JSON.stringify({
               (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
                 (should-not (egaf-headless-p fapp))
                 (egaf-refresh fapp)
-                (let ((bar-r (egaf-layout-rect fapp 'mkt-float-bottom-bar))
+                (let ((pad-r (egaf-layout-rect fapp 'mkt-float-bottom-pad))
+                      (mod-r (egaf-layout-rect fapp 'mkt-float-modules))
                       (bdr-r (egaf-layout-rect fapp 'mkt-float-border))
                       (tbl-r (egaf-layout-rect fapp 'mkt-float-table)))
-                  (should bar-r)
+                  (should pad-r)
+                  (should mod-r)
                   (should bdr-r)
                   (should tbl-r)
-                  (should (= (round (nth 3 bar-r)) 24))
+                  (should (= (round (nth 3 pad-r)) 7))
                   ;; Content strips inset by 1.5dp inside outer elevation border
                   (should (> (nth 0 tbl-r) 1.0))))
               ;; Second `egaf-market-float' toggles cleanly to `'closed'
@@ -2775,6 +2787,7 @@ process.stdout.write(JSON.stringify({
             (egaf-app-click app 'mkt-set-ai-test)
             (egaf-refresh app)
             (should (plist-get (egaf-get app :ai-test-result) :ok)))
+        (egaf-market-api-reset-all-preferences)
         (when (egaf-live-p app) (egaf-unmount app))
         (when (buffer-live-p buf) (kill-buffer buf)))))
 
@@ -3011,6 +3024,7 @@ process.stdout.write(JSON.stringify({
             (egaf-app-click app 'mkt-set-airisk-20)
             (should (< (abs (- (egaf-get app :ai-risk-pct) 2.0)) 0.01))
             (should (null (egaf-layout-audit app))))
+        (egaf-market-api-reset-all-preferences)
         (when (egaf-live-p app) (egaf-unmount app))
         (when (buffer-live-p buf) (kill-buffer buf)))))
 
@@ -3312,10 +3326,13 @@ process.stdout.write(JSON.stringify({
                     ;; 2. Open Settings via real pointer click and set free UI scale:
                     ;;    preset 125% -> +5% (130%) -> custom typed "118%" + Apply.
                     (click-id 'mkt-btn-settings)
+                    (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-zoom-125)
                     (click-id 'mkt-set-zoom-125)
                     (should (< (abs (- (egaf-app-effective-scale app) 1.25)) 1e-4))
+                    (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-zoom-in)
                     (click-id 'mkt-set-zoom-in)
                     (should (< (abs (- (egaf-app-effective-scale app) 1.30)) 1e-4))
+                    (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-zoom-input)
                     (click-id 'mkt-set-zoom-input)
                     (egaf-dispatch-key app "C-a")
                     (egaf-dispatch-key app "C-k")
@@ -3323,8 +3340,7 @@ process.stdout.write(JSON.stringify({
                       (egaf-editable-type app 'mkt-set-zoom-input (char-to-string ch)))
                     (click-id 'mkt-set-zoom-apply)
                     (should (< (abs (- (egaf-app-effective-scale app) 1.18)) 1e-4))
-                    (let ((saved (egaf-market-api-load-settings)))
-                      (should (< (abs (- (plist-get saved :ui_scale) 1.18)) 1e-4)))
+                    (should (< (abs (- egaf-market-ui-scale 1.18)) 1e-4))
                     ;; 3. Open Float companion and verify it inherits 1.18x scale and drags.
                     (egaf-popup-destroy 'egaf-market-float)
                     (let ((fdown nil)
@@ -3364,6 +3380,7 @@ process.stdout.write(JSON.stringify({
                   (should (< (abs (- (egaf-app-effective-scale app2) 1.18)) 1e-4))
                 (when (egaf-live-p app2) (egaf-unmount app2))
                 (when (buffer-live-p buf2) (kill-buffer buf2))))))
+      (egaf-market-api-reset-all-preferences)
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
@@ -3423,7 +3440,7 @@ process.stdout.write(JSON.stringify({
                     (should (= (length (egaf-get app :kline-bars)) 256))
                     (should (equal (plist-get (car (egaf-get app :kline-bars)) :day) "09:15"))
                     (should (equal (plist-get (nth 15 (egaf-get app :kline-bars)) :day) "09:30"))
-                    (should (equal (plist-get (egaf-market-api-load-settings) :show_auction) "on"))
+                    (should (eq egaf-market-show-auction t))
 
                     ;; 3. Doom-harmonious `mode-line' segment + hierarchical submenu.
                     (egaf-set app :real-holdings
@@ -3906,13 +3923,20 @@ closeAllDbs();\n"
                     (egaf-market-ui-open-float app)
                     (should (egaf-market-ui-float-active-p))
                     (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
-                      (should (egaf-layout-rect fapp 'mkt-float-bottom-bar))
+                      (should (egaf-layout-rect fapp 'mkt-float-modules))
+                      (should (egaf-layout-rect fapp 'mkt-float-mod-hero))
                       (should-not (egaf-layout-rect fapp 'mkt-float-resize-grip))
+                      ;; Enable 9-bucket breadth module inside composable float and audit layout
+                      (egaf-market-ui--apply-float-layout app '(hero breadth watchlist))
+                      (egaf-refresh fapp)
+                      (should (egaf-layout-rect fapp 'mkt-float-mod-breadth))
+                      (should (egaf-layout-rect fapp 'mkt-float-breadth-vec))
                       ;; 8-direction invisible edge/corner resize handles exist on popup frame
                       (dolist (dir '(n s w e nw ne sw se))
                         (should (egaf-layout-rect fapp (intern (format "egaf-popup-resize-%s" dir)))))
                       (should (null (egaf-layout-audit fapp)))
                       (egaf-market-ui-close-float app))))
+              (egaf-market-api-reset-all-preferences)
               (egaf-market-ui-close-float)
               (when (buffer-live-p buf) (kill-buffer buf)))))
       (egaf-db-close-all)
@@ -4218,8 +4242,9 @@ process.stdout.write(JSON.stringify({
               ;; Top Hero DOM text nodes NO LONGER contain `"换手率"` or `"总市值"`:
               (should-not (member "换手率" all-tx))
               (should-not (member "总市值" all-tx))
-              ;; Persist & reload check for `:hero_layout`:
+              ;; Persist & reload check for `:hero-layout`:
               (should (eq (plist-get (egaf-market--initial-state) :hero-layout) 'sidebar)))))
+      (egaf-market-api-reset-all-preferences)
       (when (buffer-live-p buf) (kill-buffer buf))
       (ignore-errors (delete-directory tmp-dir t)))))
 
@@ -4342,15 +4367,15 @@ process.stdout.write(JSON.stringify({
           (should (eq (egaf-get app :watch-dock) 'left))
           (egaf-refresh app)
 
-          ;; 3. Streamlined `Float' mini-window: 8-way invisible frame resize + single-line 24dp bottom bar
+          ;; 3. Composable `Float' mini-window: 8-way invisible frame resize + free module stacking
           (egaf-market-ui-set-view-mode 'float app)
           (should (egaf-market-ui-float-active-p))
           (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
             (should (egaf-live-p fapp))
             (egaf-refresh fapp)
             (should-not (egaf-layout-rect fapp 'mkt-float-resize-grip))
-            (should-not (egaf-layout-rect fapp 'mkt-float-breadth-card))
-            (should (egaf-layout-rect fapp 'mkt-float-bottom-bar))
+            (should (egaf-layout-rect fapp 'mkt-float-modules))
+            (should (egaf-layout-rect fapp 'mkt-float-bottom-pad))
             (dolist (dir '(n s w e nw ne sw se))
               (should (egaf-layout-rect fapp (intern (format "egaf-popup-resize-%s" dir)))))
             ;; Responsive resize across compact (255x230), standard (364x390), and wide (530x460):
@@ -4362,12 +4387,13 @@ process.stdout.write(JSON.stringify({
             (let ((txs-wide (funcall lbox-texts (egaf-app-lbox fapp))))
               (should (member "代码" txs-wide))
               (should (member "换手%" txs-wide)))
-            ;; Persist custom Float size & bottom slot mode
+            ;; Persist custom Float size & composable layout in Elisp `defcustom's
             (egaf-set app :float-size '(412 . 468))
-            (egaf-set app :float-bottom-slot 'radar)
+            (egaf-set app :float-layout '(hero breadth watchlist))
             (egaf-market-api-save-settings app)
             (should (equal (plist-get (egaf-market--initial-state) :float-size) '(412 . 468)))
-            (should (eq (plist-get (egaf-market--initial-state) :float-bottom-slot) 'radar))
+            (should (equal (plist-get (egaf-market--initial-state) :float-layout)
+                           '(hero breadth watchlist)))
             (funcall click-on fapp 'mkt-float-expand))
           (should-not (egaf-market-ui-float-active-p))
 
@@ -4477,6 +4503,7 @@ process.stdout.write(JSON.stringify({
             ;; Invoke pattern alert registration & verify alerts added:
             (funcall click-on app 'mkt-scr-pat-push)
             (should (consp (egaf-get app :alerts)))))
+      (egaf-market-api-reset-all-preferences)
       (ignore-errors (egaf-market-ui-close-float))
       (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
       (when (buffer-live-p buf) (kill-buffer buf))
@@ -4681,6 +4708,221 @@ process.stdout.write(JSON.stringify({
                 (should (numberp (plist-get (car (last (plist-get kl-w :bars))) :macd_hist))))))
         (egaf-db-close-all)
         (ignore-errors (delete-directory tmp-dir t))))))
+
+(ert-deftest egaf-market-test-elisp-ssot-composable-float-hover-overflow-and-scroll-wrap ()
+  "Verify Elisp `defcustom' SSOT bi-directional sync, composable `:vstack'/`:hstack' float + custom modules, red/green `+N' hover overflow, and `:scroll-wrap'."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-ssot-suite-" t))
+         (egaf-market-state-dir tmp-dir)
+         (egaf-market-sync-directory nil)
+         (egaf-market-persist-in-mock t)
+         (egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf nil)
+         (app nil))
+    (egaf-market-api-reset-all-preferences)
+    (unwind-protect
+        (save-window-excursion
+          (setq buf (egaf-market)
+                app (and buf (egaf-buffer-app buf)))
+          (should (egaf-live-p app))
+          (egfx-configure (egaf-canvas-of app) :width 1280 :height 860)
+          (egaf-refresh app)
+
+          (cl-labels ((click-on (target-app id)
+                        (let ((r (egaf-layout-rect target-app id))
+                              (cv (egaf-canvas-of target-app))
+                              (sc (egaf-app-effective-scale target-app)))
+                          (should r)
+                          (let ((cx (* sc (+ (nth 0 r) (* 0.5 (nth 2 r)))))
+                                (cy (* sc (+ (nth 1 r) (* 0.5 (nth 3 r))))))
+                            (egfx--canvas-handle-event cv nil (list :type 'pointer-down :button 'left :x cx :y cy))
+                            (egfx--canvas-handle-event cv nil (list :type 'pointer-up :button 'left :x cx :y cy :clicks 1))
+                            (egaf-refresh target-app))))
+                      (move-to (target-app id)
+                        (let ((r (egaf-layout-rect target-app id))
+                              (cv (egaf-canvas-of target-app))
+                              (sc (egaf-app-effective-scale target-app)))
+                          (should r)
+                          (let ((cx (* sc (+ (nth 0 r) (* 0.5 (nth 2 r)))))
+                                (cy (* sc (+ (nth 1 r) (* 0.5 (nth 3 r))))))
+                            (egfx--canvas-handle-event cv nil (list :type 'pointer-move :x cx :y cy))
+                            (egaf-refresh target-app))))
+                      (find-lbox (root id)
+                        (let ((found nil))
+                          (cl-labels ((walk (lb)
+                                        (when (and (null found) (egaf-lbox-p lb))
+                                          (when (eq (egaf-lbox-id lb) id)
+                                            (setq found lb))
+                                          (dolist (ch (egaf-lbox-children lb)) (walk ch)))))
+                            (walk root))
+                          found)))
+
+            ;; 1. Bi-directional Elisp `defcustom' <-> Visual Settings page + 1-click Elisp export
+            (should-not egaf-market-hover-open-overflow)
+            (should-not egaf-market-scroll-wrap)
+            (click-on app 'mkt-btn-settings)
+            (should (eq (egaf-get app :tab) 'settings))
+            (should (egaf-layout-rect app 'mkt-sec-elisp))
+            (should (egaf-layout-rect app 'mkt-set-elisp-preview))
+            (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-hover-ovf)
+            (click-on app 'mkt-set-hover-ovf)
+            (should (eq egaf-market-hover-open-overflow t))
+            (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-scroll-wrap)
+            (click-on app 'mkt-set-scroll-wrap)
+            (should (eq egaf-market-scroll-wrap t))
+            (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-copy-use-package)
+            (click-on app 'mkt-set-copy-use-package)
+            (let ((up-clip (current-kill 0 t)))
+              (should (string-match-p "(use-package egaf-market" up-clip))
+              (should (string-match-p "(egaf-market-hover-open-overflow t)" up-clip))
+              (should (string-match-p "(egaf-market-scroll-wrap t)" up-clip)))
+            (click-on app 'mkt-set-copy-setq)
+            (let ((sq-clip (current-kill 0 t)))
+              (should (string-match-p "(setq egaf-market-hover-open-overflow t" sq-clip))
+              (should (string-match-p "egaf-market-scroll-wrap t)" sq-clip)))
+            (should-not (file-exists-p (expand-file-name "settings.json" tmp-dir)))
+
+            ;; External Elisp `setq' immediately updates live mounted `app' via `add-variable-watcher'!
+            (setq egaf-market-color-scheme 'intl)
+            (should (eq (egaf-get app :color-scheme) 'intl))
+            (setq egaf-market-color-scheme 'cn)
+            (should (eq (egaf-get app :color-scheme) 'cn))
+            (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-done)
+            (click-on app 'mkt-set-done)
+            (should (eq (egaf-get app :tab) 'terminal))
+
+            ;; 2. Semantic Red/Green `+N' Overflow Popover + Opt-In Hover-to-Open
+            ;; Dismiss copy toast and shrink width to 640px so benchmark bar overflows into `mkt-bm-more'
+            (egaf-overlay-clear app :toast)
+            (egfx-configure (egaf-canvas-of app) :width 640 :height 760)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-bm-more))
+            ;; 2a. With `egaf-market-hover-open-overflow = nil', hovering `mkt-bm-more' does NOT open `:popup'
+            (setq egaf-market-hover-open-overflow nil)
+            (should-not (egaf-get app :hover-open-overflow))
+            (egaf-market-ui--close-quote-overflow-popover app)
+            (move-to app 'mkt-bm-more)
+            (should-not (assq :popup (egaf-app-overlays app)))
+            ;; Clicking `mkt-bm-more' opens `mkt-ovf-card' with semantic red/green colors!
+            (click-on app 'mkt-bm-more)
+            (should (assq :popup (egaf-app-overlays app)))
+            (should (egaf-layout-rect app 'mkt-ovf-card))
+            (let* ((st (egaf-app-style app))
+                   (up-c (egaf-market-ui--up-color app st))
+                   (dn-c (egaf-market-ui--down-color app st))
+                   (px0-lb (find-lbox (egaf-app-lbox app) 'mkt-ovf-px-0))
+                   (seen-colors nil))
+              (should px0-lb)
+              (cl-loop for i from 0 below 6
+                       for lb = (find-lbox (egaf-app-lbox app)
+                                           (intern (format "mkt-ovf-pct-%d" i)))
+                       while lb
+                       do (push (plist-get (egaf-node-props (egaf-lbox-node lb)) :color)
+                                seen-colors))
+              ;; Overflow benchmarks contain positive & negative items rendered in directional red/green
+              (should (or (member up-c seen-colors) (member dn-c seen-colors)))
+              (should-not (cl-every (lambda (c) (equal c (plist-get st :text))) seen-colors)))
+            (egaf-market-ui--close-quote-overflow-popover app)
+            (egaf-refresh app)
+            (should-not (assq :popup (egaf-app-overlays app)))
+            ;; 2b. Enable `egaf-market-hover-open-overflow = t': hover alone opens `mkt-ovf-card'!
+            (setq egaf-market-hover-open-overflow t)
+            (should (eq (egaf-get app :hover-open-overflow) t))
+            (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                       '(:type pointer-move :x 12.0 :y 220.0))
+            (egaf-refresh app)
+            (move-to app 'mkt-bm-more)
+            (should (assq :popup (egaf-app-overlays app)))
+            (should (egaf-layout-rect app 'mkt-ovf-card))
+            (egaf-market-ui--close-quote-overflow-popover app)
+
+            ;; 3. Opt-In Circular Table Scroll Wrap (`egaf-market-scroll-wrap')
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 340)
+            (egaf-refresh app)
+            (let* ((wl (egaf-get app :watchlist))
+                   (first-sym (plist-get (car wl) :symbol))
+                   (last-sym (plist-get (car (last wl)) :symbol)))
+              (should (> (length wl) 4))
+              ;; 3a. When `egaf-market-scroll-wrap = nil', stepping past last row clamps at last row
+              (setq egaf-market-scroll-wrap nil)
+              (egaf-set app :selected-symbol last-sym)
+              (egaf-market-ui-step-list app 1)
+              (should (equal (egaf-get app :selected-symbol) last-sym))
+              ;; 3b. When `egaf-market-scroll-wrap = t', stepping past last row wraps to row 0,
+              ;;     and stepping -1 from row 0 wraps back to last row!
+              (setq egaf-market-scroll-wrap t)
+              (egaf-market-ui-step-list app 1)
+              (should (equal (egaf-get app :selected-symbol) first-sym))
+              (egaf-market-ui-step-list app -1)
+              (should (equal (egaf-get app :selected-symbol) last-sym))
+              ;; Wheel wrap-around at scroll bottom edge:
+              (let* ((wr (egaf-layout-rect app 'mkt-watch-table))
+                     (cv (egaf-canvas-of app))
+                     (wx (+ (nth 0 wr) 60.0))
+                     (wy (+ (nth 1 wr) 60.0)))
+                (egaf-scroll-to app 'mkt-watch-scroll 1e9)
+                (egaf-refresh app)
+                (let ((bot-sy (cdr (egaf-scroll-offset app 'mkt-watch-scroll))))
+                  (should (> bot-sy 10.0))
+                  ;; Discrete wheel down (`:dy -1.0' -> `step-y +36') at bottom wraps to 0.0,
+                  ;; and discrete wheel up (`:dy +1.0' -> `step-y -36') at 0.0 wraps back to bottom!
+                  (egfx--canvas-handle-event cv nil (list :type 'wheel :x wx :y wy :dx 0.0 :dy -1.0))
+                  (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5))
+                  (egfx--canvas-handle-event cv nil (list :type 'wheel :x wx :y wy :dx 0.0 :dy 1.0))
+                  (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
+                  ;; Trackpad precise wheel (`:code 1') clamps during inertia fling, then wraps after 0.14s pause!
+                  (puthash 'mkt-watch-scroll (float-time) egaf--scroll-edge-times)
+                  (egfx--canvas-handle-event cv nil (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -24.0))
+                  (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
+                  (puthash 'mkt-watch-scroll (- (float-time) 0.25) egaf--scroll-edge-times)
+                  (egfx--canvas-handle-event cv nil (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -24.0))
+                  (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5)))))
+
+            ;; 4. Composable Vertical & Horizontal `egaf-market-float' + Custom User Module
+            (egaf-market-register-float-module
+             'quant-alpha
+             :title "量化Alpha信号"
+             :min-height 68.0
+             :render (lambda (_fapp st _vw _vh)
+                       (egaf-hstack :id 'mkt-custom-quant-body
+                                    :width 'fill :padding '(4 10) :justify 'between :align 'center
+                         (egaf-text "多因子共振评分" :size 10.5
+                                    :color (egaf-style-get st :text-secondary))
+                         (egaf-text "88.5 Strong" :size 11.0 :weight 'bold
+                                    :color (egaf-style-get st :accent)))))
+            ;; 4a. Vertical 6-module stack
+            (setq egaf-market-float-layout '(hero breadth watchlist radar holdings quant-alpha))
+            (egaf-market-ui-set-view-mode 'float app)
+            (should (egaf-market-ui-float-active-p))
+            (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
+              (should (egaf-live-p fapp))
+              (egaf-refresh fapp)
+              (dolist (mid '(mkt-float-mod-hero mkt-float-mod-breadth mkt-float-breadth-vec
+                             mkt-float-mod-watchlist mkt-float-mod-radar
+                             mkt-float-mod-holdings mkt-float-mod-quant-alpha
+                             mkt-custom-quant-body))
+                (should (egaf-layout-rect fapp mid)))
+              (should (null (egaf-layout-audit fapp)))
+              ;; 4b. Switch live to 2-column horizontal + vertical tree (`:hstack' of two `:vstack's)!
+              (setq egaf-market-float-layout
+                    '(:hstack (:vstack hero breadth holdings)
+                              (:vstack watchlist radar quant-alpha)))
+              (egaf-refresh fapp)
+              (let ((c0 (egaf-layout-rect fapp 'mkt-float-col-0))
+                    (c1 (egaf-layout-rect fapp 'mkt-float-col-1)))
+                (should (and c0 c1))
+                (should (> (nth 0 c1) (+ (nth 0 c0) 200.0))))
+              (should (null (egaf-layout-audit fapp)))
+              (egaf-market-ui-set-view-mode 'workstation app))
+            (should-not (egaf-market-ui-float-active-p))))
+      (setq egaf-market--custom-float-modules
+            (assq-delete-all 'quant-alpha egaf-market--custom-float-modules))
+      (egaf-market-api-reset-all-preferences)
+      (ignore-errors (egaf-market-ui-close-float))
+      (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
 
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here
