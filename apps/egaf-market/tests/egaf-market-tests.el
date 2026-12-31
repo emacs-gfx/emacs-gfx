@@ -164,8 +164,9 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (let ((before-disc (egaf-get app :chart-count)))
                     (funcall cap-wheel (list :type 'wheel :code 0 :x kx :y ky :dx 0.0 :dy 4.0))
                     (should (< (egaf-get app :chart-count) before-disc)))
-                  ;; Double-click resets both pan offset and zoom level!
-                  (funcall cap-dclick (list :type 'double-click :x kx :y ky :clicks 2))
+                  ;; Double-click on price axis / subchart resets pan & zoom, while double-click on a 1D candle opens historical intraday replay!
+                  (funcall cap-dclick (list :type 'double-click :x (- (+ (nth 0 kr) (nth 2 kr)) 8.0) :y ky
+                                            :local-x (- (nth 2 kr) 8.0) :local-y (- ky (nth 1 kr)) :clicks 2))
                   (should (= (egaf-get app :chart-offset) 0))
                   (should (= (egaf-get app :chart-count) 90))
                   ;; Right-side CYQ Chip Distribution Profile (`[筹码]')
@@ -431,6 +432,7 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 (click-id 'mkt-btn-settings)
                 (should (eq (egaf-get app :tab) 'settings))
                 (should (egaf-layout-rect app 'mkt-settings-scroll))
+                (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-cs-intl)
                 (click-id 'mkt-set-cs-intl)
                 (should (eq (egaf-get app :color-scheme) 'intl))
                 (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-font-wenkai)
@@ -4925,44 +4927,160 @@ process.stdout.write(JSON.stringify({
                     (should (>= sy 0.0))
                     (should (< sy (* 35.0 n-wl)))))))
 
-            ;; 3e. Opt-In Hover-to-Select Stock (`egaf-market-hover-select-symbol')
+            ;; 3e. Dual-Track Hover: `Shift + Hover' Switch (Stay vs Revert), Unshifted `preview' Card & Direct Mode
             (egfx-configure (egaf-canvas-of app) :width 1280 :height 860)
             (egaf-scroll-to app 'mkt-watch-scroll 0.0)
             (egaf-refresh app)
             (let* ((wl (egaf-get app :watchlist))
                    (sym0 (plist-get (nth 0 wl) :symbol))
-                   (sym2 (plist-get (nth 2 wl) :symbol)))
-              ;; Default/disabled `nil': hovering watchlist row or benchmark does NOT switch stock
-              (setq egaf-market-hover-select-symbol nil)
+                   (sym1 (plist-get (nth 1 wl) :symbol))
+                   (sym2 (plist-get (nth 2 wl) :symbol))
+                   (move-with-mods
+                    (lambda (target-app id mods)
+                      (let ((r (egaf-layout-rect target-app id)))
+                        (should r)
+                        (egfx--canvas-handle-event
+                         (egaf-canvas-of target-app) nil
+                         (list :type 'pointer-move
+                               :x (+ (nth 0 r) (* 0.5 (nth 2 r)))
+                               :y (+ (nth 1 r) (* 0.5 (nth 3 r)))
+                               :modifiers mods))
+                        (egaf-refresh target-app)))))
+              ;; (i) Default `egaf-market-hover-select-symbol = nil': unshifted hover never mutates `:selected-symbol'
+              (setq egaf-market-hover-select-symbol nil
+                    egaf-market-shift-hover-select t
+                    egaf-market-shift-hover-revert nil)
               (egaf-set app :selected-symbol sym0)
               (egaf-refresh app)
               (move-to app 'mkt-watch-table-row-2)
-              (sleep-for 0.13)
+              (sleep-for 0.16)
               (should (equal (egaf-get app :selected-symbol) sym0))
-              ;; Move pointer off row 2, enable `egaf-market-hover-select-symbol = t'
+              ;; (ii) Holding `Shift' (`:modifiers (shift)') switches immediately & stays on release (`revert = nil')
+              (funcall move-with-mods app 'mkt-watch-table-row-2 '(shift))
+              (should (equal (egaf-get app :selected-symbol) sym2))
+              (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                         '(:type pointer-move :x 640.0 :y 420.0 :modifiers nil))
+              (egaf-refresh app)
+              (should (equal (egaf-get app :selected-symbol) sym2))
+              ;; `Shift + hover' also works on top benchmark chip, while unshifted hover on top bar never misfires:
+              (funcall move-with-mods app 'mkt-bm-sh000001 '(shift))
+              (should (equal (egaf-get app :selected-symbol) "sh000001"))
+              ;; (iii) `egaf-market-shift-hover-revert = t': releasing `Shift' without click reverts to anchor `sym0'!
+              (egaf-market-api-select-symbol app sym0)
+              (egaf-refresh app)
+              (setq egaf-market-shift-hover-revert t)
+              (should (eq (egaf-get app :shift-hover-revert) t))
+              (funcall move-with-mods app 'mkt-watch-table-row-1 '(shift))
+              (should (equal (egaf-get app :selected-symbol) sym1))
+              (should (equal (egaf-get app :shift-origin-symbol) sym0))
+              (should (egaf-layout-rect app 'mkt-hero-shift-hint))
+              ;; Release `Shift' (`:modifiers nil') without clicking -> snaps right back to `sym0'!
+              (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                         '(:type pointer-move :x 640.0 :y 420.0 :modifiers nil))
+              (egaf-refresh app)
+              (should (equal (egaf-get app :selected-symbol) sym0))
+              (should-not (egaf-get app :shift-origin-symbol))
+              ;; Now `Shift + hover' onto row 2 AND click -> locks `sym2' even after releasing `Shift'!
+              (funcall move-with-mods app 'mkt-watch-table-row-2 '(shift))
+              (should (equal (egaf-get app :selected-symbol) sym2))
+              (click-on app 'mkt-watch-table-row-2)
+              (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                         '(:type pointer-move :x 640.0 :y 420.0 :modifiers nil))
+              (egaf-refresh app)
+              (should (equal (egaf-get app :selected-symbol) sym2))
+              (setq egaf-market-shift-hover-revert nil)
+              ;; (iv) Unshifted `'preview' Floating Mini-Chart & Quick-Action Card (zero main-chart mutation!)
+              (egaf-market-api-select-symbol app sym0 "1D")
+              (setq egaf-market-hover-select-symbol 'preview)
+              (should (eq (egaf-get app :hover-select-symbol) 'preview))
+              (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                         '(:type pointer-move :x 640.0 :y 420.0 :modifiers nil))
+              (egaf-refresh app)
+              (move-to app 'mkt-watch-table-row-2)
+              (sleep-for 0.19)
+              (egaf-refresh app)
+              ;; Main chart remains untouched on `sym0' while `#mkt-hover-preview-card' opens for `sym2'!
+              (should (equal (egaf-get app :selected-symbol) sym0))
+              (should (equal (egaf-get app :hover-preview-sym) sym2))
+              (dolist (hid '(mkt-hover-preview-card mkt-hprev-pin mkt-hprev-alert
+                             mkt-hprev-fav mkt-hprev-more mkt-hprev-tf-1d
+                             mkt-hprev-tf-1D mkt-hprev-tf-1W mkt-hprev-open mkt-hprev-chart))
+                (should (egaf-layout-rect app hid)))
+              ;; Switching mini-chart timeframe to `周K' (`1W') inside card leaves main chart untouched:
+              (click-on app 'mkt-hprev-tf-1W)
+              (should (equal (egaf-get app :hover-preview-period) "1W"))
+              (should (equal (egaf-get app :selected-symbol) sym0))
+              (should (equal (egaf-get app :period) "1D"))
+              ;; Clicking `主图打开 ›' (`mkt-hprev-open') opens `(sym2, "1W")' in main chart & closes card:
+              (click-on app 'mkt-hprev-open)
+              (should (equal (egaf-get app :selected-symbol) sym2))
+              (should (equal (egaf-get app :period) "1W"))
+              (should-not (egaf-get app :hover-preview-sym))
+              ;; (v) Direct mode `t' switches on Watchlist rows, but NEVER misfires on top benchmark bar!
+              (egaf-market-api-select-symbol app sym0 "1D")
               (egfx--canvas-handle-event (egaf-canvas-of app) nil
                                          '(:type pointer-move :x 640.0 :y 420.0))
               (egaf-refresh app)
               (setq egaf-market-hover-select-symbol t)
-              (should (eq (egaf-get app :hover-select-symbol) t))
-              ;; Quick sweep (`hover-enter' immediately followed by `hover-leave') cancels without switching:
-              (move-to app 'mkt-watch-table-row-2)
-              (egfx--canvas-handle-event (egaf-canvas-of app) nil
-                                         '(:type pointer-move :x 640.0 :y 420.0))
-              (egaf-refresh app)
-              (sleep-for 0.13)
-              (should (equal (egaf-get app :selected-symbol) sym0))
-              ;; Resting pointer on `mkt-watch-table-row-2' switches `:selected-symbol' to `sym2':
               (move-to app 'mkt-watch-table-row-2)
               (sleep-for 0.13)
               (should (equal (egaf-get app :selected-symbol) sym2))
-              ;; Resting pointer on top benchmark `mkt-bm-sh000001' switches `:selected-symbol' to `sh000001':
               (move-to app 'mkt-bm-sh000001)
               (sleep-for 0.13)
-              (should (equal (egaf-get app :selected-symbol) "sh000001"))
+              (should (equal (egaf-get app :selected-symbol) sym2))
               (setq egaf-market-hover-select-symbol nil))
 
-            ;; 4. Composable Vertical & Horizontal `egaf-market-float' + Custom User Module
+            ;; 3f. `egaf-market-chart-periods' Ordering, `BKxxxx' Industry Overlay (1d & 1D), and Historical Intraday Modal
+            (should (equal (egaf-market-api-normalize-symbol-input "BK0478") "bk0478"))
+            (should (equal (egaf-market-api-normalize-symbol-input "90.BK0448") "bk0448"))
+            (setq egaf-market-chart-periods
+                  '("1d" "1m" "5m" "15m" "30m" "60m" "1D" "1W" "1M" "1Q" "1Y" "5d"))
+            (egaf-refresh app)
+            (let ((r-1y (egaf-layout-rect app 'mkt-tf-1Y))
+                  (r-5d (egaf-layout-rect app 'mkt-tf-5d)))
+              (should (and r-1y r-5d))
+              (should (> (nth 0 r-5d) (nth 0 r-1y))))
+            (should (assq 'egaf-market-chart-periods (egaf-market-api-customized-alist)))
+            ;; `+对比' (`mkt-btn-overlay') available on BOTH `分时' (`1d') and `日K' (`1D')
+            (egaf-market-api-select-symbol app "sh601899" "1d")
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-btn-overlay))
+            (egaf-market-api-load-overlay app "bk0478" "有色金属")
+            (egaf-refresh app)
+            (should (equal (egaf-get app :overlay-symbol) "bk0478"))
+            (should (equal (egaf-get app :overlay-label) "有色金属"))
+            (egaf-market-api-select-symbol app "sh601899" "1D")
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-btn-overlay))
+            (egaf-market-api-load-overlay app nil)
+            ;; Double-click on `1D' candlestick opens Historical Single-Day Intraday Replay Modal (`egaf-market-hist-intraday')
+            (let* ((kr (egaf-layout-rect app 'mkt-main-kline))
+                   (kx (+ (nth 0 kr) (* 0.55 (nth 2 kr))))
+                   (ky (+ (nth 1 kr) (* 0.35 (nth 3 kr)))))
+              (egfx--canvas-handle-event
+               (egaf-canvas-of app) nil
+               (list :type 'pointer-down :button 'left :clicks 2 :x kx :y ky))
+              (egfx--canvas-handle-event
+               (egaf-canvas-of app) nil
+               (list :type 'pointer-up :button 'left :clicks 2 :x kx :y ky))
+              (let ((hpop (egaf-popup-active)))
+                (should (egaf-popup-p hpop))
+                (let ((hpapp (egaf-popup-app hpop)))
+                  (egaf-refresh hpapp)
+                  (dolist (hid '(mkt-hist1d-modal mkt-hist1d-date mkt-hist1d-prev
+                                 mkt-hist1d-next mkt-hist1d-close mkt-hist1d-chart))
+                    (should (egaf-layout-rect hpapp hid)))
+                  (let ((d0 (egaf-get hpapp :date)))
+                    (click-on hpapp 'mkt-hist1d-prev)
+                    (egaf-refresh hpapp)
+                    (should (string< (egaf-get hpapp :date) d0))))
+                (egaf-popup-close hpop)))
+
+            ;; 4. Composable Vertical & Horizontal `egaf-market-float' + Volume Delta & Group Radar
+            (egaf-market-api-group-save app "科技算力" "tech" "sh688981")
+            (egaf-market-api-load-radar app "group:tech")
+            (should (equal (egaf-get app :radar-scope) "group:tech"))
+            (should (consp (egaf-get app :radar-items)))
             (egaf-market-register-float-module
              'quant-alpha
              :title "量化Alpha信号"
@@ -4974,7 +5092,7 @@ process.stdout.write(JSON.stringify({
                                     :color (egaf-style-get st :text-secondary))
                          (egaf-text "88.5 Strong" :size 11.0 :weight 'bold
                                     :color (egaf-style-get st :accent)))))
-            ;; 4a. Vertical 6-module stack
+            ;; 4a. Vertical 6-module stack (including `mkt-float-breadth-turn`, `mkt-float-breadth-delta`, `mkt-float-radar-scope`)
             (setq egaf-market-float-layout '(hero breadth watchlist radar holdings quant-alpha))
             (egaf-market-ui-set-view-mode 'float app)
             (should (egaf-market-ui-float-active-p))
@@ -4982,7 +5100,8 @@ process.stdout.write(JSON.stringify({
               (should (egaf-live-p fapp))
               (egaf-refresh fapp)
               (dolist (mid '(mkt-float-mod-hero mkt-float-mod-breadth mkt-float-breadth-vec
-                             mkt-float-mod-watchlist mkt-float-mod-radar
+                             mkt-float-breadth-turn mkt-float-breadth-delta
+                             mkt-float-mod-watchlist mkt-float-mod-radar mkt-float-radar-scope
                              mkt-float-mod-holdings mkt-float-mod-quant-alpha
                              mkt-custom-quant-body))
                 (should (egaf-layout-rect fapp mid)))

@@ -11,7 +11,7 @@ import {
 import { PATTERN_PRESETS, evaluateTechnicalPattern } from './indicators.mjs';
 import { isCnFundSym, normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
 import { normalizeProviderVolume, normalizeProviderAmount } from './units.mjs';
-import { DEFAULT_WATCHLIST, loadWatchlist, loadRealHoldingsRaw, loadAlerts } from './state-files.mjs';
+import { DEFAULT_WATCHLIST, loadWatchlist, loadWatchlistGroups, loadRealHoldingsRaw, loadAlerts } from './state-files.mjs';
 import { fetchSinaBatch, fetchTencentHkBatch, fetchQuotesMap, enrichBatchQuoteMetrics, fetchF5Snapshot, fetchFullDayTicks } from './quotes.mjs';
 import { fetchKline, fetchActiveCnUniverseSymbols } from './kline.mjs';
 import { readBrokerCredentials } from './broker-adapter.mjs';
@@ -494,8 +494,24 @@ function buildBreadthBuckets(ud) {
 // predicted full-day turnover, and Eastmoney-standard 9-bucket rise/fall histogram.
 async function fetchBreadthSnapshot() {
   const ckey = 'breadth_snapshot';
-  const cached = cacheGet(ckey, 2600);
+  const cached = cacheGet(ckey, 1500);
   if (cached) return cached;
+
+  const shFmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    weekday: 'short',
+    hour12: false,
+  });
+  const shPts = Object.fromEntries(shFmt.formatToParts(new Date()).map((p) => [p.type, p.value]));
+  const todayCompact = `${shPts.year}${shPts.month}${shPts.day}`;
+  const shHm = `${shPts.hour === '24' ? '00' : shPts.hour}:${shPts.minute}`;
+  const isCnWeekday = !['Sat', 'Sun'].includes(shPts.weekday);
+  const inMorningSessionOrAuction = isCnWeekday && shHm >= '09:15';
 
   const breadth = {
     up: 0,
@@ -507,6 +523,7 @@ async function fetchBreadthSnapshot() {
     preview_turnover_text: '',
     preview_delta_text: '',
     limit_up: null,
+    limit_up_natural: null,
     limit_down: null,
     broken_count: null,
     seal_rate_text: '',
@@ -519,26 +536,55 @@ async function fetchBreadthSnapshot() {
 
   let gotEmotion = false;
   let gotEmFenbu = false;
-  const [emRes, clsRes] = await Promise.allSettled([
+  const [ulistRes, emRes, clsRes] = await Promise.allSettled([
+    fetchEmJsonWithMirror(
+      'https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=1.000001,0.399001,0.899050&fields=f6,f12,f14,f104,f105,f106',
+      { timeoutMs: 2200 }
+    ),
     fetchText('https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt', {
       timeoutMs: 2400,
       retries: 0,
     }),
     fetchText('https://x-quote.cls.cn/v2/quote/a/stock/emotion?app=CailianpressWeb&os=web&sv=7.7.5', {
-      timeoutMs: 2800,
+      timeoutMs: 2600,
       retries: 0,
     }),
   ]);
 
+  let ulistUp = 0;
+  let ulistDown = 0;
+  let ulistFlat = 0;
+  let ulistTurnYi = 0;
+  if (ulistRes.status === 'fulfilled' && Array.isArray(ulistRes.value?.data?.diff)) {
+    for (const r of ulistRes.value.data.diff) {
+      ulistUp += Math.max(0, Math.round(toNum(r.f104, 0)));
+      ulistDown += Math.max(0, Math.round(toNum(r.f105, 0)));
+      ulistFlat += Math.max(0, Math.round(toNum(r.f106, 0)));
+      ulistTurnYi += Math.max(0, toNum(r.f6, 0)) / 1e8;
+    }
+  }
+
   if (emRes.status === 'fulfilled' && emRes.value) {
     try {
-      const emParsed = buildEastmoneyBreadthBucketsFromFenbu(JSON.parse(emRes.value)?.data?.fenbu);
+      const emData = JSON.parse(emRes.value)?.data;
+      const emQdate = String(emData?.qdate || '').trim();
+      // During 09:15–09:29 call auction, `getTopicZDFenBu` still carries yesterday's `qdate`;
+      // reject stale `qdate` once today's auction opens (`09:15`) if live 3-exchange `ulist` is active!
+      const fenbuStaleDuringAuction =
+        inMorningSessionOrAuction &&
+        /^\d{8}$/.test(emQdate) &&
+        emQdate < todayCompact &&
+        (ulistUp + ulistDown > 0 || shHm < '09:31');
+      const emParsed = !fenbuStaleDuringAuction
+        ? buildEastmoneyBreadthBucketsFromFenbu(emData?.fenbu)
+        : null;
       if (emParsed) {
         gotEmFenbu = true;
         breadth.up = emParsed.up;
         breadth.down = emParsed.down;
         breadth.flat = emParsed.flat;
         breadth.limit_up = emParsed.limit_up;
+        breadth.limit_up_natural = emParsed.limit_up;
         breadth.limit_down = emParsed.limit_down;
         breadth.buckets = emParsed.buckets;
       }
@@ -551,13 +597,26 @@ async function fetchBreadthSnapshot() {
       if (ed) {
         gotEmotion = true;
         const ud = ed.up_down_dis;
-        if (!gotEmFenbu && ud && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
-          breadth.up = Math.round(toNum(ud.rise_num, 0));
-          breadth.down = Math.round(toNum(ud.fall_num, 0));
-          breadth.flat = Math.round(toNum(ud.flat_num, 0));
-          breadth.limit_up = ud.up_num != null ? Math.round(toNum(ud.up_num, 0)) : null;
-          breadth.limit_down = ud.down_num != null ? Math.round(toNum(ud.down_num, 0)) : null;
-          breadth.buckets = buildBreadthBuckets(ud);
+        if (ud && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
+          const clsZt = ud.up_num != null ? Math.round(toNum(ud.up_num, 0)) : null;
+          const clsDt = ud.down_num != null ? Math.round(toNum(ud.down_num, 0)) : null;
+          if (!gotEmFenbu) {
+            breadth.up = Math.round(toNum(ud.rise_num, 0));
+            breadth.down = Math.round(toNum(ud.fall_num, 0));
+            breadth.flat = Math.round(toNum(ud.flat_num, 0));
+            breadth.limit_up = clsZt;
+            breadth.limit_down = clsDt;
+            breadth.buckets = buildBreadthBuckets(ud);
+          } else {
+            // `wz.ztzt` counts natural non-ST limit-ups (`limit_up_natural`), whereas CLS `up_num`
+            // includes ST limit-ups for full-market parity with trading terminals.
+            if (clsZt !== null && (breadth.limit_up === null || clsZt >= breadth.limit_up)) {
+              breadth.limit_up = clsZt;
+            }
+            if (clsDt !== null && (breadth.limit_down === null || clsDt >= breadth.limit_down)) {
+              breadth.limit_down = clsDt;
+            }
+          }
         }
         const turnYi = parseCnMoneyYi(ed.shsz_balance);
         if (turnYi != null && turnYi > 0) breadth.turnover_yi = Math.round(turnYi);
@@ -575,6 +634,16 @@ async function fetchBreadthSnapshot() {
         breadth.profit_ratio = String(ed.profit_ratio || '').trim();
       }
     } catch { /* fallback below */ }
+  }
+
+  // Authoritative real-time 3-exchange (`沪 + 深 + 北`) total rise/fall/flat & turnover (live at 09:25!)
+  if (ulistUp + ulistDown > 0) {
+    breadth.up = ulistUp;
+    breadth.down = ulistDown;
+    breadth.flat = ulistFlat;
+    if (ulistTurnYi > 0 && ulistTurnYi >= breadth.turnover_yi) {
+      breadth.turnover_yi = Math.round(ulistTurnYi);
+    }
   }
 
   if (!gotEmotion || breadth.up + breadth.down === 0 || breadth.avg_rise_pct === null) {
@@ -4125,7 +4194,12 @@ const RADAR_TYPE_MAP = {
 
 async function fetchMarketRadar(filterSym = '', opts = {}) {
   const effStateDir = opts.stateDir || getDefaultStateDir();
-  const scope = ['all', 'watchlist', 'symbol'].includes(opts.scope) ? opts.scope : 'all';
+  const rawScope = String(opts.scope || 'all').trim();
+  const isGroupScope = rawScope.startsWith('group:');
+  const scope =
+    ['all', 'watchlist', 'holdings', 'symbol'].includes(rawScope) || isGroupScope
+      ? rawScope
+      : 'all';
   const category = ['all', 'big_order', 'surge', 'limit'].includes(opts.category)
     ? opts.category
     : 'all';
@@ -4176,73 +4250,110 @@ async function fetchMarketRadar(filterSym = '', opts = {}) {
   }
 
   let scopedItems = base.items || [];
-  const wlList = Array.isArray(opts.watchSymbols) && opts.watchSymbols.length
-    ? opts.watchSymbols
-    : [
-        ...new Set([
-          ...loadWatchlist(effStateDir),
-          ...loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean),
-        ]),
-      ];
-  const wlSet = new Set(wlList.map((s) => String(s || '').toLowerCase()));
+  const allWatchList = [
+    ...new Set([
+      ...loadWatchlist(effStateDir),
+      ...loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean),
+    ]),
+  ];
+  const wlSet = new Set(allWatchList.map((s) => String(s || '').toLowerCase()));
+
+  let targetList = [];
+  if (Array.isArray(opts.symbols) && opts.symbols.length) {
+    targetList = [...new Set(opts.symbols.map((s) => normalizeSync(s) || String(s || '').trim()).filter(Boolean))];
+  } else if (scope === 'holdings') {
+    targetList = [...new Set(loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean))];
+  } else if (isGroupScope) {
+    const gid = scope.slice(6);
+    const grps = loadWatchlistGroups(effStateDir);
+    const hitG = grps.find((g) => String(g?.id || '') === gid || String(g?.name || '') === gid);
+    targetList = [...new Set((hitG?.symbols || []).map((s) => normalizeSync(s) || String(s || '').trim()).filter(Boolean))];
+  } else if (scope === 'watchlist') {
+    targetList = Array.isArray(opts.watchSymbols) && opts.watchSymbols.length ? opts.watchSymbols : allWatchList;
+  }
 
   if (scope === 'symbol' && filterSym) {
     const clean = String(filterSym).toLowerCase();
     scopedItems = scopedItems.filter((x) => x.symbol.toLowerCase() === clean);
-  } else if (scope === 'watchlist') {
-    scopedItems = scopedItems.filter((x) => wlSet.has(x.symbol.toLowerCase()));
-    if (scopedItems.length < 3 && wlList.length > 0) {
-      const qm = await fetchQuotesMap(wlList).catch(() => ({}));
-      const seenSyms = new Set(scopedItems.map((x) => x.symbol));
+  } else if (scope === 'watchlist' || scope === 'holdings' || isGroupScope) {
+    const targetSet = new Set(targetList.map((s) => String(s || '').toLowerCase()));
+    scopedItems = scopedItems.filter((x) => targetSet.has(x.symbol.toLowerCase()));
+    if (targetList.length > 0) {
+      const qm = await fetchQuotesMap(targetList).catch(() => ({}));
+      const seenSyms = new Set(scopedItems.map((x) => x.symbol.toLowerCase()));
       const derived = [];
-      for (const sym of wlList) {
-        if (seenSyms.has(sym)) continue;
+      for (const sym of targetList) {
+        if (seenSyms.has(sym.toLowerCase())) continue;
         const q = qm[sym];
         if (!q || !(toNum(q.last) > 0)) continue;
+        const last = toNum(q.last, 0);
+        const high = toNum(q.high, 0);
+        const low = toNum(q.low, 0);
+        const prev = toNum(q.prev_close, 0);
         const pct = toNum(q.change_pct, 0);
         const spd = toNum(q.speed_pct, 0);
         const vr = toNum(q.vol_ratio, 0);
         const flow = toNum(q.main_inflow, 0);
+        const amp = prev > 0 && high > 0 && low > 0 ? ((high - low) / prev) * 100 : 0;
         let tag = '';
         let cat = 'surge';
         let bull = pct >= 0;
+        let score = Math.abs(pct);
         let detail = `${pct >= 0 ? '+' : ''}${roundN(pct, 2)}%`;
-        if (Math.abs(pct) >= 9.6) {
+        if (Math.abs(pct) >= 9.5) {
           tag = pct > 0 ? '冲击涨停' : '触及跌停';
           cat = 'limit';
           bull = pct > 0;
-        } else if (Math.abs(flow) >= 5e7) {
-          tag = flow > 0 ? '主力净买' : '主力净卖';
+          score = 50 + Math.abs(pct);
+        } else if (Math.abs(flow) >= 3.5e7) {
+          tag = flow > 0 ? '主力大买' : '主力大卖';
           cat = 'big_order';
           bull = flow > 0;
+          score = 30 + Math.abs(flow) / 1e7;
           detail = `${flow > 0 ? '+' : ''}${roundN(flow / 1e8, 2)}亿 · ${pct >= 0 ? '+' : ''}${roundN(pct, 2)}%`;
-        } else if (Math.abs(spd) >= 0.35) {
+        } else if (Math.abs(spd) >= 0.3) {
           tag = spd > 0 ? '盘中急拉' : '盘中急挫';
           cat = 'surge';
           bull = spd > 0;
-          detail = `涨速${spd >= 0 ? '+' : ''}${roundN(spd, 2)}%`;
-        } else if (vr >= 1.45 || Math.abs(pct) >= 2.2) {
+          score = 25 + Math.abs(spd) * 10;
+          detail = `涨速${spd >= 0 ? '+' : ''}${roundN(spd, 2)}% · ${detail}`;
+        } else if (vr >= 1.35 || Math.abs(pct) >= 1.6) {
           tag = pct >= 0 ? '放量异动' : '放量承压';
-          cat = vr >= 1.6 ? 'big_order' : 'surge';
+          cat = vr >= 1.55 ? 'big_order' : 'surge';
           bull = pct >= 0;
+          score = 15 + vr * 3 + Math.abs(pct);
           detail = vr > 0 ? `量比${roundN(vr, 2)} · ${detail}` : detail;
+        } else if (amp >= 2.5 && high > low && (last >= high * 0.998 || last <= low * 1.002)) {
+          const nearHigh = last >= high * 0.998;
+          tag = nearHigh ? '逼近日高' : '逼近日低';
+          cat = 'surge';
+          bull = nearHigh;
+          score = 8 + amp;
+          detail = `振幅${roundN(amp, 2)}% · ${detail}`;
+        } else if ((isGroupScope || scope === 'holdings') && Math.abs(pct) >= 0.6) {
+          tag = pct > 0 ? '组内领涨' : '组内走弱';
+          cat = 'surge';
+          bull = pct > 0;
+          score = Math.abs(pct);
         }
         if (tag) {
           derived.push({
-            id: `wl-${sym}-${q.time || 'now'}`,
-            time: String(q.time || new Date().toTimeString().slice(0, 8)),
+            id: `grp-${sym}-${q.time || 'now'}`,
+            time: String(q.time || new Date().toTimeString().slice(0, 8)).slice(0, 8),
             symbol: sym,
-            code: sym.replace(/^(sh|sz|bj|hk|yh_|hf_)/i, ''),
+            code: sym.replace(/^(sh|sz|bj|hk|yh_|hf_|nf_)/i, ''),
             name: String(q.name || sym),
             tag,
             category: cat,
             bull,
             detail,
-            in_watchlist: true,
+            in_watchlist: wlSet.has(sym.toLowerCase()),
+            _score: score,
           });
         }
       }
-      scopedItems = [...scopedItems, ...derived];
+      derived.sort((a, b) => b._score - a._score);
+      scopedItems = [...scopedItems, ...derived.map(({ _score, ...rest }) => rest)];
     }
   }
 

@@ -950,6 +950,10 @@ modes, and numeric values (including formatted strings) sort numerically."
                (custom-bg (cond ((functionp row-bg) (funcall row-bg row is-sel ridx st))
                                 ((stringp row-bg) row-bg)
                                 (t nil)))
+               (hover-takes-ev
+                (and (functionp on-row-hover)
+                     (let ((max-a (cdr (func-arity on-row-hover))))
+                       (or (eq max-a 'many) (and (numberp max-a) (>= max-a 5))))))
                (rbg (cond (custom-bg custom-bg)
                           (is-sel sel-bg)
                           ((and zebra (= (mod ridx 2) 1)) zebra-bg)
@@ -973,8 +977,14 @@ modes, and numeric values (including formatted strings) sort numerically."
            :hover (unless is-sel (list :bg hov-bg))
            :on-hover (when (functionp on-row-hover)
                        (lambda (ev)
-                         (funcall on-row-hover row rid ridx
-                                  (eq (plist-get ev :type) 'hover-enter))))
+                         (let ((ent-p (eq (plist-get ev :type) 'hover-enter)))
+                           (if hover-takes-ev
+                               (funcall on-row-hover row rid ridx ent-p ev)
+                             (funcall on-row-hover row rid ridx ent-p)))))
+           :on-pointer-move (when hover-takes-ev
+                              (lambda (ev)
+                                (when (plist-get ev :modifiers)
+                                  (funcall on-row-hover row rid ridx t ev))))
            :on-click (lambda (ev)
                        (if multi-select
                            (funcall toggle-row-multi rid ridx ev)

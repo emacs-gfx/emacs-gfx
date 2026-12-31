@@ -882,14 +882,37 @@ automatically positioned left or right of X inside bounds W x H."
 (defvar egaf-market-ui-hover-select-delay 0.09
   "Dwell debounce seconds before `egaf-market-hover-select-symbol' switches.")
 
+(declare-function egaf-market-ui-open-hover-preview-card "egaf-market-ui-modals"
+                  (app symbol &optional anchor-id placement row))
+(declare-function egaf-market-ui-close-hover-preview-card "egaf-market-ui-modals"
+                  (&optional app immediate))
+(declare-function egaf-market-ui-schedule-hover-preview-close "egaf-market-ui-modals"
+                  (app &optional symbol delay))
+(declare-function egaf-market-ui-open-ai "egaf-market-ui-ai"
+                  (app &optional scope auto-run force))
+(declare-function egaf-market-ui-open-alerts "egaf-market-ui-modals"
+                  (app &optional default-symbol))
+(declare-function egaf-market-ui-open-ticket "egaf-market-ui-portfolio"
+                  (app &rest args))
+
 (defvar egaf-market-ui--hover-select-timer nil
   "Active dwell debounce timer for `egaf-market-hover-select-symbol'.")
 
 (defvar egaf-market-ui--hover-select-target nil
-  "Pending `(APP . SYMBOL)' currently awaiting hover-to-select dwell.")
+  "Pending `(APP . SYMBOL)' currently awaiting hover dwell.")
+
+(defvar egaf-market-ui--last-scroll-ts 0.0
+  "Timestamp of latest table scroll event, suppressing accidental hover popups.")
+
+(defun egaf-market-ui-note-table-scroll (&optional app)
+  "Record table wheel scroll activity and dismiss any pending hover preview."
+  (setq egaf-market-ui--last-scroll-ts (float-time))
+  (egaf-market-ui-cancel-hover-select)
+  (when (and app (fboundp 'egaf-market-ui-close-hover-preview-card))
+    (egaf-market-ui-close-hover-preview-card app t)))
 
 (defun egaf-market-ui-cancel-hover-select (&optional symbol-only)
-  "Cancel pending hover-to-select dwell timer (optionally for SYMBOL-ONLY)."
+  "Cancel pending hover dwell timer (optionally matching SYMBOL-ONLY)."
   (when (or (null symbol-only)
             (equal (cdr-safe egaf-market-ui--hover-select-target) symbol-only))
     (when (timerp egaf-market-ui--hover-select-timer)
@@ -897,34 +920,346 @@ automatically positioned left or right of X inside bounds W x H."
     (setq egaf-market-ui--hover-select-timer nil
           egaf-market-ui--hover-select-target nil)))
 
-(defun egaf-market-ui-schedule-hover-select (app symbol entered-p &optional on-select-fn)
-  "Schedule opt-in hover-to-select of SYMBOL on APP when enabled."
-  (if (not entered-p)
-      (egaf-market-ui-cancel-hover-select symbol)
-    (when (and (egaf-live-p app)
-               (stringp symbol)
-               (not (string-empty-p symbol))
-               (egaf-untracked (egaf-get app :hover-select-symbol nil))
-               (not (assq :menu (egaf-app-overlays app)))
-               (not (assq :modal (egaf-app-overlays app)))
-               (not (equal symbol (egaf-untracked (egaf-get app :selected-symbol)))))
+(defun egaf-market-ui-commit-shift-preview (app)
+  "Lock in the currently previewed symbol on APP so releasing `Shift' keeps it."
+  (when (and (egaf-live-p app)
+             (egaf-untracked (egaf-get app :shift-origin-symbol)))
+    (egaf-batch
+      (egaf-set app :shift-origin-symbol nil)
+      (egaf-set app :shift-origin-name nil)
+      (egaf-set app :shift-origin-snapshot nil))))
+
+(defun egaf-market-ui-revert-shift-preview (app)
+  "Restore pre-`Shift' committed symbol snapshot on APP when revert is active."
+  (when (egaf-live-p app)
+    (when-let* ((orig-sym (egaf-untracked (egaf-get app :shift-origin-symbol)))
+                (snap (egaf-untracked (egaf-get app :shift-origin-snapshot))))
       (egaf-market-ui-cancel-hover-select)
-      (setq egaf-market-ui--hover-select-target (cons app symbol)
-            egaf-market-ui--hover-select-timer
-            (run-at-time
-             (max 0.0 (float (or egaf-market-ui-hover-select-delay 0.09))) nil
-             (lambda ()
-               (setq egaf-market-ui--hover-select-timer nil
-                     egaf-market-ui--hover-select-target nil)
-               (when (and (egaf-live-p app)
-                          (egaf-untracked (egaf-get app :hover-select-symbol nil))
-                          (not (assq :menu (egaf-app-overlays app)))
-                          (not (assq :modal (egaf-app-overlays app)))
-                          (not (equal symbol
-                                      (egaf-untracked (egaf-get app :selected-symbol)))))
-                 (if (functionp on-select-fn)
-                     (funcall on-select-fn symbol)
-                   (egaf-market-api-select-symbol app symbol)))))))))
+      (let ((cur-sym (egaf-untracked (egaf-get app :selected-symbol)))
+            (per (or (plist-get snap :period)
+                     (egaf-untracked (egaf-get app :period))
+                     "1D"))
+            (adj (or (plist-get snap :adj)
+                     (egaf-untracked (egaf-get app :adj))
+                     "qfq")))
+        (egaf-batch
+          (egaf-set app :shift-origin-symbol nil)
+          (egaf-set app :shift-origin-name nil)
+          (egaf-set app :shift-origin-snapshot nil)
+          (unless (equal cur-sym orig-sym)
+            (egaf-set app :selected-symbol orig-sym)
+            (egaf-set app :kline (plist-get snap :kline))
+            (egaf-set app :kline-bars (plist-get snap :kline-bars))
+            (egaf-set app :live-quote (plist-get snap :live-quote))
+            (egaf-set app :live-f5 (plist-get snap :live-f5))
+            (egaf-set app :stock-brief (plist-get snap :stock-brief))
+            (egaf-set app :f5-loading nil)))
+        (unless (equal cur-sym orig-sym)
+          (egaf-market-api-stream-subscribe app orig-sym per adj)
+          (run-hook-with-args 'egaf-market-data-hook app))))))
+
+(defun egaf-market-ui-check-pointer-modifiers (app ev)
+  "Revert temporary `Shift' preview on APP as soon as `Shift' is released."
+  (when (and (egaf-live-p app)
+             (egaf-untracked (egaf-get app :shift-origin-symbol))
+             (or (eq (plist-get ev :type) 'hover-leave)
+                 (not (memq 'shift (plist-get ev :modifiers)))))
+    (egaf-market-ui-revert-shift-preview app)))
+
+(defun egaf-market-ui-handle-item-hover (app symbol entered-p &optional ev row-ctx)
+  "Handle dual-track `Shift + hover' chart switch and unshifted hover preview.
+ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
+`:placement', and `:row'."
+  (let* ((mods (plist-get ev :modifiers))
+         (shift-p (not (null (memq 'shift mods))))
+         (on-sel (plist-get row-ctx :on-select-fn))
+         (allow-unshifted (plist-get row-ctx :allow-unshifted)))
+    (if (not entered-p)
+        (progn
+          (egaf-market-ui-cancel-hover-select symbol)
+          (when (and (not shift-p)
+                     (egaf-live-p app)
+                     (egaf-untracked (egaf-get app :shift-origin-symbol)))
+            (egaf-market-ui-revert-shift-preview app))
+          (when (and allow-unshifted
+                     (fboundp 'egaf-market-ui-schedule-hover-preview-close))
+            (egaf-market-ui-schedule-hover-preview-close app symbol 0.22)))
+      (when (and (egaf-live-p app)
+                 (stringp symbol)
+                 (not (string-empty-p symbol))
+                 (not (assq :modal (egaf-app-overlays app))))
+        (cond
+         ;; Track 1: `Shift + Hover' explicit zero-click main-chart switch
+         ((and shift-p (egaf-untracked (egaf-get app :shift-hover-select t)))
+          (egaf-market-ui-cancel-hover-select)
+          (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+            (egaf-market-ui-close-hover-preview-card app t))
+          (let ((cur-sym (egaf-untracked (egaf-get app :selected-symbol))))
+            (unless (equal symbol cur-sym)
+              (when (and (egaf-untracked (egaf-get app :shift-hover-revert nil))
+                         (null (egaf-untracked (egaf-get app :shift-origin-symbol)))
+                         (stringp cur-sym)
+                         (not (string-empty-p cur-sym)))
+                (let* ((lq (egaf-untracked (egaf-get app :live-quote)))
+                       (kl (egaf-untracked (egaf-get app :kline)))
+                       (onm (or (plist-get lq :name)
+                                (plist-get (plist-get kl :quote) :name)
+                                (plist-get kl :name)
+                                cur-sym)))
+                  (egaf-batch
+                    (egaf-set app :shift-origin-symbol cur-sym)
+                    (egaf-set app :shift-origin-name onm)
+                    (egaf-set app :shift-origin-snapshot
+                              (list :symbol cur-sym
+                                    :period (egaf-untracked (egaf-get app :period))
+                                    :adj (egaf-untracked (egaf-get app :adj))
+                                    :kline kl
+                                    :kline-bars (egaf-untracked (egaf-get app :kline-bars))
+                                    :live-quote lq
+                                    :live-f5 (egaf-untracked (egaf-get app :live-f5))
+                                    :stock-brief (egaf-untracked (egaf-get app :stock-brief)))))))
+              (if (functionp on-sel)
+                  (funcall on-sel symbol)
+                (egaf-market-api-select-symbol app symbol)))))
+         ;; Track 2: Unshifted Hover (first revert any active Shift-revert anchor, then optional preview/direct)
+         (t
+          (when (egaf-untracked (egaf-get app :shift-origin-symbol))
+            (egaf-market-ui-revert-shift-preview app))
+          (when (and allow-unshifted
+                     (not (assq :menu (egaf-app-overlays app)))
+                     (> (- (float-time) egaf-market-ui--last-scroll-ts) 0.28))
+            (let ((hov-mode (egaf-untracked (egaf-get app :hover-select-symbol nil))))
+              (cond
+               ((eq hov-mode 'preview)
+                (egaf-market-ui-cancel-hover-select)
+                (when (fboundp 'egaf-market-ui-open-hover-preview-card)
+                  (let ((anc (plist-get row-ctx :anchor-id))
+                        (plc (plist-get row-ctx :placement))
+                        (rpl (plist-get row-ctx :row)))
+                    (setq egaf-market-ui--hover-select-target (cons app symbol)
+                          egaf-market-ui--hover-select-timer
+                          (run-at-time
+                           0.15 nil
+                           (lambda ()
+                             (setq egaf-market-ui--hover-select-timer nil
+                                   egaf-market-ui--hover-select-target nil)
+                             (when (and (egaf-live-p app)
+                                        (eq (egaf-untracked
+                                             (egaf-get app :hover-select-symbol nil))
+                                            'preview)
+                                        (not (assq :menu (egaf-app-overlays app)))
+                                        (not (assq :modal (egaf-app-overlays app))))
+                               (egaf-market-ui-open-hover-preview-card
+                                app symbol anc plc rpl))))))))
+               ((and hov-mode
+                     (not (equal symbol (egaf-untracked (egaf-get app :selected-symbol)))))
+                (egaf-market-ui-cancel-hover-select)
+                (setq egaf-market-ui--hover-select-target (cons app symbol)
+                      egaf-market-ui--hover-select-timer
+                      (run-at-time
+                       (max 0.0 (float (or egaf-market-ui-hover-select-delay 0.09))) nil
+                       (lambda ()
+                         (setq egaf-market-ui--hover-select-timer nil
+                               egaf-market-ui--hover-select-target nil)
+                         (when (and (egaf-live-p app)
+                                    (eq (egaf-untracked
+                                         (egaf-get app :hover-select-symbol nil))
+                                        t)
+                                    (not (assq :menu (egaf-app-overlays app)))
+                                    (not (assq :modal (egaf-app-overlays app)))
+                                    (not (equal symbol
+                                                (egaf-untracked
+                                                 (egaf-get app :selected-symbol)))))
+                           (if (functionp on-sel)
+                               (funcall on-sel symbol)
+                             (egaf-market-api-select-symbol app symbol))))))))))))))))
+
+(defun egaf-market-ui-schedule-hover-select (app symbol entered-p &optional on-select-fn ev allow-unshifted)
+  "Backward-compatible wrapper routing to `egaf-market-ui-handle-item-hover'."
+  (egaf-market-ui-handle-item-hover
+   app symbol entered-p ev
+   (list :on-select-fn on-select-fn
+         :allow-unshifted (if (null ev) t allow-unshifted))))
+
+(defun egaf-market-ui-stock-action-menu-items (app sym &optional name row)
+  "Build stock management menu items shared by right-click and preview card."
+  (let* ((nm (or (and (stringp name) (not (string-empty-p name)) name)
+                 (plist-get row :name)
+                 (egaf-market-api-lookup-symbol-name sym)
+                 sym))
+         (groups (egaf-untracked (egaf-get app :watchlist-groups)))
+         (in-wl (egaf-market-ui--in-watchlist-p app sym)))
+    (append
+     `((,(format "✦ AI 深度诊股 %s" nm)
+        ,(lambda (_e)
+           (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+             (egaf-market-ui-close-hover-preview-card app t))
+           (egaf-market-api-select-symbol app sym)
+           (egaf-market-ui-open-ai app "stock" t t)))
+       ,@(when in-wl
+           `((,(format "▲ 置顶 %s 到自选首位" nm)
+              ,(lambda (_e) (egaf-market-api-watchlist-pin-top app sym)))))
+       (,(format "%s底栏盯盘 (%s)"
+                 (if (member sym (egaf-untracked (egaf-get app :pinned-symbols)))
+                     "✓ 取消钉选"
+                   "📌 钉选到")
+                 nm)
+        ,(lambda (_e)
+           (let ((pinned-now (egaf-market-api-toggle-pin-symbol app sym)))
+             (egaf-ui-notify
+              app (format "%s: %s"
+                          (if pinned-now "📌 已钉选到底栏右侧" "已取消底栏钉选")
+                          nm)
+              :variant 'info :duration 1.6 :placement 'top-center))))
+       (,(format "%s顶部行情栏 (%s)"
+                 (if (member sym (egaf-untracked (egaf-get app :benchmark-symbols)))
+                     "✓ 移出"
+                   "📌 固定到")
+                 nm)
+        ,(lambda (_e)
+           (if (member sym (egaf-untracked (egaf-get app :benchmark-symbols)))
+               (egaf-market-api-remove-benchmark app sym)
+             (egaf-market-api-add-benchmark app sym))))
+       (,(format "查看 %s F9 深度资料" nm)
+        ,(lambda (_e)
+           (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+             (egaf-market-ui-close-hover-preview-card app t))
+           (egaf-market-api-select-symbol app sym)
+           (egaf-market-ui-switch-tab app 'f9))
+        :icon info)
+       (,(format "⚡ 设置 %s 到价/异动预警…" nm)
+        ,(lambda (_e)
+           (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+             (egaf-market-ui-close-hover-preview-card app t))
+           (egaf-market-ui-open-alerts app sym))
+        :icon plus)
+       (,(format "✎ 打开 %s Org 投研笔记" nm)
+        ,(lambda (_e)
+           (when (fboundp 'egaf-market-open-note)
+             (egaf-market-open-note sym))))
+       (,(format "在模拟盘买入 %s" nm)
+        ,(lambda (_e)
+           (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+             (egaf-market-ui-close-hover-preview-card app t))
+           (egaf-market-ui-open-ticket app :symbol sym :side 'long
+                                       :price (plist-get row :last)))))
+     (when groups
+       (cons 'separator
+             (mapcar
+              (lambda (g)
+                (let* ((gid (plist-get g :id))
+                       (gnm (or (plist-get g :name) "分组"))
+                       (in-g (member sym (plist-get g :symbols))))
+                  (list (format "%s 分组「%s」"
+                                (if in-g "✓ 移出" "+ 移入") gnm)
+                        (lambda (_e)
+                          (egaf-market-api-group-toggle-sym app gid sym)))))
+              groups)))
+     `(separator
+       (,(if in-wl "从自选列表移除" "+ 加入自选列表")
+        ,(lambda (_e) (egaf-market-ui-toggle-watchlist app sym))
+        :icon ,(if in-wl 'close 'plus) :danger ,in-wl)))))
+
+(defun egaf-market-ui-build-overlay-menu-items (app &optional sym)
+  "Build dynamic industry/concept board + benchmark comparison overlay menu items."
+  (let* ((ovl-sym (egaf-untracked (egaf-get app :overlay-symbol)))
+         (ovl-lbl (or (egaf-untracked (egaf-get app :overlay-label))
+                      (plist-get (egaf-untracked (egaf-get app :overlay-kline)) :name)
+                      ovl-sym))
+         (br (egaf-untracked (egaf-get app :stock-brief)))
+         (f5 (egaf-untracked (egaf-get app :live-f5)))
+         (ind-bds (plist-get br :industry_boards))
+         (con-bds (seq-take (plist-get br :concept_boards) 3))
+         (seen-codes (make-hash-table :test #'equal))
+         (board-items nil))
+    (ignore sym)
+    (dolist (bd ind-bds)
+      (let ((bc (string-trim (or (plist-get bd :code) "")))
+            (bn (string-trim (or (plist-get bd :name) "")))
+            (lv (or (plist-get bd :level) "所属行业")))
+        (when (and (string-match-p "\\`[Bb][Kk][0-9]\\{4\\}\\'" bc)
+                   (not (string-empty-p bn))
+                   (not (gethash (downcase bc) seen-codes)))
+          (puthash (downcase bc) t seen-codes)
+          (let ((bkey (downcase bc))
+                (blbl bn))
+            (push (list (format "叠加%s：%s (%s)" lv blbl (upcase bc))
+                        (lambda (_e) (egaf-market-api-load-overlay app bkey blbl)))
+                  board-items)))))
+    (when (null board-items)
+      (let* ((f5-bc (string-trim (or (plist-get f5 :industry_code) "")))
+             (f5-bn (string-trim (or (plist-get f5 :industry) "")))
+             (sec-hit (and (not (string-empty-p f5-bn))
+                           (cl-find-if
+                            (lambda (s)
+                              (and (equal (plist-get s :name) f5-bn)
+                                   (string-match-p "\\`[Bb][Kk][0-9]\\{4\\}\\'"
+                                                   (or (plist-get s :code) ""))))
+                            (egaf-untracked (egaf-get app :sectors)))))
+             (eff-bc (cond ((string-match-p "\\`[Bb][Kk][0-9]\\{4\\}\\'" f5-bc) f5-bc)
+                           (sec-hit (plist-get sec-hit :code))
+                           (t ""))))
+        (when (and (not (string-empty-p eff-bc)) (not (string-empty-p f5-bn)))
+          (let ((bkey (downcase eff-bc))
+                (blbl f5-bn))
+            (push (list (format "叠加所属行业：%s (%s)" blbl (upcase eff-bc))
+                        (lambda (_e) (egaf-market-api-load-overlay app bkey blbl)))
+                  board-items)))))
+    (dolist (bd con-bds)
+      (let ((bc (string-trim (or (plist-get bd :code) "")))
+            (bn (string-trim (or (plist-get bd :name) ""))))
+        (when (and (string-match-p "\\`[Bb][Kk][0-9]\\{4\\}\\'" bc)
+                   (not (string-empty-p bn))
+                   (not (gethash (downcase bc) seen-codes)))
+          (puthash (downcase bc) t seen-codes)
+          (let ((bkey (downcase bc))
+                (blbl bn))
+            (push (list (format "叠加关联概念：%s (%s)" blbl (upcase bc))
+                        (lambda (_e) (egaf-market-api-load-overlay app bkey blbl)))
+                  board-items)))))
+    (setq board-items (nreverse board-items))
+    (append
+     (when ovl-sym
+       `((,(format "× 取消当前叠加 (%s)" ovl-lbl)
+          ,(lambda (_e) (egaf-market-api-load-overlay app nil))
+          :icon close :danger t)
+         separator))
+     (when board-items
+       (append board-items '(separator)))
+     `(("叠加 沪深300 (000300.SH)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "sh000300" "沪深300")))
+       ("叠加 上证指数 (000001.SH)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "sh000001" "上证指数")))
+       ("叠加 创业板指 (399006.SZ)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "sz399006" "创业板指")))
+       ("叠加 科创50 (000688.SH)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "sh000688" "科创50")))
+       ("叠加 恒生科技 (HSTECH)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "hkHSTECH" "恒生科技")))
+       ("叠加 纳斯达克 (IXIC)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "yh_^IXIC" "纳斯达克")))
+       ("叠加 费城半导体 (SOX)"
+        ,(lambda (_e) (egaf-market-api-load-overlay app "yh_^SOX" "费城半导体")))
+       separator
+       ("输入任意行业板块 / 指数 / 股票代码叠加…"
+        ,(lambda (_e)
+           (egaf-ui-prompt
+            app
+            :title "叠加行业板块 / 概念 / 指数 / 个股相对走势"
+            :subtitle "支持输入东财板块代码 (如 BK0478 有色金属)、任意指数、ETF 或股票代码"
+            :placeholder "如 BK0478 / BK0448 / sh000300 / sh600519 / hk00700 / NVDA…"
+            :choices '("BK0478 有色金属" "BK0448 通信设备" "BK0475 银行"
+                       "sh000852 中证1000" "nf_IF0 沪深300主连" "yh_^SOX 费城半导体")
+            :confirm-label "叠加走势"
+            :on-submit
+            (lambda (cs)
+              (let* ((trimmed (string-trim (or cs "")))
+                     (parts (split-string trimmed "[ \t]+" t))
+                     (raw-code (car parts))
+                     (raw-lbl (and (cdr parts) (mapconcat #'identity (cdr parts) " "))))
+                (when (and raw-code (not (string-empty-p raw-code)))
+                  (egaf-market-api-load-overlay
+                   app (egaf-market-api-normalize-symbol-input raw-code) raw-lbl)))))))))))
 
 (defun egaf-market-ui-step-list (app delta)
   "Move active workspace table selection by DELTA rows and keep it scrolled."

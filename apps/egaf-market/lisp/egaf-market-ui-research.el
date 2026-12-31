@@ -1143,11 +1143,36 @@ unreadable skinny slivers."
                  rows))
        :empty-title (if loading "正在拉取实时排行数据…" "暂无符合当前筛选条件的标的")
        :empty-subtitle (if loading "正在同步多市场实时报价与估值因子" "可尝试放宽市值、PE、涨跌幅或换手率条件")
+       :on-scroll (lambda (&rest _)
+                    (egaf-market-ui-note-table-scroll app))
+       :on-select (lambda (row _id _idx)
+                    (egaf-market-ui-commit-shift-preview app)
+                    (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+                      (egaf-market-ui-close-hover-preview-card app t))
+                    (egaf-set app :scr-selected-sym (plist-get row :symbol)))
+       :on-row-hover
+       (lambda (row _id ridx entered-p &optional ev)
+         (egaf-market-ui-handle-item-hover
+          app (plist-get row :symbol) entered-p ev
+          (list :allow-unshifted t
+                :anchor-id (intern (format "mkt-screener-table-row-%d" ridx))
+                :placement 'top-start
+                :row row
+                :on-select-fn
+                (lambda (s)
+                  (egaf-set app :tab 'terminal)
+                  (egaf-market-api-select-symbol app s)))))
        :on-activate (lambda (row _id _idx)
+                      (egaf-market-ui-commit-shift-preview app)
+                      (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+                        (egaf-market-ui-close-hover-preview-card app t))
                       (egaf-set app :tab 'terminal)
                       (egaf-market-api-select-symbol app (plist-get row :symbol)))
        :on-context-menu
        (lambda (ev row _id _idx)
+         (egaf-market-ui-cancel-hover-select)
+         (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+           (egaf-market-ui-close-hover-preview-card app t))
          (let ((sym (plist-get row :symbol))
                (nm (or (plist-get row :name) "")))
            (egaf-ui-popup-menu

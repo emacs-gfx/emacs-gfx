@@ -47,6 +47,11 @@
                              (< vw 920.0)
                              (egaf-get app :ticket-drawer-open nil))))
     (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
+                 :on-pointer-move (lambda (ev)
+                                    (egaf-market-ui-check-pointer-modifiers app ev))
+                 :on-hover (lambda (ev)
+                             (when (eq (plist-get ev :type) 'hover-leave)
+                               (egaf-market-ui-check-pointer-modifiers app ev)))
       (when (eq pulse-pos 'top)
         (egaf-market-pulse-tape :key 'pulse-tape-top :vw vw :at-bottom nil))
       (egaf-market-toolbar :key 'main-toolbar :vw vw)
@@ -116,6 +121,11 @@
          (pct (or (plist-get q :change_pct) 0.0))
          (dcol (egaf-market-ui--delta-color app st pct)))
     (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
+                 :on-pointer-move (lambda (ev)
+                                    (egaf-market-ui-check-pointer-modifiers app ev))
+                 :on-hover (lambda (ev)
+                             (when (eq (plist-get ev :type) 'hover-leave)
+                               (egaf-market-ui-check-pointer-modifiers app ev)))
       (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 1.0 :width 'fill
                  :bg (egaf-style-get st :border-subtle)
                  :border-bottom (list 1.0 (egaf-style-get st :border))
@@ -150,20 +160,24 @@
        :empty-title "暂无自选标的"
        :on-select (lambda (r _id _idx)
                     (let ((sym (plist-get r :symbol)))
+                      (egaf-market-ui-commit-shift-preview app)
                       (egaf-market-api-select-symbol app sym)
                       (when-let* ((main (egaf-app-find 'egaf-market)))
                         (unless (eq main app)
+                          (egaf-market-ui-commit-shift-preview main)
                           (egaf-market-api-select-symbol main sym)))))
        :on-row-hover
-       (lambda (r _id _idx entered-p)
+       (lambda (r _id _idx entered-p &optional ev)
          (let ((sym (plist-get r :symbol)))
-           (egaf-market-ui-schedule-hover-select
-            app sym entered-p
-            (lambda (s)
-              (egaf-market-api-select-symbol app s)
-              (when-let* ((main (egaf-app-find 'egaf-market)))
-                (unless (eq main app)
-                  (egaf-market-api-select-symbol main s)))))))
+           (egaf-market-ui-handle-item-hover
+            app sym entered-p ev
+            (list :allow-unshifted t
+                  :on-select-fn
+                  (lambda (s)
+                    (egaf-market-api-select-symbol app s)
+                    (when-let* ((main (egaf-app-find 'egaf-market)))
+                      (unless (eq main app)
+                        (egaf-market-api-select-symbol main s))))))))
        :columns
        `((:key :name :title "自选" :width (:minmax 74.0 (:fr 1)))
          (:key :last :title "现价" :width 58.0 :align right :mono t

@@ -27,7 +27,7 @@ import {
 } from './lib/watchlist-io.mjs';
 import { fetchQuotesMap, searchWithLiveQuotes, fetchF5Snapshot, fetchFullDayTicks } from './lib/quotes.mjs';
 import {
-  fetchKline, prefetchKlinePeriods, isSeriesAtExchangeWatermark,
+  fetchKline, fetchHistoricalIntraday, prefetchKlinePeriods, isSeriesAtExchangeWatermark,
   getMarketDataSyncStatus, syncMarketDataWarehouse, cancelMarketDataWarehouseSync,
 } from './lib/kline.mjs';
 import { fetchOptionChainDispatch, fetchOptionContractKline } from './lib/options.mjs';
@@ -590,6 +590,8 @@ async function dispatchRpc(msg) {
         watchlist: next.map((s) => qmap[s] || { symbol: s, name: s, market: marketTagOf(s) }),
       };
     }
+    case 'hist_intraday':
+      return await fetchHistoricalIntraday(p.symbol, p.date, stateDir);
     case 'breadth':
       return await fetchBreadthSnapshot();
     case 'sectors':
@@ -603,6 +605,7 @@ async function dispatchRpc(msg) {
       return await fetchMarketRadar(p.symbol || '', {
         scope: p.scope || 'all',
         category: p.category || 'all',
+        symbols: Array.isArray(p.symbols) ? p.symbols : undefined,
         stateDir,
       });
     case 'watchlist_set': {

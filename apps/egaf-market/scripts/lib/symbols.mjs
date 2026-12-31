@@ -47,16 +47,33 @@ const US_ALIASES = {
 const GLOBAL_FUT_ALIASES = {
   富时中国A50: 'hf_CHA50CFD', 富时A50: 'hf_CHA50CFD', A50期指: 'hf_CHA50CFD', A50: 'hf_CHA50CFD',
   富时中国A50期指: 'hf_CHA50CFD', 富时中国A50期指当月连续: 'hf_CHA50CFD', CHA50CFD: 'hf_CHA50CFD', CN00Y: 'hf_CHA50CFD',
+  小型纳指: 'hf_NQ', 小型纳指连续: 'hf_NQ', 纳指期货: 'hf_NQ', 纳指期指: 'hf_NQ', NQ00Y: 'hf_NQ', NQ: 'hf_NQ',
+  小型标普: 'hf_ES', 小型标普连续: 'hf_ES', 标普期货: 'hf_ES', 标普期指: 'hf_ES', ES00Y: 'hf_ES', ES: 'hf_ES',
+  小型道指: 'hf_YM', 小型道指连续: 'hf_YM', 道指期货: 'hf_YM', 道指期指: 'hf_YM', YM00Y: 'hf_YM', YM: 'hf_YM',
   纽约黄金: 'hf_GC', COMEX黄金: 'hf_GC', GC: 'hf_GC',
   纽约白银: 'hf_SI', COMEX白银: 'hf_SI', SI: 'hf_SI',
-  WTI原油: 'hf_CL', 美原油: 'hf_CL', CL: 'hf_CL',
-  布伦特原油: 'hf_OIL', 布油: 'hf_OIL', OIL: 'hf_OIL',
+  WTI原油: 'hf_CL', 美原油: 'hf_CL', 纽约原油: 'hf_CL', CL: 'hf_CL',
+  布伦特原油: 'hf_OIL', 布油: 'hf_OIL', B00Y: 'hf_OIL', OIL: 'hf_OIL',
   美铜: 'hf_HG', 伦铜: 'hf_CAD',
 };
 
 const GLOBAL_MACRO_CATALOG = [
   { symbol: 'hf_CHA50CFD', name: '富时中国A50期指', market: 'FUT', type_label: '期指',
     keywords: ['富时中国a50', '富时a50', 'a50期指', 'a50', '富时中国a50期指当月连续', 'cn00y', 'cha50cfd'] },
+  { symbol: 'hf_NQ', name: '小型纳指连续', market: 'FUT', type_label: '期指',
+    keywords: ['小型纳指', '小型纳指连续', '纳指期货', '纳指期指', 'nq', 'nq00y'] },
+  { symbol: 'hf_ES', name: '小型标普连续', market: 'FUT', type_label: '期指',
+    keywords: ['小型标普', '小型标普连续', '标普期货', '标普期指', 'es', 'es00y'] },
+  { symbol: 'hf_YM', name: '小型道指连续', market: 'FUT', type_label: '期指',
+    keywords: ['小型道指', '小型道指连续', '道指期货', '道指期指', 'ym', 'ym00y'] },
+  { symbol: 'nf_IF0', name: '沪深300主连', market: 'FUT', type_label: '期指',
+    keywords: ['沪深300主连', '沪深300股指', '沪深300期指', 'if0', 'ifm'] },
+  { symbol: 'nf_IH0', name: '上证50主连', market: 'FUT', type_label: '期指',
+    keywords: ['上证50主连', '上证50股指', '上证50期指', 'ih0', 'ihm'] },
+  { symbol: 'nf_IC0', name: '中证500主连', market: 'FUT', type_label: '期指',
+    keywords: ['中证500主连', '中证500股指', '中证500期指', 'ic0', 'icm'] },
+  { symbol: 'nf_IM0', name: '中证1000主连', market: 'FUT', type_label: '期指',
+    keywords: ['中证1000主连', '中证1000股指', '中证1000期指', 'im0', 'imm'] },
   { symbol: 'yh_^KS11', name: '韩国KOSPI', market: 'INTL-IDX', type_label: '全球指数',
     keywords: ['韩国kospi', '韩国综指', '韩国综合指数', '韩国指数', 'kospi', 'ks11', '韩国'] },
   { symbol: 'yh_^N225', name: '日经225', market: 'INTL-IDX', type_label: '全球指数',
@@ -87,15 +104,31 @@ const GLOBAL_MACRO_CATALOG = [
     keywords: ['离岸人民币', '人民币汇率', 'usdcnh'] },
   { symbol: 'hf_GC', name: '纽约黄金', market: 'FUT', type_label: '期货',
     keywords: ['纽约黄金', 'comex黄金', '伦敦金', '黄金期货', 'gc'] },
+  { symbol: 'nf_AU0', name: '沪金主连', market: 'FUT', type_label: '期货',
+    keywords: ['沪金主连', '沪金', 'au0', 'aum'] },
+  { symbol: 'hf_SI', name: 'COMEX白银', market: 'FUT', type_label: '期货',
+    keywords: ['comex白银', '纽约白银', '白银期货', 'si'] },
+  { symbol: 'nf_AG0', name: '沪银主连', market: 'FUT', type_label: '期货',
+    keywords: ['沪银主连', '沪银', 'ag0', 'agm'] },
   { symbol: 'hf_CL', name: 'WTI原油', market: 'FUT', type_label: '期货',
     keywords: ['wti原油', '美原油', '纽约原油', 'cl'] },
+  { symbol: 'hf_OIL', name: '布伦特原油', market: 'FUT', type_label: '期货',
+    keywords: ['布伦特原油', '布油', 'brent', 'b00y', 'oil'] },
+  { symbol: 'nf_SC0', name: '原油主连', market: 'FUT', type_label: '期货',
+    keywords: ['原油主连', '国内原油', '上海原油', 'sc0', 'scm'] },
 ];
 
 const CN_FUT_ALIASES = {
-  沪深300股指: 'IF0', 上证50股指: 'IH0', 中证500股指: 'IC0', 中证1000股指: 'IM0',
+  沪深300股指: 'IF0', 沪深300主连: 'IF0', 沪深主连: 'IF0', IFM: 'IF0',
+  上证50股指: 'IH0', 上证50主连: 'IH0', 上证主连: 'IH0', IHM: 'IH0',
+  中证500股指: 'IC0', 中证500主连: 'IC0', ICM: 'IC0',
+  中证1000股指: 'IM0', 中证1000主连: 'IM0', IMM: 'IM0',
   十年期国债: 'T0', 三十年期国债: 'TL0',
-  沪金: 'AU0', 沪银: 'AG0', 沪铜: 'CU0', 沪铝: 'AL0', 螺纹钢: 'RB0',
-  原油: 'SC0', 燃油: 'FU0', 铁矿石: 'I0', 甲醇: 'MA0', 纯碱: 'SA0', 豆粕: 'M0', 碳酸锂: 'LC0',
+  沪金: 'AU0', 沪金主连: 'AU0', AUM: 'AU0',
+  沪银: 'AG0', 沪银主连: 'AG0', AGM: 'AG0',
+  沪铜: 'CU0', 沪铝: 'AL0', 螺纹钢: 'RB0',
+  原油: 'SC0', 原油主连: 'SC0', 国内原油: 'SC0', SCM: 'SC0',
+  燃油: 'FU0', 铁矿石: 'I0', 甲醇: 'MA0', 纯碱: 'SA0', 豆粕: 'M0', 碳酸锂: 'LC0',
 };
 
 const CFFEX_NAMES = {
@@ -167,6 +200,7 @@ function getCanonicalName(sym, stateDir = '') {
 
 function inferDirectTypeLabel(sym) {
   const s = String(sym || '');
+  if (/^bk\d{4}$/i.test(s)) return '板块';
   if (/^(sh000|sz399|bj899)/.test(s)) return '指数';
   if (isCnFundSym(s)) return 'ETF';
   if (/^(sh11|sz12)\d{4}$/.test(s)) return '转债';
@@ -178,7 +212,7 @@ function inferDirectTypeLabel(sym) {
   if (/^hk\d{5}$/.test(s)) return '港股';
   if (/^hk[A-Z]/.test(s)) return '港指';
   if (/^yh_\^(?:N225|KS11|TWII|GDAXI|FTSE|FCHI)$/i.test(s)) return '全球指数';
-  if (s === 'hf_CHA50CFD') return '期指';
+  if (/^hf_(?:CHA50CFD|NQ|ES|YM)$/i.test(s) || /^nf_(?:IF|IH|IC|IM)\d*$/i.test(s)) return '期指';
   if (s.startsWith('yh_')) return '美股';
   if (s.startsWith('nf_') || s.startsWith('hf_')) return '期货';
   return marketTagOf(s);
@@ -204,6 +238,8 @@ function normalizeSync(rawInput) {
   if (CN_FUT_ALIASES[up]) return `nf_${CN_FUT_ALIASES[up]}`;
 
   const lo = raw.toLowerCase();
+  if (/^bk\d{4}$/.test(lo)) return lo;
+  if (/^90\.bk\d{4}$/.test(lo)) return lo.slice(3);
   if (/^(sh|sz|bj)\d{6}$/.test(lo)) return lo;
   if (/^s_(sh|sz|bj)\d{6}$/.test(lo)) return lo.slice(2);
   if (/^\d{6}$/.test(raw)) {
@@ -262,7 +298,7 @@ function mapEastmoneySuggestRow(it) {
     HSTECH: 'hkHSTECH',
   };
   if (
-    (mktNum === '100' || cls === 'UniversalIndex') &&
+    (mktNum === '100' || mktNum === '251' || cls === 'UniversalIndex') &&
     EM_GLOBAL_INDEX_MAP[upCode]
   ) {
     const gSym = EM_GLOBAL_INDEX_MAP[upCode];
@@ -280,6 +316,15 @@ function mapEastmoneySuggestRow(it) {
       market: 'FUT',
       type_label: '期指',
     };
+  }
+  if (mktNum === '103' && ['NQ00Y', 'ES00Y', 'YM00Y'].includes(upCode)) {
+    const fSym = upCode === 'NQ00Y' ? 'hf_NQ' : upCode === 'ES00Y' ? 'hf_ES' : 'hf_YM';
+    return { symbol: fSym, name, market: 'FUT', type_label: '期指' };
+  }
+  if ((mktNum === '90' || cls === 'BK') && /^BK\d{4}$/.test(upCode)) {
+    const bkSym = upCode.toLowerCase();
+    rememberCanonicalName(bkSym, name);
+    return { symbol: bkSym, name, market: 'CN-BK', type_label: '板块' };
   }
 
   if (['OTCFUND', 'Option', 'NEEQ', 'XETR', 'LSE', 'KRX'].includes(cls)) return null;
@@ -470,6 +515,7 @@ async function resolveSymbol(rawInput) {
 }
 
 function marketTagOf(sym) {
+  if (/^bk\d{4}$/i.test(sym)) return 'CN-BK';
   if (sym.startsWith('sh000') || sym.startsWith('sz399') || sym.startsWith('bj899')) return 'CN-IDX';
   if (sym.startsWith('sh') || sym.startsWith('sz') || sym.startsWith('bj')) return 'CN';
   if (sym.startsWith('hk')) return 'HK';
@@ -479,6 +525,11 @@ function marketTagOf(sym) {
   if (sym.startsWith('nf_') || sym.startsWith('hf_')) return 'FUT';
   if (sym.startsWith('op_')) return 'OPT';
   return 'MKT';
+}
+
+function isIndexOrBoardSym(sym = '') {
+  const s = String(sym || '');
+  return /^(sh000|sz399|bj899|bk\d{4}|hk[A-Z]|yh_\^)/i.test(s);
 }
 
 function inferMultiplier(sym, custom = null) {
@@ -506,6 +557,19 @@ const GLOBAL_FUT_EM_SECIDS = {
   hf_NG: '102.NG00Y',
   hf_OIL: '112.B00Y',
   hf_CHA50CFD: '104.CN00Y',
+  hf_NQ: '103.NQ00Y',
+  hf_ES: '103.ES00Y',
+  hf_YM: '103.YM00Y',
+};
+
+const CN_FUT_EM_SECIDS = {
+  nf_IF0: '220.IFM',
+  nf_IH0: '220.IHM',
+  nf_IC0: '220.ICM',
+  nf_IM0: '220.IMM',
+  nf_SC0: '142.scm',
+  nf_AU0: '113.aum',
+  nf_AG0: '113.agm',
 };
 
 function isNonUsGlobalIndexSym(sym = '') {
@@ -587,19 +651,21 @@ async function resolveEmSecid(sym) {
   if (!sym) return null;
   if (emSecidCache.has(sym)) return emSecidCache.get(sym);
   let secid = null;
-  if (/^sh\d{6}$/.test(sym)) secid = `1.${sym.slice(2)}`;
+  if (/^bk\d{4}$/i.test(sym)) secid = `90.${sym.toUpperCase()}`;
+  else if (/^sh\d{6}$/.test(sym)) secid = `1.${sym.slice(2)}`;
   else if (/^(sz|bj)\d{6}$/.test(sym)) secid = `0.${sym.slice(2)}`;
   else if (/^hk\d{5}$/.test(sym)) secid = `116.${sym.slice(2)}`;
   else if (sym === 'hkHSTECH') secid = '124.HSTECH';
   else if (sym === 'hkHSI') secid = '100.HSI';
   else if (sym === 'hkHSCEI') secid = '100.HSCEI';
   else if (GLOBAL_FUT_EM_SECIDS[sym]) secid = GLOBAL_FUT_EM_SECIDS[sym];
+  else if (CN_FUT_EM_SECIDS[sym]) secid = CN_FUT_EM_SECIDS[sym];
   else if (sym.startsWith('yh_')) {
     const raw = sym.slice(3).toUpperCase();
     if (raw === '^IXIC') secid = '100.NDX';
     else if (raw === '^GSPC') secid = '100.SPX';
     else if (raw === '^DJI') secid = '100.DJIA';
-    else if (raw === '^SOX') secid = '100.SOX';
+    else if (raw === '^SOX') secid = '251.SOX';
     else if (raw === '^N225') secid = '100.N225';
     else if (raw === '^KS11') secid = '100.KS11';
     else if (raw === '^TWII') secid = '100.TWII';
@@ -748,8 +814,8 @@ function extractMentionedEntities(text, seedEntities = []) {
 
 export {
   CN_ALIASES, HK_ALIASES, US_ALIASES, GLOBAL_FUT_ALIASES, CN_FUT_ALIASES,
-  CFFEX_NAMES, YAHOO_NAMES, FUT_MULTIPLIERS, GLOBAL_FUT_EM_SECIDS,
-  isCnFundSym, isUsSessionSym, formatEpochMsInNewYork,
+  CFFEX_NAMES, YAHOO_NAMES, FUT_MULTIPLIERS, GLOBAL_FUT_EM_SECIDS, CN_FUT_EM_SECIDS,
+  isCnFundSym, isUsSessionSym, isIndexOrBoardSym, formatEpochMsInNewYork,
   convertShanghaiTsToNewYork, convertShanghaiHmsToNewYork,
   canonicalNameCache, rememberCanonicalName, getCanonicalName, inferDirectTypeLabel,
   normalizeSync, mapEastmoneySuggestRow, searchSymbols, resolveSymbol,

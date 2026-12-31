@@ -35,6 +35,25 @@
   '("sh000001" "sh000300" "sz399006" "hkHSTECH" "yh_^IXIC" "hf_GC" "yh_USDCNH=X")
   "Default global and A-share benchmark symbols shown in the top ticker bar.")
 
+(defconst egaf-market-api-period-labels
+  '(("1d"  . "分时")
+    ("5d"  . "5日")
+    ("1m"  . "1分")
+    ("5m"  . "5分")
+    ("15m" . "15分")
+    ("30m" . "30分")
+    ("60m" . "60分")
+    ("1D"  . "日K")
+    ("1W"  . "周K")
+    ("1M"  . "月K")
+    ("1Q"  . "季K")
+    ("1Y"  . "年K"))
+  "Canonical chart timeframe codes and display labels.")
+
+(defconst egaf-market-api-default-chart-periods
+  '("1d" "5d" "1m" "5m" "15m" "30m" "60m" "1D" "1W" "1M" "1Q" "1Y")
+  "Default ordered timeframe codes shown in the chart period ribbon.")
+
 (defconst egaf-market-api-default-watch-columns
   '(code name change_pct last change speed_pct
     turnover_pct vol_ratio main_inflow amount volume
@@ -129,9 +148,21 @@
   :type 'boolean
   :group 'egaf-market)
 
-(defcustom egaf-market-hover-select-symbol nil
-  "When non-nil, hovering over watchlist or ticker items selects that symbol."
+(defcustom egaf-market-shift-hover-select t
+  "Non-nil switches main chart when hovering rows while holding `Shift'."
   :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-shift-hover-revert nil
+  "When non-nil, releasing `Shift' returns to pre-Shift symbol unless clicked."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-hover-select-symbol nil
+  "Unshifted row hover behavior (`nil' off, `preview' mini-chart card, or `t')."
+  :type '(choice (const :tag "Off (Default)" nil)
+                 (const :tag "Floating Mini-Chart Preview Card" preview)
+                 (const :tag "Switch Main Chart Immediately" t))
   :group 'egaf-market)
 
 (defcustom egaf-market-hover-open-overflow nil
@@ -142,6 +173,12 @@
 (defcustom egaf-market-scroll-wrap nil
   "When non-nil, scrolling or stepping past table bottom/top wraps around."
   :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-chart-periods
+  (copy-sequence egaf-market-api-default-chart-periods)
+  "Ordered chart timeframe codes rendered in the chart period ribbon."
+  :type '(repeat string)
   :group 'egaf-market)
 
 (defcustom egaf-market-float-layout '(hero watchlist)
@@ -386,12 +423,24 @@ runtime (`M-x egaf-nodejs-install')."
     ("yh_^N225"    :name "日经225"    :group "港美指数" :market "INTL-IDX" :last 39894.50 :change -142.20 :change_pct -0.35)
     ("yh_^KS11"    :name "韩国KOSPI"  :group "港美指数" :market "INTL-IDX" :last 2404.77  :change -5.28   :change_pct -0.22)
     ("yh_^TWII"    :name "台湾加权"   :group "港美指数" :market "INTL-IDX" :last 23190.20 :change 84.60   :change_pct 0.37)
-    ("yh_^GDAXI"   :name "德国DAX"    :group "港美指数" :market "INTL-IDX" :last 19984.30 :change 76.10   :change_pct 0.38)
+    ("yh_^GDAXI"   :name "德国DAX"     :group "港美指数" :market "INTL-IDX" :last 19984.30 :change 76.10   :change_pct 0.38)
     ("yh_^FTSE"    :name "英国富时100" :group "港美指数" :market "INTL-IDX" :last 8149.80  :change 28.40   :change_pct 0.35)
-    ("hf_CHA50CFD" :name "富时中国A50" :group "宏观商品" :market "FUT"      :last 13486.00 :change 52.00   :change_pct 0.39)
-    ("hf_GC"       :name "纽约黄金"   :group "宏观商品" :market "FUT"      :last 2654.20  :change 15.70   :change_pct 0.60)
-    ("hf_CL"       :name "WTI原油"    :group "宏观商品" :market "FUT"      :last 70.42    :change -0.48   :change_pct -0.68)
-    ("yh_USDCNH=X" :name "离岸人民币" :group "宏观商品" :market "FX"       :last 7.2845   :change -0.0115 :change_pct -0.16))
+    ("hf_CHA50CFD" :name "富时中国A50" :group "股指期货" :market "FUT"      :last 13486.00 :change 52.00   :change_pct 0.39)
+    ("nf_IF0"      :name "沪深300主连" :group "股指期货" :market "FUT"      :last 3912.20  :change 7.80    :change_pct 0.20)
+    ("nf_IH0"      :name "上证50主连"  :group "股指期货" :market "FUT"      :last 2769.20  :change 2.20    :change_pct 0.08)
+    ("nf_IC0"      :name "中证500主连" :group "股指期货" :market "FUT"      :last 6293.60  :change 92.40   :change_pct 1.49)
+    ("nf_IM0"      :name "中证1000主连" :group "股指期货" :market "FUT"     :last 5874.40  :change 84.50   :change_pct 1.46)
+    ("hf_NQ"       :name "小型纳指连续" :group "股指期货" :market "FUT"     :last 27810.04 :change -9.21   :change_pct -0.03)
+    ("hf_ES"       :name "小型标普连续" :group "股指期货" :market "FUT"     :last 7378.98  :change -12.52  :change_pct -0.17)
+    ("hf_YM"       :name "小型道指连续" :group "股指期货" :market "FUT"     :last 50179.00 :change -136.00 :change_pct -0.27)
+    ("hf_GC"       :name "纽约黄金"    :group "宏观商品" :market "FUT"      :last 3581.50  :change 47.90   :change_pct 1.36)
+    ("nf_AU0"      :name "沪金主连"    :group "宏观商品" :market "FUT"      :last 768.60   :change 0.23    :change_pct 0.03)
+    ("hf_SI"       :name "COMEX白银"   :group "宏观商品" :market "FUT"      :last 42.00    :change 1.43    :change_pct 3.53)
+    ("nf_AG0"      :name "沪银主连"    :group "宏观商品" :market "FUT"      :last 9972.00  :change 72.00   :change_pct 0.73)
+    ("hf_CL"       :name "WTI原油"     :group "宏观商品" :market "FUT"      :last 79.15    :change 2.79    :change_pct 3.65)
+    ("hf_OIL"      :name "布伦特原油"  :group "宏观商品" :market "FUT"      :last 87.33    :change 3.01    :change_pct 3.57)
+    ("nf_SC0"      :name "原油主连"    :group "宏观商品" :market "FUT"      :last 567.70   :change 0.80    :change_pct 0.14)
+    ("yh_USDCNH=X" :name "离岸人民币"  :group "宏观商品" :market "FX"       :last 7.2845   :change -0.0115 :change_pct -0.16))
   "Curated global and A-share benchmark index catalog for top ticker bar.")
 
 (defconst egaf-market-api-indicator-presets
@@ -970,9 +1019,12 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-benchmark-symbols
     egaf-market-pulse-position
     egaf-market-show-breadth
+    egaf-market-shift-hover-select
+    egaf-market-shift-hover-revert
     egaf-market-hover-select-symbol
     egaf-market-hover-open-overflow
     egaf-market-scroll-wrap
+    egaf-market-chart-periods
     egaf-market-float-layout
     egaf-market-float-placement
     egaf-market-float-size
@@ -1033,6 +1085,26 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           (cons :fixed (/ (float (round (* r 1000.0))) 1000.0))
         'auto)))
    (t 'auto)))
+
+(defun egaf-market-api-normalize-chart-periods (raw)
+  "Normalize user timeframe list RAW into valid non-empty period codes."
+  (let ((clean
+         (cl-delete-duplicates
+          (delq nil
+                (mapcar (lambda (x)
+                          (let ((s (cond ((stringp x) (string-trim x))
+                                         ((symbolp x) (symbol-name x))
+                                         (t ""))))
+                            (and (assoc s egaf-market-api-period-labels) s)))
+                        (when (listp raw) raw)))
+          :test #'equal :from-end t)))
+    (or clean (copy-sequence egaf-market-api-default-chart-periods))))
+
+(defun egaf-market-api--normalize-hover-mode (raw)
+  "Normalize `egaf-market-hover-select-symbol' value RAW (`nil', `preview', `t')."
+  (cond ((null raw) nil)
+        ((eq raw 'preview) 'preview)
+        (t t)))
 
 (defun egaf-market-api-read-prefs-state ()
   "Construct normalized preference state plist directly from Elisp `defcustom's."
@@ -1158,9 +1230,14 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :hero-layout hero-lay
           :benchmark-symbols bms
           :show-breadth (not (null egaf-market-show-breadth))
-          :hover-select-symbol (not (null egaf-market-hover-select-symbol))
+          :shift-hover-select (not (null egaf-market-shift-hover-select))
+          :shift-hover-revert (not (null egaf-market-shift-hover-revert))
+          :hover-select-symbol (egaf-market-api--normalize-hover-mode
+                                egaf-market-hover-select-symbol)
           :hover-open-overflow (not (null egaf-market-hover-open-overflow))
           :scroll-wrap (not (null egaf-market-scroll-wrap))
+          :chart-periods (egaf-market-api-normalize-chart-periods
+                          egaf-market-chart-periods)
           :pulse-position pulse-pos
           :float-layout f-lay
           :float-placement f-plc
@@ -1230,12 +1307,21 @@ with zero `settings.json' file writes."
                               egaf-market-api-default-benchmarks)))
       (set 'egaf-market-pulse-position (or (egaf-untracked (egaf-get app :pulse-position)) 'top))
       (set 'egaf-market-show-breadth (not (null (egaf-untracked (egaf-get app :show-breadth t)))))
+      (set 'egaf-market-shift-hover-select
+           (not (null (egaf-untracked (egaf-get app :shift-hover-select t)))))
+      (set 'egaf-market-shift-hover-revert
+           (not (null (egaf-untracked (egaf-get app :shift-hover-revert nil)))))
       (set 'egaf-market-hover-select-symbol
-           (not (null (egaf-untracked (egaf-get app :hover-select-symbol nil)))))
+           (egaf-market-api--normalize-hover-mode
+            (egaf-untracked (egaf-get app :hover-select-symbol nil))))
       (set 'egaf-market-hover-open-overflow
            (not (null (egaf-untracked (egaf-get app :hover-open-overflow nil)))))
       (set 'egaf-market-scroll-wrap
            (not (null (egaf-untracked (egaf-get app :scroll-wrap nil)))))
+      (set 'egaf-market-chart-periods
+           (egaf-market-api-normalize-chart-periods
+            (or (egaf-untracked (egaf-get app :chart-periods))
+                egaf-market-chart-periods)))
       (set 'egaf-market-float-layout
            (or (egaf-untracked (egaf-get app :float-layout)) '(hero watchlist)))
       (set 'egaf-market-float-placement
@@ -1512,6 +1598,8 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
                 code)))
      ((string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" (downcase s))
       (downcase s))
+     ((string-match-p "\\`\\(?:90\\.\\)?bk[0-9]\\{4\\}\\'" (downcase s))
+      (replace-regexp-in-string "\\`90\\." "" (downcase s)))
      ((string-match-p "\\`hk[0-9]\\{5\\}\\'" (downcase s))
       (downcase s))
      ((string-match-p "\\`\\(yh_\\|hf_\\|nf_\\|fx_\\)" s)
@@ -2350,15 +2438,36 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                   :tag "60日新高" :category "surge" :bull t :detail "+6.80%" :in_watchlist nil)
                 '(:id "r6" :time "14:38:09" :symbol "sz002439" :code "002439" :name "启明星辰"
                   :tag "打开涨停" :category "limit" :bull nil :detail "+8.65%" :in_watchlist nil)))
+         (raw-syms (plist-get params :symbols))
+         (target-syms (when (or (listp raw-syms) (vectorp raw-syms))
+                        (mapcar #'downcase (append raw-syms nil))))
          (scoped
           (cond
            ((and (equal scope "symbol") (not (string-empty-p sym)))
             (cl-remove-if-not
              (lambda (x) (equal (downcase (or (plist-get x :symbol) "")) sym))
              all-items))
+           ((consp target-syms)
+            (let ((hits (cl-remove-if-not
+                         (lambda (x)
+                           (member (downcase (or (plist-get x :symbol) "")) target-syms))
+                         all-items)))
+              (or hits
+                  (mapcar
+                   (lambda (ts)
+                     (list :id (concat "grp-" ts) :time "14:56:00"
+                           :symbol ts :code (replace-regexp-in-string "\\`[a-z]+" "" ts)
+                           :name (or (egaf-market-api-lookup-symbol-name ts) ts)
+                           :tag "放量异动" :category "surge" :bull t
+                           :detail "量比1.62 · +1.85%" :in_watchlist t))
+                   target-syms))))
            ((equal scope "watchlist")
             (cl-remove-if-not
              (lambda (x) (member (plist-get x :symbol) wl))
+             all-items))
+           ((equal scope "holdings")
+            (cl-remove-if-not
+             (lambda (x) (member (plist-get x :symbol) '("sh601899" "sh600030")))
              all-items))
            (t all-items)))
          (filtered
@@ -3168,6 +3277,34 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                         :source "exchange"
                         :bars (egaf-market-api--mock-bars 0.142 nil 45))
                   nil))
+        ("hist_intraday"
+         (let* ((hsym (or (plist-get params :symbol) "sh601899"))
+                (hymd (or (plist-get params :date) "2026-12-25"))
+                (hnm (or (egaf-market-api-lookup-symbol-name hsym) hsym))
+                (base-px 17.60)
+                (hbars
+                 (cl-loop for i from 0 below 48
+                          for mins = (+ (if (< i 24) 575 785) (* (mod i 24) 5))
+                          for hhmm = (format "%02d:%02d" (/ mins 60) (mod mins 60))
+                          for px = (+ base-px (* 0.24 (sin (* i 0.16))))
+                          for av = (+ base-px (* 0.11 (sin (* i 0.12))))
+                          collect (list :day hhmm
+                                        :full_time (format "%s %s" hymd hhmm)
+                                        :open px :close px
+                                        :high (+ px 0.03) :low (- px 0.03)
+                                        :avg av :volume (+ 1200 (* (mod i 7) 340))
+                                        :amount (* px 150000.0)))))
+           (funcall callback t
+                    (list :symbol hsym :name hnm :date hymd
+                          :period "1d" :mode "intraday" :precision "5m"
+                          :prev_close base-px :bars hbars
+                          :quote (list :symbol hsym :name hnm :trade_date hymd
+                                       :last (plist-get (car (last hbars)) :close)
+                                       :prev_close base-px :open base-px
+                                       :high (+ base-px 0.26) :low (- base-px 0.22)
+                                       :change 0.18 :change_pct 1.02
+                                       :volume 86000 :amount 152000000.0))
+                    nil)))
         ("market_radar"
          (funcall callback t (egaf-market-api--mock-radar-data params) nil))
         ("search_quotes"
@@ -6276,15 +6413,36 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                  (egaf-market-api--cache-put client ckey data)
                  (egaf-set app :opt-contract-kline data))))))))))
 
+(defun egaf-market-api--radar-scope-symbols (app scope)
+  "Resolve explicit symbol list on APP for radar SCOPE (`holdings', `group:*')."
+  (cond
+   ((equal scope "holdings")
+    (let ((pos (plist-get (egaf-untracked (egaf-get app :real-holdings)) :positions)))
+      (delq nil (mapcar (lambda (p) (plist-get p :symbol)) pos))))
+   ((and (stringp scope) (string-prefix-p "group:" scope))
+    (let* ((gid (substring scope 6))
+           (grps (egaf-untracked (egaf-get app :watchlist-groups)))
+           (hit (cl-find-if (lambda (g)
+                              (or (equal (plist-get g :id) gid)
+                                  (equal (plist-get g :name) gid)))
+                            grps)))
+      (copy-sequence (plist-get hit :symbols))))
+   ((equal scope "watchlist")
+    (delq nil (mapcar (lambda (r) (plist-get r :symbol))
+                      (egaf-untracked (egaf-get app :watchlist)))))
+   (t nil)))
+
 (defun egaf-market-api-load-radar (app &optional scope category)
   "Fetch live `主力监控精灵' stock anomaly radar stream onto APP.
-Optional SCOPE (`\"all\"', `\"watchlist\"', `\"symbol\"') and CATEGORY
-\(`\"all\"', `\"big_order\"', `\"surge\"', `\"limit\"') refine filtering."
+Optional SCOPE (`\"all\"', `\"watchlist\"', `\"holdings\"', `\"group:ID\"',
+`\"symbol\"') and CATEGORY (`\"all\"', `\"big_order\"', `\"surge\"', `\"limit\"')
+refine filtering."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (sym (egaf-untracked (egaf-get app :selected-symbol)))
            (eff-scope (or scope (egaf-untracked (egaf-get app :radar-scope)) "all"))
            (eff-cat (or category (egaf-untracked (egaf-get app :radar-category)) "all"))
+           (scope-syms (egaf-market-api--radar-scope-symbols app eff-scope))
            (ds-key (format "review:radar:%s:%s" eff-scope eff-cat))
            (sql-hit (egaf-market-api--read-local-dataset ds-key 10.0)))
       (egaf-batch
@@ -6292,16 +6450,23 @@ Optional SCOPE (`\"all\"', `\"watchlist\"', `\"symbol\"') and CATEGORY
         (when category (egaf-set app :radar-category eff-cat))
         (when (and sql-hit (null (egaf-untracked (egaf-get app :radar-items))))
           (egaf-set app :radar-items (plist-get (cdr sql-hit) :items))))
+      (when (and (fboundp 'egaf-market-ui-float-active-p)
+                 (egaf-market-ui-float-active-p))
+        (egaf-market-ui--sync-float app))
       (egaf-market-api-call
        client "market_radar"
-       (list :symbol (or sym "") :scope eff-scope :category eff-cat)
+       (append (list :symbol (or sym "") :scope eff-scope :category eff-cat)
+               (when scope-syms (list :symbols (vconcat scope-syms))))
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
            (egaf-batch
              (egaf-set app :radar-items (plist-get data :items))
              (when (eq (egaf-untracked (egaf-get app :review-sub)) 'radar)
                (egaf-set app :review-data
-                         (plist-put (copy-sequence data) :kind "radar"))))))))))
+                         (plist-put (copy-sequence data) :kind "radar"))))
+           (when (and (fboundp 'egaf-market-ui-float-active-p)
+                      (egaf-market-ui-float-active-p))
+             (egaf-market-ui--sync-float app))))))))
 
 (defun egaf-market-api-refresh-benchmarks (app &optional symbols)
   "Immediately refresh top ticker bar benchmarks for SYMBOLS on APP."
@@ -6482,16 +6647,21 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                          (egaf-set app :kline
                                    (plist-put (copy-sequence cur-kl) :exhausted t)))))))))))))))
 
-(defun egaf-market-api-load-overlay (app &optional overlay-sym)
+(defun egaf-market-api-load-overlay (app &optional overlay-sym overlay-label)
   "Load or clear normalized comparison overlay K-lines for OVERLAY-SYM on APP."
   (when (egaf-live-p app)
     (if (or (null overlay-sym) (string-empty-p overlay-sym))
         (egaf-batch
           (egaf-set app :overlay-symbol nil)
+          (egaf-set app :overlay-label nil)
           (egaf-set app :overlay-kline nil))
       (let* ((client (egaf-untracked (egaf-get app :client)))
              (per (or (egaf-untracked (egaf-get app :period)) "1D"))
              (ind-cfg (egaf-market-api-indicator-cfg app))
+             (eff-lbl (or overlay-label
+                          (and (equal overlay-sym
+                                      (egaf-untracked (egaf-get app :overlay-symbol)))
+                               (egaf-untracked (egaf-get app :overlay-label)))))
              (ckey (egaf-market-api--kline-cache-key app overlay-sym per "qfq"))
              (mem-hit (egaf-market-api--cache-get client ckey))
              (sql-hit (unless mem-hit
@@ -6503,8 +6673,8 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
              (gen (cl-incf (egaf-market-client-ovl-gen client))))
         (egaf-batch
           (egaf-set app :overlay-symbol overlay-sym)
-          (when hit
-            (egaf-set app :overlay-kline (cdr hit))))
+          (egaf-set app :overlay-label eff-lbl)
+          (egaf-set app :overlay-kline (and hit (cdr hit))))
         (unless (and hit (< (- (float-time) (car hit)) (egaf-market-api--period-cache-ttl per)))
           (egaf-market-api-call
            client "kline"
@@ -6514,6 +6684,53 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                         (= gen (egaf-market-client-ovl-gen client)))
                (egaf-market-api--cache-put client ckey data)
                (egaf-set app :overlay-kline data)))))))))
+
+(defun egaf-market-api-load-hist-intraday (app symbol date-ymd callback)
+  "Load historical single-day intraday curve for SYMBOL on DATE-YMD.
+Reads immutable SQLite `hist1d:SYMBOL:DATE-YMD' immediately when present,
+otherwise calls worker `hist_intraday' RPC and invokes CALLBACK `(OK DATA ERR)'."
+  (when (and (egaf-live-p app) (stringp symbol) (stringp date-ymd))
+    (let* ((client (egaf-untracked (egaf-get app :client)))
+           (ds-key (format "hist1d:%s:%s" symbol date-ymd))
+           (sql-hit (and (not (and client (egaf-market-client-mock-p client)))
+                         (egaf-market-api--read-local-dataset ds-key 315360000.0))))
+      (if (and sql-hit (consp (plist-get (cdr sql-hit) :bars)))
+          (funcall callback t (cdr sql-hit) nil)
+        (egaf-market-api-call
+         client "hist_intraday"
+         (list :symbol symbol :date date-ymd)
+         (lambda (ok data err)
+           (when (functionp callback)
+             (funcall callback ok data err))))))))
+
+(defun egaf-market-api-load-preview-kline (app symbol period callback)
+  "Load non-destructive mini-chart K-line/intraday data for SYMBOL and PERIOD.
+Never mutates APP's active `:selected-symbol' or main `:kline'."
+  (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
+    (let* ((client (egaf-untracked (egaf-get app :client)))
+           (eff-per (or period "1d"))
+           (ind-cfg (egaf-market-api-indicator-cfg app))
+           (ckey (egaf-market-api--kline-cache-key app symbol eff-per "qfq"))
+           (wl-q (cl-find symbol
+                          (append (egaf-untracked (egaf-get app :watchlist))
+                                  (egaf-untracked (egaf-get app :benchmarks)))
+                          :test #'equal :key (lambda (r) (plist-get r :symbol))))
+           (local-kl (egaf-market-api--best-current-kline
+                      app client ckey symbol eff-per "qfq" ind-cfg wl-q)))
+      (when (and local-kl (consp (plist-get local-kl :bars)))
+        (funcall callback t local-kl))
+      (when (or (null local-kl)
+                (null (plist-get local-kl :bars)))
+        (egaf-market-api-call
+         client "kline"
+         (list :symbol symbol :period eff-per :adj "qfq"
+               :days (if (member eff-per '("1d" "5d")) 90 120)
+               :include_f5 :false
+               :indicator_cfg ind-cfg)
+         (lambda (ok data _err)
+           (when (and ok (egaf-live-p app))
+             (egaf-market-api--cache-put client ckey data)
+             (funcall callback t data))))))))
 
 (defun egaf-market-api-load-grid-cell (app slot symbol &optional period)
   "Fetch K-line data into multi-chart cell SLOT (`0..3') for SYMBOL and PERIOD."

@@ -9,7 +9,7 @@ import {
 } from './storage.mjs';
 import { liveStream, emitEvent, registerSyncLiveStreamBaseline, getBreadthFetcher } from './live-state.mjs';
 import {
-  isCnFundSym, isUsSessionSym, convertShanghaiTsToNewYork, convertShanghaiHmsToNewYork,
+  isCnFundSym, isUsSessionSym, isIndexOrBoardSym, convertShanghaiTsToNewYork, convertShanghaiHmsToNewYork,
   rememberCanonicalName, getCanonicalName,
   resolveSymbol, marketTagOf, resolveEmSecid, normalizePeriodCode,
 } from './symbols.mjs';
@@ -553,6 +553,9 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
     const lastDay = String(lastBar.day || '');
     const lastDate = liveStream.barsDate || extractBarDateYmd(lastBar);
 
+    const idxLikeP = isIndexOrBoardSym(liveStream.symbol);
+    const effAvgPrice = !idxLikeP && Number.isFinite(avgPrice) && avgPrice > 0 ? avgPrice : null;
+
     // New trading day detected on `1d' intraday (e.g. 09:25 held yesterday's 241 bars ending 15:00,
     // and now today's 09:30 first tick arrives): reset intraday curve cleanly to today!
     if (
@@ -571,7 +574,7 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
         low: px,
         volume: dVol,
         amount: dAmt,
-        avg: Number.isFinite(avgPrice) && avgPrice > 0 ? roundN(avgPrice, 4) : px,
+        avg: effAvgPrice !== null ? roundN(effAvgPrice, 4) : (idxLikeP ? null : px),
       };
       liveStream.bars = [nb];
       liveStream.barsDate = effTradeDate;
@@ -588,7 +591,7 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
         cmpNew > cmpOld &&
         !(period === '1d' && lastDay >= '15:00' && bucket > '15:00' && /^(sh|sz|bj)\d{6}$/.test(liveStream.symbol));
       if (canAdvance) {
-        const prevAvg = toNum(lastBar.avg);
+        const prevAvg = !idxLikeP ? toNum(lastBar.avg) : null;
         const nb = {
           day: bucket,
           full_time: bucketFull,
@@ -599,8 +602,8 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
           volume: dVol,
           amount: dAmt,
           avg:
-            Number.isFinite(avgPrice) && avgPrice > 0
-              ? roundN(avgPrice, 4)
+            effAvgPrice !== null
+              ? roundN(effAvgPrice, 4)
               : (prevAvg !== null && prevAvg > 0 ? prevAvg : null),
         };
         bars.push(nb);
@@ -614,8 +617,10 @@ function synthesizeLiveBarFromTick(price, deltaHands, deltaAmt, avgPrice, totalH
         lastBar.low = Math.min(toNum(lastBar.low, px), px);
         if (dVol > 0) lastBar.volume = roundN(toNum(lastBar.volume, 0) + dVol, 2);
         if (dAmt > 0) lastBar.amount = roundN(toNum(lastBar.amount, 0) + dAmt, 2);
-        if (Number.isFinite(avgPrice) && avgPrice > 0) {
-          lastBar.avg = roundN(avgPrice, 4);
+        if (effAvgPrice !== null) {
+          lastBar.avg = roundN(effAvgPrice, 4);
+        } else if (idxLikeP) {
+          if (!lastBar._lead) lastBar.avg = null;
         } else if (prevAvg !== null && prevAvg > 0) {
           lastBar.avg = prevAvg;
         }
@@ -1160,6 +1165,7 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
   if (!Array.isArray(trends) || !trends.length) return;
   const ndays = liveStream.period === '5d' ? 5 : 1;
   const usTzP = !liveStream.sseBase && isUsSessionSym(liveStream.symbol);
+  const idxLeadP = isIndexOrBoardSym(liveStream.symbol);
   const parseLine = (line) => {
     const p = String(line).split(',');
     const close = toNum(p[2]);
@@ -1169,7 +1175,9 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
     const rawAvg = toNum(p[7]);
     const dt = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
     if (dt.length >= 10) liveStream.lastTradeDate = dt.slice(0, 10);
-    return {
+    const hasLead =
+      rawAvg !== null && close !== null && rawAvg > close * 0.5 && rawAvg < close * 1.5;
+    const rec = {
       day: ndays === 1 ? dt.slice(11, 16) : dt.slice(5, 16),
       full_time: dt,
       open: rawOpen !== null && rawOpen > 0 ? rawOpen : close,
@@ -1178,11 +1186,10 @@ function ingestEastmoneyTrendsFrame(frame, gen) {
       low: rawLow !== null && rawLow > 0 ? rawLow : close,
       volume: toNum(p[5], 0),
       amount: toNum(p[6], 0),
-      avg:
-        rawAvg !== null && close !== null && rawAvg > close * 0.5 && rawAvg < close * 1.5
-          ? rawAvg
-          : null,
+      avg: hasLead ? rawAvg : null,
     };
+    if (hasLead && idxLeadP) rec._lead = true;
+    return rec;
   };
   if (frame.full === 1) {
     const fullBars = trends

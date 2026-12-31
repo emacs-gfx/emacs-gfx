@@ -10,7 +10,7 @@ import {
 } from './storage.mjs';
 import { liveStream } from './live-state.mjs';
 import {
-  CFFEX_NAMES, YAHOO_NAMES, isCnFundSym, isUsSessionSym, convertShanghaiHmsToNewYork,
+  CFFEX_NAMES, YAHOO_NAMES, isCnFundSym, isUsSessionSym, isIndexOrBoardSym, convertShanghaiHmsToNewYork,
   rememberCanonicalName, getCanonicalName,
   inferDirectTypeLabel, searchSymbols, resolveSymbol, marketTagOf, resolveEmSecid,
 } from './symbols.mjs';
@@ -207,7 +207,8 @@ function parseSinaRow(sym, f) {
       const contract = sym.slice(3).toUpperCase();
       const pm = contract.match(/^[A-Z]+/);
       const prod = pm ? CFFEX_NAMES[pm[0]] || pm[0] : contract;
-      const tail = pm ? contract.slice(pm[0].length) : '';
+      const rawTail = pm ? contract.slice(pm[0].length) : '';
+      const tail = rawTail === '0' ? '主连' : rawTail;
       const last = posNum(f[3]);
       const prev = posNum(f[14]) || posNum(f[13]);
       const valid = last && prev;
@@ -263,7 +264,7 @@ function parseSinaRow(sym, f) {
   const valid = last && prev;
   const vol = normalizeProviderVolume(sym, f[8], 'sina-quote');
   const amt = toNum(f[9], 0);
-  const avgPrice = canonicalVwapFromVolAmt(sym, vol, amt);
+  const avgPrice = isIndexOrBoardSym(sym) ? null : canonicalVwapFromVolAmt(sym, vol, amt);
   const fundP = isCnFundSym(sym);
   const rawName = f[0] || sym;
   const canonName = getCanonicalName(sym);
@@ -572,7 +573,7 @@ async function fetchEastmoneyGlobalQuotesBatch(symbols) {
   await Promise.all(
     symbols.map(async (sym) => {
       const secid = await resolveEmSecid(sym).catch(() => null);
-      if (secid && /^(100|101|102|103|104|112|124|133|171)\./.test(secid)) {
+      if (secid && /^(90|100|101|102|103|104|112|113|114|115|124|133|134|142|171|220|251)\./.test(secid)) {
         secToSym.set(secid, sym);
       }
     })
@@ -710,7 +711,7 @@ async function fetchTencentCnBatch(symbols) {
       change_pct: toNum(f[32]) ?? (valid ? roundN(((last - prev) / prev) * 100, 2) : 0),
       volume: vol,
       amount: amt,
-      avg_price: canonicalVwapFromVolAmt(sym, vol, amt),
+      avg_price: isIndexOrBoardSym(sym) ? null : canonicalVwapFromVolAmt(sym, vol, amt),
       bid: bid1,
       ask: ask1,
       trade_date: normalizeTradeDateYmd(ts),
@@ -732,6 +733,7 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
   }
   const out = {};
   const needSina = [];
+  const needEmBoard = [];
   const needHk = [];
   const needUs = [];
   for (const sym of normList) {
@@ -750,12 +752,23 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
       out[sym] = hit;
       continue;
     }
-    if (sym.startsWith('hk')) needHk.push(sym);
+    if (/^bk\d{4}$/i.test(sym)) needEmBoard.push(sym);
+    else if (sym.startsWith('hk')) needHk.push(sym);
     else if (sym.startsWith('yh_')) needUs.push(sym);
     else if (!sym.startsWith('op_')) needSina.push(sym);
   }
 
   await Promise.all([
+    (async () => {
+      if (!needEmBoard.length) return;
+      try {
+        const bkMap = await fetchEastmoneyGlobalQuotesBatch(needEmBoard);
+        for (const [k, v] of Object.entries(bkMap)) {
+          if (v?.name && v.name !== k) rememberCanonicalName(k, v.name);
+          out[k] = cacheSet(`q:${k}`, guardFreshQuote(k, v));
+        }
+      } catch { /* ignore */ }
+    })(),
     (async () => {
       if (!needSina.length) return;
       try {
@@ -766,7 +779,7 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
       } catch { /* failover to Tencent batch below */ }
       const remSina = needSina.filter((s) => !out[s]);
       const remCn = remSina.filter((s) => /^(sh|sz|bj)\d{6}$/.test(s));
-      const remGlobal = remSina.filter((s) => s.startsWith('hf_'));
+      const remGlobal = remSina.filter((s) => s.startsWith('hf_') || s.startsWith('nf_'));
       await Promise.all([
         (async () => {
           if (!remCn.length) return;

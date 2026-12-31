@@ -5,6 +5,7 @@ import {
 } from './http.mjs';
 import {
   queryOhlcvBars, upsertOhlcvBars, getCachedBars, putCachedBars,
+  getCachedDataset, putCachedDataset,
   getDbStats, getWarehouseCategoryStats, getMeta, setMeta, listSymbolDailyWatermarks,
   canonicalBarTs, isRegularSubdailyTs,
 } from './storage.mjs';
@@ -30,6 +31,12 @@ function formatYmdFrom8(raw) {
   return /^\d{8}$/.test(s) ? `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}` : '';
 }
 
+const CN_INDEX_LEAD_COMPANION = {
+  sh000001: 'sh000852', // 上证指数 黄线领先 <-> 中证1000小盘等权动量
+  sz399001: 'sz399106', // 深证成指 黄线领先 <-> 深证综指全样本
+  sz399006: 'sz399102', // 创业板指 黄线领先 <-> 创业板综全样本
+};
+
 async function fetchTencentIntradayFallback(sym, ndays = 1) {
   let tCode = toTencentKlineCode(sym);
   if (!tCode || isHkIndexSym(sym)) return null;
@@ -41,18 +48,67 @@ async function fetchTencentIntradayFallback(sym, ndays = 1) {
       if (qm[sym]?.us_full) tCode = `us${qm[sym].us_full}`;
     } catch { /* keep bare code */ }
   }
+  const leadCode = CN_INDEX_LEAD_COMPANION[sym] || '';
   const endpoint =
     ndays > 1
       ? `https://web.ifzq.gtimg.cn/appstock/app/day/query?code=${encodeURIComponent(tCode)}`
       : isUs
         ? `https://web.ifzq.gtimg.cn/appstock/app/UsMinute/query?code=${encodeURIComponent(tCode)}`
         : `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${encodeURIComponent(tCode)}`;
-  const json = JSON.parse(await fetchText(endpoint, { timeoutMs: 5500 }));
+  const leadEndpoint =
+    leadCode
+      ? ndays > 1
+        ? `https://web.ifzq.gtimg.cn/appstock/app/day/query?code=${encodeURIComponent(leadCode)}`
+        : `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${encodeURIComponent(leadCode)}`
+      : '';
+  const [rawMainTxt, leadJson] = await Promise.all([
+    fetchText(endpoint, { timeoutMs: 5500 }),
+    leadEndpoint
+      ? fetchText(leadEndpoint, { timeoutMs: 3200 }).then((t) => JSON.parse(t)).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const json = JSON.parse(rawMainTxt);
   const node = json?.data?.[tCode];
   const qtRow = node?.qt?.[tCode];
   if (Array.isArray(qtRow) && qtRow[1]) rememberCanonicalName(sym, qtRow[1]);
   const qtPrevClose = Array.isArray(qtRow) ? toNum(qtRow[4]) : null;
   let prevClose = ndays > 1 ? null : qtPrevClose;
+
+  // Build companion broad/equal-weight ratio map `key -> compPx / compPrev` for A-share benchmark indices
+  const leadRatioByKey = new Map();
+  if (leadCode && leadJson?.data?.[leadCode]) {
+    const lNode = leadJson.data[leadCode];
+    const lQt = lNode?.qt?.[leadCode];
+    const lQtPrev = Array.isArray(lQt) ? toNum(lQt[4]) : null;
+    if (ndays > 1 && Array.isArray(lNode?.data)) {
+      const lDays = lNode.data.slice().reverse();
+      const lBasePrev = toNum(lDays[0]?.prec) ?? lQtPrev;
+      if (lBasePrev && lBasePrev > 0) {
+        for (const ld of lDays) {
+          const ds = String(ld?.date || '');
+          const mmdd = ds.length === 8 ? `${ds.slice(4, 6)}-${ds.slice(6, 8)}` : ds;
+          for (const row of ld?.data || []) {
+            const p = String(row).split(' ');
+            const hhmm = p[0] ? `${p[0].slice(0, 2)}:${p[0].slice(2, 4)}` : '';
+            const lpx = toNum(p[1]);
+            if (hhmm && lpx !== null && lpx > 0) {
+              leadRatioByKey.set(mmdd ? `${mmdd} ${hhmm}` : hhmm, lpx / lBasePrev);
+            }
+          }
+        }
+      }
+    } else if (ndays === 1 && lQtPrev && lQtPrev > 0) {
+      for (const row of lNode?.data?.data || []) {
+        const p = String(row).split(' ');
+        const hhmm = p[0] ? `${p[0].slice(0, 2)}:${p[0].slice(2, 4)}` : '';
+        const lpx = toNum(p[1]);
+        if (hhmm && lpx !== null && lpx > 0) {
+          leadRatioByKey.set(hhmm, lpx / lQtPrev);
+        }
+      }
+    }
+  }
+
   const bars = [];
   if (ndays > 1) {
     const daysArr = Array.isArray(node?.data) ? node.data.slice().reverse() : [];
@@ -81,18 +137,28 @@ async function fetchTencentIntradayFallback(sym, ndays = 1) {
         cumPxW += px * w;
         cumW += w;
         const runAvg = cumW > 0 ? cumPxW / cumW : px;
-        const avgPx = canonicalVwapFromVolAmt(sym, cumVol, cAmt);
-        bars.push({
-          day: mmdd ? `${mmdd} ${hhmm}` : hhmm,
-          full_time: ymd && hhmm ? `${ymd} ${hhmm}` : (mmdd ? `${mmdd} ${hhmm}` : hhmm),
+        const dayKey = mmdd ? `${mmdd} ${hhmm}` : hhmm;
+        const lRatio = prevClose && prevClose > 0 ? leadRatioByKey.get(dayKey) : null;
+        const leadPx = lRatio ? roundN(prevClose * lRatio, 4) : null;
+        const avgPx = leadCode ? null : canonicalVwapFromVolAmt(sym, cumVol, cAmt);
+        const rec = {
+          day: dayKey,
+          full_time: ymd && hhmm ? `${ymd} ${hhmm}` : dayKey,
           open: px,
           close: px,
           high: px,
           low: px,
           volume: dVol,
           amount: cAmt,
-          avg: avgPx !== null && avgPx > px * 0.5 && avgPx < px * 1.5 ? avgPx : roundN(runAvg, 4),
-        });
+          avg:
+            leadPx !== null
+              ? leadPx
+              : avgPx !== null && avgPx > px * 0.5 && avgPx < px * 1.5
+                ? avgPx
+                : roundN(runAvg, 4),
+        };
+        if (leadPx !== null) rec._lead = true;
+        bars.push(rec);
       }
     }
     if (prevClose === null) prevClose = bars[0]?.open ?? qtPrevClose;
@@ -115,8 +181,10 @@ async function fetchTencentIntradayFallback(sym, ndays = 1) {
       cumPxW += px * w;
       cumW += w;
       const runAvg = cumW > 0 ? cumPxW / cumWeightSafe(cumW) : px;
-      const avgPx = canonicalVwapFromVolAmt(sym, cVol, cAmt);
-      bars.push({
+      const lRatio = prevClose && prevClose > 0 ? leadRatioByKey.get(hhmm) : null;
+      const leadPx = lRatio ? roundN(prevClose * lRatio, 4) : null;
+      const avgPx = leadCode ? null : canonicalVwapFromVolAmt(sym, cVol, cAmt);
+      const rec = {
         day: hhmm,
         full_time: ymd && hhmm ? `${ymd} ${hhmm}` : hhmm,
         open: px,
@@ -125,8 +193,15 @@ async function fetchTencentIntradayFallback(sym, ndays = 1) {
         low: px,
         volume: dVol,
         amount: cAmt,
-        avg: avgPx !== null && avgPx > px * 0.5 && avgPx < px * 1.5 ? avgPx : roundN(runAvg, 4),
-      });
+        avg:
+          leadPx !== null
+            ? leadPx
+            : avgPx !== null && avgPx > px * 0.5 && avgPx < px * 1.5
+              ? avgPx
+              : roundN(runAvg, 4),
+      };
+      if (leadPx !== null) rec._lead = true;
+      bars.push(rec);
     }
   }
   return bars.length ? { bars: ensureIntradayAvg(bars), prevClose } : null;
@@ -1076,9 +1151,10 @@ async function fetchKline(
       }
       return candBars;
     };
-    // Tencent minute/5d is ~86-130ms with zero WAF drops; use primary for CN/HK
-    // EXCEPT when `wantAuction' (`9:15-9:25' call auction) is requested, which
-    // requires Eastmoney `trends2/get?...&iscr=1'.
+    // Tencent minute/5d is ~86-130ms with zero WAF drops (and now attaches the real
+    // companion broad/equal-weight yellow lead curve for `sh000001` / `sz399001` / `sz399006`!);
+    // use primary for CN/HK except when `wantAuction' (`9:15-9:25' call auction) is requested.
+    const isCnLeadIdx = /^(sh000|sz399|bj899)\d{3}$/.test(sym);
     if (isCnOrHk && !wantAuction) {
       try {
         const tcIntra = await fetchTencentIntradayFallback(sym, ndays);
@@ -1109,7 +1185,9 @@ async function fetchKline(
               const rawLow = toNum(p[4]);
               const rawAvg = toNum(p[7]);
               const fullTime = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
-              return {
+              const hasLead =
+                rawAvg !== null && close !== null && rawAvg > close * 0.5 && rawAvg < close * 1.5;
+              const rec = {
                 day: ndays === 1 ? fullTime.slice(11, 16) : fullTime.slice(5, 16),
                 full_time: fullTime,
                 open: rawOpen !== null && rawOpen > 0 ? rawOpen : close,
@@ -1118,11 +1196,10 @@ async function fetchKline(
                 low: rawLow !== null && rawLow > 0 ? rawLow : close,
                 volume: toNum(p[5], 0),
                 amount: toNum(p[6], 0),
-                avg:
-                  rawAvg !== null && close !== null && rawAvg > close * 0.5 && rawAvg < close * 1.5
-                    ? rawAvg
-                    : null,
+                avg: hasLead ? rawAvg : null,
               };
+              if (hasLead && isCnLeadIdx) rec._lead = true;
+              return rec;
             })
           );
           if (emBars.length) {
@@ -1132,7 +1209,7 @@ async function fetchKline(
         }
       } catch { /* fallback below */ }
     }
-    if (!bars.length && (!isCnOrHk || wantAuction)) {
+    if (!bars.length && (!isCnOrHk || wantAuction || isCnLeadIdx)) {
       try {
         const tcIntra = await fetchTencentIntradayFallback(sym, ndays);
         const cleanTc = rejectStale1d(tcIntra?.bars);
@@ -1140,7 +1217,79 @@ async function fetchKline(
           bars = cleanTc;
           if (prevClose === null) prevClose = tcIntra.prevClose;
         }
-      } catch { /* fall back to 1m intraday failover below */ }
+      } catch { /* fall back to Eastmoney minute kline failover below */ }
+    }
+    // Direct domestic Eastmoney `kline/get` (`klt=1` for `1d`, `klt=5` for `5d`) failover:
+    // covers global indices (`251.SOX`, `100.N225`, `100.KS11`), global/index futures (`104.CN00Y`,
+    // `103.NQ00Y`, `220.IFM`), and sector boards (`90.BKxxxx`) where `trends2/get` resets TCP!
+    const emIntraSecid = !bars.length ? (secid || (await secidPromise)) : null;
+    if (!bars.length && emIntraSecid) {
+      try {
+        const klt = pcode === '1d' ? 1 : 5;
+        const lmt = pcode === '1d' ? 420 : 680;
+        const u = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(emIntraSecid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${klt}&fqt=1&end=20500101&lmt=${lmt}`;
+        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: background ? 2800 : 3800 }))?.data;
+        if (d?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(d.name));
+        if (Array.isArray(d?.klines) && d.klines.length) {
+          const usTzP = isUsSessionSym(sym);
+          const parsed = d.klines
+            .map((line) => {
+              const p = String(line).split(',');
+              const ft = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
+              const close = toNum(p[2]);
+              return {
+                full_time: ft,
+                open: toNum(p[1], close),
+                close,
+                high: toNum(p[3], close),
+                low: toNum(p[4], close),
+                volume: toNum(p[5], 0),
+                amount: toNum(p[6], 0),
+                change: toNum(p[9]),
+                avg: null,
+              };
+            })
+            .filter((b) => b.close !== null && b.close > 0 && b.full_time.length >= 16);
+          if (parsed.length) {
+            let sliced = parsed;
+            if (pcode === '1d') {
+              const latestDate = parsed[parsed.length - 1].full_time.slice(0, 10);
+              sliced = parsed
+                .filter((b) => b.full_time.startsWith(latestDate))
+                .map(({ change: _c, ...b }) => ({ ...b, day: b.full_time.slice(11, 16) }));
+              const firstMatched = parsed.find((b) => b.full_time.startsWith(latestDate));
+              const preIdx = parsed.findIndex((b) => b.full_time.startsWith(latestDate)) - 1;
+              if (prevClose === null) {
+                prevClose =
+                  (preIdx >= 0 ? parsed[preIdx].close : null) ??
+                  toNum(d?.preKPrice) ??
+                  toNum(d?.prePrice) ??
+                  (firstMatched && firstMatched.change !== null
+                    ? roundN(firstMatched.close - firstMatched.change, 4)
+                    : firstMatched?.open ?? null);
+              }
+            } else {
+              const dates = [...new Set(parsed.map((b) => b.full_time.slice(0, 10)))];
+              const keepDates = new Set(dates.slice(-5));
+              const firstKeepIdx = parsed.findIndex((b) => keepDates.has(b.full_time.slice(0, 10)));
+              if (prevClose === null) {
+                prevClose =
+                  (firstKeepIdx > 0 ? parsed[firstKeepIdx - 1].close : null) ??
+                  parsed[Math.max(0, firstKeepIdx)]?.open ??
+                  toNum(d?.preKPrice);
+              }
+              sliced = parsed
+                .filter((b) => keepDates.has(b.full_time.slice(0, 10)))
+                .map(({ change: _c, ...b }) => ({ ...b, day: b.full_time.slice(5, 16) }));
+            }
+            const cleanEmK = rejectStale1d(sliced, prevClose);
+            if (cleanEmK?.length) {
+              bars = cleanEmK;
+              ensureIntradayAvg(bars);
+            }
+          }
+        }
+      } catch { /* fall back below */ }
     }
     // Tertiary true 1-minute (`m1`) intraday failover for CN A-shares on `1d`:
     // isolate strictly to the latest trading date and compute intraday VWAP.
@@ -1433,12 +1582,14 @@ async function fetchKline(
     };
     const fqtMap = { none: 0, qfq: 1, hfq: 2 };
     const secid = !fetched.length ? await secidPromise : null;
-    if (!fetched.length && secid && kltMap[pcode] && !isUsSessionSym(sym)) {
+    if (!fetched.length && secid && kltMap[pcode]) {
       try {
         const u = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${secid}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${kltMap[pcode]}&fqt=${fqtMap[adjMode] ?? 1}&end=20500101&lmt=${targetFetchLim}`;
-        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 2200 }))?.data;
+        const d = (await fetchEmJsonWithMirror(u, { timeoutMs: 2600 }))?.data;
+        if (d?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(d.name));
         if (Array.isArray(d?.klines) && d.klines.length) {
           const usTzP = isUsSessionSym(sym);
+          const needAgg = pcode === '1Q' || pcode === '1Y';
           fetched = d.klines
             .map((line) => {
               const p = String(line).split(',');
@@ -1460,7 +1611,7 @@ async function fetchKline(
                 turnover: toNum(p[10]),
               };
             })
-            .filter((b) => b.close !== null);
+            .filter((b) => b.close !== null && (!needAgg || /^\d{4}-\d{2}-\d{2}$/.test(b.day)));
         }
       } catch { /* fail over below */ }
     }
@@ -1622,6 +1773,8 @@ async function fetchKline(
       }
       if (isAgg) rawBars = aggregateDailyBars(rawBars, pcode);
       if (mode === 'intraday') {
+        // Never allow daily `YYYY-MM-DD' bars to masquerade as intraday minute points
+        rawBars = rawBars.filter((b) => String(b.full_time || b.day || '').includes(':'));
         if (pcode === '1d' && rawBars.length) {
           const latestYmd = String(rawBars[rawBars.length - 1]?.full_time || '').slice(0, 10);
           if (/^\d{4}-\d{2}-\d{2}$/.test(latestYmd)) {
@@ -2373,9 +2526,236 @@ function recentlyHadForegroundKline(withinMs = 1500) {
 
 let lastFgKlineAt = 0;
 
+async function fetchHistoricalIntraday(rawSymbol, targetDateYmd, stateDir = getDefaultStateDir()) {
+  const sym = await resolveSymbol(rawSymbol);
+  const effStateDir = stateDir || getDefaultStateDir();
+  const ymd = String(targetDateYmd || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+    throw new Error(`无效交易日期: ${targetDateYmd}`);
+  }
+  const ymdCompact = ymd.replace(/-/g, '');
+  const dsKey = `hist1d:${sym}:${ymd}`;
+  const expToday = latestExpectedTradeDate(sym);
+  const isHistoricalSettled = !expToday || ymd < expToday || !isMarketSessionOpenNow(sym);
+
+  if (effStateDir && ymd < expToday) {
+    const cached = getCachedDataset(effStateDir, dsKey);
+    if (cached?.payload?.bars?.length) {
+      return { ...cached.payload, from_local_db: true };
+    }
+  }
+
+  // Resolve exact prior-day close & day OHLC summary from local `1D` warehouse or Eastmoney `klt=101`
+  let prevClose = null;
+  let dayBar = null;
+  if (effStateDir) {
+    try {
+      const hitD = queryOhlcvBars(effStateDir, sym, '1D', 'qfq', { limit: 2500 });
+      const dBars = hitD?.bars || [];
+      const idx = dBars.findIndex((b) => String(b.day || b.full_time || '').slice(0, 10) === ymd);
+      if (idx >= 0) {
+        dayBar = dBars[idx];
+        if (idx > 0) prevClose = toNum(dBars[idx - 1]?.close);
+      }
+    } catch { /* fallback to network daily lookup below */ }
+  }
+
+  const secid = await resolveEmSecid(sym);
+  if ((prevClose === null || !dayBar) && secid) {
+    try {
+      const du = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=101&fqt=1&end=${ymdCompact}&lmt=5`;
+      const dd = (await fetchEmJsonWithMirror(du, { timeoutMs: 2600 }))?.data;
+      if (dd?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(dd.name));
+      const rows = (dd?.klines || []).map((line) => {
+        const p = String(line).split(',');
+        return {
+          day: String(p[0] || '').slice(0, 10),
+          open: toNum(p[1]),
+          close: toNum(p[2]),
+          high: toNum(p[3]),
+          low: toNum(p[4]),
+          volume: toNum(p[5], 0),
+          amount: toNum(p[6], 0),
+          change_pct: toNum(p[8]),
+          change: toNum(p[9]),
+        };
+      });
+      const idx = rows.findIndex((r) => r.day === ymd);
+      if (idx >= 0) {
+        dayBar = dayBar || rows[idx];
+        if (prevClose === null) {
+          prevClose =
+            (idx > 0 ? rows[idx - 1].close : null) ??
+            (rows[idx].change !== null && rows[idx].close !== null
+              ? roundN(rows[idx].close - rows[idx].change, 4)
+              : rows[idx].open);
+        }
+      }
+    } catch { /* optional */ }
+  }
+
+  let bars = [];
+  let precision = '1m';
+  const usTzP = isUsSessionSym(sym);
+
+  // 1. Check local sub-daily warehouse (`1d`, `1m`, `5d`, `5m`) first
+  if (effStateDir) {
+    for (const [per, prec] of [['1d', '1m'], ['1m', '1m'], ['5d', '5m'], ['5m', '5m']]) {
+      try {
+        const hit = queryOhlcvBars(effStateDir, sym, per, 'qfq', { limit: 2000 });
+        const matched = (hit?.bars || []).filter((b) =>
+          String(b.full_time || '').startsWith(ymd)
+        );
+        if (matched.length >= (prec === '1m' ? 30 : 12)) {
+          bars = matched.map((b) => ({
+            ...b,
+            day: String(b.full_time || b.day || '').slice(11, 16),
+          }));
+          precision = prec;
+          if (prevClose === null && per === '1d' && hit.prev_close) prevClose = toNum(hit.prev_close);
+          break;
+        }
+      } catch { /* continue */ }
+    }
+  }
+
+  // 2. Recent 5-day 1-minute `trends2/get?ndays=5`
+  if (!bars.length && secid && countWeekdaysBetween(ymd, expToday || ymd) <= 7) {
+    try {
+      const tu = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=5&iscr=0`;
+      const td = (await fetchEmJsonWithMirror(tu, { timeoutMs: 3200 }))?.data;
+      if (td?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(td.name));
+      if (Array.isArray(td?.trends) && td.trends.length) {
+        const matched = td.trends
+          .map((line) => {
+            const p = String(line).split(',');
+            const ft = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
+            const close = toNum(p[2]);
+            const rawAvg = toNum(p[7]);
+            return {
+              day: ft.slice(11, 16),
+              full_time: ft,
+              open: toNum(p[1], close),
+              close,
+              high: toNum(p[3], close),
+              low: toNum(p[4], close),
+              volume: toNum(p[5], 0),
+              amount: toNum(p[6], 0),
+              avg:
+                rawAvg !== null && close !== null && rawAvg > close * 0.5 && rawAvg < close * 1.5
+                  ? rawAvg
+                  : null,
+            };
+          })
+          .filter((b) => b.close !== null && b.full_time.startsWith(ymd));
+        if (matched.length) {
+          bars = matched;
+          precision = '1m';
+        }
+      }
+    } catch { /* fallback to klt=1 / klt=5 below */ }
+  }
+
+  // 3. Historical `kline/get` (`klt=1` -> fallback `klt=5` with `end=YYYYMMDD` for multi-month history)
+  if (!bars.length && secid) {
+    for (const [klt, prec, lmt] of [[1, '1m', 420], [5, '5m', 180], [15, '15m', 96]]) {
+      try {
+        const ku = `https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61&klt=${klt}&fqt=1&end=${ymdCompact}&lmt=${lmt}`;
+        const kd = (await fetchEmJsonWithMirror(ku, { timeoutMs: 3200 }))?.data;
+        if (kd?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(kd.name));
+        if (Array.isArray(kd?.klines) && kd.klines.length) {
+          const allParsed = kd.klines.map((line) => {
+            const p = String(line).split(',');
+            const ft = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
+            const close = toNum(p[2]);
+            return {
+              day: ft.slice(11, 16),
+              full_time: ft,
+              open: toNum(p[1], close),
+              close,
+              high: toNum(p[3], close),
+              low: toNum(p[4], close),
+              volume: toNum(p[5], 0),
+              amount: toNum(p[6], 0),
+              avg: null,
+            };
+          });
+          const firstIdx = allParsed.findIndex((b) => b.full_time.startsWith(ymd));
+          const matched = allParsed.filter((b) => b.close !== null && b.full_time.startsWith(ymd));
+          if (matched.length) {
+            if (prevClose === null && firstIdx > 0) {
+              prevClose = allParsed[firstIdx - 1].close;
+            }
+            bars = matched;
+            precision = prec;
+            break;
+          }
+        }
+      } catch { /* try next granularity */ }
+    }
+  }
+
+  if (bars.length) {
+    ensureIntradayAvg(bars);
+    if (prevClose === null) prevClose = toNum(dayBar?.open) ?? bars[0]?.open ?? bars[0]?.close ?? null;
+  }
+
+  const lastBar = bars.length ? bars[bars.length - 1] : null;
+  const effClose = toNum(dayBar?.close) ?? toNum(lastBar?.close);
+  const effOpen = toNum(dayBar?.open) ?? toNum(bars[0]?.open);
+  const effHigh =
+    toNum(dayBar?.high) ??
+    (bars.length ? Math.max(...bars.map((b) => toNum(b.high, b.close))) : null);
+  const effLow =
+    toNum(dayBar?.low) ??
+    (bars.length ? Math.min(...bars.map((b) => toNum(b.low, b.close))) : null);
+  const effAmt =
+    toNum(dayBar?.amount) ??
+    (bars.length ? bars.reduce((s, b) => s + toNum(b.amount, 0), 0) : null);
+  const effVol =
+    toNum(dayBar?.volume) ??
+    (bars.length ? bars.reduce((s, b) => s + toNum(b.volume, 0), 0) : null);
+  const chg = effClose !== null && prevClose ? roundN(effClose - prevClose, 4) : null;
+  const chgPct =
+    effClose !== null && prevClose ? roundN(((effClose - prevClose) / prevClose) * 100, 2) : null;
+  const name = getCanonicalName(sym) || sym;
+
+  const payload = {
+    symbol: sym,
+    name,
+    date: ymd,
+    period: '1d',
+    mode: 'intraday',
+    precision,
+    prev_close: prevClose,
+    bars,
+    quote: {
+      symbol: sym,
+      name,
+      market: marketTagOf(sym),
+      decimals: isCnFundSym(sym) ? 3 : null,
+      trade_date: ymd,
+      last: effClose,
+      prev_close: prevClose,
+      open: effOpen,
+      high: effHigh,
+      low: effLow,
+      change: chg,
+      change_pct: chgPct,
+      volume: effVol,
+      amount: effAmt,
+    },
+  };
+
+  if (effStateDir && isHistoricalSettled && ymd < expToday && bars.length > 0) {
+    putCachedDataset(effStateDir, dsKey, payload, { scope: 'hist_intraday', symbol: sym });
+  }
+  return payload;
+}
+
 export {
   fetchTencentIntradayFallback, fetchTencentMinuteBars, fetchTencentCandleFallback,
-  fetchKline, prefetchKlinePeriods, isMarketSessionOpenNow,
+  fetchKline, fetchHistoricalIntraday, prefetchKlinePeriods, isMarketSessionOpenNow,
   getExchangeSessionClock, isSeriesAtExchangeWatermark,
   writeThroughLiveDailyBars, recentlyHadForegroundKline,
   latestExpectedTradeDate, getMarketDataSyncStatus,

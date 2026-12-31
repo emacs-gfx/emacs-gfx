@@ -520,6 +520,7 @@ async function fetchText(url, { headers = {}, encoding = 'utf8', timeoutMs = 650
 
 async function fetchEmJsonWithMirror(url, opts = {}) {
   const isClist = url.includes('/api/qt/clist/get');
+  const isTrends = url.includes('/api/qt/stock/trends2/');
   const isPush2His =
     url.includes('://push2his.eastmoney.com/') || url.includes('://82.push2his.eastmoney.com/');
   const isKlineHis = isPush2His && url.includes('/api/qt/stock/kline/get');
@@ -532,7 +533,7 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
   if (isKlineHis && Date.now() < klineHisCooldownUntil) {
     throw new Error('push2his kline circuit-breaker active');
   }
-  if (isPush2Host && Date.now() < push2CooldownUntil) {
+  if (isPush2Host && !isTrends && Date.now() < push2CooldownUntil) {
     throw new Error('push2 circuit-breaker active');
   }
   const effOpts = isPush2
@@ -550,13 +551,13 @@ async function fetchEmJsonWithMirror(url, opts = {}) {
       } catch (err2) {
         if (isClist) clistCooldownUntil = Date.now() + 30000;
         if (isKlineHis) klineHisCooldownUntil = Date.now() + 45000;
-        if (isPush2Host && !err2?.status) push2CooldownUntil = Date.now() + 25000;
+        if (isPush2Host && !isTrends && !err2?.status) push2CooldownUntil = Date.now() + 25000;
         throw err2;
       }
     }
     if (isClist) clistCooldownUntil = Date.now() + 30000;
     if (isKlineHis) klineHisCooldownUntil = Date.now() + 45000;
-    if (isPush2Host && !err?.status) push2CooldownUntil = Date.now() + 25000;
+    if (isPush2Host && !isTrends && !err?.status) push2CooldownUntil = Date.now() + 25000;
     throw err;
   }
 }

@@ -57,14 +57,23 @@
 ;; Variable: egaf-market-show-breadth
 ;; Non-nil displays A-share advance/decline bar and total turnover in pulse bar.
 ;;
+;; Variable: egaf-market-shift-hover-select
+;; Non-nil switches main chart when hovering rows while holding `Shift'.
+;;
+;; Variable: egaf-market-shift-hover-revert
+;; When non-nil, releasing `Shift' returns to the pre-Shift symbol unless clicked.
+;;
 ;; Variable: egaf-market-hover-select-symbol
-;; When non-nil, hovering over watchlist or ticker items switches active symbol.
+;; Unshifted row hover behavior (`nil' off, `preview' mini-chart card, or `t').
 ;;
 ;; Variable: egaf-market-hover-open-overflow
 ;; When non-nil, hovering over `+N' overflow pills opens the quote popover.
 ;;
 ;; Variable: egaf-market-scroll-wrap
 ;; When non-nil, scrolling or stepping past table bottom/top wraps around.
+;;
+;; Variable: egaf-market-chart-periods
+;; Ordered list of chart period codes shown in the chart timeframe ribbon.
 ;;
 ;; Variable: egaf-market-float-layout
 ;; Composable `:vstack'/`:hstack' module tree for `egaf-market-float'.
@@ -844,11 +853,12 @@
             (egaf-scroll-into-view app 'mkt-watch-scroll nxt-idx 35.0)))))))
 
 (defun egaf-market--cycle-period (app delta)
-  "Step active chart period on APP by DELTA across `egaf-market--periods'."
-  (let* ((cur (or (egaf-untracked (egaf-get app :period)) "1D"))
-         (idx (or (cl-position cur egaf-market--periods :test #'equal) 6))
-         (nxt (nth (mod (+ idx delta) (length egaf-market--periods))
-                   egaf-market--periods)))
+  "Step active chart period on APP by DELTA across configured chart periods."
+  (let* ((periods (or (egaf-untracked (egaf-get app :chart-periods))
+                      egaf-market--periods))
+         (cur (or (egaf-untracked (egaf-get app :period)) "1D"))
+         (idx (or (cl-position cur periods :test #'equal) 0))
+         (nxt (nth (mod (+ idx delta) (max 1 (length periods))) periods)))
     (egaf-market-api-select-symbol
      app (egaf-untracked (egaf-get app :selected-symbol)) nxt)))
 
