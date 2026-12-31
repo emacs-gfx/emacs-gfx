@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, evoke, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm, egaf-market, egaf-podcast — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
+  "note": "Emacs GFX Monorepo: packages/ holds core infrastructure (egfx, egaf, evoke, egfx-audio, egfx-wgpu, egfx-mesh — each projected to emacs-gfx/<pkg>); apps/ holds native GUI apps (egfx-browser, egaf-monitor, egaf-mesh, egaf-ncm, egaf-market, egaf-podcast, egaf-telegram — each projected to emacs-gfx/<app>); games/ holds the layered game ecosystem (egfx-game, egfx-retro, egfx-doom, egfx-tyrian, egfx-bevy, egfx-arcade — projected together to emacs-gfx/egfx-games).",
   "projections": {
     "egfx-games": {
       "prefix": "games",
@@ -109,9 +109,9 @@
       "path": "apps/egaf-telegram",
       "role": "application",
       "branch": "main",
-      "repo": "emacs-gfx/emacs-gfx",
-      "url": "https://github.com/emacs-gfx/emacs-gfx.git",
-      "project": false
+      "repo": "emacs-gfx/egaf-telegram",
+      "url": "https://github.com/emacs-gfx/egaf-telegram.git",
+      "project": true
     },
     "reel": {
       "path": "apps/reel",

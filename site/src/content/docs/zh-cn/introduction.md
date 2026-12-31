@@ -7,7 +7,7 @@ description: Emacs GFX 生态概览、egfx 归档源一键安装、5 平台预�
 
 1. **原生硬件微内核层（`egfx`、`egfx-audio`、`egfx-wgpu`）**：直接调度三端现代原生 GPU 管线、系统子视图容器与低延迟音频输出，提供静息 0% CPU、交互按需 60/120 FPS 的硬件合成底座。
 2. **核心运行时框架层（`egaf`、`egfx-mesh`）**：向上提供纯 Elisp 声明式桌面 GUI 框架 **EGAF**（通过空间文本画布同构与无头可编程总线无缝继承 Emacs 生态）与跨主机持久会话内核 **`egfx-mesh`**（统一管理本机与远端主机的持久终端、文件系统与网络服务）。
-3. **原生应用与游戏生态层（`apps/*`、`games/*`）**：在同一套底座上交付多机工作台（`egaf-mesh`）、跨主机活动监视器（`egaf-monitor`）、全市场行情与期权投研台（`egaf-market`）、原生 WebView 浏览器（`egfx-browser`）、桌面音乐客户端（`egaf-ncm`）、免登录开放播客客户端（`egaf-podcast`）与 60 FPS 游戏套件（`egfx-arcade` 等）。
+3. **原生应用与游戏生态层（`apps/*`、`games/*`）**：在同一套底座上交付多机工作台（`egaf-mesh`）、跨主机活动监视器（`egaf-monitor`）、全市场行情与期权投研台（`egaf-market`）、原生 WebView 浏览器（`egfx-browser`）、Telegram 桌面客户端（`egaf-telegram`）、桌面音乐客户端（`egaf-ncm`）、免登录开放播客客户端（`egaf-podcast`）与 60 FPS 游戏套件（`egfx-arcade` 等）。
 
 三端底层图形与音频栈如下：
 
@@ -36,6 +36,7 @@ description: Emacs GFX 生态概览、egfx 归档源一键安装、5 平台预�
 - **[`egaf-market`](https://github.com/emacs-gfx/egaf-market)**：全市场行情与期权投研台（`M-x egaf-market` 与侧栏 `M-x egaf-market-sidebar`），覆盖沪深港美 F5 看盘画线、多因子与可转债选股、F9 深度资料与多股 PK、全市场期权 T 链、宏观国债利差与独立实盘持仓记账。
 - **[`egaf-ncm`](https://github.com/emacs-gfx/egaf-ncm)**：网易云音乐 3.x 原生 GPU 桌面客户端（`M-x egaf-ncm`）、迷你侧边栏、无头 Elisp API、`transient` 面板、`mode-line` 实时歌词与无损 `mpv` 播放。
 - **[`egaf-podcast`](https://github.com/emacs-gfx/egaf-podcast)**：免登录开放协议原生 GPU 桌面播客客户端（`M-x egaf-podcast` 与侧栏 `M-x egaf-podcast-sidebar`），支持标准 RSS / Podcasting 2.0 / OPML 2.0、双语公开目录检索、Apple Podcasts 与小宇宙公开链接直解、SQLite WAL 媒体库与收听统计、对称矢量声波进度条、`mpv` 静音跳过与人声增强、富文本节目简介与逐字稿、Org 时间戳摘录。
+- **[`egaf-telegram`](https://github.com/emacs-gfx/egaf-telegram)**：基于官方 TDLib（`libtdjson`）的亚毫秒级 60/120 FPS 原生 GPU Telegram 桌面客户端（`M-x egaf-telegram` 与侧栏 `M-x egaf-telegram-sidebar`），支持首帧 `ui-cache.eld` 瞬时水合、全视口媒体画廊与 24 FPS 窗内 GPU 视频播放、二维码/手机号/两步验证登录、SOCKS5 / HTTP / MTProto 代理测速、语音录制与波形、多文件拖拽相册、会话文件夹与超级群话题、行内翻译与语音转文字、Org `tg:` 链接及 Org / Markdown 导出。
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**：基于 `egfx` 纯原生子视图容器的跨平台原生 GUI 浏览器。
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
@@ -75,6 +76,7 @@ M-x package-install RET egaf-monitor RET   ;; 跨主机 GPU 活动监视器
 M-x package-install RET egaf-market RET    ;; 全市场行情与期权投研台
 M-x package-install RET egaf-ncm RET       ;; 网易云音乐 GPU 客户端
 M-x package-install RET egaf-podcast RET   ;; 免登录开放协议 GPU 播客客户端
+M-x package-install RET egaf-telegram RET  ;; 原生 GPU Telegram 桌面客户端
 M-x package-install RET egfx-browser RET   ;; 原生浏览器
 M-x package-install RET egfx-arcade RET    ;; 完整 60 FPS 游戏套件
 M-x egfx-install-all-native                ;; 一键下载全部预编译动态模块与 egfx-meshd
@@ -128,6 +130,7 @@ M-x egfx-doom-doctor
 - `M-x egaf-market`：打开全市场行情与期权投研台
 - `M-x egaf-ncm`：打开网易云音乐 3.x GPU 桌面客户端
 - `M-x egaf-podcast`：打开免登录开放协议 GPU 播客客户端
+- `M-x egaf-telegram`：打开基于官方 TDLib 的原生 GPU Telegram 桌面客户端
 - `M-x egfx-browser-open`：在 Emacs 窗口内用系统原生 WebView 打开任意网页
 - `M-x egfx-arcade`：启动 **EGFX ARCADE** 封面墙游戏库
 
@@ -140,6 +143,7 @@ M-x egfx-doom-doctor
 | `egfx-browser` 下载目录 | `~/Downloads/` | `egfx-browser-download-directory` |
 | `egaf-market` 自选、实盘账本与本地快照 | `~/.emacs.d/egaf-market/` | `egaf-market-state-dir` |
 | `egaf-podcast` SQLite WAL 订阅、单集与收听统计 | `~/.emacs.d/egaf-podcast/` | `egaf-podcast-state-dir` |
+| `egaf-telegram` 独立 TDLib 数据库、媒体与本地设置 | `~/.emacs.d/egaf-telegram/` | `egaf-telegram-state-dir` |
 | 游戏改键与 `egfx-game` 存档 | `~/.emacs.d/egfx-game/keybindings.json` | `egfx-game-keys-file` |
 | Libretro ROM / 存档 / 系统文件 | `~/.emacs.d/egfx-retro/{roms,saves,system}/` | `egfx-retro-{roms,saves,system}-directory` |
 | Freedoom WAD 与存档 | `~/.emacs.d/egfx-doom/{wads,saves}/` | `egfx-doom-{wads,saves}-directory` |

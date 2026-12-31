@@ -52,7 +52,7 @@ In EGAF, a GPU window is an optional view projection over a reactive state machi
 
 ## 4. Production Application Matrix
 
-Six production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, distributed workspaces, desktop music & open-protocol podcast media, and high-concurrency visual catalogs:
+Seven production packages demonstrate EGAF across system telemetry, financial charting & derivatives research, instant messaging, distributed workspaces, desktop music & open-protocol podcast media, and high-concurrency visual catalogs:
 
 ### 1. `egaf-monitor` — Cross-Host Native GPU Activity Monitor
 Provides both a full desktop monitor (`M-x egaf-monitor`) and a compact docked strip (`M-x egaf-monitor-sidebar`) unifying telemetry across your local workstation and connected [`egfx-mesh`](/egfx-mesh/) remote Linux hosts:
@@ -78,7 +78,12 @@ Delivers an open-protocol desktop podcast client (`M-x egaf-podcast`), docked mi
 - **100% Open Protocols, SQLite WAL Store & Native `mpv` DSP**: Bilingual `中文 / Global` public podcast directory, standard RSS / Atom XML feeds, Podcasting 2.0 `<podcast:transcript>` & Podlove chapters, OPML 2.0 import/export, account-free Apple Podcasts & Xiaoyuzhou share-link playback, dual-runtime SQLite WAL store (`podcast.sqlite` with local listening stats, bookmarks hub, and download manager), frameless symmetric soundwave scrubber, and `mpv` Trim Silence & Voice Boost filters.
 - **Emacs Workflow Synergy**: Centered GPU Omnibox (`J`), clickable `[MM:SS]` Shownotes & windowed auto-follow transcripts, `[[podcast:episode:<eid>@<sec>]]` Org links (`O`), 1-key ±20s Org clip capture (`C`), full episode Org note export (`X`), and `C-x C-q` live queue/subscriptions/favorites editing.
 
-### 5. `egaf-mesh` & `egfx-arcade`
+### 5. `egaf-telegram` — Declarative GPU Telegram Desktop Client over TDLib
+Delivers a 60/120 FPS Telegram Desktop workstation (`M-x egaf-telegram`), docked sidebar (`M-x egaf-telegram-sidebar`), centered GPU command palette (`M-x egaf-telegram-dispatch`), and `mode-line` unread counter (`M-x egaf-telegram-mode-line-mode`):
+- **Signal-Isolated TDLib Engine & 24 FPS GPU Media Cinema**: Frame-0 `ui-cache.eld` pre-hydration, component-isolated composer & O(1) virtualized timeline, 100% viewport media gallery with 24 FPS in-Emacs GPU MJPEG video streaming (`scripts/video-frame-stream.py` + `mpv`), isolated `~/.emacs.d/egaf-telegram/` TDLib session (QR / Phone / 2FA, SOCKS5 / HTTP / MTProto proxy), 48 kHz Opus voice recording, multi-file DnD albums, Chat Folders & Forum Topics, inline translation (`T`), and Voice-to-Text (`X`).
+- **Emacs Workflow Synergy**: Centered GPU Chat Switcher Omnibox (`C-c j`), `egaf-telegram-send-region` / `-buffer` / `-file`, fenced code cards (`Copy` / `Buffer`), `*Telegram Chat*` projection (`E`), `[[tg:chat:<cid>/msg:<mid>]]` Org deep links (`O`), Org/Markdown export (`C-c e`), and `C-x C-q` live message deletion.
+
+### 6. `egaf-mesh` & `egfx-arcade`
 - **[`egaf-mesh`](/egfx-mesh/)**: Dockable multi-host persistent workspace sidebar and workbench orchestrating 120 FPS persistent GPU terminals, `/mesh:` native `Dired`, and remote Web services.
 - **[`EGFX ARCADE`](/game-ecosystem/)**: 26-title bilingual GPU cover-wall game launcher.
 
@@ -92,6 +97,7 @@ M-x package-install RET egaf-monitor RET   ;; installs egfx + egaf + egaf-monito
 M-x package-install RET egaf-market RET    ;; installs egfx + egaf + egaf-market
 M-x package-install RET egaf-ncm RET       ;; installs egfx + egaf + egaf-ncm
 M-x package-install RET egaf-podcast RET   ;; installs egfx + egaf + egaf-podcast
+M-x package-install RET egaf-telegram RET  ;; installs egfx + egaf + egaf-telegram
 M-x egfx-install-all-native RET            ;; downloads prebuilt egfx GPU engine
 ```
 

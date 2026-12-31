@@ -1,36 +1,72 @@
 # egaf-telegram
 
-Sub-millisecond, 60/120 FPS declarative GPU Telegram Desktop client for GNU Emacs 29.1+, built on **EGAF** (`packages/egaf`) and **EGFX** (`packages/egfx`) over official **TDLib** (`libtdjson`).
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io/egaf/">Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx archive</a> · <a href="https://github.com/emacs-gfx/emacs-gfx">Monorepo</a>
+</p>
 
-## Highlights
+> **Read-only projection.** This repository mirrors `apps/egaf-telegram/` from the **[Emacs GFX Monorepo](https://github.com/emacs-gfx/emacs-gfx)**. Issues are welcome here (or in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**); please submit pull requests in **[emacs-gfx/emacs-gfx](https://github.com/emacs-gfx/emacs-gfx)**.
 
-- **Zero-Flash Startup & Sub-Millisecond Signal-Isolated Architecture**:
-  - Frame-0 pre-hydration (`ui-cache.eld` + pre-mount palette and CJK × Latin typography resolution) renders the live conversation workspace immediately on launch while `scripts/tdlib-worker.py` completes TDLib `authorizationStateReady` sync in the background.
-  - Fine-grained `egaf-defcomponent` isolation (`folder-rail`, `chat-list`, `conv-header`, `voice-pill`, `timeline` with O(1) per-message VNode memoization, `composer`, `info-dock`, `overlays`, and `media-viewer`) so typing in the composer or rendering 24 FPS video frames never rebuilds sibling panes or message bubbles.
-- **Full-Screen Cinema Media Gallery & 24 FPS In-Emacs GPU Video Player**:
-  - Edge-to-edge 100% viewport media gallery (`V` or click any photo, album tile, video, GIF, or round video note) with live circular download progress and automatic playback on completion.
-  - Synchronized 24 FPS GPU MJPEG ring streaming (`scripts/video-frame-stream.py` + `mpv`/`ffplay` audio) with interactive timeline scrubbing, Play/Pause (`SPC`), Speed (`1x..2x`, `v`), Mute (`m`), Loop (`l`), GPU Zoom (`+`/`-`/`0`/wheel/double-click + drag-pan), `90°` Rotate (`r`), chat-wide Thumbnail Filmstrip (`[`/`]`), Save to `~/Downloads` (`s`), Copy (`c`), External `mpv` (`x`), and Frame Fullscreen (`f`).
-- **Complete Telegram Desktop & Telega Feature Set**:
-  - **Voice Recording, Autocomplete & Pre-Send Attachment Preview**: Live 48 kHz Opus `.ogg` voice note recording (`🎤` or `C-c r`) with 5-bit TDLib waveform encoding; composer `@member` mention and `/command` bot command autocomplete (`TAB` / `RET` / `↑` / `↓`); pre-send Attachment Preview modal (compressed Photo/Video vs original Document, Spoiler blur toggle, Silent toggle, Caption, and `+1h` Schedule); Clipboard PNG Image Paste (`C-c C-v`); Scheduled Messages Queue (`C-c q`, `Send Now` / `Delete`); Tabbed `Emoji · Stickers · GIFs` picker (`☺`); Create Poll modal (`P`); and Animated Dice (`🎲`).
-  - **Deep History Penetration & Unread Navigation**: Cross-history context jump (`load_around_message`) when clicking unloaded Reply Quotes, Pinned Banner, All Pinned Messages modal (`C-c P`), Global Message Search hits, or `org-mode` `tg:` links, with floating `↓` returning cleanly to live latest messages; Jump to Date (`C-c d`, `YYYY-MM-DD`); Jump to Next Unread Chat (`u`); and floating `@` Unread Mention (`@`) and `♥` Unread Reaction FABs.
-  - **AI Translation, Voice-to-Text, Code Cards & Full Reactions**: Inline Message Translation (`T`, TDLib `translateText` with proxy-aware HTTPS fallback); Voice-to-Text speech recognition (`→A` or `X`, TDLib `recognizeSpeech` with macOS `SFSpeechRecognizer` fallback); Fenced Code Block (`pre`) GPU cards with language header, 1-click `Copy`, and `Buffer` (opens snippet in an Emacs major-mode buffer); 36-Emoji Full Reaction Picker + `View Who Reacted…`; Forward with or without sender quote (`f`); Multi-Message Batch Bar (`m`); Save to Saved Messages (`B`); and Thread Replies viewer (`↩ N`).
-  - **Folders, Forum Topics & Group Administration**: Always-available Left Folder/Category Rail (`All Chats`, `Unread`, custom TDLib Chat Folders with right-click Edit/Delete + `+ Folder` creator `C-c f`, or automatic `Personal / Groups / Channels / Bots` categories when no custom folders exist); New Group creation with contact multi-select and Supergroup Forum toggle; `+ Topic` forum thread creator; and Right Info Pane admin controls (`Edit Info`, `+ Add Member`, `Invite Link`, `Block / Unblock User`, and `Members / Media / Files / Links / Voice / Common Groups` tabs).
-  - **Custom Proxy, Storage Cleanup & Active Devices**: Full proxy editor in Settings (`S`: `Direct`, `SOCKS5`, `HTTP`, `MTProto` with editable Host, Port, Username/Password, MTProto Secret, and live `Apply & Ping` latency); TDLib Storage Statistics & 1-click `Clear Media Cache` (`optimizeStorage`); `Active Devices` session manager (`getActiveSessions` / `terminateSession`); Stealth Ghost Read mode (`G` / `R`); and incoming Mention/DM notifications.
-  - **Curated CJK × Latin Typography, Host Theme Harmony & Emacs Synergy**: Preserves the native Emacs `mode-line`, defaults to `emacs` OKLCH host-theme palette alongside `tg-night` and `tg-day` (`t`), pairs distinct Latin & CJK fonts (`wenkai` `PragmataPro × 霞鹜文楷` default, plus `modern-kai`, `sarasa-geek`, `editorial`, `modern-round`, and `system` via header `字` or `F`), and integrates `M-x egaf-telegram-send-region`, `M-x egaf-telegram-send-buffer`, `M-x egaf-telegram-send-file`, `M-x egaf-telegram-search` (`C-c j`), `M-x egaf-telegram-chat-buffer` (`E`), `M-x egaf-telegram-org-insert-link` (`O`), `egaf-telegram-mode-line-mode`, `C-c '` Emacs composer edit, and Spatial Text-DOM (`C-s`, `M-w`, `C-x C-q`).
+**`egaf-telegram`** is a sub-millisecond, 60/120 FPS declarative GPU Telegram Desktop client (`M-x egaf-telegram`), docked sidebar (`M-x egaf-telegram-sidebar`), and programmable Elisp Telegram bridge built on [`egaf`](https://github.com/emacs-gfx/egaf) and [`egfx`](https://github.com/emacs-gfx/egfx) over official **TDLib** (`libtdjson`) for stock **GNU Emacs 29.1+** across macOS, Linux, and Windows.
 
-## Quick Start
+## 1. Highlights
+
+1. **Zero-Flash Startup, Signal-Isolated Panes & Height-Exact Virtualization**:
+   - **Frame-0 Pre-Hydration**: Restores `ui-cache.eld` together with pre-mount palette and CJK × Latin typography before Frame 0 renders, opening directly into your conversation workspace while `scripts/tdlib-worker.py` completes TDLib `authorizationStateReady` sync in the background.
+   - **Sub-Millisecond Component Isolation**: Fine-grained `egaf-defcomponent` boundaries (`folder-rail`, `chat-list`, `conv-header`, `voice-pill`, `timeline` with O(1) per-message VNode memoization and height-exact virtualization, `composer`, `info-dock`, `overlays`, and `media-viewer`) ensure typing in the composer or playing 24 FPS video never rebuilds sibling panes or message bubbles.
+2. **Full-Screen Cinema Media Gallery & 24 FPS In-Emacs GPU Video Player**:
+   - Edge-to-edge 100% viewport media gallery (`V` or click any photo, album tile, video, GIF, or round video note) with live circular download progress and automatic playback on completion.
+   - Synchronized 24 FPS GPU MJPEG ring streaming (`scripts/video-frame-stream.py` + `mpv`/`ffplay` audio) with interactive timeline scrubbing, Play/Pause (`SPC`), Speed (`1x..2x`, `v`), Mute (`m`), Loop (`l`), GPU Zoom (`+`/`-`/`0`/wheel/double-click + drag-pan), `90°` Rotate (`r`), chat-wide Thumbnail Filmstrip (`[`/`]`), Save to `~/Downloads` (`s`), Copy (`c`), External `mpv` (`x`), and Frame Fullscreen (`f`).
+3. **Complete Telegram Desktop & Telega Power Workflow**:
+   - **Authentication, Proxy, Storage & Active Devices**: Zero-dependency ISO/IEC 18004 QR Code scan login and Phone / 2FA cloud-password login in an isolated `~/.emacs.d/egaf-telegram/` database (`0600` settings, never colliding with `~/.telega`); custom `Direct / SOCKS5 / HTTP / MTProto` proxy editor with live `Apply & Ping` latency; TDLib `optimizeStorage` 1-click media cache cleanup; and `Active Devices` session manager.
+   - **Rich Messaging, Voice, Albums & Deep History**: Live 48 kHz Opus `.ogg` voice note recording (`C-c r`) with 5-bit TDLib waveform encoding; OS multi-file Drag-and-Drop album preview (compressed Photo/Video vs original Document, Spoiler toggle, Silent toggle, Caption, `+1h` Schedule); Clipboard PNG paste (`C-c C-v`); `@member` and `/command` autocomplete; tabbed `Emoji · Stickers · GIFs` picker & Sticker Pack preview modal; Polls (`P`); inline translation (`T`); Voice-to-Text (`X`); fenced code cards (`Copy` / `Buffer`); 36-emoji reaction picker; cross-history jump (`load_around_message`, `C-c d` Jump to Date, `C-c P` Pinned list, `u` Next Unread, `@` Mention FAB); and Chat Folders & Supergroup Forum Topics.
+   - **Native Emacs Theme Harmony, CJK × Latin Typography & Text Synergy**: Preserves the native Emacs `mode-line`, defaults to the `'emacs` OKLCH host-theme palette alongside `tg-night` and `tg-day` (`t`), ships curated CJK × Latin typography presets (`wenkai`, `source-sans`, `source-serif`, `sarasa`, `modern-kai`, `emacs`, `system` via `F`), and integrates `M-x egaf-telegram-search` (`C-c j`), `M-x egaf-telegram-send-region`, `M-x egaf-telegram-send-buffer`, `M-x egaf-telegram-send-file`, `M-x egaf-telegram-chat-buffer` (`E`), `M-x egaf-telegram-export-chat` (`C-c e`, Org/Markdown), `[[tg:chat:<cid>/msg:<mid>]]` Org links (`O`), `egaf-telegram-mode-line-mode`, and Spatial Text-DOM (`C-s`, `M-w`, `C-x C-q`).
+
+## 2. Installation
+
+Runtime dependencies: **Python 3.8+** (standard library `ctypes` only) and official **TDLib** (`libtdjson`), plus optional **`mpv`** and **`ffmpeg`** for voice notes and 24 FPS in-window video playback:
+- **macOS**: `brew install tdlib mpv ffmpeg`
+- **Linux**: install `libtdjson` (or build TDLib into `~/td/tdlib`), `mpv`, and `ffmpeg`
+- **Windows**: install `tdjson.dll` (MSYS2 UCRT64 / Scoop / `~/td/tdlib/bin`), `python3`, `mpv`, and `ffmpeg`
+
+### Option 1: egfx Package Archive (Recommended)
 
 ```elisp
-(require 'egaf-telegram)
-;; M-x egaf-telegram              ;; open responsive Telegram Desktop workstation
-;; M-x egaf-telegram-sidebar      ;; toggle docked side-window Telegram client
-;; M-x egaf-telegram-search       ;; centered GPU Chat Switcher Omnibox (C-c j)
-;; M-x egaf-telegram-send-region  ;; send region as code block to any Telegram chat
-;; M-x egaf-telegram-send-file    ;; send file (or Dired file at point) to Telegram
+(require 'package)
+(add-to-list 'package-archives
+             '("egfx" . "https://emacs-gfx.github.io/packages/") t)
+(package-initialize)
+;; M-x package-refresh-contents RET
+;; M-x package-install RET egaf-telegram RET    ;; installs egfx, egaf, egaf-telegram
+;; M-x egfx-install-all-native RET              ;; downloads SHA-256 verified egfx GPU engine
 ```
 
-## Verify
+### Option 2: From Source (Monorepo)
 
 ```sh
-PATH=/opt/homebrew/bin:$PATH make -C apps/egaf-telegram check
+git clone https://github.com/emacs-gfx/emacs-gfx.git
+cd emacs-gfx
+make native
+make autoloads
+```
+
+```elisp
+(load "~/.cache/emacs-gfx/dev-autoloads.el")
+;; M-x egaf-telegram
+```
+
+## 3. Commands & Shortcuts
+
+```elisp
+;; M-x egaf-telegram                ;; Open the full GPU Telegram Desktop client
+;; M-x egaf-telegram-sidebar        ;; Toggle the docked side-window Telegram client
+;; M-x egaf-telegram-dispatch       ;; Open centered GPU Command & Help Palette (?)
+;; M-x egaf-telegram-search         ;; Centered GPU Chat Switcher Omnibox (C-c j)
+;; M-x egaf-telegram-send-region    ;; Send active buffer region as code block to Telegram
+;; M-x egaf-telegram-send-buffer    ;; Send current buffer text or visited file to Telegram
+;; M-x egaf-telegram-send-file      ;; Send local file (or Dired file at point) to Telegram
+;; M-x egaf-telegram-chat-buffer    ;; Project conversation into native Emacs buffer (E)
+;; M-x egaf-telegram-export-chat    ;; Export conversation or marked messages to Org / MD (C-c e)
+;; M-x egaf-telegram-org-insert-link ;; Copy or insert Org [[tg:chat:<cid>/msg:<mid>]] link (O)
+;; M-x egaf-telegram-mode-line-mode ;; Display live clickable unread badge in mode-line
+;; M-x egaf-telegram-quit           ;; Stop TDLib worker, media players, and close buffers (Q)
 ```

@@ -644,7 +644,7 @@ conversation workspace with zero QR login screen flash."
                  :last_preview "Voice message (28s)" :last_sender "Elena"
                  :last_date (- now 120) :last_outgoing nil :last_delivery "incoming"
                  :folders '(1))
-           (list :id 1056685383 :title "Saved Messages" :kind "saved"
+           (list :id 777000 :title "Saved Messages" :kind "saved"
                  :username "" :subtitle "Cloud storage & notes"
                  :avatar "" :is_online nil :is_verified nil :is_forum nil
                  :is_saved t :is_pinned t :is_archived nil :is_muted nil
@@ -729,9 +729,9 @@ conversation workspace with zero QR login screen flash."
               :date (- now 88000) :edited nil :delivery "incoming" :views 0
               :forward_from "" :reply_to nil :reactions nil
               :preview "Pinned a message"
-              :content '(:kind "service" :text "Kinney pinned «EGAF 0.1.17 Release & TDLib Architecture»" :entities nil))
+              :content '(:kind "service" :text "Alex pinned «EGAF 0.1.17 Release & TDLib Architecture»" :entities nil))
         (list :id 102 :chat_id 777001 :topic_id 1
-              :sender_id 2001 :sender_name "Kinney Zhang" :sender_avatar ""
+              :sender_id 777000 :sender_name "Alex Rivera" :sender_avatar ""
               :is_outgoing t :is_channel_post nil :is_pinned t
               :date (- now 86500) :edited t :delivery "read" :views 0 :reply_count 1
               :forward_from "" :reply_to nil
@@ -757,14 +757,14 @@ conversation workspace with zero QR login screen flash."
               :is_outgoing nil :is_channel_post nil :is_pinned nil
               :date (- now 3400) :edited nil :delivery "incoming" :views 0
               :forward_from ""
-              :reply_to '(:chat_id 777001 :message_id 102 :author "Kinney Zhang"
+              :reply_to '(:chat_id 777001 :message_id 102 :author "Alex Rivera"
                           :text "EGAF 0.1.17 is live! Every desktop app now supports OKLCH host-theme fusion…")
               :reactions (list (list :emoji "👍" :count 5 :chosen t))
               :preview "The split-window responsiveness at 500px is super clean."
               :content
               (list :kind "text"
-                    :text "The split-window responsiveness at 500px is super clean. Also @geekinney check how crisp the SDF double-checkmarks render on Retina!"
-                    :entities (list '(:start 62 :end 72 :kind "mention" :extra "@geekinney"))))
+                    :text "The split-window responsiveness at 500px is super clean. Also @alex_rdev check how crisp the SDF double-checkmarks render on Retina!"
+                    :entities (list '(:start 62 :end 72 :kind "mention" :extra "@alex_rdev"))))
         (list :id 104 :chat_id 777001 :topic_id 1
               :sender_id 2003 :sender_name "Elena Vance" :sender_avatar ""
               :is_outgoing nil :is_channel_post nil :is_pinned nil
@@ -826,10 +826,10 @@ conversation workspace with zero QR login screen flash."
        ht)
       ;; 2. Saved Messages
       (puthash
-       1056685383
+       777000
        (list
-        (list :id 201 :chat_id 1056685383 :topic_id 0
-              :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+        (list :id 201 :chat_id 777000 :topic_id 0
+              :sender_id 777000 :sender_name "You" :sender_avatar ""
               :is_outgoing t :is_channel_post nil :is_pinned nil
               :date (- now 14200) :edited nil :delivery "read" :views 0
               :forward_from "Telegram Desktop Official" :reply_to nil :reactions nil
@@ -843,8 +843,8 @@ conversation workspace with zero QR login screen flash."
                           '(:start 93 :end 96 :kind "code" :extra "")
                           '(:start 116 :end 119 :kind "code" :extra "")
                           '(:start 131 :end 136 :kind "code" :extra ""))))
-        (list :id 202 :chat_id 1056685383 :topic_id 0
-              :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+        (list :id 202 :chat_id 777000 :topic_id 0
+              :sender_id 777000 :sender_name "You" :sender_avatar ""
               :is_outgoing t :is_channel_post nil :is_pinned nil
               :date (- now 940) :edited nil :delivery "read" :views 0
               :forward_from "" :reply_to nil :reactions nil
@@ -869,7 +869,7 @@ conversation workspace with zero QR login screen flash."
               :preview "Hey! Did you get TDLib QR login working inside EGAF?"
               :content '(:kind "text" :text "Hey! Did you get TDLib QR login working inside EGAF?" :entities nil))
         (list :id 302 :chat_id 777002 :topic_id 0
-              :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+              :sender_id 777000 :sender_name "You" :sender_avatar ""
               :is_outgoing t :is_channel_post nil :is_pinned nil
               :date (- now 1200) :edited nil :delivery "read" :views 0
               :forward_from ""
@@ -969,7 +969,7 @@ conversation workspace with zero QR login screen flash."
       (puthash 777001
                (list :bio "Official community for EGFX GPU scene engine and EGAF declarative Emacs desktop applications."
                      :phone ""
-                     :members (list '(:id 2001 :name "Kinney Zhang" :avatar "" :role "Creator")
+                     :members (list '(:id 777000 :name "Alex Rivera" :avatar "" :role "Creator")
                                     '(:id 2002 :name "Marco Rossi" :avatar "" :role "Administrator")
                                     '(:id 2003 :name "Elena Vance" :avatar "" :role "Member")
                                     '(:id 777002 :name "Alice Chen" :avatar "" :role "Member")))
@@ -1079,7 +1079,7 @@ conversation workspace with zero QR login screen flash."
                    :auth_mode "qr"
                    :connection_state "ready"
                    :api_source "mock"
-                   :me '(:id 1056685383 :name "Kinney Zhang" :username "geekinney" :phone "+86 156 **** 2531" :avatar ""))
+                   :me '(:id 777000 :name "Alex Rivera" :username "alex_rdev" :phone "+86 138 **** 8000" :avatar ""))
              (egaf-telegram-api--mock-filter-chats client (or (plist-get params :list_spec) "main"))))
     ("get_chats"
      (egaf-telegram-api--mock-filter-chats client (or (plist-get params :list_spec) "main")))
@@ -1143,7 +1143,7 @@ conversation workspace with zero QR login screen flash."
                               :text (plist-get rep-target :preview))))
             (now (round (float-time)))
             (msg (list :id mid :chat_id cid :topic_id tid
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (if (> sched 0) sched now) :send_date sched
                        :edited nil :delivery "read" :views 0
@@ -1176,7 +1176,7 @@ conversation workspace with zero QR login screen flash."
             (mid (cl-incf (egaf-telegram-client-mock-seq client)))
             (existing (gethash cid (egaf-telegram-client-mock-messages client)))
             (msg (list :id mid :chat_id cid :topic_id (or (plist-get params :topic_id) 0)
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (round (float-time)) :edited nil :delivery "read" :views 0
                        :forward_from "" :reply_to nil :reactions nil
@@ -1209,7 +1209,7 @@ conversation workspace with zero QR login screen flash."
                       for fnm = (file-name-nondirectory fp)
                       for c-i = (if (= idx 0) cap "")
                       for dm = (list :id mid :chat_id cid :topic_id (or (plist-get params :topic_id) 0)
-                                     :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                                     :sender_id 777000 :sender_name "You" :sender_avatar ""
                                      :is_outgoing t :is_channel_post nil :is_pinned nil
                                      :date now :edited nil :delivery "read" :views 0
                                      :forward_from "" :reply_to nil :reactions nil
@@ -1237,7 +1237,7 @@ conversation workspace with zero QR login screen flash."
                                               :file (list :file_id sub-id :path fp :completed t))))
                 (msg (list :id base-id :chat_id cid :topic_id (or (plist-get params :topic_id) 0)
                            :album_id aid
-                           :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                           :sender_id 777000 :sender_name "You" :sender_avatar ""
                            :is_outgoing t :is_channel_post nil :is_pinned nil
                            :date now :edited nil :delivery "read" :views 0
                            :forward_from "" :reply_to nil :reactions nil
@@ -1255,7 +1255,7 @@ conversation workspace with zero QR login screen flash."
             (mid (cl-incf (egaf-telegram-client-mock-seq client)))
             (existing (gethash cid (egaf-telegram-client-mock-messages client)))
             (msg (list :id mid :chat_id cid :topic_id (or (plist-get params :topic_id) 0)
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (round (float-time)) :edited nil :delivery "read" :views 0
                        :forward_from "" :reply_to nil :reactions nil
@@ -1279,7 +1279,7 @@ conversation workspace with zero QR login screen flash."
                            collect (list :index idx :text o :voter_count 0
                                          :vote_percentage 0 :is_chosen nil)))
             (msg (list :id mid :chat_id cid :topic_id tid
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (round (float-time)) :edited nil :delivery "read" :views 0
                        :forward_from "" :reply_to nil :reactions nil
@@ -1295,7 +1295,7 @@ conversation workspace with zero QR login screen flash."
             (mid (cl-incf (egaf-telegram-client-mock-seq client)))
             (existing (gethash cid (egaf-telegram-client-mock-messages client)))
             (msg (list :id mid :chat_id cid :topic_id tid
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (round (float-time)) :edited nil :delivery "read" :views 0
                        :forward_from "" :reply_to nil :reactions nil
@@ -1313,7 +1313,7 @@ conversation workspace with zero QR login screen flash."
             (mid (cl-incf (egaf-telegram-client-mock-seq client)))
             (existing (gethash cid (egaf-telegram-client-mock-messages client)))
             (msg (list :id mid :chat_id cid :topic_id (or (plist-get params :topic_id) 0)
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (round (float-time)) :edited nil :delivery "read" :views 0
                        :forward_from "" :reply_to nil :reactions nil
@@ -1328,7 +1328,7 @@ conversation workspace with zero QR login screen flash."
             (mid (cl-incf (egaf-telegram-client-mock-seq client)))
             (existing (gethash cid (egaf-telegram-client-mock-messages client)))
             (msg (list :id mid :chat_id cid :topic_id (or (plist-get params :topic_id) 0)
-                       :sender_id 1056685383 :sender_name "You" :sender_avatar ""
+                       :sender_id 777000 :sender_name "You" :sender_avatar ""
                        :is_outgoing t :is_channel_post nil :is_pinned nil
                        :date (round (float-time)) :edited nil :delivery "read" :views 0
                        :forward_from "" :reply_to nil :reactions nil
@@ -1674,17 +1674,17 @@ conversation workspace with zero QR login screen flash."
         (egaf-telegram-client-mock-messages client))
        (list :messages (nreverse hits))))
     ("get_my_profile"
-     '(:id 1056685383 :first_name "Kinney" :last_name "Zhang"
-           :username "geekinney" :phone "+86 156 **** 2531"
-           :bio "Creator of EGFX & EGAF for GNU Emacs."))
+     '(:id 777000 :first_name "Alex" :last_name "Rivera"
+           :username "alex_rdev" :phone "+86 138 **** 8000"
+           :bio "Declarative GPU desktop user on GNU Emacs."))
     ("update_my_profile"
      (list :auth_state "ready"
-           :me (list :id 1056685383
+           :me (list :id 777000
                      :name (string-trim (format "%s %s"
-                                                (or (plist-get params :first_name) "Kinney")
+                                                (or (plist-get params :first_name) "Alex")
                                                 (or (plist-get params :last_name) "")))
-                     :username "geekinney"
-                     :phone "+86 156 **** 2531"
+                     :username "alex_rdev"
+                     :phone "+86 138 **** 8000"
                      :avatar "")))
     ("create_group"
      (let* ((title (or (plist-get params :title) "New Group"))
@@ -1933,18 +1933,18 @@ conversation workspace with zero QR login screen flash."
     ("get_active_sessions"
      (list :sessions
            (list '(:id "1" :is_current t :application_name "EGAF Emacs"
-                       :application_version "0.1.1" :device_model "Mac"
-                       :platform "macOS" :system_version "15.2"
+                       :application_version "0.1.5" :device_model "Workstation"
+                       :platform "Desktop" :system_version "1.0"
                        :ip "127.0.0.1" :location "Local" :last_active_date 1798300800)
-                 '(:id "2" :is_current nil :application_name "Telegram iOS"
-                       :application_version "11.5" :device_model "iPhone 16 Pro"
-                       :platform "iOS" :system_version "18.2"
-                       :ip "10.0.0.8" :location "China" :last_active_date 1798299000))))
+                 '(:id "2" :is_current nil :application_name "Telegram Mobile"
+                       :application_version "11.5" :device_model "Mobile"
+                       :platform "Mobile" :system_version "18.0"
+                       :ip "192.0.2.10" :location "Remote" :last_active_date 1798299000))))
     ("terminate_session"
      (list :sessions
            (list '(:id "1" :is_current t :application_name "EGAF Emacs"
-                       :application_version "0.1.1" :device_model "Mac"
-                       :platform "macOS" :system_version "15.2"
+                       :application_version "0.1.5" :device_model "Workstation"
+                       :platform "Desktop" :system_version "1.0"
                        :ip "127.0.0.1" :location "Local" :last_active_date 1798300800))))
     ("auth_logout"
      '(:auth_state "wait_qr" :auth_error "" :qr_link "" :qr_path ""))

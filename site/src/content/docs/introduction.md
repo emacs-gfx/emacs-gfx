@@ -7,7 +7,7 @@ description: Overview of the Emacs GFX ecosystem, egfx package archive, prebuilt
 
 1. **Native Hardware Microkernel (`egfx`, `egfx-audio`, `egfx-wgpu`)**: Drives modern OS-native GPU composition, zero-copy child-view containers, and low-latency audio with 0% idle CPU and on-demand 60/120 FPS pacing.
 2. **Core Runtime Frameworks (`egaf`, `egfx-mesh`)**: Provides **EGAF**, a pure-Elisp declarative desktop GUI framework that inherits Emacs's text and Elisp ecosystems via Spatial Text-Canvas Isomorphism and headless programmability, alongside **`egfx-mesh`**, a persistent multi-host session kernel unifying local and remote terminals, filesystems, and network services.
-3. **Native Applications & Game Suite (`apps/*`, `games/*`)**: Delivers daily-driver tools and 60 FPS experiences on one shared foundation, including `egaf-mesh`, `egaf-monitor`, `egaf-market`, `egfx-browser`, `egaf-ncm`, `egaf-podcast`, and `egfx-arcade`.
+3. **Native Applications & Game Suite (`apps/*`, `games/*`)**: Delivers daily-driver tools and 60 FPS experiences on one shared foundation, including `egaf-mesh`, `egaf-monitor`, `egaf-market`, `egfx-browser`, `egaf-telegram`, `egaf-ncm`, `egaf-podcast`, and `egfx-arcade`.
 
 Native platform backends across operating systems:
 
@@ -36,6 +36,7 @@ Development takes place in the [`emacs-gfx/emacs-gfx`](https://github.com/emacs-
 - **[`egaf-market`](https://github.com/emacs-gfx/egaf-market)**: Multi-market CN/HK/US & Options F5/F9 research, charting, screening, macro rates, and real-holdings workstation (`M-x egaf-market` & `M-x egaf-market-sidebar`).
 - **[`egaf-ncm`](https://github.com/emacs-gfx/egaf-ncm)**: NetEase Cloud Music 3.x native GPU desktop client (`M-x egaf-ncm`), mini-player sidebar, headless Elisp API, `transient` panel, `mode-line` synced lyrics, and lossless `mpv` playback.
 - **[`egaf-podcast`](https://github.com/emacs-gfx/egaf-podcast)**: Account-free open-protocol native GPU podcast client (`M-x egaf-podcast` & `M-x egaf-podcast-sidebar`) supporting RSS / Podcasting 2.0 / OPML 2.0, bilingual `中文 / Global` discovery, public Apple Podcasts & Xiaoyuzhou share-link resolution, SQLite WAL subscriptions & listening stats, symmetric soundwave scrubber, `mpv` Trim Silence & Voice Boost DSP, Shownotes & transcripts, and Org clip capture.
+- **[`egaf-telegram`](https://github.com/emacs-gfx/egaf-telegram)**: Sub-millisecond 60/120 FPS declarative GPU Telegram Desktop client (`M-x egaf-telegram` & `M-x egaf-telegram-sidebar`) over official TDLib (`libtdjson`), featuring Frame-0 `ui-cache.eld` pre-hydration, fullscreen cinema gallery & 24 FPS in-window GPU video player, QR / Phone / 2FA login, SOCKS5 / HTTP / MTProto proxy, voice recording & waveforms, multi-file DnD albums, Chat Folders & Forum Topics, inline translation & Voice-to-Text, Org `tg:` links, and Org/Markdown export.
 - **[`egfx-browser`](https://github.com/emacs-gfx/egfx-browser)**: Cross-platform native GUI web browser mounted inside Emacs windows via `egfx`'s GPU-less native container host.
 
 ### Game Ecosystem (`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games))
@@ -75,6 +76,7 @@ M-x package-install RET egaf-monitor RET   ;; cross-host Activity Monitor
 M-x package-install RET egaf-market RET    ;; multi-market CN/HK/US & Options workstation
 M-x package-install RET egaf-ncm RET       ;; NetEase Cloud Music GPU client
 M-x package-install RET egaf-podcast RET   ;; open-protocol GPU podcast client
+M-x package-install RET egaf-telegram RET  ;; native GPU Telegram Desktop client
 M-x package-install RET egfx-browser RET   ;; native OS WebView browser
 M-x package-install RET egfx-arcade RET    ;; full 60 FPS game suite
 M-x egfx-install-all-native                ;; download all prebuilt native modules & egfx-meshd
@@ -128,6 +130,7 @@ Launch core apps right away:
 - `M-x egaf-market` — open the multi-market CN/HK/US & Options research workstation
 - `M-x egaf-ncm` — open the NetEase Cloud Music 3.x GPU desktop client
 - `M-x egaf-podcast` — open the account-free open-protocol GPU podcast client
+- `M-x egaf-telegram` — open the native GPU Telegram Desktop client over TDLib
 - `M-x egfx-browser-open` — open any URL inside a native OS WebView buffer
 - `M-x egfx-arcade` — open the **EGFX ARCADE** cover-wall launcher
 
@@ -140,6 +143,7 @@ Launch core apps right away:
 | `egfx-browser` downloads | `~/Downloads/` | `egfx-browser-download-directory` |
 | `egaf-market` watchlist, holdings & snapshots | `~/.emacs.d/egaf-market/` | `egaf-market-state-dir` |
 | `egaf-podcast` SQLite WAL subscriptions, episodes & stats | `~/.emacs.d/egaf-podcast/` | `egaf-podcast-state-dir` |
+| `egaf-telegram` isolated TDLib database, media & settings | `~/.emacs.d/egaf-telegram/` | `egaf-telegram-state-dir` |
 | Game keybindings & `egfx-game` saves | `~/.emacs.d/egfx-game/keybindings.json` | `egfx-game-keys-file` |
 | Libretro ROMs / saves / system files | `~/.emacs.d/egfx-retro/{roms,saves,system}/` | `egfx-retro-{roms,saves,system}-directory` |
 | Freedoom WADs & saves | `~/.emacs.d/egfx-doom/{wads,saves}/` | `egfx-doom-{wads,saves}-directory` |

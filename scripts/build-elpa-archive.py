@@ -1426,6 +1426,30 @@ def verify_clean_install(out_dir: Path, emacs: str) -> None:
                 raise RuntimeError(
                     f"Installed market-worker.mjs handshake failed: rc={mproc.returncode} out={mproc.stdout!r} err={mproc.stderr!r}"
                 )
+        py_bin = shutil.which("python3", path=clean_env["PATH"]) or sys.executable
+        if py_bin:
+            tg_workers = list(elpa_dir.glob("egaf-telegram-*/scripts/tdlib-worker.py"))
+            if not tg_workers:
+                raise RuntimeError("Installed elpa/egaf-telegram-*/scripts/tdlib-worker.py not found")
+            qr_out = clean_home / "tg-qr-selftest.png"
+            tproc = subprocess.run(
+                [
+                    py_bin,
+                    str(tg_workers[0]),
+                    "--state-dir",
+                    str(clean_home / ".emacs.d" / "egaf-telegram"),
+                    "--test-qr",
+                    str(qr_out),
+                ],
+                capture_output=True,
+                text=True,
+                env=clean_env,
+                timeout=15,
+            )
+            if tproc.returncode != 0 or '"ok": true' not in tproc.stdout or not qr_out.is_file():
+                raise RuntimeError(
+                    f"Installed tdlib-worker.py self-test failed: rc={tproc.returncode} out={tproc.stdout!r} err={tproc.stderr!r}"
+                )
         print(proc.stdout.strip())
 
 

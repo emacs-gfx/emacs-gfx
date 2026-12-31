@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | **1. 原生硬件微内核层** | `egfx`、`egfx-audio`、`egfx-wgpu` | 如何在原版 Emacs 窗口内获得零拷贝、低延迟的跨平台图形、系统子视图容器与音频底座 | Metal / Direct3D 11 / Vulkan 保留式场景合成、`< 1 ms` 管道唤醒、系统输入法光标锚定、浮动子 frame 遮挡透出、静息 0% CPU 与按需 60/120 FPS 驱动 |
 | **2. 核心运行时框架层** | `egaf`、`egfx-mesh` | 如何用纯 Elisp 声明式构建融合宿主生态的桌面 GUI，并将跨主机计算资源统一为持久会话 | **空间文本画布同构（`egaf-dom`）** 实现文本生态零适配通吃；**无头可编程总线（`egaf-emacs`）** 解耦界面与状态；**持久会话内核（`egfx-meshd`）** 统一多机终端、文件与网络服务 |
-| **3. 原生应用与游戏生态层** | `apps/*`、`games/*` | 如何在统一底座上交付开箱即用的日常生产力工具与高性能交互体验 | 多机持久工作台 `egaf-mesh`、跨主机活动监视器 `egaf-monitor`、原生 WebView 浏览器 `egfx-browser`、桌面音乐客户端 `egaf-ncm`、免登录开放播客客户端 `egaf-podcast`、26 款作品 GPU 游戏大厅 `egfx-arcade` |
+| **3. 原生应用与游戏生态层** | `apps/*`、`games/*` | 如何在统一底座上交付开箱即用的日常生产力工具与高性能交互体验 | 多机持久工作台 `egaf-mesh`、跨主机活动监视器 `egaf-monitor`、原生 WebView 浏览器 `egfx-browser`、Telegram 桌面客户端 `egaf-telegram`、桌面音乐客户端 `egaf-ncm`、免登录开放播客客户端 `egaf-podcast`、26 款作品 GPU 游戏大厅 `egfx-arcade` |
 
 三端底层图形、字体、容器与音频均直接调用操作系统现代原生接口：
 
@@ -83,6 +83,7 @@
 | **`egaf-monitor`** | [`apps/egaf-monitor`](apps/egaf-monitor) | [emacs-gfx/egaf-monitor](https://github.com/emacs-gfx/egaf-monitor) | 跨主机自适应桌面系统与 Emacs 活动监视器（`M-x egaf-monitor` 与侧栏 `M-x egaf-monitor-sidebar`），覆盖本机与远端进程树、内存、磁盘、网络吞吐与 Emacs 内部状态，支持 `C-s` 跨屏搜索与 `C-x C-q` 像 `proced`/`ibuffer` 一样直接编辑杀进程或关 buffer |
 | **`egaf-ncm`** | [`apps/egaf-ncm`](apps/egaf-ncm) | [emacs-gfx/egaf-ncm](https://github.com/emacs-gfx/egaf-ncm) | 长在 Emacs 里的网易云音乐 3.x 原生 GPU 桌面端（`M-x egaf-ncm`）与迷你侧边栏（`M-x egaf-ncm-sidebar`），支持无损 `mpv` 播放、黑胶同步歌词、无头后台 Elisp API、Magit 风格 `transient` 面板、`mode-line` 实时歌词与 Org 时间戳链接 |
 | **`egaf-podcast`** | [`apps/egaf-podcast`](apps/egaf-podcast) | [emacs-gfx/egaf-podcast](https://github.com/emacs-gfx/egaf-podcast) | 免登录开放协议原生 GPU 桌面播客客户端（`M-x egaf-podcast`）与迷你播放边栏（`M-x egaf-podcast-sidebar`）：双语公开播客目录、标准 RSS / Podcasting 2.0 / OPML 2.0、Apple Podcasts 与小宇宙公开分享链接直解、SQLite WAL 媒体库与收听统计、对称矢量声波进度条、`mpv` 静音跳过与人声增强、富文本节目简介与逐字稿、Org 时间戳摘录 |
+| **`egaf-telegram`** | [`apps/egaf-telegram`](apps/egaf-telegram) | [emacs-gfx/egaf-telegram](https://github.com/emacs-gfx/egaf-telegram) | 基于官方 TDLib（`libtdjson`）的亚毫秒级 60/120 FPS 原生 GPU Telegram 桌面客户端（`M-x egaf-telegram`）与停靠侧边栏（`M-x egaf-telegram-sidebar`）：首帧 `ui-cache.eld` 瞬时水合、全视口媒体画廊与 24 FPS 窗内 GPU 视频播放、二维码/手机号/两步验证登录、SOCKS5 / HTTP / MTProto 代理测速、48 kHz 语音录制与波形、多文件拖拽相册、会话文件夹与超级群话题、行内翻译与语音转文字、Org `tg:` 链接及 Org / Markdown 导出 |
 | **`egfx-browser`** | [`apps/egfx-browser`](apps/egfx-browser) | [emacs-gfx/egfx-browser](https://github.com/emacs-gfx/egfx-browser) | 基于 `egfx` 原生系统子视图容器的跨平台 GUI 浏览器（`WKWebView` / `WebKitGTK` / `WebView2`），内置紧凑标签管理、Link Hints、Edit with Emacs、阅读模式、SQLite 历史与书签、广告拦截与多 Profile 隔离 |
 
 ### 游戏生态层（`games/` → [`emacs-gfx/egfx-games`](https://github.com/emacs-gfx/egfx-games)）
@@ -116,6 +117,7 @@
 ;; M-x package-install RET egaf-monitor RET   ;; 跨主机 GPU 活动监视器
 ;; M-x package-install RET egaf-ncm RET       ;; 网易云音乐原生 GPU 客户端
 ;; M-x package-install RET egaf-podcast RET   ;; 免登录开放协议 GPU 播客客户端
+;; M-x package-install RET egaf-telegram RET  ;; 原生 GPU Telegram 桌面客户端
 ;; M-x package-install RET egfx-browser RET   ;; 原生系统 WebView 浏览器
 ;; M-x package-install RET egfx-arcade RET    ;; 完整 60 FPS 游戏套件
 ;; M-x egfx-install-all-native RET            ;; 一键下载全部经 SHA-256 校验的预编译产物
@@ -139,6 +141,7 @@ make check
 ;; M-x egaf-monitor       ;; 跨主机活动监视器
 ;; M-x egaf-ncm           ;; 网易云音乐 GPU 客户端
 ;; M-x egaf-podcast       ;; 免登录开放播客 GPU 客户端
+;; M-x egaf-telegram      ;; 原生 GPU Telegram 桌面客户端
 ;; M-x egfx-browser-open  ;; 原生 WebView 浏览器
 ;; M-x egfx-arcade        ;; 26 款作品 GPU 游戏大厅
 ```

@@ -52,7 +52,7 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 
 ## 四、生产级应用生态矩阵
 
-围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、金融看盘与期权投研、分布式工作区、桌面音乐与开放协议播客媒体、游戏交互大厅的六款正式应用：
+围绕 EGAF 的通用架构，官方仓库提供覆盖系统观测、金融看盘与期权投研、即时通讯、分布式工作区、桌面音乐与开放协议播客媒体、游戏交互大厅的七款正式应用：
 
 ### 1. `egaf-monitor`：跨主机原生 GPU 活动监视器
 提供全窗工作台（`M-x egaf-monitor`）与紧凑停靠侧栏（`M-x egaf-monitor-sidebar`），统一观测本机与 [`egfx-mesh`](/zh-cn/egfx-mesh/) 已连接远程 Linux 主机的五大运行时维度：
@@ -78,7 +78,12 @@ EGAF 由五个职责正交的层级递进组成：下四层负责硬件绘制、
 - **开放协议媒体库、双端 SQLite WAL 存储与 `mpv` 声学增强**：内置 `中文 / Global` 双语公开播客目录，原生解析标准 RSS / Atom 源、Podcasting 2.0 字幕与 Podlove 章节，支持 OPML 2.0 导入导出及 Apple Podcasts、小宇宙公开分享链接免登录直解；通过 `podcast.sqlite` 双端共享 WAL 库毫秒级直读订阅、单集、收听统计、跨集书签与离线下载，配备无框对称矢量声波进度条与 `mpv` 静音跳过、人声增强滤镜。
 - **深度 Emacs 笔记协同**：支持居中 GPU Omnibox 全局检索跳播（`J`）、正文 `[MM:SS]` 时间戳点击直达与逐字稿自动跟随、`[[podcast:episode:<eid>@<sec>]]` Org 链接（`O`）、一键 ±20 秒文稿摘录（`C`）、整集章节与文稿导出 Org（`X`）及 `C-x C-q` 原位编辑待播队列与订阅列表。
 
-### 5. `egaf-mesh` 与 `egfx-arcade`
+### 5. `egaf-telegram`：基于官方 TDLib 的原生 GPU Telegram 桌面客户端
+提供 60/120 FPS Telegram 桌面工作台（`M-x egaf-telegram`）、停靠侧边栏（`M-x egaf-telegram-sidebar`）、居中 GPU 命令面板（`M-x egaf-telegram-dispatch`）与 `mode-line` 未读徽标（`M-x egaf-telegram-mode-line-mode`）：
+- **细粒度信号隔离 TDLib 引擎与 24 FPS 窗内影院级画廊**：支持首帧 `ui-cache.eld` 瞬时水合、组件隔离输入框与 O(1) 精确高度虚拟化消息流、100% 视口媒体画廊与 24 FPS 窗内 GPU 视频解码播放（`scripts/video-frame-stream.py` + `mpv`）；会话隔离存储于 `~/.emacs.d/egaf-telegram/`（支持二维码/手机号/两步验证登录与 SOCKS5 / HTTP / MTProto 代理测速），覆盖 48 kHz Opus 语音录制、多文件拖拽相册、会话文件夹与超级群话题、行内翻译（`T`）及语音转文字（`X`）。
+- **深度 Emacs 工作流协同**：提供居中 GPU 会话跳转 Omnibox（`C-c j`）、`egaf-telegram-send-region` / `-buffer` / `-file` 跨 Buffer 投递、代码块一键打开对应 major-mode Buffer、`*Telegram Chat*` 原生文本视图（`E`）、`[[tg:chat:<cid>/msg:<mid>]]` Org 深度链接（`O`）、Org / Markdown 会话导出（`C-c e`）与 `C-x C-q` 原位删消息。
+
+### 6. `egaf-mesh` 与 `egfx-arcade`
 - **[`egaf-mesh`](/zh-cn/egfx-mesh/)**：多机持久工作区可翻转停靠侧边栏与全窗工作台，统一调度本机与远程 120 FPS 持久终端、`/mesh:` 原生 `Dired` 与远端 Web 服务。
 - **[`EGFX ARCADE`](/zh-cn/game-ecosystem/)**：26 款双语精选作品的 GPU 封面墙游戏大厅。
 
@@ -92,6 +97,7 @@ M-x package-install RET egaf-monitor RET   ;; 自动安装 egfx + egaf + egaf-mo
 M-x package-install RET egaf-market RET    ;; 自动安装 egfx + egaf + egaf-market
 M-x package-install RET egaf-ncm RET       ;; 自动安装 egfx + egaf + egaf-ncm
 M-x package-install RET egaf-podcast RET   ;; 自动安装 egfx + egaf + egaf-podcast
+M-x package-install RET egaf-telegram RET  ;; 自动安装 egfx + egaf + egaf-telegram
 M-x egfx-install-all-native RET            ;; 一键下载预编译 egfx GPU 引擎
 ```
 

@@ -19,7 +19,7 @@ body:
         - "egfx-audio (CoreAudio / WinMM / PulseAudio mixer)"
         - "egfx-wgpu (Rust wgpu GPU provider / WGSL / sprites)"
         - "egfx-browser (WKWebView / WebView2 / WebKitGTK)"
-        - "egaf apps (egaf-monitor / egaf-ncm / egaf-podcast / egaf-market / egaf-mesh)"
+        - "egaf apps (egaf-monitor / egaf-ncm / egaf-podcast / egaf-telegram / egaf-market / egaf-mesh)"
         - "egfx-game / Starlight Meadow"
         - "egfx-retro (Libretro console host)"
         - "egfx-doom (DOOM / Freedoom FPS host)"

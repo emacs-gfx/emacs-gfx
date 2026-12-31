@@ -235,7 +235,7 @@
 
                 (click-id 'tg-chat-777002)
                 (let ((before-cnt (length (egaf-get app :messages)))
-                      (url-str "https://www.reddit.com/r/claude/comments/1ytw0ew/warning_if_you_have_been_using_opus_56_check_your_local_agents_md_files"))
+                      (url-str "https://emacs-gfx.github.io/egaf/declarative-components-and-reactive-signals-reference-guide-for-desktop-applications"))
                   (egaf-focus app 'tg-composer-input)
                   (egaf-editable-type app 'tg-composer-input "Line 1")
                   (egaf-dispatch-key app "S-RET")
@@ -322,9 +322,9 @@
                 (should (egaf-get app :forward-msg))
                 (egaf-set app :forward-no-quote t)
                 (egaf-set app :forward-search "Saved")
-                (click-id 'tg-fwd-target-1056685383)
+                (click-id 'tg-fwd-target-777000)
                 (should (null (egaf-get app :forward-msg)))
-                (click-id 'tg-chat-1056685383)
+                (click-id 'tg-chat-777000)
                 (should (equal (plist-get (car (last (egaf-get app :messages))) :forward_from) ""))
 
                 ;; Draft persistence across chat switch
@@ -478,12 +478,12 @@ def mk_photo_msg(mid, cid, mid_fid, big_fid, sender_uid=0):
         },
     }
 
-# 1. Unlisted forwarded-source channel (positions=[] like @Cup_cats) must trigger ZERO downloads & ZERO patches!
+# 1. Unlisted forwarded-source channel (positions=[] like @unlisted_feed) must trigger ZERO downloads & ZERO patches!
 w._process_td_object({
     '@type': 'updateNewChat',
     'chat': {
         'id': -100999,
-        'title': 'Cup_cats',
+        'title': 'Unlisted_Feed',
         'type': {'@type': 'chatTypeSupergroup', 'supergroup_id': 999, 'is_channel': True},
         'positions': [],
         'photo': {'small': mk_file(101, 8000)},
@@ -510,7 +510,7 @@ w._process_td_object({
     '@type': 'updateNewChat',
     'chat': {
         'id': -100100,
-        'title': 'Limisay',
+        'title': 'Tech_Updates',
         'type': {'@type': 'chatTypeSupergroup', 'supergroup_id': 100, 'is_channel': True},
         'positions': [{'list': {'@type': 'chatListMain'}, 'order': '9000', 'is_pinned': False}],
         'photo': {'small': mk_file(201, 8000)},
@@ -641,7 +641,7 @@ sys.stderr.write('ISOLATION_OK\\n')
           (with-temp-file cache-file
             (prin1
              (list :version 1
-                   :me '(:id 42 :name "Kinney")
+                   :me '(:id 42 :name "Alex")
                    :folders '((:id 1 :title "Emacs" :unread_count 1))
                    :main-unread 1
                    :archived-total 2
@@ -1010,7 +1010,7 @@ sys.stderr.write('ISOLATION_OK\\n')
                                 :invite_link ""
                                 :can_manage :false
                                 :can_invite :false
-                                :members '((:id 2001 :name "Kinney" :avatar "" :role "Creator"))))
+                                :members '((:id 777000 :name "Alex" :avatar "" :role "Creator"))))
                 (let ((act-c (copy-sequence (egaf-get app :active-chat))))
                   (plist-put act-c :username "emacs_china")
                   (egaf-set app :active-chat act-c))
@@ -1093,8 +1093,8 @@ sys.stderr.write('ISOLATION_OK\\n')
                           (with-temp-file fp (insert "IMG")))
                         (should (assoc "^file:" (buffer-local-value 'dnd-protocol-alist buf)))
                         (should (equal (egaf-telegram--dnd-uri-to-file
-                                        "file:///C:/Users/Kinney/Pictures/photo%201.png")
-                                       "C:/Users/Kinney/Pictures/photo 1.png"))
+                                        "file:///C:/Users/Demo/Pictures/photo%201.png")
+                                       "C:/Users/Demo/Pictures/photo 1.png"))
                         (should (equal (egaf-telegram--dnd-uri-to-file
                                         "file://localhost/D:/Albums/clip.jpg")
                                        "D:/Albums/clip.jpg"))
@@ -1164,7 +1164,7 @@ sys.stderr.write('ISOLATION_OK\\n')
                                  (list (list :id 9950 :chat_id 777001 :sender_id 2002
                                              :sender_name "Marco" :sender_rank "admin"
                                              :is_outgoing nil :date 1798301500 :delivery "incoming"
-                                             :reply_to '(:author "Kinney" :text "Prior message")
+                                             :reply_to '(:author "Alex" :text "Prior message")
                                              :preview code-txt
                                              :content (list :kind "text" :text code-txt
                                                             :entities (list (list :start 0
