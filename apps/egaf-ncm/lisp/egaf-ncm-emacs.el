@@ -24,6 +24,8 @@
 
 (declare-function egaf-ncm "egaf-ncm" ())
 (declare-function egaf-ncm-sidebar "egaf-ncm" ())
+(declare-function egaf-ncm--cycle-theme "egaf-ncm" (app))
+(declare-function egaf-ncm--cycle-font "egaf-ncm" (app))
 (declare-function egaf-ncm-ui-apply-style "egaf-ncm-ui" (app &optional theme font-preset))
 (declare-function egaf-ncm-ui-toggle-settings "egaf-ncm-ui" (app))
 (declare-function egaf-ncm-ui--open-playlist "egaf-ncm-ui" (app pl))
@@ -52,10 +54,19 @@
   :doc "User-customizable sparse keymap for `egaf-ncm' buffers.
 Bindings added here via `keymap-set' take precedence over built-in shortcuts."
   "?" #'egaf-ncm-dispatch
+  "a" #'egaf-ncm-set-quality
+  "e" #'egaf-ncm-set-eq
+  "v" #'egaf-ncm-set-speed
+  "z" #'egaf-ncm-set-sleep-timer
+  "P" #'egaf-ncm-quick-playlist
+  "J" #'egaf-ncm-quick-queue
+  "S" #'egaf-ncm-play-song
+  "o" #'egaf-ncm
+  "s" #'egaf-ncm-sidebar
   "L" #'egaf-ncm-lyrics-buffer
-  "Q" #'egaf-ncm-quit
   "w" #'egaf-ncm-copy-lyric
-  "f" #'egaf-ncm-like-current)
+  "O" #'egaf-ncm-org-insert-link
+  "M" #'egaf-ncm-mode-line-mode)
 
 ;;;; Headless & GUI Instance Resolution
 
@@ -244,7 +255,10 @@ Automatically starts a zero-window headless `egaf-ncm' session if needed."
     (setq global-mode-string
           (delete '(:eval egaf-ncm--mode-line-string) global-mode-string))
     (setq egaf-ncm--mode-line-string "")
-    (force-mode-line-update t)))
+    (force-mode-line-update t))
+  (when-let* ((gui (egaf-app-find 'egaf-ncm)))
+    (unless (egaf-headless-p gui)
+      (egaf-update gui :cover-ambient-tick #'1+))))
 
 ;;;; 3. Transport, Audio, EQ, Speed, Quality, Repeat & Like Commands
 
@@ -593,6 +607,7 @@ Supported VIEWs: `home', `featured', `podcast', `fm', `daily', `liked',
     (define-key km (kbd "w")   #'egaf-ncm-copy-lyric)
     (define-key km (kbd "g")   #'egaf-ncm-lyrics-buffer)
     (define-key km (kbd "?")   #'egaf-ncm-dispatch)
+    (define-key km (kbd "O")   #'egaf-ncm-org-insert-link)
     (define-key km (kbd "o")
                 (lambda ()
                   (interactive)
@@ -733,10 +748,19 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
                     (format "♪ %s - %s (%s)" name artist ts)))
            (link (format "[[netease:song:%s@%d][%s]]" sid pos label))
            (linfo (and (not no-lyric) (egaf-ncm--live-lyric-info app)))
-           (ltxt (plist-get linfo :lyric)))
-      (insert link)
-      (when (and (stringp ltxt) (not (string-empty-p ltxt)))
-        (insert (format " — \"%s\"" ltxt)))
+           (ltxt (plist-get linfo :lyric))
+           (full (if (and (stringp ltxt) (not (string-empty-p ltxt)))
+                     (format "%s — \"%s\"" link ltxt)
+                   link)))
+      (if (or buffer-read-only (derived-mode-p 'egaf-mode))
+          (progn
+            (kill-new full)
+            (when app
+              (egaf-ncm-api-notify
+               app "已复制 Org 时间戳链接，可直接 C-y 粘贴" 'success 2.0))
+            (unless noninteractive
+              (message "[NetEase] 已复制 Org 链接：%s" full)))
+        (insert full))
       link)))
 
 (with-eval-after-load 'ol
@@ -908,8 +932,37 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
                       preset
                     (egaf-normalize-typography-id preset))))
          :doc "切换中英文排版字体组合 (`wenkai'/`source-sans'/`source-serif'/`sarasa'/`emacs'/`system')")
+   (list :cycle-theme
+         #'egaf-ncm--cycle-theme
+         :doc "循环切换原生 / 亮色 / 黑胶暗夜主题" :keys "t")
+   (list :cycle-font
+         #'egaf-ncm--cycle-font
+         :doc "循环切换中英文排版字体组合" :keys "F")
+   (list :refresh
+         (lambda (a)
+           (let ((cl (egaf-ncm--client a)))
+             (egaf-ncm-api-clear-cache cl)
+             (egaf-ncm-api-load-home cl a)))
+         :doc "刷新推荐首页与歌单缓存" :keys "g")
+   (list :search
+         (lambda (a &optional query)
+           (cond
+            ((and (stringp query) (not (string-empty-p (string-trim query))))
+             (egaf-ncm-quick-search query))
+            ((not (egaf-headless-p a))
+             (egaf-batch
+               (when (egaf-untracked (egaf-get a :lyrics-open))
+                 (egaf-set a :lyrics-open nil))
+               (egaf-set a :search-popover-open t))
+             (egaf-focus a 'ncm-search-input))
+            (t
+             (call-interactively #'egaf-ncm-quick-search))))
+         :doc "聚焦曲库搜索框（无窗口时从 minibuffer 搜索）" :keys "/")
    (list :settings
-         (lambda (a) (egaf-ncm-ui-toggle-settings a))
+         (lambda (a)
+           (if (egaf-headless-p a)
+               (egaf-ncm-settings)
+             (egaf-ncm-ui-toggle-settings a)))
          :doc "打开或关闭偏好设置页" :keys ",")
    (list :set-repeat
          (lambda (a mode)
@@ -918,7 +971,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          :doc "切换播放循环模式 (`list'/`single'/`shuffle'/`off')")
    (list :cycle-repeat
          (lambda (a) (egaf-ncm-api-cycle-repeat (egaf-ncm--client a) a))
-         :doc "轮换列表循环 / 单曲循环 / 随机播放")
+         :doc "轮换列表循环 / 单曲循环 / 随机播放" :keys "r")
    (list :set-sleep
          (lambda (a mode)
            (egaf-ncm-api-set-sleep
@@ -928,7 +981,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          (lambda (a)
            (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
              (egaf-ncm-api-toggle-like (egaf-ncm--client a) a (plist-get s :id))))
-         :doc "红心喜欢 / 取消喜欢当前歌曲")
+         :doc "红心喜欢 / 取消喜欢当前歌曲" :keys "f")
    (list :play-song
          (lambda (a id-or-q)
            (egaf-ncm-api-play-query (egaf-ncm--client a) a id-or-q))
@@ -940,44 +993,50 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          (lambda (a)
            (egaf-ncm-api-play-collection-kind
             (egaf-ncm--client a) a 'daily "每日推荐"))
-         :doc "一键播放今日每日推荐")
+         :doc "一键播放今日每日推荐" :keys "d")
    (list :play-liked
          (lambda (a)
            (egaf-ncm-api-play-collection-kind
             (egaf-ncm--client a) a 'liked "我喜欢的音乐"))
-         :doc "一键播放我喜欢的音乐")
+         :doc "一键播放我喜欢的音乐" :keys "K")
    (list :play-fm
          (lambda (a)
            (egaf-ncm-api-play-collection-kind
             (egaf-ncm--client a) a 'fm "私人漫游 FM"))
-         :doc "一键开启私人漫游 FM")
+         :doc "一键开启私人漫游 FM" :keys "m")
    (list :goto
          (lambda (_a view) (egaf-ncm-goto view))
          :doc "跳转指定 GUI 视图")
    (list :toggle-lyrics
          (lambda (a)
-           (egaf-update a :lyrics-open #'not)
-           (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
-             (egaf-ncm-api-load-lyric (egaf-ncm--client a) a (plist-get s :id))))
+           (if (egaf-headless-p a)
+               (egaf-ncm-goto-lyrics)
+             (egaf-update a :lyrics-open #'not)
+             (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
+               (egaf-ncm-api-load-lyric (egaf-ncm--client a) a (plist-get s :id)))))
          :doc "开关全屏黑胶同步歌词" :keys "l")
    (list :toggle-comments
          (lambda (a)
-           (if (egaf-untracked (egaf-get a :comments-open))
-               (egaf-batch
-                 (egaf-set a :comments-open nil)
-                 (egaf-set a :comment-reply-target nil))
-             (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
-               (egaf-set a :queue-open nil)
-               (egaf-ncm-api-load-comments (egaf-ncm--client a) a s))))
+           (if (egaf-headless-p a)
+               (egaf-ncm-goto-comments)
+             (if (egaf-untracked (egaf-get a :comments-open))
+                 (egaf-batch
+                   (egaf-set a :comments-open nil)
+                   (egaf-set a :comment-reply-target nil))
+               (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
+                 (egaf-set a :queue-open nil)
+                 (egaf-ncm-api-load-comments (egaf-ncm--client a) a s)))))
          :doc "开关当前歌曲评论抽屉" :keys "c")
    (list :toggle-queue
          (lambda (a)
-           (let ((open (not (egaf-untracked (egaf-get a :queue-open)))))
-             (egaf-batch
-               (when open
-                 (egaf-set a :comments-open nil)
-                 (egaf-set a :comment-reply-target nil))
-               (egaf-set a :queue-open open))))
+           (if (egaf-headless-p a)
+               (egaf-ncm-goto 'queue)
+             (let ((open (not (egaf-untracked (egaf-get a :queue-open)))))
+               (egaf-batch
+                 (when open
+                   (egaf-set a :comments-open nil)
+                   (egaf-set a :comment-reply-target nil))
+                 (egaf-set a :queue-open open)))))
          :doc "开关右侧播放列表抽屉" :keys "u")
    (list :copy-lyric
          (lambda (_a &optional full) (egaf-ncm-copy-lyric full))
@@ -1039,40 +1098,47 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
     ("]"   "快进 5 秒"    :action :seek :args (5.0 t) :transient t)
     ("-"   "音量 -5%"     :action :adjust-volume :args (-5) :transient t)
     ("="   "音量 +5%"     :action :adjust-volume :args (5) :transient t)
-    ("h"   "红心喜欢切换" #'egaf-ncm-like-current :transient t))
+    ("f"   "红心喜欢切换" :action :like-current :transient t))
    ("音效与模式"
-    ("e" "切换均衡器 EQ" #'egaf-ncm-set-eq :transient t)
-    ("v" "设置播放倍速"  #'egaf-ncm-set-speed :transient t)
-    ("Q" "切换音质档位"  #'egaf-ncm-set-quality :transient t)
+    ("a" "切换音质档位"  #'egaf-ncm-set-quality)
+    ("e" "切换均衡器 EQ" #'egaf-ncm-set-eq)
+    ("v" "设置播放倍速"  #'egaf-ncm-set-speed)
     ("r" "轮换循环/随机" :action :cycle-repeat :transient t)
     ("z" "定时自动暂停"  #'egaf-ncm-set-sleep-timer))
    ("一键点播"
-    ("d" "每日推荐"       #'egaf-ncm-play-daily)
-    ("k" "我喜欢的音乐"   #'egaf-ncm-play-liked)
-    ("m" "私人漫游 FM"    #'egaf-ncm-play-fm)
+    ("d" "播放每日推荐"   :action :play-daily)
+    ("K" "播放我喜欢的歌" :action :play-liked)
+    ("m" "开启私人漫游"   :action :play-fm)
     ("P" "选歌单播放"     #'egaf-ncm-quick-playlist)
     ("J" "当前队列跳播"   #'egaf-ncm-quick-queue)
     ("S" "关键词直接点播" #'egaf-ncm-play-song)
-    ("/" "搜索并打开结果" #'egaf-ncm-quick-search)))
+    ("/" "搜索 / 聚焦搜索框" :action :search)))
   (("界面导航"
     ("o" "打开网易云主窗口" #'egaf-ncm)
     ("s" "迷你侧边栏开关"   #'egaf-ncm-sidebar)
-    ("l" "全屏黑胶歌词页"   #'egaf-ncm-goto-lyrics)
-    ("c" "歌曲评论区抽屉"   #'egaf-ncm-goto-comments)
+    ("l" "全屏黑胶歌词页"   :action :toggle-lyrics)
+    ("c" "歌曲评论区抽屉"   :action :toggle-comments)
     ("u" "播放队列抽屉"     :action :toggle-queue)
     ("1" "推荐首页"         :action :goto :args (home))
     ("2" "精选广场 / 排行"  :action :goto :args (featured))
     ("3" "播客电台"         :action :goto :args (podcast))
-    ("F" "切换中英排版字体" #'egaf-ncm-set-font :transient t)
-    ("," "外观与偏好设置"   #'egaf-ncm-settings)
-    ("x" "退出客户端 (停音乐)" #'egaf-ncm-quit))
-   ("Emacs 生态"
-    ("E" "原位可视化编辑 (C-x C-q)" #'egaf-dom-toggle-edit)
-    ("G" "跳转列表区块 (C-c C-j)"   #'egaf-dom-goto-collection)
-    ("L" "歌词 Buffer (RET 跳播)" #'egaf-ncm-lyrics-buffer)
-    ("w" "复制当前句歌词"         #'egaf-ncm-copy-lyric)
-    ("O" "插入 Org 时间戳链接"    #'egaf-ncm-org-insert-link)
-    ("M" "开关底栏 Mode-Line 歌词" #'egaf-ncm-mode-line-mode :transient t))))
+    ("4" "私人漫游视图"     :action :goto :args (fm))
+    ("5" "每日推荐视图"     :action :goto :args (daily))
+    ("6" "我喜欢的音乐视图" :action :goto :args (liked))
+    ("7" "我的收藏夹"       :action :goto :args (collections))
+    ("8" "本地无损下载"     :action :goto :args (downloads)))
+   ("外观与 Emacs 生态"
+    ("t"       "切换外观主题"       :action :cycle-theme :transient t)
+    ("F"       "切换中英排版字体"   :action :cycle-font :transient t)
+    (","       "外观与偏好设置"     :action :settings)
+    ("g"       "刷新推荐与歌单"     :action :refresh :transient t)
+    ("M"       "开关底栏 Mode-Line 歌词" #'egaf-ncm-mode-line-mode :transient t)
+    ("L"       "歌词 Buffer (RET 跳播)" #'egaf-ncm-lyrics-buffer)
+    ("w"       "复制当前句歌词"     #'egaf-ncm-copy-lyric)
+    ("O"       "插入/复制 Org 时间戳链接" #'egaf-ncm-org-insert-link)
+    ("C-x C-q" "原位可视化编辑"     #'egaf-dom-toggle-edit)
+    ("C-c C-j" "跳转列表区块"       #'egaf-dom-goto-collection)
+    ("Q"       "退出客户端 (停音乐)" :action :quit))))
 
 (defun egaf-ncm-goto-lyrics ()
   "Open `egaf-ncm' GUI directly on the full-screen black-vinyl lyrics view."

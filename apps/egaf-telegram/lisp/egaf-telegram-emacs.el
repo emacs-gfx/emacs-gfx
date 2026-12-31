@@ -45,9 +45,10 @@
 Bindings added here via `keymap-set' take precedence over built-in shortcuts."
   "?" #'egaf-telegram-dispatch
   "E" #'egaf-telegram-chat-buffer
-  "C-c e" #'egaf-telegram-export-chat
   "O" #'egaf-telegram-org-insert-link
   "R" #'egaf-telegram-mark-read
+  "M" #'egaf-telegram-mode-line-mode
+  "b" #'egaf-telegram-sidebar
   "Q" #'egaf-telegram-quit)
 
 ;;;; Instance Resolution & Pure-Data Queries
@@ -758,6 +759,11 @@ When ENSURE is any other non-nil value (such as t), silently starts
 (defun egaf-telegram--actions ()
   "Return declarative `:actions' catalog for `egaf-telegram'."
   (list
+   (list :focus-search
+         (lambda (a)
+           (let ((gui (if (egaf-headless-p a) (egaf-telegram-app 'gui) a)))
+             (when gui (egaf-focus gui 'tg-chat-search))))
+         :doc "Focus chat search input" :keys "/")
    (list :search (lambda (_a) (egaf-telegram-search))
          :doc "Open centered GPU Telegram Chat Switcher Omnibox" :keys "C-c j")
    (list :next-unread
@@ -958,7 +964,14 @@ When ENSURE is any other non-nil value (such as t), silently starts
    (list :toggle-settings
          (lambda (a)
            (egaf-update a :settings-modal-open #'not))
-         :doc "Open or close centered Telegram Settings modal" :keys "S")
+         :doc "Open or close centered Telegram Settings modal" :keys '("," "S"))
+   (list :refresh
+         (lambda (a)
+           (let ((cl (egaf-telegram--client a))
+                 (cid (egaf-untracked (egaf-get a :active-chat-id))))
+             (egaf-telegram-api-load-chats cl a)
+             (when cid (egaf-telegram-api-select-chat cl a cid))))
+         :doc "Refresh chat list and active conversation" :keys "g")
    (list :cycle-theme #'egaf-telegram-ui-cycle-theme
          :doc "Cycle Emacs Host / Telegram Night / Telegram Day theme" :keys "t")
    (list :cycle-font #'egaf-telegram-ui-cycle-font
@@ -1027,10 +1040,8 @@ When ENSURE is any other non-nil value (such as t), silently starts
                   (if (egaf-untracked (egaf-get app :auto-read)) "Auto-Read" "Ghost Read"))
         "EGAF Telegram Desktop Client · Official TDLib Engine")))
   (("Navigation & Folders"
-    ("/"     "Focus Chat Search"           (lambda () (interactive)
-                                             (when-let* ((a (egaf-telegram-app 'gui)))
-                                               (egaf-focus a 'tg-chat-search))))
-    ("C-c j" "Chat Switcher Omnibox"       #'egaf-telegram-search)
+    ("/"     "Focus Chat Search"           :action :focus-search)
+    ("C-c j" "Chat Switcher Omnibox"       :action :search)
     ("u"     "Jump to Next Unread Chat"    :action :next-unread :transient t)
     ("["     "Previous Chat"               :action :prev-chat :transient t)
     ("]"     "Next Chat"                   :action :next-chat :transient t)
@@ -1045,38 +1056,41 @@ When ENSURE is any other non-nil value (such as t), silently starts
     ("2"     "Unread Folder"               :action :folder :args ("unread"))
     ("3"     "Archived Chats"              :action :folder :args ("archive")))
    ("Messaging, Media & Voice"
-    ("c"     "Focus Message Composer"      :action :focus-composer)
-    ("C-c r" "Record / Send Voice Note"    :action :record-voice)
-    ("V"     "Fullscreen Media & Video"    :action :open-media)
-    ("r"     "Reply to Message"            :action :reply)
-    ("w"     "Copy Message Text"           :action :copy-text)
-    ("T"     "Translate Message"           :action :translate-message)
-    ("X"     "Transcribe Voice to Text"    :action :transcribe-voice)
-    ("e"     "Edit Outgoing Message"       :action :edit-last)
-    ("f"     "Forward Message…"            :action :forward)
-    ("C-c p" "Pin / Unpin Message"         :action :pin-message)
-    ("C-c q" "Scheduled Messages Queue…"   :action :scheduled-messages)
-    ("D"     "Delete Message…"             :action :delete-message)
-    ("B"     "Save to Saved Messages"      :action :save-message)
-    ("m"     "Select / Mark Message"       :action :mark-message :transient t)
-    ("L"     "Copy Message Link"           :action :copy-link)
-    ("P"     "Create Poll…"                :action :create-poll)
-    ("+"     "React 👍"                    :action :react-thumbs :transient t)
-    ("SPC"   "Play / Pause Video or Voice" :action :voice-play-pause :transient t)
-    ("v"     "Cycle Playback Speed"        :action :voice-speed :transient t))
+    ("c"       "Focus Message Composer"      :action :focus-composer)
+    ("C-c r"   "Record / Send Voice Note"    :action :record-voice)
+    ("C-c C-v" "Paste & Send Clipboard Image" :action :paste-image)
+    ("V"       "Fullscreen Media & Video"    :action :open-media)
+    ("r"       "Reply to Message"            :action :reply)
+    ("w"       "Copy Message Text"           :action :copy-text)
+    ("T"       "Translate Message"           :action :translate-message)
+    ("X"       "Transcribe Voice to Text"    :action :transcribe-voice)
+    ("e"       "Edit Outgoing Message"       :action :edit-last)
+    ("f"       "Forward Message…"            :action :forward)
+    ("C-c p"   "Pin / Unpin Message"         :action :pin-message)
+    ("C-c q"   "Scheduled Messages Queue…"   :action :scheduled-messages)
+    ("D"       "Delete Message…"             :action :delete-message)
+    ("B"       "Save to Saved Messages"      :action :save-message)
+    ("m"       "Select / Mark Message"       :action :mark-message :transient t)
+    ("L"       "Copy Message Link"           :action :copy-link)
+    ("P"       "Create Poll…"                :action :create-poll)
+    ("+"       "React 👍"                    :action :react-thumbs :transient t)
+    ("SPC"     "Play / Pause Video or Voice" :action :voice-play-pause :transient t)
+    ("v"       "Cycle Playback Speed"        :action :voice-speed :transient t))
    ("Panels, Privacy & Emacs"
     ("i"     "Toggle Chat Info & Media"    :action :toggle-info :transient t)
     ("C-c s" "Search Inside Chat"          :action :toggle-chat-search)
+    ("g"     "Refresh Chats & Messages"    :action :refresh :transient t)
     ("R"     "Mark Chat as Read"           #'egaf-telegram-mark-read :transient t)
     ("G"     "Toggle Stealth Ghost Read"   :action :toggle-stealth :transient t)
-    ("S"     "Settings & Proxy"            :action :toggle-settings)
+    (","     "Settings & Proxy"            :action :toggle-settings)
     ("t"     "Cycle Theme (Emacs/TG)"      :action :cycle-theme :transient t)
     ("F"     "Cycle Font Preset"           :action :cycle-font :transient t)
     ("E"     "Open Chat in Emacs Buffer"   #'egaf-telegram-chat-buffer)
-    ("C-c e" "Export Chat to Org / MD…"    #'egaf-telegram-export-chat)
+    ("C-c e" "Export Chat to Org / MD…"    :action :export-chat)
     ("O"     "Copy / Insert Org tg: Link"  #'egaf-telegram-org-insert-link)
     ("M"     "Toggle Mode-Line Unread"     #'egaf-telegram-mode-line-mode :transient t)
-    ("b"     "Toggle Mini Sidebar"         #'egaf-telegram-sidebar))))
+    ("b"     "Toggle Mini Sidebar"         #'egaf-telegram-sidebar)
+    ("Q"     "Quit Telegram & Stop TDLib"  #'egaf-telegram-quit))))
 
 (provide 'egaf-telegram-emacs)
 ;;; egaf-telegram-emacs.el ends here

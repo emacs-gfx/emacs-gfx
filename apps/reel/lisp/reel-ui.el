@@ -94,7 +94,7 @@
         (if ultra-narrow-p "导入" "+ 素材")
         :id 'reel-btn-import
         :variant 'ghost :size 'xs :icon 'folder
-        :tooltip "导入视频素材到当前工程 (o 替换 / O 追加)"
+        :tooltip "导入视频素材到当前工程 (o 替换 / + 追加)"
         :on-click (lambda (_e) (reel-prompt-import app 'append)))
        (unless ultra-narrow-p
          (list
@@ -784,14 +784,14 @@
                (egaf-ui-button
                 "构图线" :id 'reel-mon-grid :variant 'ghost :size 'xs :icon 'grid
                 :active safe-grid-p
-                :tooltip "显示或隐藏三分构图线与 90% 字幕安全框 (g)"
+                :tooltip "显示或隐藏三分构图线与 90% 字幕安全框"
                 :on-click (lambda (_e) (egaf-update app :safe-grid #'not)))))
             (egaf-ui-icon-button
              (if muted-p 'volume-mute 'volume)
              :id 'reel-btn-mute :size 25.0 :variant 'ghost
              :active (not muted-p)
-             :tooltip (if muted-p "已静音监听（点击开启 mpv 同步原声监听 m）"
-                        "原声监听开启中（点击静音 m）")
+             :tooltip (if muted-p "已静音监听（点击开启 mpv 同步原声监听 M）"
+                        "原声监听开启中（点击静音 M）")
              :on-click (lambda (_e) (reel-toggle-monitor-mute app))))))
       ;; Center Stage Viewport Box
       (egaf-box :width 'fill :flex 1.0 :align 'center :justify 'center
@@ -1012,7 +1012,7 @@
             (egaf-ui-button
              (format "%.2gx" shuttle)
              :id 'reel-btn-shuttle :variant 'ghost :size 'xs
-             :tooltip "切换预览穿梭监听倍速 (L)"
+             :tooltip "切换预览穿梭监听倍速 (l)"
              :on-click (lambda (_e) (reel-cycle-shuttle-rate app))))
           (egaf-text
            (if smpte-p

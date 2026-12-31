@@ -55,9 +55,11 @@ make autoloads
 | --- | --- |
 | `M-x egaf-mesh-sidebar` | Toggle docked multi-host workspace sidebar |
 | `M-x egaf-mesh` | Open full-window multi-host workbench |
+| `M-x egaf-mesh-dispatch` (`?`) | Open centered GPU command & shortcut panel |
 | `M-x egaf-mesh-sidebar-flip` (`L` or `⇄`) | Flip sidebar live between Left and Right window edges |
-| `+` | Open inline Add Machine drawer (`user@host` or SSH alias) |
-| `t` / `g` | Cycle theme (`emacs` / `dark` / `light`) / Refresh host telemetry |
+| `TAB` / `f` / `c` (`+`) | Switch active host / Host switcher drawer / Inline Add Machine drawer |
+| `m` / `d` / `S` | Open 120 FPS GPU terminal / Open host `Dired` / Dock sidebar or expand |
+| `t` / `F` / `,` / `g` / `SPC` | Cycle theme / Cycle font / Preferences / Refresh / Pause polling |
 
 ## Documentation
 

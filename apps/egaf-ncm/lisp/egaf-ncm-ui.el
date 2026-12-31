@@ -3086,7 +3086,7 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                (if liked 'heart-filled 'heart)
                :id 'ncm-like-btn :size 26.0 :variant 'ghost :style st
                :active liked :active-color like-col
-               :tooltip "喜欢"
+               :tooltip "红心喜欢 (f)"
                :on-click (lambda (_e)
                            (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
               (egaf-ui-icon-button
@@ -3112,10 +3112,10 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                :id 'ncm-repeat-btn :size 26.0 :variant 'ghost :style st
                :active (or shuf (not (eq rep 'off)))
                :active-color acc
-               :tooltip (cond (shuf "随机播放")
-                              ((eq rep 'single) "单曲循环")
-                              ((eq rep 'list) "列表循环")
-                              (t "顺序播放"))
+               :tooltip (cond (shuf "随机播放 (r)")
+                              ((eq rep 'single) "单曲循环 (r)")
+                              ((eq rep 'list) "列表循环 (r)")
+                              (t "顺序播放 (r)"))
                :on-click (lambda (_e) (egaf-ncm-api-cycle-repeat cl app))))
             (egaf-ncm-ui--desktop-seek :key 'ncm-dseek :st st))
           ;; Right: [倍速/定时] + [无损] + 评 + 词 + Queue Drawer + Volume
@@ -3141,7 +3141,7 @@ RANK-MODE play-count badges, and Text-DOM DOM-KIND / DOM-TITLE reconciliation."
                            :ellipsis nil)))
             (egaf-box :id 'ncm-quality-btn :padding '(2 6) :radius 4.0 :flex-shrink 0.0
                       :border (egaf-style-get st :border-strong) :border-width 1.0
-                      :cursor 'hand :tooltip "切换播放音质"
+                      :cursor 'hand :tooltip "切换播放音质 (a)"
                       :hover-style (list :bg (egaf-style-get st :surface-hover)
                                          :border acc)
                       :active-style (list :bg (egaf-style-get st :surface-active))
@@ -3626,7 +3626,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                       :bg (if ml-on "#ffffff32" "#ffffff16")
                       :border (if ml-on "#ffffff88" "#ffffff24") :border-width 1.0
                       :hover-style '(:bg "#ffffff2e")
-                      :tooltip "开启/关闭 Emacs mode-line 状态与歌词"
+                      :tooltip "开启/关闭 Emacs mode-line 状态与歌词 (M)"
                       :on-click (lambda (_e)
                                   (egaf-ncm-mode-line-mode (if ml-on -1 1))
                                   (egaf-update app :cover-ambient-tick #'1+))
@@ -3804,7 +3804,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                :id 'ncm-lrc-repeat-btn :size 30.0 :variant 'ghost :radius 999.0 :style st
                :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
                :active (or shuf (not (eq rep 'off))) :active-color "#7DD3FC"
-               :tooltip "切换循环/随机模式"
+               :tooltip "切换循环/随机模式 (r)"
                :on-click (lambda (_e) (egaf-ncm-api-cycle-repeat cl app)))
               (egaf-ui-icon-button
                'skip-prev :id 'ncm-lrc-prev-btn :size 32.0 :variant 'ghost :radius 999.0 :style st
@@ -3836,14 +3836,14 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                :id 'ncm-lrc-like-btn :size 28.0 :variant 'ghost :radius 999.0 :style st
                :color "#ffffffcc" :hover-bg "#ffffff1c" :active-bg "#ffffff30"
                :active liked :active-color "#FF5A65"
-               :tooltip "喜欢"
+               :tooltip "红心喜欢 (f)"
                :on-click (lambda (_e)
                            (when song (egaf-ncm-api-toggle-like cl app (plist-get song :id)))))
               (egaf-box :id 'ncm-lrc-quality-btn :padding '(3 10) :radius 999.0 :flex-shrink 0.0
                         :bg "#ffffff14" :border "#ffffff44" :border-width 1.0 :cursor 'hand
                         :hover-style '(:bg "#ffffff24" :border "#ffffffaa")
                         :active-style '(:bg "#ffffff34")
-                        :tooltip "切换播放音质"
+                        :tooltip "切换播放音质 (a)"
                         :on-click (lambda (ev) (egaf-ncm-ui--open-quality-menu app ev))
                 (egaf-text (format "%s ▾" (egaf-ncm-ui--quality-tag pref-q))
                            :size 10.5 :weight 'medium :color "#ffffffdd" :ellipsis nil))
@@ -3899,7 +3899,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                           :border "#ffffff55" :border-width 1.0 :cursor 'hand
                           :hover-style '(:bg "#ffffff1c" :border "#ffffffaa")
                           :active-style '(:bg "#ffffff30")
-                          :tooltip "切换播放音质"
+                          :tooltip "切换播放音质 (a)"
                           :on-click (lambda (ev) (egaf-ncm-ui--open-quality-menu app ev))
                   (egaf-text (egaf-ncm-ui--quality-tag pref-q)
                              :size 10.5 :color "#ffffffdd" :ellipsis nil))
@@ -3978,7 +3978,7 @@ Spins continuously at 18 deg/s via O(1) `egaf-scene-patch-item' (0 layout /
                           :border "#ffffff55" :border-width 1.0 :cursor 'hand
                           :hover-style '(:bg "#ffffff1c" :border "#ffffffaa")
                           :active-style '(:bg "#ffffff30")
-                          :tooltip "切换播放音质"
+                          :tooltip "切换播放音质 (a)"
                           :on-click (lambda (ev) (egaf-ncm-ui--open-quality-menu app ev))
                   (egaf-text (egaf-ncm-ui--quality-tag pref-q)
                              :size 10.5 :color "#ffffffdd" :ellipsis nil))

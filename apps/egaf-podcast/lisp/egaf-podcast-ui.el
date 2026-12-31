@@ -2723,7 +2723,7 @@
         (egaf-ui-icon-button
          'clock :id 'pod-sleep-btn :size 30.0 :variant 'ghost :radius 999.0
          :color (if sleep acc (egaf-style-get st :text-secondary))
-         :tooltip "睡眠定时关闭"
+         :tooltip "睡眠定时关闭 (z)"
          :on-click (lambda (ev)
                      (egaf-podcast-ui--player-sleep-menu app cl ev)))))))
 

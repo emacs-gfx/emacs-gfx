@@ -197,7 +197,7 @@ Every public variable, function, and `egaf-defapp` command must be listed in the
                       (egaf-ui-notify app (format "Opened %s" (plist-get row :title))
                                    :variant 'success)))
       (egaf-ui-statusbar
-       :left (egaf-text "1-3 Tabs · j/k/g/G Select · / Filter · t Theme"
+       :left (egaf-text "1-3 Tabs · j/k Select · g Refresh · / Filter · t Theme"
                         :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis t)
        :right (egaf-text (format "%d notes" (length (egaf-get app :items)))
                          :size 11.0 :font "tabular" :ellipsis nil
@@ -429,7 +429,7 @@ Built-in `egaf-ui-data-table` behaviors:
 - Clicking any sortable column header toggles ascending/descending sort internally (right-aligned numeric columns default to descending `▼` on first click; left-aligned text columns default to ascending `▲`). Pass `:sort-value :raw-numeric-key` when `:key` holds a pre-formatted display string.
 - Dragging the right border of numeric-width column headers resizes columns live (`:resizable t` by default).
 - When `:tree-parent` and a `:tree t` column are active (and `:filter` query is empty), rows automatically indent by depth with clickable `▾`/`▸` chevrons and `SPC` keyboard expand/collapse.
-- `j` / `k` / `<down>` / `<up>` / `g` / `G` / `RET` work immediately on the primary visible table without requiring an initial mouse click inside the table body (`SPC` is bound by the table only when tree mode is active, so top-level `SPC` shortcuts continue to work in flat tables).
+- `j` / `k` / `<down>` / `<up>` / `RET` work immediately on the primary visible table without requiring an initial mouse click inside the table body (`SPC` is bound by the table only when tree mode is active, so top-level `SPC` shortcuts continue to work in flat tables).
 
 ### Component-Isolated High-Frequency Widgets (`egaf-ui-chart` & `egaf-defcomponent`)
 

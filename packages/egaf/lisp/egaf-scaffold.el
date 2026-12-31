@@ -194,7 +194,7 @@
    "                                :ratio (if (< vw 720.0) 0.58 0.72))\n"
    "          table))\n"
    "      (egaf-ui-statusbar\n"
-   "       :left (egaf-text \"1-3 Tabs · j/k/g/G Select · i Inspector · / Filter · t Theme\"\n"
+   "       :left (egaf-text \"1-3 Tabs · j/k Select · i Inspector · / Filter · t Theme · ? Help\"\n"
    "                        :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis t)\n"
    "       :right (egaf-text (format \"%d items\" (length items))\n"
    "                         :size 11.0 :font (egaf-style-get st :font-num \"tabular\") :ellipsis nil\n"
@@ -299,7 +299,8 @@
    (format "  :group '%s)\n\n" slug)
    (format "(defvar-keymap %s-map\n" slug)
    (format "  :doc \"User-customizable keymap for `%s' buffers.\"\n" slug)
-   (format "  \"?\" #'%s-dispatch)\n\n" slug)
+   (format "  \"?\" #'%s-dispatch\n" slug)
+   (format "  \"s\" #'%s-sidebar)\n\n" slug)
    (format "(defun %s--initial-state ()\n" slug)
    (format "  \"Construct initial reactive state plist for `%s'.\"\n" slug)
    (format "  (%s--build-initial-state %s-default-theme %s-default-font))\n\n" slug slug slug)
@@ -323,6 +324,8 @@
    "              :doc \"Toggle detail inspector drawer\" :keys \"i\")\n"
    "        (list :filter (lambda (a q) (egaf-set a :query (or q \"\")))\n"
    "              :doc \"Set search filter query\")\n"
+   (format "        (list :focus-filter (lambda (a) (egaf-focus a '%s-search-input))\n" slug)
+   "              :doc \"Focus live in-canvas search bar\" :keys \"/\")\n"
    "        (list :cycle-theme #'egaf-cycle-palette\n"
    "              :doc \"Cycle Native / Dark / Light theme\" :keys \"t\")\n"
    "        (list :cycle-font #'egaf-cycle-typography\n"
@@ -339,8 +342,7 @@
    "  :shortcuts\n"
    "  (list (cons \"1\" (lambda (a) (egaf-set a :tab 'all)))\n"
    "        (cons \"2\" (lambda (a) (egaf-set a :tab 'core)))\n"
-   "        (cons \"3\" (lambda (a) (egaf-set a :tab 'ui)))\n"
-   (format "        (cons \"/\" (lambda (a) (egaf-focus a '%s-search-input)))))\n\n" slug)
+   "        (cons \"3\" (lambda (a) (egaf-set a :tab 'ui)))))\n\n"
    (format "(egaf-ui-define-transient %s-dispatch %s\n" slug slug)
    (format "  \"Interactive command panel for `%s'.\"\n" slug)
    "  ((\"Tabs\"\n"
@@ -348,7 +350,9 @@
    "    (\"2\" \"Core\" :action :tab :args (core))\n"
    "    (\"3\" \"UI\"   :action :tab :args (ui)))\n"
    "   (\"View\"\n"
+   "    (\"/\" \"Filter Rows\"      :action :focus-filter)\n"
    "    (\"i\" \"Toggle Inspector\" :action :toggle-inspector)\n"
+   (format "    (\"s\" \"Toggle Sidebar\"   #'%s-sidebar)\n" slug)
    "    (\"t\" \"Cycle Theme\"      :action :cycle-theme :transient t)\n"
    "    (\"F\" \"Cycle Font\"       :action :cycle-font :transient t)\n"
    "    (\",\" \"Preferences\"      :action :preferences))))\n\n"

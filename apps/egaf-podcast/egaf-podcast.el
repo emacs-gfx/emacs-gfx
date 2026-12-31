@@ -659,19 +659,8 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
         (egaf-set app :player-open t)))))
 
 (defun egaf-podcast--shortcuts ()
-  "Return keyboard shortcuts alist for `egaf-podcast' buffers."
+  "Return parameterized keyboard shortcuts alist for `egaf-podcast' buffers."
   (list
-   (cons "SPC" (lambda (a)
-                 (egaf-podcast-api-toggle-play
-                  (egaf-untracked (egaf-get a :client)) a)))
-   (cons "["   (lambda (a)
-                 (egaf-podcast-api-seek-relative
-                  (egaf-untracked (egaf-get a :client)) a
-                  (- (float egaf-podcast-seek-backward-seconds)))))
-   (cons "]"   (lambda (a)
-                 (egaf-podcast-api-seek-relative
-                  (egaf-untracked (egaf-get a :client)) a
-                  (float egaf-podcast-seek-forward-seconds))))
    (cons "-"   (lambda (a)
                  (egaf-podcast-api-adjust-volume
                   (egaf-untracked (egaf-get a :client)) a -5)))
@@ -681,43 +670,6 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
    (cons "+"   (lambda (a)
                  (egaf-podcast-api-adjust-volume
                   (egaf-untracked (egaf-get a :client)) a 5)))
-   (cons "{"   (lambda (a)
-                 (egaf-podcast-api-step-chapter
-                  (egaf-untracked (egaf-get a :client)) a -1)))
-   (cons "}"   (lambda (a)
-                 (egaf-podcast-api-step-chapter
-                  (egaf-untracked (egaf-get a :client)) a 1)))
-   (cons "A"   (lambda (a)
-                 (egaf-update a :audio-popover-open #'not)))
-   (cons "n"   (lambda (a)
-                 (egaf-podcast-api-step
-                  (egaf-untracked (egaf-get a :client)) a 1)))
-   (cons "p"   (lambda (a)
-                 (egaf-podcast-api-step
-                  (egaf-untracked (egaf-get a :client)) a -1)))
-   (cons "v"   (lambda (a)
-                 (egaf-podcast-api-cycle-speed
-                  (egaf-untracked (egaf-get a :client)) a)))
-   (cons "e"   (lambda (a)
-                 (let ((open (not (egaf-untracked (egaf-get a :player-open)))))
-                   (when open
-                     (when-let* ((ep (egaf-untracked
-                                      (egaf-get a :current-episode))))
-                       (egaf-podcast-api-load-episode-extras
-                        (egaf-untracked (egaf-get a :client)) a ep)))
-                   (egaf-set a :player-open open))))
-   (cons "s"   (lambda (a) (egaf-podcast--open-player-tab a 'shownotes)))
-   (cons "l"   (lambda (a) (egaf-podcast--open-player-tab a 'transcript)))
-   (cons "u"   (lambda (a)
-                 (egaf-update a :queue-open #'not)))
-   (cons "/"   (lambda (a) (egaf-focus a 'pod-search-input)))
-   (cons "t"   #'egaf-podcast--cycle-theme)
-   (cons "F"   #'egaf-podcast--cycle-font)
-   (cons ","   #'egaf-podcast-ui-toggle-settings)
-   (cons "g"   (lambda (a)
-                 (let ((cl (egaf-untracked (egaf-get a :client))))
-                   (egaf-podcast-api-clear-cache cl)
-                   (egaf-podcast-api-load-home cl a t))))
    (cons "1"   (lambda (a) (egaf-podcast-ui--select-nav a 'discover)))
    (cons "2"   (lambda (a) (egaf-podcast-ui--select-nav a 'subscriptions)))
    (cons "3"   (lambda (a) (egaf-podcast-ui--select-nav a 'profile)))))

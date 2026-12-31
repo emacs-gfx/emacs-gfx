@@ -711,7 +711,25 @@ playlist edit, artist bio/follow, subscribed podcasts, comment reply,
                   (egaf-ncm-goto 'home)
                   (should-not (egaf-get app :lyrics-open))
                   (egaf-bookmark-jump-handler rec)
-                  (should (egaf-get app :lyrics-open))))
+                  (should (egaf-get app :lyrics-open)))
+                ;; 4. Main buffer keys and `?` (`egaf-ncm-dispatch`) share 1:1 parity:
+                ;;    `f' toggles red-heart like, `M' toggles mode-line lyrics,
+                ;;    `O' copies Org link safely in read-only `egaf-mode' buffer,
+                ;;    `a' is bound to `egaf-ncm-set-quality', and `Q' quits cleanly!
+                (with-current-buffer buf
+                  (should (eq (key-binding (kbd "?")) 'egaf-ncm-dispatch))
+                  (should (eq (key-binding (kbd "a")) 'egaf-ncm-set-quality))
+                  (should (eq (key-binding (kbd "M")) 'egaf-ncm-mode-line-mode)))
+                (let ((liked0 (plist-get (egaf-ncm-current-song app) :liked)))
+                  (should (egaf-dispatch-key app "f"))
+                  (should-not (eq (plist-get (egaf-ncm-current-song app) :liked) liked0)))
+                (should (egaf-dispatch-key app "M"))
+                (should egaf-ncm-mode-line-mode)
+                (should (egaf-dispatch-key app "M"))
+                (should-not egaf-ncm-mode-line-mode)
+                (with-current-buffer buf
+                  (egaf-ncm-org-insert-link)
+                  (should (string-match-p "\\`\\[\\[netease:song:" (car kill-ring)))))
               (should (commandp 'egaf-ncm-dispatch)))
           (remove-hook 'egaf-ncm-track-change-hook on-track)
           (when (bound-and-true-p egaf-ncm-mode-line-mode)

@@ -100,6 +100,9 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
 (defvar egaf--custom-queries (make-hash-table :test #'eq)
   "User-registered queries per app symbol (`egaf-register-query').")
 
+(defvar egaf--app-transients (make-hash-table :test #'eq)
+  "Registered `egaf-ui-define-transient' specs per app symbol.")
+
 (cl-defstruct (egaf-app (:constructor egaf--app-make) (:copier nil))
   "Live mounted or headless EGAF application instance."
   name
@@ -5319,16 +5322,85 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
     (symbol-value km-spec))
    (t nil)))
 
+(defun egaf--transient-item-binding (app-name it)
+  "Compile transient row item IT for APP-NAME into `(VEC . COMMAND)' or nil."
+  (when (and (consp it) (stringp (car it)) (not (string-empty-p (car it))))
+    (when-let* ((vec (ignore-errors (kbd (car it)))))
+      (when (> (length vec) 0)
+        (let* ((rest (nthcdr 2 it))
+               (is-act (eq (car rest) :action)))
+          (if is-act
+              (let ((act (cadr rest))
+                    (args (plist-get (cddr rest) :args)))
+                (cons vec
+                      (lambda ()
+                        (interactive)
+                        (let* ((ba (egaf-buffer-app))
+                               (aid (egaf--norm-id act))
+                               (target (if (and ba (gethash aid (egaf-app-action-table ba)))
+                                           ba
+                                         app-name)))
+                          (apply #'egaf-app-call target act args)))))
+            (let* ((raw-cmd (car rest))
+                   (cmd (if (and (consp raw-cmd)
+                                 (memq (car raw-cmd) '(function quote)))
+                            (cadr raw-cmd)
+                          raw-cmd)))
+              (when cmd
+                (cons vec
+                      (if (or (symbolp cmd) (commandp cmd))
+                          cmd
+                        (lambda ()
+                          (interactive)
+                          (when (functionp cmd)
+                            (funcall cmd)))))))))))))
+
+(defun egaf--register-app-transient (app-name panel-sym banner-fn rows)
+  "Register `egaf-ui-define-transient' PANEL-SYM for APP-NAME and sync live maps."
+  (puthash app-name
+           (list :panel panel-sym :banner banner-fn :rows rows)
+           egaf--app-transients)
+  (dolist (sym (list app-name (intern (format "%s-sidebar" app-name))))
+    (when-let* ((live (egaf-app-find sym))
+                (buf (egaf-app-buffer live)))
+      (when (buffer-live-p buf)
+        (egaf--install-app-keymaps buf live))))
+  panel-sym)
+
 (defun egaf--install-app-keymaps (buf app)
-  "Compose `:keymap', action `:keys', `:shortcuts', and `egaf-mode-map' in BUF."
+  "Compose `:keymap', action `:keys', `:shortcuts', transient keys, and mode map."
   (when (and (buffer-live-p buf) (egaf-app-p app))
     (with-current-buffer buf
-      (let ((maps nil)
-            (user-km (egaf--resolve-user-keymap (egaf-app-keymap app)))
-            (act-km (make-sparse-keymap))
-            (has-act-keys nil)
-            (sc-km (make-sparse-keymap))
-            (has-sc nil))
+      (let* ((maps nil)
+             (app-name (egaf-app-name app))
+             (own-tr (and app-name (gethash app-name egaf--app-transients)))
+             (parent-tr
+              (and (null own-tr)
+                   app-name
+                   (string-suffix-p "-sidebar" (symbol-name app-name))
+                   (gethash (intern (string-remove-suffix
+                                     "-sidebar" (symbol-name app-name)))
+                            egaf--app-transients)))
+             (user-km (egaf--resolve-user-keymap (egaf-app-keymap app)))
+             (act-km (make-sparse-keymap))
+             (has-act-keys nil)
+             (sc-km (make-sparse-keymap))
+             (has-sc nil)
+             (tr-km (make-sparse-keymap))
+             (has-tr nil))
+        (when-let* ((panel (plist-get (or own-tr parent-tr) :panel)))
+          (setq has-tr t)
+          (define-key tr-km (kbd "?") panel))
+        (when own-tr
+          (dolist (row (plist-get own-tr :rows))
+            (dolist (grp row)
+              (dolist (it (cdr grp))
+                (when-let* ((cell (egaf--transient-item-binding app-name it))
+                            (vec (car cell))
+                            (cmd (cdr cell)))
+                  (unless (eq (lookup-key egaf-mode-map vec) cmd)
+                    (setq has-tr t)
+                    (define-key tr-km vec cmd)))))))
         (dolist (pair (egaf-app-shortcuts app))
           (let ((kstr (car pair))
                 (handler (cdr pair)))
@@ -5351,6 +5423,7 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                                 (interactive)
                                 (when-let* ((a (egaf-buffer-app)))
                                   (egaf-app-call a act-id)))))))))
+        (when has-tr (push tr-km maps))
         (when has-sc (push sc-km maps))
         (when has-act-keys (push act-km maps))
         (when user-km (push user-km maps))
@@ -6093,6 +6166,9 @@ and drive NAME headlessly via `egaf-app-ensure', `egaf-app-call', and
                      buf-default))
          (act-expr (plist-get spec :actions))
          (qry-expr (plist-get spec :queries))
+         (km-expr (plist-get spec :keymap))
+         (sc-expr (plist-get spec :shortcuts))
+         (side-p (not (null (plist-member spec :side))))
          (clean-spec (let ((out nil) (p spec))
                        (while p
                          (unless (eq (car p) :doc)
@@ -6104,6 +6180,9 @@ and drive NAME headlessly via `egaf-app-ensure', `egaf-app-call', and
         ',name
         :doc ,doc
         :buffer ,buf-expr
+        :side ,side-p
+        :keymap ,(when km-expr `(lambda () ,km-expr))
+        :shortcuts ,(when sc-expr `(lambda () ,sc-expr))
         :actions ,(when act-expr `(lambda () ,act-expr))
         :queries ,(when qry-expr `(lambda () ,qry-expr))
         :opener (lambda (&optional headless-p)

@@ -732,10 +732,8 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
    (t nil)))
 
 (defun egaf-telegram--shortcuts ()
-  "Return non-conflicting keyboard shortcuts alist for `egaf-telegram'."
+  "Return parameterized folder shortcuts alist for `egaf-telegram'."
   (list
-   (cons "/" (lambda (a) (egaf-focus a 'tg-chat-search)))
-   (cons "," (lambda (a) (egaf-update a :settings-modal-open #'not)))
    (cons "1" (lambda (a)
                (egaf-set a :tab 'chats)
                (egaf-telegram-api-load-chats (egaf-untracked (egaf-get a :client)) a "main")))
@@ -744,12 +742,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
                (egaf-telegram-api-load-chats (egaf-untracked (egaf-get a :client)) a "unread")))
    (cons "3" (lambda (a)
                (egaf-set a :tab 'chats)
-               (egaf-telegram-api-load-chats (egaf-untracked (egaf-get a :client)) a "archive")))
-   (cons "g" (lambda (a)
-               (let ((cl (egaf-untracked (egaf-get a :client)))
-                     (cid (egaf-untracked (egaf-get a :active-chat-id))))
-                 (egaf-telegram-api-load-chats cl a)
-                 (when cid (egaf-telegram-api-select-chat cl a cid)))))))
+               (egaf-telegram-api-load-chats (egaf-untracked (egaf-get a :client)) a "archive")))))
 
 (egaf-defapp egaf-telegram
   :doc "Open the graphical Telegram Desktop client inside Emacs."

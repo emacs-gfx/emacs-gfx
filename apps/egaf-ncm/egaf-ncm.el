@@ -507,50 +507,13 @@ runtime (`M-x egaf-nodejs-install')."
    (t nil)))
 
 (defun egaf-ncm--shortcuts ()
-  "Return keyboard shortcuts alist for `egaf-ncm'."
+  "Return parameterized keyboard shortcuts alist for `egaf-ncm'."
   (list
-   (cons "SPC" (lambda (a) (egaf-ncm-api-toggle-play (egaf-untracked (egaf-get a :client)) a)))
    (cons "["   (lambda (a) (egaf-ncm-api-seek-relative (egaf-untracked (egaf-get a :client)) a -5.0)))
    (cons "]"   (lambda (a) (egaf-ncm-api-seek-relative (egaf-untracked (egaf-get a :client)) a 5.0)))
    (cons "-"   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a -5)))
    (cons "="   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a 5)))
    (cons "+"   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a 5)))
-   (cons "n"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a 1)))
-   (cons "p"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a -1)))
-   (cons "l"   (lambda (a)
-                 (egaf-update a :lyrics-open #'not)
-                 (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
-                   (egaf-ncm-api-load-lyric (egaf-untracked (egaf-get a :client))
-                                                a (plist-get s :id)))))
-   (cons "c"   (lambda (a)
-                 (if (egaf-untracked (egaf-get a :comments-open))
-                     (egaf-batch
-                       (egaf-set a :comments-open nil)
-                       (egaf-set a :comment-reply-target nil))
-                   (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
-                     (egaf-set a :queue-open nil)
-                     (egaf-ncm-api-load-comments
-                      (egaf-untracked (egaf-get a :client)) a s)))))
-   (cons "u"   (lambda (a)
-                 (let ((open (not (egaf-untracked (egaf-get a :queue-open)))))
-                   (egaf-batch
-                     (when open
-                       (egaf-set a :comments-open nil)
-                       (egaf-set a :comment-reply-target nil))
-                     (egaf-set a :queue-open open)))))
-   (cons "/"   (lambda (a)
-                 (egaf-batch
-                   (when (egaf-untracked (egaf-get a :lyrics-open))
-                     (egaf-set a :lyrics-open nil))
-                   (egaf-set a :search-popover-open t))
-                 (egaf-focus a 'ncm-search-input)))
-   (cons "t"   #'egaf-ncm--cycle-theme)
-   (cons "F"   #'egaf-ncm--cycle-font)
-   (cons ","   #'egaf-ncm-ui-toggle-settings)
-   (cons "g"   (lambda (a)
-                 (let ((cl (egaf-untracked (egaf-get a :client))))
-                   (egaf-ncm-api-clear-cache cl)
-                   (egaf-ncm-api-load-home cl a))))
    (cons "1"   (lambda (a) (egaf-ncm-ui--select-nav a 'home)))
    (cons "2"   (lambda (a) (egaf-ncm-ui--select-nav a 'featured)))
    (cons "3"   (lambda (a) (egaf-ncm-ui--select-nav a 'podcast)))
@@ -599,8 +562,11 @@ runtime (`M-x egaf-nodejs-install')."
    (cons "+"   (lambda (a) (egaf-ncm-api-adjust-volume (egaf-untracked (egaf-get a :client)) a 5)))
    (cons "n"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a 1)))
    (cons "p"   (lambda (a) (egaf-ncm-api-step (egaf-untracked (egaf-get a :client)) a -1)))
+   (cons "f"   (lambda (_a) (egaf-ncm-like-current)))
+   (cons "r"   (lambda (a) (egaf-ncm-api-cycle-repeat (egaf-untracked (egaf-get a :client)) a)))
    (cons "t"   #'egaf-ncm--cycle-theme)
-   (cons "F"   #'egaf-ncm--cycle-font)))
+   (cons "F"   #'egaf-ncm--cycle-font)
+   (cons "Q"   (lambda (_a) (egaf-ncm-quit)))))
 
 (egaf-defapp egaf-ncm-sidebar
   :doc "Toggle the compact docked NetEase Cloud Music mini-player sidebar."

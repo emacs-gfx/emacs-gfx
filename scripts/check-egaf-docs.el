@@ -257,6 +257,220 @@
                 (setq p (cddr p)))))))))
     checked))
 
+(defun egaf-doccheck--collect-keymap-leaves (km &optional prefix-vec acc)
+  "Collect `(NORM-KEY . BINDING)' pairs for all non-menu leaf bindings in KM."
+  (let ((tbl (or acc (make-hash-table :test #'equal)))
+        (pfx (or prefix-vec [])))
+    (when (keymapp km)
+      (map-keymap
+       (lambda (ev def)
+         (unless (memq ev '(menu-bar tool-bar tab-bar mode-line header-line
+                            vertical-line vertical-scroll-bar horizontal-scroll-bar))
+           (let ((full (vconcat pfx (vector ev))))
+             (cond
+              ((keymapp def)
+               (egaf-doccheck--collect-keymap-leaves def full tbl))
+              ((and def (not (integerp def)))
+               (let ((desc (key-description full)))
+                 (unless (gethash desc tbl)
+                   (puthash desc def tbl))))))))
+       km))
+    tbl))
+
+(defun egaf-doccheck--norm-key (kstr label)
+  "Normalize key string KSTR under LABEL to canonical `key-description'."
+  (unless (and (stringp kstr) (not (string-empty-p (string-trim kstr))))
+    (error "%s: empty or non-string key `%S'" label kstr))
+  (let ((vec (condition-case err
+                 (kbd kstr)
+               (error (error "%s: invalid key `%S': %S" label kstr err)))))
+    (when (= (length vec) 0)
+      (error "%s: key `%S' expands to empty vector" label kstr))
+    (key-description vec)))
+
+(defun egaf-doccheck--alias-covered-p (nk disp-by-key act-by-key)
+  "Return non-nil if buffer key NK is an intentional ergonomic alias in DISP-BY-KEY."
+  (or (member nk '("?" "RET" "<return>"))
+      (and (equal nk "+") (gethash "=" disp-by-key))
+      (and (equal nk "<") (gethash "{" disp-by-key))
+      (and (equal nk ">") (gethash "}" disp-by-key))
+      (and (equal nk "<f10>") (gethash "<f9>" disp-by-key))
+      (and (equal nk "C-,")
+           (or (gethash "," disp-by-key)
+               (gethash "S" disp-by-key)))
+      (and (equal nk "S")
+           (when-let* ((dent (gethash "," disp-by-key))
+                       (aent (gethash "S" act-by-key)))
+             (and (plist-get dent :is-act)
+                  (eq (plist-get dent :act) (plist-get aent :id)))))
+      (and (member nk '("j" "k"))
+           (when-let* ((aent (gethash nk act-by-key)))
+             (memq (plist-get aent :id) '(:list-next :list-prev))))))
+
+(defun egaf-doccheck--check-app-transients (root)
+  "Enforce 1:1 bidirectional keybinding parity between main UI and `?` panels."
+  (let ((checked 0)
+        (load-prefer-newer t))
+    (dolist (dir (egaf-doccheck--egaf-app-dirs root))
+      (let* ((slug (file-name-nondirectory (directory-file-name dir)))
+             (app-sym (intern slug)))
+        (require app-sym)
+        (let* ((spec (gethash app-sym egaf--app-specs))
+               (tr (gethash app-sym egaf--app-transients)))
+          (unless spec
+            (error "%s: `%s' did not register an `egaf-defapp' spec" slug app-sym))
+          (unless (plist-get spec :side)
+            (setq checked (1+ checked))
+            (unless tr
+              (error "%s: primary EGAF app `%s' must define a GPU `?` command panel via `egaf-ui-define-transient'"
+                     slug app-sym))
+            (let* ((panel-sym (plist-get tr :panel))
+                   (rows (plist-get tr :rows))
+                   (km-fn (plist-get spec :keymap))
+                   (user-km (egaf--resolve-user-keymap
+                             (and (functionp km-fn) (funcall km-fn))))
+                   (act-fn (plist-get spec :actions))
+                   (act-specs (delq nil (mapcar #'egaf--parse-action-spec
+                                                (and (functionp act-fn) (funcall act-fn)))))
+                   (sc-fn (plist-get spec :shortcuts))
+                   (sc-pairs (and (functionp sc-fn) (funcall sc-fn)))
+                   (user-by-key (egaf-doccheck--collect-keymap-leaves user-km))
+                   (act-by-key (make-hash-table :test #'equal))
+                   (sc-by-key (make-hash-table :test #'equal))
+                   (disp-by-key (make-hash-table :test #'equal)))
+              (unless (commandp panel-sym)
+                (error "%s: transient panel `%s' is not an interactive command"
+                       slug panel-sym))
+              ;; 1. Collect `:actions' `:keys' and detect duplicate action bindings.
+              (dolist (ent act-specs)
+                (when-let* ((ks (plist-get ent :keys)))
+                  (dolist (kstr (if (listp ks) ks (list ks)))
+                    (when (and (stringp kstr) (not (string-empty-p kstr)))
+                      (let ((nk (egaf-doccheck--norm-key
+                                 kstr (format "%s (:actions %s)" slug (plist-get ent :id)))))
+                        (when-let* ((prev (gethash nk act-by-key)))
+                          (unless (eq (plist-get prev :id) (plist-get ent :id))
+                            (error "%s: duplicate key `%s' in `:actions' (`%s' vs `%s')"
+                                   slug nk (plist-get prev :id) (plist-get ent :id))))
+                        (puthash nk ent act-by-key))))))
+              ;; 2. Collect `:shortcuts' and detect duplicate/shadowed keys.
+              (dolist (pair sc-pairs)
+                (when (and (consp pair) (stringp (car pair)))
+                  (let ((nk (egaf-doccheck--norm-key
+                             (car pair) (format "%s (:shortcuts)" slug))))
+                    (when (gethash nk act-by-key)
+                      (error "%s: key `%s' is bound in both `:actions' (`%s') and `:shortcuts' (keep one canonical source)"
+                             slug nk (plist-get (gethash nk act-by-key) :id)))
+                    (puthash nk (cdr pair) sc-by-key))))
+              ;; 3. Parse `egaf-ui-define-transient' rows: ban duplicates & reserved Emacs keys.
+              (dolist (row rows)
+                (dolist (grp row)
+                  (dolist (it (cdr grp))
+                    (when (consp it)
+                      (let* ((raw-k (nth 0 it))
+                             (lbl (nth 1 it))
+                             (nk (egaf-doccheck--norm-key
+                                  raw-k (format "%s (%s)" slug panel-sym)))
+                             (rest (nthcdr 2 it))
+                             (is-act (eq (car rest) :action))
+                             (act (when is-act (egaf--norm-id (cadr rest))))
+                             (raw-cmd (unless is-act (car rest)))
+                             (cmd (if (and (consp raw-cmd)
+                                           (memq (car raw-cmd) '(function quote)))
+                                      (cadr raw-cmd)
+                                    raw-cmd)))
+                        (when (or (member raw-k egaf-doccheck--reserved-text-ui-keys)
+                                  (member nk egaf-doccheck--reserved-text-ui-keys))
+                          (error "%s (%s): hijacks reserved Emacs motion/quit key `%s'"
+                                 slug panel-sym raw-k))
+                        (when-let* ((prev (gethash nk disp-by-key)))
+                          (error "%s (%s): duplicate key `%s' (`%s' vs `%s')"
+                                 slug panel-sym nk (plist-get prev :label) lbl))
+                        (puthash nk (list :key raw-k :norm nk :label lbl
+                                          :is-act is-act :act act :cmd cmd)
+                                 disp-by-key))))))
+              ;; 4. Verify zero conflict between `?` panel and buffer keymaps!
+              (maphash
+               (lambda (nk dit)
+                 (let ((is-act (plist-get dit :is-act))
+                       (d-act (plist-get dit :act))
+                       (d-cmd (plist-get dit :cmd))
+                       (u-cmd (gethash nk user-by-key))
+                       (a-ent (gethash nk act-by-key))
+                       (s-fn (gethash nk sc-by-key)))
+                   ;; `j'/`k' in dispatch must not silently clobber `egaf-mode-map' row nav.
+                   (when (and (member nk '("j" "k")) (null a-ent) (null s-fn))
+                     (error "%s (%s): key `%s' (`%s') conflicts with `egaf-mode-map' row navigation"
+                            slug panel-sym nk (plist-get dit :label)))
+                   ;; If `:actions' binds `nk', dispatch MUST invoke that exact `:action'.
+                   (when a-ent
+                     (unless (and is-act (eq d-act (plist-get a-ent :id)))
+                       (error "%s (%s): key `%s' is bound to `:action %s' in main UI, but `%s' in `?` panel"
+                              slug panel-sym nk (plist-get a-ent :id)
+                              (if is-act d-act d-cmd))))
+                   ;; If `:shortcuts' binds `nk', dispatch MUST route via `:action' (never a divergent raw cmd).
+                   (when (and s-fn (not is-act))
+                     (error "%s (%s): key `%s' is bound in `:shortcuts' in main UI, but raw command `%S' in `?` panel (use `:actions' + `:action' to unify)"
+                            slug panel-sym nk d-cmd))
+                   ;; If `<app>-map' binds `nk', it must match dispatch!
+                   (when u-cmd
+                     (cond
+                      ((not is-act)
+                       (unless (equal u-cmd d-cmd)
+                         (error "%s (%s): key `%s' is bound to `%S' in `%s-map', but `%S' in `?` panel"
+                                slug panel-sym nk u-cmd slug d-cmd)))
+                      ((null a-ent)
+                       (error "%s (%s): key `%s' is bound to `%S' in `%s-map', shadowing `:action %s' in `?` panel"
+                              slug panel-sym nk u-cmd slug d-act))))))
+               disp-by-key)
+              ;; 5. Verify every buffer shortcut / action key / map key appears in `?` panel!
+              (maphash
+               (lambda (nk u-cmd)
+                 (unless (or (gethash nk disp-by-key)
+                             (egaf-doccheck--alias-covered-p nk disp-by-key act-by-key))
+                   (error "%s: `%s-map' key `%s' (`%S') is missing from `%s'"
+                          slug slug nk u-cmd panel-sym)))
+               user-by-key)
+              (maphash
+               (lambda (nk a-ent)
+                 (unless (or (gethash nk disp-by-key)
+                             (egaf-doccheck--alias-covered-p nk disp-by-key act-by-key))
+                   (error "%s: `:actions' key `%s' (`%s') is missing from `%s'"
+                          slug nk (plist-get a-ent :id) panel-sym)))
+               act-by-key)
+              (maphash
+               (lambda (nk _fn)
+                 (unless (or (gethash nk disp-by-key)
+                             (egaf-doccheck--alias-covered-p nk disp-by-key act-by-key))
+                   (error "%s: `:shortcuts' key `%s' is missing from `%s'"
+                          slug nk panel-sym)))
+               sc-by-key)
+              ;; 6. Verify live buffer keymap composition binds `?` and every dispatch key!
+              (with-temp-buffer
+                (egaf-mode)
+                (let ((dummy (egaf--app-make
+                              :name app-sym
+                              :buffer (current-buffer)
+                              :keymap user-km
+                              :shortcuts sc-pairs
+                              :action-table (make-hash-table :test #'eq)
+                              :query-table (make-hash-table :test #'eq))))
+                  (egaf--install-actions-on-app dummy act-specs nil)
+                  (egaf--install-app-keymaps (current-buffer) dummy)
+                  (let ((q-cmd (lookup-key (current-local-map) (kbd "?"))))
+                    (unless (eq q-cmd panel-sym)
+                      (error "%s: `?` in buffer resolves to `%S' instead of `%s'"
+                             slug q-cmd panel-sym)))
+                  (maphash
+                   (lambda (nk dit)
+                     (let* ((vec (kbd (plist-get dit :key)))
+                            (b (lookup-key (current-local-map) vec)))
+                       (unless (and b (not (integerp b)))
+                         (error "%s: `%s' key `%s' (`%s') is unbound in main buffer"
+                                slug panel-sym nk (plist-get dit :label)))))
+                   disp-by-key))))))))
+    checked))
+
 (defun egaf-doccheck--form-clears-mode-line-p (form)
   "Return offending subform if FORM clears `mode-line-format' on an app buffer."
   (when (consp form)
@@ -520,13 +734,14 @@
                                     (append (list guide-md egaf-md) app-mds)))
        (total-blocks 0))
   (let ((app-count (egaf-doccheck--check-app-shortcuts root))
+        (tr-apps (egaf-doccheck--check-app-transients root))
         (typo-apps (egaf-doccheck--check-app-appearance root))
         (ml-files (egaf-doccheck--check-app-mode-lines root)))
     (egaf-doccheck--check-shell-keyword-table guide-md)
     (dolist (f doc-files)
       (egaf-doccheck--check-inline-symbols f pub-tbl)
       (setq total-blocks (+ total-blocks (egaf-doccheck--check-code-blocks f pub-tbl))))
-    (princ (format "EGAF docs verified: %d files, %d elisp blocks, %d app shortcuts, %d apps typography/appearance clean, %d files mode-line preserved, shell keywords 1:1\n"
-                   (length doc-files) total-blocks app-count typo-apps ml-files))))
+    (princ (format "EGAF docs verified: %d files, %d elisp blocks, %d app shortcuts, %d app ? panels 1:1, %d apps typography/appearance clean, %d files mode-line preserved, shell keywords 1:1\n"
+                   (length doc-files) total-blocks app-count tr-apps typo-apps ml-files))))
 
 ;;; check-egaf-docs.el ends here

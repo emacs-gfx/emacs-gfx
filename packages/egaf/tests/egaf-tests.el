@@ -2091,8 +2091,11 @@ drawer/modal unmount exit transition, and skeleton shimmer cleanup."
               (egaf-bookmark-jump-handler bm-rec)
               (should (eq (egaf-get gapp :tab) 'overview))
               (should (= (egaf-get gapp :count) 15)))
-            ;; 5. `egaf-ui-define-transient' opens a centered EGAF GPU `egaf-popup' Command Panel!
+            ;; 5. `egaf-ui-define-transient' opens a centered EGAF GPU `egaf-popup' Command Panel
+            ;;    AND auto-binds `?` + transient keys directly in the app buffer!
             (should (commandp 'egaf-test--prog-dispatch))
+            (with-current-buffer buf
+              (should (eq (key-binding (kbd "?")) 'egaf-test--prog-dispatch)))
             (let ((subgroups (egaf--build-transient-subgroups
                               'egaf-test--prog-dispatch
                               'egaf-test--prog-app

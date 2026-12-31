@@ -73,9 +73,11 @@ make autoloads
 | `RET` | Activate song row, link, or button at point |
 | `SPC` / `n` / `p` | Play / Pause, Next track, Previous track |
 | `[` / `]` / `-` / `=` | Seek `-5s`/`+5s` and Volume `-5%`/`+5%` |
-| `f` / `l` / `L` / `w` | Like current track / GPU vinyl lyrics / `*NetEase Lyrics*` buffer / Copy lyric |
-| `c` / `u` / `q` / `Q` / `ESC` | Comments / Play queue / Hide window (keep playing) / Quit client & stop `mpv` / Dismiss overlay |
-| `/` / `t` / `g` / `1`–`8` | Focus search / Cycle theme / Refresh catalog / Switch navigation views |
+| `f` / `a` / `e` / `v` / `r` / `z` | Like current track / Quality / EQ / Speed / Repeat & shuffle / Sleep timer |
+| `l` / `L` / `w` / `O` / `M` | GPU vinyl lyrics / `*NetEase Lyrics*` buffer / Copy lyric / Org link / Toggle `mode-line` lyrics |
+| `d` / `K` / `m` / `P` / `J` / `S` | Daily picks / Play Liked Music / Private FM / Pick playlist / Jump queue / Play by keyword |
+| `c` / `u` / `s` / `q` / `Q` / `ESC` | Comments / Play queue / Mini sidebar / Hide window (keep playing) / Quit client & stop `mpv` / Dismiss overlay |
+| `/` / `t` / `F` / `,` / `g` / `1`–`8` | Focus search / Cycle theme / Cycle font / Preferences / Refresh catalog / Switch navigation views |
 | `C-s` / `C-SPC` / `M-w` / `C-y` / `C-x C-q` | Live search, visual select, object copy/yank, and in-GUI live visual edit |
 
 ## 4. Programmable Elisp API

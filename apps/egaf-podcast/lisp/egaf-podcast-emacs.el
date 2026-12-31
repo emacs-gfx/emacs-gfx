@@ -31,6 +31,7 @@
 
 (declare-function egaf-podcast "egaf-podcast" ())
 (declare-function egaf-podcast-sidebar "egaf-podcast" ())
+(declare-function egaf-podcast--cycle-theme "egaf-podcast" (app))
 (declare-function egaf-podcast--cycle-font "egaf-podcast" (app))
 (declare-function egaf-podcast--open-player-tab "egaf-podcast" (app tab))
 (declare-function egaf-podcast-ui-apply-style "egaf-podcast-ui"
@@ -74,24 +75,17 @@
   :doc "User-customizable sparse keymap for `egaf-podcast' buffers.
 Bindings added here via `keymap-set' take precedence over built-in shortcuts."
   "?" #'egaf-podcast-dispatch
-  "J" #'egaf-podcast-quick-jump
-  "a" #'egaf-podcast-add-feed
-  "N" #'egaf-podcast-shownotes-buffer
-  "L" #'egaf-podcast-transcript-buffer
-  "X" #'egaf-podcast-export-notes
-  "O" #'egaf-podcast-org-insert-link
-  "C" #'egaf-podcast-capture-clip
+  "V" #'egaf-podcast-set-speed
+  "z" #'egaf-podcast-set-sleep-timer
+  "i" #'egaf-podcast-play-inbox
+  "I" #'egaf-podcast-import-opml
+  "P" #'egaf-podcast-export-opml
+  "o" #'egaf-podcast
+  "b" #'egaf-podcast-sidebar
   "w" #'egaf-podcast-copy-timestamp
-  "f" #'egaf-podcast-favorite-current
-  "m" #'egaf-podcast-bookmark-current
-  "M" #'egaf-podcast-toggle-mute
-  "S" #'egaf-podcast-toggle-trim-silence
-  "B" #'egaf-podcast-toggle-voice-boost
+  "T" #'egaf-podcast-mode-line-mode
   "<" #'egaf-podcast-prev-chapter
-  ">" #'egaf-podcast-next-chapter
-  "{" #'egaf-podcast-prev-chapter
-  "}" #'egaf-podcast-next-chapter
-  "Q" #'egaf-podcast-quit)
+  ">" #'egaf-podcast-next-chapter)
 
 ;;;; Headless & GUI Instance Resolution
 
@@ -803,7 +797,17 @@ With prefix arg NO-QUOTE, omit any active transcript quote."
              (tl (and (not no-quote) (egaf-podcast-current-transcript-line a)))
              (link (egaf-podcast--format-org-link
                     ep pos (and tl (plist-get tl :text)))))
-        (insert link)))))
+        (if (or buffer-read-only (derived-mode-p 'egaf-mode))
+            (progn
+              (kill-new link)
+              (when a
+                (egaf-podcast-api-notify
+                 a "已复制 Org 时间戳链接，可直接 C-y 粘贴" 'success 2.0))
+              (unless noninteractive
+                (message "已复制 Org 链接：%s" link))
+              link)
+          (insert link)
+          link)))))
 
 (defun egaf-podcast-org-store-link ()
   "Store an Org `podcast:' link for the active `egaf-podcast' episode or buffer."
@@ -1122,9 +1126,23 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
          (lambda (a sp)
            (egaf-podcast-api-set-speed (egaf-podcast--client a) a sp))
          :doc "设置播放倍速 `(0.5..3.0)'")
+   (list :cycle-theme
+         #'egaf-podcast--cycle-theme
+         :doc "循环切换原生 / 浅色 / 深空主题" :keys "t")
    (list :cycle-font
          #'egaf-podcast--cycle-font
          :doc "循环切换内置中英文字体组合" :keys "F")
+   (list :refresh
+         (lambda (a)
+           (let ((cl (egaf-podcast--client a)))
+             (egaf-podcast-api-clear-cache cl)
+             (egaf-podcast-api-load-home cl a t)))
+         :doc "强制刷新 RSS 订阅与发现目录" :keys "g")
+   (list :focus-search
+         (lambda (a)
+           (let ((gui (if (egaf-headless-p a) (egaf-podcast-app 'gui) a)))
+             (when gui (egaf-focus gui 'pod-search-input))))
+         :doc "聚焦顶部播客与单集搜索框" :keys "/")
    (list :set-font
          (lambda (a preset)
            (let ((spec (if (or (symbolp preset) (consp preset))
@@ -1134,7 +1152,10 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
              (egaf-podcast-api-save-local-queue a)))
          :doc "切换到指定中英文字体组合")
    (list :open-settings
-         #'egaf-podcast-ui-toggle-settings
+         (lambda (a)
+           (if (egaf-headless-p a)
+               (egaf-podcast-settings)
+             (egaf-podcast-ui-toggle-settings a)))
          :doc "打开或关闭播客偏好设置视图" :keys ",")
    (list :adjust-volume
          (lambda (a d)
@@ -1234,48 +1255,55 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
   :banner #'egaf-podcast--transient-banner
   (("播客播放"
     ("SPC" "播放 / 暂停"         :action :play-pause :transient t)
-    ("["   "快退 15 秒"          #'egaf-podcast-seek-backward :transient t)
-    ("]"   "快进 30 秒"          #'egaf-podcast-seek-forward :transient t)
-    ("{"   "上一章节"            #'egaf-podcast-prev-chapter :transient t)
-    ("}"   "下一章节"            #'egaf-podcast-next-chapter :transient t)
+    ("["   "快退 15 秒"          :action :seek-backward :transient t)
+    ("]"   "快进 30 秒"          :action :seek-forward :transient t)
+    ("{"   "上一章节"            :action :prev-chapter :transient t)
+    ("}"   "下一章节"            :action :next-chapter :transient t)
     ("n"   "下一集"              :action :next :transient t)
     ("p"   "上一集"              :action :prev :transient t))
    ("音量、声学与打点"
     ("A" "音量与音频增强面板"    :action :toggle-audio-panel)
-    ("M" "静音开关"              #'egaf-podcast-toggle-mute :transient t)
-    ("-" "音量 -5% / = +5%"      :action :adjust-volume :args (-5) :transient t)
-    ("v" "倍速循环 / V 选倍速"   :action :cycle-speed :transient t)
-    ("S" "开关静音跳过 (Trim)"   #'egaf-podcast-toggle-trim-silence :transient t)
-    ("B" "开关人声增强 (Boost)"  #'egaf-podcast-toggle-voice-boost :transient t)
+    ("M" "静音开关"              :action :toggle-mute :transient t)
+    ("-" "音量 -5%"              :action :adjust-volume :args (-5) :transient t)
+    ("=" "音量 +5%"              :action :adjust-volume :args (5) :transient t)
+    ("v" "循环切换倍速"          :action :cycle-speed :transient t)
+    ("V" "指定播放倍速"          #'egaf-podcast-set-speed)
+    ("S" "开关静音跳过 (Trim)"   :action :toggle-trim-silence :transient t)
+    ("B" "开关人声增强 (Boost)"  :action :toggle-voice-boost :transient t)
     ("z" "睡眠定时关闭"          #'egaf-podcast-set-sleep-timer)
-    ("f" "收藏单集 / m 加书签"   #'egaf-podcast-favorite-current :transient t))
+    ("f" "收藏 / 取消收藏单集"   :action :favorite-current :transient t)
+    ("m" "打当前秒时间点书签"    :action :bookmark-current :transient t))
    ("开放 RSS 与 OPML"
-    ("a" "管理 RSS / 公开链接"   #'egaf-podcast-add-feed)
+    ("a" "管理 RSS / 公开链接"   :action :add-feed)
     ("i" "播放最新订阅更新"      #'egaf-podcast-play-inbox)
     ("I" "导入 OPML 订阅文件"    #'egaf-podcast-import-opml)
-    ("P" "导出 OPML 订阅备份"    #'egaf-podcast-export-opml)))
+    ("P" "导出 OPML 订阅备份"    #'egaf-podcast-export-opml)
+    ("g" "刷新订阅与发现目录"    :action :refresh :transient t)))
   (("播客视图"
     ("o" "打开播客主界面"        #'egaf-podcast)
-    ("J" "Omnibox 全局快搜跳转"  #'egaf-podcast-quick-jump)
-    ("e" "单集全屏波形播放页"    :action :toggle-player)
     ("b" "侧边迷你播放器开关"    #'egaf-podcast-sidebar)
-    ("s" "单集简介 / l 文稿页"   :action :toggle-notes)
+    ("/" "聚焦顶部搜索框"        :action :focus-search)
+    ("J" "Omnibox 全局快搜跳转"  :action :quick-jump)
+    ("e" "单集全屏波形播放页"    :action :toggle-player)
+    ("s" "单集节目简介与章节"    :action :toggle-notes)
+    ("l" "单集时间轴逐字稿"      :action :toggle-transcript)
     ("u" "待播列表抽屉"          :action :toggle-queue)
     ("1" "发现 · 精选/榜单/分类" :action :goto :args (discover))
     ("2" "订阅 · RSS 更新收件箱" :action :goto :args (subscriptions))
-    ("3" "我的 · 统计/书签/离线" :action :goto :args (profile))
-    ("," "偏好设置（外观/音频/存储）" #'egaf-podcast-settings)
-    ("Q" "退出客户端 (停 mpv)"   #'egaf-podcast-quit))
-   ("Emacs 知识联动"
-    ("C" "一键摘录片段到 Org"        #'egaf-podcast-capture-clip)
-    ("O" "在光标处插入 Org 链接"     #'egaf-podcast-org-insert-link)
-    ("X" "导出整集 Org 笔记"         #'egaf-podcast-export-notes)
-    ("N" "Shownotes Buffer (RET 跳秒)" #'egaf-podcast-shownotes-buffer)
-    ("L" "时间轴文稿 Buffer (RET 跳秒)" #'egaf-podcast-transcript-buffer)
-    ("w" "复制当前时间戳引用"        #'egaf-podcast-copy-timestamp)
-    ("E" "原位编辑队列/收藏 (C-x C-q)" #'egaf-dom-toggle-edit)
-    ("F" "切换中英文字体组合"        #'egaf-podcast-set-font)
-    ("T" "开关 Mode-Line 播放状态"   #'egaf-podcast-mode-line-mode :transient t))))
+    ("3" "我的 · 统计/书签/离线" :action :goto :args (profile)))
+   ("外观与 Emacs 知识联动"
+    ("t"       "切换外观主题"         :action :cycle-theme :transient t)
+    ("F"       "切换中英文字体组合"   :action :cycle-font :transient t)
+    (","       "偏好设置（外观/音频/存储）" :action :open-settings)
+    ("T"       "开关 Mode-Line 播放状态" #'egaf-podcast-mode-line-mode :transient t)
+    ("C"       "一键摘录片段到 Org"   :action :capture-clip)
+    ("O"       "插入/复制 Org 链接"   :action :org-insert-link)
+    ("X"       "导出整集 Org 笔记"    :action :export-notes)
+    ("N"       "Shownotes Buffer (RET 跳秒)" :action :shownotes-buffer)
+    ("L"       "时间轴文稿 Buffer (RET 跳秒)" :action :transcript-buffer)
+    ("w"       "复制当前时间戳引用"   #'egaf-podcast-copy-timestamp)
+    ("C-x C-q" "原位编辑队列/收藏"    #'egaf-dom-toggle-edit)
+    ("Q"       "退出客户端 (停 mpv)"  :action :quit))))
 
 (provide 'egaf-podcast-emacs)
 ;;; egaf-podcast-emacs.el ends here

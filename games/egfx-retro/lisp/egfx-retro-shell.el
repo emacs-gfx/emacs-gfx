@@ -398,6 +398,8 @@
   "l" #'egfx-retro-load-state
   "S" #'egfx-retro-save-slots
   "V" #'egfx-retro-cycle-shader
+  "O" #'egfx-retro-set-option
+  "c" #'egfx-retro-snapshot
   "m" #'egfx-retro-toggle-mute
   "f" #'egfx-retro-cycle-fit
   "n" #'egfx-retro-cycle-filter
@@ -979,7 +981,7 @@ return FILE; otherwise return an Emacs image descriptor."
     ("V" (lambda () (egfx-game-t "Cycle shader (none/crt/lcd)" "切换显示滤镜 (原画/CRT/LCD)")) egfx-retro-cycle-shader)
     ("O" (lambda () (egfx-game-t "Set core option" "设置核心选项")) egfx-retro-set-option)
     ("c" (lambda () (egfx-game-t "Capture snapshot" "截取画面")) egfx-retro-snapshot)
-    ("q" (lambda () (egfx-game-t "Hide window (auto-pauses)" "隐藏窗口（自动暂停）")) quit-window)]])
+    ("q" (lambda () (egfx-game-t "Hide window (auto-pauses)" "隐藏窗口（自动暂停）")) egfx-game-shell-quit)]])
 
 (provide 'egfx-retro-shell)
 ;;; egfx-retro-shell.el ends here

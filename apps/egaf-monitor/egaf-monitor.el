@@ -119,7 +119,8 @@
 (defvar-keymap egaf-monitor-map
   :doc "User-customizable sparse keymap for `egaf-monitor' buffers."
   "?" #'egaf-monitor-dispatch
-  "E" #'egaf-monitor-export-report)
+  "E" #'egaf-monitor-export-report
+  "s" #'egaf-monitor-sidebar)
 
 (defun egaf-monitor--initial-state ()
   "Construct initial telemetry tracker and reactive UI state plist."
@@ -282,6 +283,8 @@
               :doc "Toggle flat process list vs parent-child hierarchy" :keys "h")
         (list :filter (lambda (a q) (egaf-set a :query (or q "")))
               :doc "Filter process table by query string")
+        (list :focus-filter (lambda (a) (egaf-focus a 'mon-search))
+              :doc "Focus process search filter input" :keys "/")
         (list :cycle-theme #'egaf-cycle-palette
               :doc "Cycle Native / Dark / Light theme" :keys "t")
         (list :cycle-font #'egaf-cycle-typography
@@ -327,8 +330,7 @@
         (cons "2" (lambda (a) (egaf-set a :tab 'memory)))
         (cons "3" (lambda (a) (egaf-set a :tab 'disk)))
         (cons "4" (lambda (a) (egaf-set a :tab 'network)))
-        (cons "5" (lambda (a) (egaf-set a :tab 'emacs)))
-        (cons "/" (lambda (a) (egaf-focus a 'mon-search)))))
+        (cons "5" (lambda (a) (egaf-set a :tab 'emacs)))))
 
 (egaf-ui-define-transient egaf-monitor-dispatch egaf-monitor
   "Interactive Magit-style command panel for `egaf-monitor'."
@@ -347,6 +349,7 @@
     ("4" "Network" :action :tab :args (network))
     ("5" "Emacs"   :action :tab :args (emacs)))
    ("Controls"
+    ("/"   "Filter Processes" :action :focus-filter)
     ("g"   "Refresh Now"      :action :refresh :transient t)
     ("SPC" "Pause / Resume"   :action :toggle-pause :transient t)
     ("h"   "Tree / Flat View" :action :toggle-tree :transient t)
@@ -355,10 +358,10 @@
     ("F"   "Cycle Font"       :action :cycle-font :transient t)
     (","   "Preferences"      :action :preferences))
    ("Emacs"
-    ("w" "In-GUI Visual Edit (C-x C-q)" #'egaf-dom-toggle-edit)
-    ("j" "Jump Collection (C-c C-j)"    #'egaf-dom-goto-collection)
-    ("E" "Export Org Report"            #'egaf-monitor-export-report)
-    ("s" "Toggle Sidebar"               #'egaf-monitor-sidebar))))
+    ("C-x C-q" "In-GUI Visual Edit" #'egaf-dom-toggle-edit)
+    ("C-c C-j" "Jump Collection"    #'egaf-dom-goto-collection)
+    ("E"       "Export Org Report"  #'egaf-monitor-export-report)
+    ("s"       "Toggle Sidebar"     #'egaf-monitor-sidebar))))
 
 (egaf-defapp egaf-monitor-sidebar
   :doc "Toggle the compact docked system resource strip beside Emacs code windows."
@@ -368,6 +371,7 @@
   :toggle t
   :palette :theme
   :typography :font-preset
+  :keymap egaf-monitor-map
   :state #'egaf-monitor--initial-state
   :render #'egaf-monitor--render-sidebar
   :on-unmount #'egaf-monitor--cleanup

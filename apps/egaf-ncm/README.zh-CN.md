@@ -59,6 +59,6 @@ make autoloads
 - `M-x egaf-ncm` / `M-x egaf-ncm-sidebar`：全窗桌面客户端 / 迷你播放侧栏
 - `M-x egaf-ncm-quit`（窗口内 `Q`）：停止后台 `mpv` 音乐播放并退出客户端（按 `q` 仅隐藏窗口、音乐后台继续播放）
 - `M-x egaf-ncm-dispatch`（窗口内 `?`）：全局 Magit 风格 `transient` 控制面板
-- `M-x egaf-ncm-mode-line-mode`：`mode-line` 实时曲目与同步歌词开关
+- `M-x egaf-ncm-mode-line-mode`（窗口内 `M`）：`mode-line` 实时曲目与同步歌词开关
 - `M-x egaf-ncm-lyrics-buffer`（窗口内 `L`）：原生 `*NetEase Lyrics*` 歌词 buffer（`RET` 按行跳播）
-- 窗口内高频单键：`SPC` 播放暂停、`n`/`p` 切歌、`[`/`]` 快退快进、`-`/`=` 音量、`f` 红心收藏、`l` 全屏黑胶歌词、`c` 评论抽屉、`u` 播放队列、`/` 搜索、`t` 切换主题、`1` 至 `8` 切换导航视图
+- 窗口内高频单键：`SPC` 播放暂停、`n`/`p` 切歌、`[`/`]` 快退快进、`-`/`=` 音量、`f` 红心收藏、`a` 切换音质、`e` 均衡器、`v` 倍速、`r` 循环随机、`z` 定时关闭、`d`/`K`/`m` 日推/红心歌单/私人漫游、`l` 全屏黑胶歌词、`c` 评论抽屉、`u` 播放队列、`O` 复制/插入 Org 链接、`/` 搜索、`t` 切换主题、`F` 切换字体、`,` 偏好设置、`1` 至 `8` 切换导航视图

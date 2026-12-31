@@ -656,7 +656,7 @@
          :orientation (if (< vw 720.0) 'vertical 'horizontal)
          :ratio (if (< vw 720.0) 0.58 0.74)))
       (egaf-ui-statusbar
-       :left (egaf-text "1-5 Tabs · j/k/g/G Select · i Inspector · h Tree · / Filter · SPC Pause · t Theme"
+       :left (egaf-text "1-5 Tabs · j/k Select · g Refresh · i Inspector · h Tree · / Filter · SPC Pause · t Theme"
                         :size 11.0 :color (egaf-style-get st :text-muted) :ellipsis t)
        :right (egaf-text (format "CPU %.1f%% · Mem %.1f%%"
                                  (or (plist-get snap :cpu-pct) 0.0)

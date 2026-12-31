@@ -190,7 +190,13 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
                      (item-id (intern (format "egaf-cmd-item-%d" seq-idx)))
                      (runner
                       (if is-act
-                          (lambda () (apply #'egaf-app-call app-name act args))
+                          (lambda ()
+                            (let* ((ba (egaf-buffer-app))
+                                   (aid (egaf--norm-id act))
+                                   (target (if (and ba (gethash aid (egaf-app-action-table ba)))
+                                               ba
+                                             app-name)))
+                              (apply #'egaf-app-call target act args)))
                         (lambda ()
                           (cond
                            ((commandp cmd) (call-interactively cmd))
@@ -613,10 +619,13 @@ dynamic user custom actions registered via `egaf-register-action'."
   (declare (indent 2) (doc-string 3))
   (let* ((banner-fn (when (eq (car body) :banner) (cadr body)))
          (rows (if (eq (car body) :banner) (cddr body) body)))
-    `(defun ,name ()
-       ,doc
-       (interactive)
-       (egaf--open-command-panel ',name ',app-name ,banner-fn ',rows))))
+    `(progn
+       (defun ,name ()
+         ,doc
+         (interactive)
+         (egaf--open-command-panel ',name ',app-name ,banner-fn ',rows))
+       (egaf--register-app-transient ',app-name ',name ,banner-fn ',rows)
+       ',name)))
 
 ;;;; Native Emacs Text / Org Buffer Projection (`egaf-open-text-view')
 

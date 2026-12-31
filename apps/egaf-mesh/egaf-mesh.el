@@ -41,6 +41,13 @@
 ;; Variable: egaf-mesh-sidebar-width
 ;; Side-window width in character columns for `egaf-mesh-sidebar' (default 36).
 ;;
+;; Variable: egaf-mesh-map
+;; User-customizable sparse keymap for `egaf-mesh' and `egaf-mesh-sidebar' buffers.
+;;
+;; Function: egaf-mesh-dispatch ()
+;; Open the centered EGAF GPU command and shortcut panel for `egaf-mesh'.
+;;;###autoload (autoload 'egaf-mesh-dispatch "egaf-mesh" nil t)
+;;
 ;; Function: egaf-mesh-refresh (&optional buffer)
 ;; Trigger an immediate asynchronous telemetry refresh on BUFFER (or all views).
 ;;;###autoload (autoload 'egaf-mesh-refresh "egaf-mesh" nil t)
@@ -115,6 +122,10 @@
   "Side-window width in columns for `egaf-mesh-sidebar'."
   :type 'integer
   :group 'egaf-mesh)
+
+(defvar-keymap egaf-mesh-map
+  :doc "User-customizable sparse keymap for `egaf-mesh' buffers."
+  "?" #'egaf-mesh-dispatch)
 
 (defvar egaf-mesh--event-refresh-timer nil
   "Coalesced `50 ms' timer refreshing Mesh GUI views on live kernel events.")
@@ -228,29 +239,54 @@
         (egaf-set app :selected-node (plist-get nd :id))
         (egaf-set app :fleet-open nil)))))
 
-(defun egaf-mesh--shared-shortcuts ()
-  "Return keyboard shortcuts shared by `egaf-mesh' and `egaf-mesh-sidebar'."
-  (list (cons "TAB" #'egaf-mesh--cycle-machine)
-        (cons "f" (lambda (a) (egaf-update a :fleet-open #'not)))
-        (cons "d" (lambda (a)
-                    (let* ((snap (egaf-untracked (egaf-get a :snapshot)))
-                           (nd (egaf-mesh--selected-node a (plist-get snap :nodes)))
-                           (hkey (egaf-mesh--node-host-key nd))
-                           (hptys (cl-remove-if-not
-                                   (lambda (p) (equal (plist-get p :node) hkey))
-                                   (plist-get snap :ptys))))
-                      (egaf-mesh--open-host-dired a hkey hptys))))
-        (cons "L" (lambda (_a) (egaf-mesh-sidebar-flip)))
-        (cons "S" #'egaf-mesh--toggle-dock-or-expand)
-        (cons "m" (lambda (_a) (call-interactively #'egfx-mesh)))
-        (cons "c" #'egaf-mesh--toggle-add-form)
-        (cons "g" (lambda (a) (egaf-mesh-refresh (egaf-app-buffer a))))
-        (cons "SPC" (lambda (a) (egaf-update a :paused #'not)))
-        (cons "t" #'egaf-cycle-palette)
-        (cons "F" #'egaf-cycle-typography)
-        (cons "," (lambda (a)
-                    (egaf-ui-preferences-open
-                     a :title "Mesh 工作台偏好设置")))))
+(defun egaf-mesh--shared-actions ()
+  "Return declarative programmable `:actions' shared by `egaf-mesh' views."
+  (list (list :cycle-machine #'egaf-mesh--cycle-machine
+              :doc "Cycle active target machine across connected Mesh nodes"
+              :keys "TAB")
+        (list :toggle-fleet (lambda (a) (egaf-update a :fleet-open #'not))
+              :doc "Toggle connected host switcher drawer"
+              :keys "f")
+        (list :toggle-add-host #'egaf-mesh--toggle-add-form
+              :doc "Toggle inline Add Machine drawer"
+              :keys "c")
+        (list :open-dired
+              (lambda (a)
+                (let* ((snap (egaf-untracked (egaf-get a :snapshot)))
+                       (nd (egaf-mesh--selected-node a (plist-get snap :nodes)))
+                       (hkey (egaf-mesh--node-host-key nd))
+                       (hptys (cl-remove-if-not
+                               (lambda (p) (equal (plist-get p :node) hkey))
+                               (plist-get snap :ptys))))
+                  (egaf-mesh--open-host-dired a hkey hptys)))
+              :doc "Open local or remote `/mesh:' Dired on active machine"
+              :keys "d")
+        (list :open-terminal (lambda (_a) (call-interactively #'egfx-mesh))
+              :doc "Open or attach 120 FPS persistent GPU terminal"
+              :keys "m")
+        (list :flip-sidebar (lambda (_a) (egaf-mesh-sidebar-flip))
+              :doc "Flip docked Mesh sidebar between Left and Right window edges"
+              :keys "L")
+        (list :toggle-dock #'egaf-mesh--toggle-dock-or-expand
+              :doc "Switch between docked sidebar and full-window workbench"
+              :keys "S")
+        (list :refresh (lambda (a) (egaf-mesh-refresh (egaf-app-buffer a)))
+              :doc "Refresh connected Mesh host telemetry immediately"
+              :keys "g")
+        (list :toggle-pause (lambda (a) (egaf-update a :paused #'not))
+              :doc "Pause or resume periodic telemetry polling"
+              :keys "SPC")
+        (list :cycle-theme #'egaf-cycle-palette
+              :doc "Cycle Native / Dark / Light theme"
+              :keys "t")
+        (list :cycle-font #'egaf-cycle-typography
+              :doc "Cycle CJK x Latin typography preset"
+              :keys "F")
+        (list :preferences
+              (lambda (a)
+                (egaf-ui-preferences-open a :title "Mesh 工作台偏好设置"))
+              :doc "Open appearance and typography preferences"
+              :keys ",")))
 
 (egaf-defapp egaf-mesh
   :doc "Open the full-window multi-machine Mesh workspace."
@@ -265,6 +301,8 @@
                                           (eq egfx-default-backend 'mock)))
                            (locate-user-emacs-file "egaf-mesh/ui-prefs.el"))))
   :aesthetic 'modern
+  :keymap egaf-mesh-map
+  :actions (egaf-mesh--shared-actions)
   :state #'egaf-mesh--initial-state
   :render #'egaf-mesh--render
   :on-mount (lambda (a)
@@ -282,8 +320,36 @@
                                  :nodes (length (plist-get snap :nodes))
                                  :terminals (length (plist-get snap :ptys))
                                  :pages (length (plist-get snap :web-tabs)))))
-                       :doc "Return concise multi-machine Mesh summary plist"))
-  :shortcuts (egaf-mesh--shared-shortcuts))
+                       :doc "Return concise multi-machine Mesh summary plist")))
+
+(egaf-ui-define-transient egaf-mesh-dispatch egaf-mesh
+  "Centered EGAF GPU command & shortcut panel for `egaf-mesh'."
+  :banner
+  (lambda (a)
+    (let* ((app (or a (egaf-app-find 'egaf-mesh-sidebar)))
+           (snap (and app (egaf-untracked (egaf-get app :snapshot)))))
+      (if (null snap)
+          "EGAF Mesh · Multi-Host Persistent Workspace Workbench"
+        (format "Mesh · Active %s · %d Hosts · %d Terminals · %d Pages"
+                (or (egfx-mesh-current-node) "local")
+                (length (plist-get snap :nodes))
+                (length (plist-get snap :ptys))
+                (length (plist-get snap :web-tabs))))))
+  (("Hosts & Workspaces"
+    ("TAB" "Switch Active Host"      :action :cycle-machine :transient t)
+    ("f"   "Host Switcher Drawer"    :action :toggle-fleet)
+    ("c"   "Add Remote Machine"      :action :toggle-add-host)
+    ("m"   "Open 120 FPS Terminal"   :action :open-terminal)
+    ("d"   "Open Host Dired"         :action :open-dired))
+   ("Layout & Telemetry"
+    ("S"   "Dock Sidebar / Expand"   :action :toggle-dock)
+    ("L"   "Flip Sidebar Left/Right" :action :flip-sidebar)
+    ("g"   "Refresh Telemetry"       :action :refresh :transient t)
+    ("SPC" "Pause / Resume Polling"  :action :toggle-pause :transient t))
+   ("Appearance"
+    ("t"   "Cycle Theme"             :action :cycle-theme :transient t)
+    ("F"   "Cycle Font Preset"       :action :cycle-font :transient t)
+    (","   "Preferences"             :action :preferences))))
 
 (egaf-defapp egaf-mesh-sidebar
   :doc "Toggle the docked Left/Right Mesh workspace sidebar beside active work panes."
@@ -294,6 +360,8 @@
   :palette :theme
   :typography :font-preset
   :aesthetic 'modern
+  :keymap egaf-mesh-map
+  :actions (egaf-mesh--shared-actions)
   :state #'egaf-mesh--initial-state
   :render #'egaf-mesh--render-sidebar
   :on-mount (lambda (a)
@@ -303,8 +371,7 @@
   :on-escape #'egaf-mesh--on-escape
   :poll (list :interval (lambda (_a)
                           (max 0.8 (float (or egaf-mesh-refresh-interval 1.5))))
-              :key :snapshot :immediate nil :fn #'egaf-mesh--poll-step)
-  :shortcuts (egaf-mesh--shared-shortcuts))
+              :key :snapshot :immediate nil :fn #'egaf-mesh--poll-step))
 
 (defun egaf-mesh-sidebar-flip ()
   "Flip `egaf-mesh-sidebar' live between the Left and Right window edges."
