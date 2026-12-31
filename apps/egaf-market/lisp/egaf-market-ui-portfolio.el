@@ -173,6 +173,43 @@
        (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 6.0 :width 'fill
          (egaf-ui-input :label "止损 Stop" :bind :ticket-stop :id 'mkt-in-stop :placeholder "选填")
          (egaf-ui-input :label "目标 Target" :bind :ticket-target :id 'mkt-in-target :placeholder "选填"))
+       (let ((rpct (float (or (egaf-get app :ai-risk-pct) 1.0)))
+             (eq-val (float (or (plist-get pf :equity) cash 1000000.0))))
+         (egaf-box :id 'mkt-tk-risk-size :width 'fill :height 23.0 :radius 3.5 :cursor 'hand
+                   :align 'center :justify 'center
+                   :bg (egaf-style-get st :surface-2)
+                   :border (list 1.0 (egaf-style-get st :border-subtle))
+                   :hover (list :bg (egaf-style-get st :surface-hover))
+                   :on-click
+                   (lambda (_e)
+                     (let* ((cur-stop (string-to-number
+                                       (or (egaf-untracked (egaf-get app :ticket-stop)) "")))
+                            (cur-px (let ((n (string-to-number
+                                              (or (egaf-untracked (egaf-get app :ticket-price)) ""))))
+                                      (if (> n 0) n last-px)))
+                            (per-sh (abs (- cur-px cur-stop))))
+                       (cond
+                        ((<= cur-px 0)
+                         (egaf-ui-notify app "当前标的暂无有效委托价，无法计算定仓股数"
+                                         :variant 'warning :placement 'top-center))
+                        ((or (<= cur-stop 0) (< per-sh 1e-4))
+                         (egaf-ui-notify app "请先填写「止损 Stop」价位，再按单笔风控预算自动反推股数"
+                                         :variant 'info :placement 'top-center))
+                        (t
+                         (let* ((budget-loss (* eq-val (/ rpct 100.0)))
+                                (raw-q (floor (/ budget-loss per-sh)))
+                                (cash-cap (floor (/ cash (* cur-px 1.001))))
+                                (capped-q (min raw-q (max lot-min cash-cap)))
+                                (aligned (* (floor (/ capped-q (max 1 lot-step))) (max 1 lot-step)))
+                                (final-q (max lot-min aligned)))
+                           (egaf-set app :ticket-qty (number-to-string final-q))
+                           (egaf-ui-notify
+                            app (format "✓ 已按 %.1f%% 风控预算以损定仓：%d 股 (触及止损预计亏损 %s)"
+                                        rpct final-q
+                                        (egaf-market-ui--fmt-money (* final-q per-sh)))
+                            :variant 'success :duration 2.6 :placement 'top-center))))))
+           (egaf-text (format "按 %.1f%% 权益风控以损定仓 (根据止损价反推股数)" rpct)
+                      :size 10.0 :weight 'medium :color (egaf-style-get st :accent))))
        (egaf-ui-input :label "交易逻辑 Thesis" :bind :ticket-reason :id 'mkt-in-reason
                    :placeholder "突破 / 均线回踩 / 对冲")
        (egaf-vstack :width 'fill :padding '(7 9) :gap 4.0 :radius 3.0

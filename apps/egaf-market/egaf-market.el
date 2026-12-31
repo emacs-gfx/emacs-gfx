@@ -70,7 +70,25 @@
 ;; When non-nil, hovering over `+N' overflow pills opens the quote popover.
 ;;
 ;; Variable: egaf-market-scroll-wrap
-;; When non-nil, scrolling or stepping past table bottom/top wraps around.
+;; Table vertical scroll wrap mode (`nil' off, `edge' boundary wrap, or `ring'/t seamless ring).
+;;
+;; Variable: egaf-market-float-persist
+;; Non-nil auto-restores active corner float session when leaving `*egaf-market*'.
+;;
+;; Variable: egaf-market-sidebar-layout
+;; Composable module layout for `egaf-market-sidebar' (`inherit' or `:vstack'/`:hstack' tree).
+;;
+;; Variable: egaf-market-auto-overlay
+;; Auto-overlay benchmark when switching symbols (`nil' off or `industry' primary board).
+;;
+;; Variable: egaf-market-show-us-prepost
+;; Non-nil includes US `04:00-20:00 ET' pre/post sessions on `分时' (`1d').
+;;
+;; Variable: egaf-market-show-cost-line
+;; Non-nil projects active real/paper holding cost price line onto main chart.
+;;
+;; Variable: egaf-market-screener-preview
+;; Non-nil opens inline linked K-line preview split pane in wide Screener.
 ;;
 ;; Variable: egaf-market-chart-periods
 ;; Ordered list of chart period codes shown in the chart timeframe ribbon.
@@ -221,6 +239,10 @@
 ;; Function: egaf-market-float ()
 ;; Toggle the modeless EGAF GPU corner companion mini-monitor.
 ;;;###autoload (autoload 'egaf-market-float "egaf-market" nil t)
+;;
+;; Function: egaf-market-float-toggle ()
+;; Toggle the global corner companion float session from any Emacs buffer.
+;;;###autoload (autoload 'egaf-market-float-toggle "egaf-market" nil t)
 ;;
 ;; Function: egaf-market-open-ticks (&optional initial-tab)
 ;; Open the centered EGAF GPU full-day `F1' Time & Sales and `F2' Price-by-Volume modal.
@@ -494,6 +516,7 @@
            :tab 'terminal
            :prev-tab 'terminal
            :float-open nil
+           :float-session nil
            :view-mode 'workstation
            :data-sync-status nil
            :data-sync-running nil
@@ -526,6 +549,8 @@
            :radar-items nil
            :watch-filter 'all
            :watchlist-groups (plist-get init-dash :watchlist_groups)
+           :pinned-top (plist-get init-dash :pinned_top)
+           :browse-queue nil
            :alerts (plist-get init-dash :alerts)
            :alert-history nil
            :db-stats nil
@@ -536,6 +561,8 @@
            :review-tele-query ""
            :review-loading nil
            :review-data init-rev
+           :hotlist-market "cn"
+           :hotlist-rows nil
            :account-sub 'positions
            :paper-mode 'real
            :real-sub 'holdings
@@ -556,7 +583,10 @@
            :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
            :grid-klines (list init-kl nil nil nil)
            :overlay-symbol nil
+           :overlay-label nil
            :overlay-kline nil
+           :overlay-auto-p nil
+           :chart-hover-ymd nil
            :draw-tool nil
            :draw-anchor nil
            :ruler-active nil
@@ -585,12 +615,16 @@
            :scr-preset "cn_inflow"
            :scr-board-code nil
            :scr-board-name nil
+           :scr-pct-bucket nil
            :scr-mcap "all"
            :scr-pe "all"
            :scr-chg "all"
            :scr-turn "all"
            :scr-loading nil
            :scr-data init-scr
+           :scr-selected-sym nil
+           :scr-preview-kline nil
+           :scr-preview-period "1D"
            :scr-ai-query ""
            :scr-ai-tags nil
            :scr-ai-loading nil
@@ -689,6 +723,8 @@
                    :adj (egaf-untracked (egaf-get app :adj))
                    :include_auction
                    (if (egaf-market-api-want-auction-p app bsym bper) t :false)
+                   :include_prepost
+                   (if (egaf-market-api-want-us-prepost-p app bsym bper) t :false)
                    :indicator_cfg (egaf-market-api-indicator-cfg app)
                    :paused (if (egaf-untracked (egaf-get app :paused)) t :false)
                    :benchmarks (vconcat bms)
@@ -740,8 +776,29 @@
                                                     (null (frame-parent (window-frame w)))))
                                              (get-buffer-window-list buf nil 'visible)))))
                  (if (not vis-now)
-                     (when (egaf-market-client-p client)
-                       (setf (egaf-market-client-bg-was-hidden client) t))
+                     (progn
+                       (when (egaf-market-client-p client)
+                         (setf (egaf-market-client-bg-was-hidden client) t))
+                       (when (and (not noninteractive)
+                                  (not (eq egfx-default-backend 'mock))
+                                  (egaf-untracked (egaf-get app :float-persist t))
+                                  (egaf-untracked (egaf-get app :float-session))
+                                  (not (egaf-market-ui-float-active-p)))
+                         (run-at-time
+                          0.05 nil
+                          (lambda ()
+                            (when (and (egaf-live-p app)
+                                       (not (bound-and-true-p egaf-market-ui--view-transitioning))
+                                       (egaf-untracked (egaf-get app :float-persist t))
+                                       (egaf-untracked (egaf-get app :float-session))
+                                       (not (egaf-market-ui-float-active-p))
+                                       (let ((b (egaf-app-buffer app)))
+                                         (not (and (buffer-live-p b)
+                                                   (cl-some (lambda (w)
+                                                              (and (window-live-p w)
+                                                                   (null (frame-parent (window-frame w)))))
+                                                            (get-buffer-window-list b nil 'visible))))))
+                              (egaf-market-ui--mount-float-popup app))))))
                    (when (egaf-market-ui-float-active-p)
                      (egaf-market-ui-close-float app))
                    (unless (eq (egaf-untracked (egaf-get app :view-mode)) 'workstation)
@@ -818,6 +875,7 @@
          client "poll"
          (list :symbol sym :period per :adj adj :days 360
                :include_auction (if (egaf-market-api-want-auction-p app sym per) t :false)
+               :include_prepost (if (egaf-market-api-want-us-prepost-p app sym per) t :false)
                :indicator_cfg (egaf-market-api-indicator-cfg app)
                :benchmarks (vconcat bms)
                :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))
@@ -841,8 +899,11 @@
             (egaf-market-api-load-options app)))))))
 
 (defun egaf-market--step-watchlist (app delta)
-  "Step active symbol on APP by DELTA rows across `:watchlist'."
-  (let* ((wl (egaf-untracked (egaf-get app :watchlist)))
+  "Step active symbol on APP by DELTA rows across `:browse-queue' or `:watchlist'."
+  (let* ((bq (egaf-untracked (egaf-get app :browse-queue)))
+         (q-rows (and (consp bq) (plist-get bq :rows)))
+         (wl (or (and (consp q-rows) q-rows)
+                 (egaf-untracked (egaf-get app :watchlist))))
          (n (length wl)))
     (when (> n 0)
       (let* ((cur (egaf-untracked (egaf-get app :selected-symbol)))
@@ -986,6 +1047,11 @@ INITIAL-TAB selects `ticks' (default) or `levels'."
         (egaf-market-ui-set-view-mode 'closed app)
       (when (egaf-live-p app)
         (egaf-market-ui-set-view-mode 'float app)))))
+
+(defun egaf-market-float-toggle ()
+  "Toggle global corner companion float session from any Emacs buffer."
+  (interactive)
+  (egaf-market-float))
 
 (defun egaf-market-search (&optional initial-query)
   "Open centered EGAF GPU All-Market Symbol Search Omnibox with INITIAL-QUERY."
@@ -1383,14 +1449,13 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
   (when-let* ((sb (egaf-app-find 'egaf-market-sidebar)))
     (when (and (egaf-live-p main) (egaf-live-p sb) (not (eq main sb)))
       (egaf-batch
-        (egaf-set sb :benchmarks (egaf-untracked (egaf-get main :benchmarks)))
-        (egaf-set sb :watchlist (egaf-untracked (egaf-get main :watchlist)))
-        (egaf-set sb :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
-        (egaf-set sb :kline (egaf-untracked (egaf-get main :kline)))
-        (egaf-set sb :kline-bars (egaf-untracked (egaf-get main :kline-bars)))
-        (egaf-set sb :live-quote (egaf-untracked (egaf-get main :live-quote)))
-        (egaf-set sb :color-scheme (egaf-untracked (egaf-get main :color-scheme)))
-        (egaf-set sb :updated-at (egaf-untracked (egaf-get main :updated-at)))))))
+        (dolist (k '(:benchmarks :watchlist :watchlist-groups :pinned-top
+                     :selected-symbol :kline :kline-bars :live-quote
+                     :breadth :radar-items :hotlist-rows :real-holdings
+                     :portfolio :pinned-symbols :pinned-quotes
+                     :float-layout :sidebar-layout :float-filter :scroll-wrap
+                     :color-scheme :updated-at))
+          (egaf-set sb k (egaf-untracked (egaf-get main k))))))))
 
 (defun egaf-market-sidebar--initial-state ()
   "Construct sidebar state sharing `egaf-market' worker when main app is open."
@@ -1401,15 +1466,14 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
         (when-let* ((tmp-c (plist-get st :client)))
           (egaf-market-api-stop tmp-c))
         (setq st (plist-put st :client (egaf-untracked (egaf-get main :client)))
-              st (plist-put st :owns-client nil)
-              st (plist-put st :benchmarks (egaf-untracked (egaf-get main :benchmarks)))
-              st (plist-put st :watchlist (egaf-untracked (egaf-get main :watchlist)))
-              st (plist-put st :selected-symbol (egaf-untracked (egaf-get main :selected-symbol)))
-              st (plist-put st :kline (egaf-untracked (egaf-get main :kline)))
-              st (plist-put st :kline-bars (egaf-untracked (egaf-get main :kline-bars)))
-              st (plist-put st :live-quote (egaf-untracked (egaf-get main :live-quote)))
-              st (plist-put st :color-scheme (egaf-untracked (egaf-get main :color-scheme)))
-              st (plist-put st :updated-at (egaf-untracked (egaf-get main :updated-at))))
+              st (plist-put st :owns-client nil))
+        (dolist (k '(:benchmarks :watchlist :watchlist-groups :pinned-top
+                     :selected-symbol :kline :kline-bars :live-quote
+                     :breadth :radar-items :hotlist-rows :real-holdings
+                     :portfolio :pinned-symbols :pinned-quotes
+                     :float-layout :sidebar-layout :float-filter :scroll-wrap
+                     :color-scheme :updated-at))
+          (setq st (plist-put st k (egaf-untracked (egaf-get main k)))))
         st))))
 
 (defun egaf-market-sidebar--on-tick (main _quote)

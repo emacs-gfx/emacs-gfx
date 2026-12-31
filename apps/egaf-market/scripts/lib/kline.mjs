@@ -829,6 +829,7 @@ async function fetchKline(
   {
     period, scale = 240, days = 360, adj = 'qfq', include_f5 = true,
     include_auction = false,
+    include_prepost = false,
     indicator_cfg = null, state_dir, force_network = false, background = false,
   } = {}
 ) {
@@ -840,6 +841,12 @@ async function fetchKline(
   const effStateDir = state_dir || getDefaultStateDir();
   const pcode = normalizePeriodCode(period ?? scale);
   const wantAuction = Boolean(include_auction) && pcode === '1d' && /^(sh|sz|bj)\d{6}$/i.test(sym);
+  const wantPrePost =
+    Boolean(include_prepost) &&
+    pcode === '1d' &&
+    sym.startsWith('yh_') &&
+    !sym.startsWith('yh_^') &&
+    !sym.includes('=');
   const adjMode = ['qfq', 'hfq', 'none'].includes(String(adj)) ? String(adj) : 'qfq';
   const indCfg = normalizeIndicatorConfig(indicator_cfg);
   const cfgSig = `${indCfg.ma.join(',')}|${indCfg.boll_n}|${indCfg.boll_k}`;
@@ -848,12 +855,150 @@ async function fetchKline(
     pcode === '5d'
       ? Math.max(2000, lim)
       : pcode === '1d'
-        ? Math.max(420, lim)
+        ? Math.max(wantPrePost ? 980 : 420, lim)
         : Math.max(360, lim);
-  const ckey = `k2:${sym}:${pcode}:${adjMode}:${cfgSig}${wantAuction ? ':auc1' : ''}`;
+  const ckey = `k2:${sym}:${pcode}:${adjMode}:${cfgSig}${wantAuction ? ':auc1' : ''}${wantPrePost ? ':pp1' : ''}`;
   const isIntra = pcode === '1d' || pcode === '5d';
   const isDailyPlus = ['1D', '1W', '1M', '1Q', '1Y'].includes(pcode);
   const memTtl = isIntra ? 4500 : isDailyPlus ? 90000 : 22000;
+
+  // US Pre-Market / Regular / After-Hours (`04:00..20:00 ET`) 1-minute stream via Yahoo `includePrePost=true`.
+  // Kept isolated from regular `ohlcv_bars` so standard `1d` (`09:30..16:00 ET`) stays unpolluted.
+  if (wantPrePost && !liveStream.simulating) {
+    const ppHit = force_network ? null : cacheGet(ckey, memTtl);
+    if (ppHit?.bars?.length) return ppHit;
+    const yhTicker = sym.slice(3);
+    const ppDsKey = `k1d_pp:${sym}`;
+    const fetchYhPrePost = async (host) => {
+      const txt = await fetchText(
+        `https://${host}/v8/finance/chart/${encodeURIComponent(yhTicker)}?range=1d&interval=1m&includePrePost=true`,
+        {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+          timeoutMs: 4200,
+          retries: 0,
+        }
+      );
+      return JSON.parse(txt);
+    };
+    const fetchNasdaqPrePost = async () => {
+      for (const cls of ['stocks', 'etf']) {
+        try {
+          const txt = await fetchText(
+            `https://api.nasdaq.com/api/quote/${encodeURIComponent(yhTicker)}/chart?assetclass=${cls}`,
+            { headers: { Accept: 'application/json' }, timeoutMs: 4200, retries: 0 }
+          );
+          const j = JSON.parse(txt);
+          if (Array.isArray(j?.data?.chart) && j.data.chart.length) return j.data;
+        } catch { /* try next assetclass */ }
+      }
+      return null;
+    };
+    const [metaPair, yhPayload] = await Promise.all([
+      Promise.all([
+        fetchQuotesMap([sym]).catch(() => ({})),
+        include_f5 ? fetchF5Snapshot(sym).catch(() => null) : Promise.resolve(null),
+      ]),
+      fetchYhPrePost('query2.finance.yahoo.com')
+        .catch(() => fetchYhPrePost('query1.finance.yahoo.com'))
+        .catch(() => null),
+    ]);
+    const [qmapPp, f5Pp] = metaPair;
+    const quotePp = qmapPp[sym] || { symbol: sym, name: getCanonicalName(sym) || sym, market: 'US' };
+    const res0 = yhPayload?.chart?.result?.[0];
+    let ppBars = [];
+    let ppPrevClose = toNum(res0?.meta?.chartPreviousClose ?? res0?.meta?.previousClose) ?? toNum(quotePp.prev_close);
+    if (res0 && Array.isArray(res0.timestamp)) {
+      const ts = res0.timestamp;
+      const q = res0.indicators?.quote?.[0] || {};
+      const parsed = [];
+      for (let i = 0; i < ts.length; i++) {
+        const c = toNum(q.close?.[i]);
+        if (c === null || c <= 0) continue;
+        const ny = formatEpochMsInNewYork(ts[i] * 1000);
+        const ft = ny.fullTime;
+        const hm = ft.slice(11, 16);
+        const session = hm < '09:30' ? 'pre' : hm >= '16:00' ? 'post' : 'regular';
+        parsed.push({
+          day: hm,
+          full_time: ft,
+          session,
+          open: toNum(q.open?.[i], c),
+          high: toNum(q.high?.[i], c),
+          low: toNum(q.low?.[i], c),
+          close: c,
+          volume: toNum(q.volume?.[i], 0),
+        });
+      }
+      if (parsed.length) {
+        const latestYmd = parsed[parsed.length - 1].full_time.slice(0, 10);
+        ppBars = parsed.filter((b) => b.full_time.startsWith(latestYmd));
+        ensureIntradayAvg(ppBars);
+      }
+    }
+    if (!ppBars.length) {
+      const nqData = await fetchNasdaqPrePost();
+      if (nqData && Array.isArray(nqData.chart)) {
+        if (ppPrevClose === null) ppPrevClose = toNum(String(nqData.previousClose || '').replace(/[^0-9.-]/g, ''));
+        const parsed = [];
+        for (const pt of nqData.chart) {
+          const c = toNum(pt?.y);
+          const ms = Number(pt?.x);
+          if (c === null || c <= 0 || !Number.isFinite(ms)) continue;
+          const ny = formatEpochMsInNewYork(ms);
+          const ft = ny.fullTime;
+          const hm = ft.slice(11, 16);
+          if (hm < '04:00' || hm > '20:00') continue;
+          const session = hm < '09:30' ? 'pre' : hm >= '16:00' ? 'post' : 'regular';
+          parsed.push({
+            day: hm,
+            full_time: ft,
+            session,
+            open: c,
+            high: c,
+            low: c,
+            close: c,
+            volume: 0,
+          });
+        }
+        if (parsed.length) {
+          const latestYmd = parsed[parsed.length - 1].full_time.slice(0, 10);
+          ppBars = parsed.filter((b) => b.full_time.startsWith(latestYmd));
+          ensureIntradayAvg(ppBars);
+        }
+      }
+    }
+    if (!ppBars.length) {
+      const cachedPp = getCachedDataset(effStateDir, ppDsKey)?.payload;
+      if (cachedPp?.bars?.length) {
+        return {
+          ...cachedPp,
+          quote: quotePp?.last ? quotePp : cachedPp.quote,
+          f5: f5Pp || cachedPp.f5,
+          stale: true,
+        };
+      }
+    }
+    const ppOut = {
+      symbol: sym,
+      name: getCanonicalName(sym) || quotePp.name || sym,
+      period: '1d',
+      adj: adjMode,
+      mode: 'intraday',
+      include_prepost: true,
+      prev_close: ppPrevClose,
+      exhausted: true,
+      bars: ppBars,
+      quote: quotePp,
+      f5: f5Pp,
+      drawings: loadSymbolDrawings(effStateDir, sym),
+      note_dates: scanSymbolOrgNoteDates(effStateDir, sym),
+    };
+    if (ppBars.length) {
+      putCachedDataset(effStateDir, ppDsKey, ppOut, { scope: 'kline_pp', symbol: sym });
+      return cacheSet(ckey, ppOut);
+    }
+    return ppOut;
+  }
 
   if (
     liveStream.simulating &&
@@ -2166,12 +2311,25 @@ async function fetchActiveCnUniverseSymbols(limit = 300) {
 
   if (syms.length < Math.min(cap, 60)) {
     const sPages = Math.min(60, Math.ceil(cap / 100));
-    for (let pn = 1; pn <= sPages && syms.length < cap; pn++) {
+    const batchSize = 10;
+    let reachedEnd = false;
+    for (let base = 1; base <= sPages && syms.length < cap && !reachedEnd; base += batchSize) {
       if (cancelWarehouseSyncRequested) break;
-      try {
-        const su = `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeDataSimple?page=${pn}&num=100&sort=amount&asc=0&node=hs_a`;
-        const arr = JSON.parse(await fetchText(su, { headers: SINA_HEADERS, timeoutMs: 4200 }));
-        if (!Array.isArray(arr) || !arr.length) break;
+      const pageNums = [];
+      for (let k = 0; k < batchSize && base + k <= sPages; k++) pageNums.push(base + k);
+      const batchRes = await Promise.all(
+        pageNums.map((pn) => {
+          const su = `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeDataSimple?page=${pn}&num=100&sort=amount&asc=0&node=hs_a`;
+          return fetchText(su, { headers: SINA_HEADERS, timeoutMs: 4200, retries: 1 })
+            .then((t) => JSON.parse(t))
+            .catch(() => null);
+        })
+      );
+      for (const arr of batchRes) {
+        if (!Array.isArray(arr) || !arr.length) {
+          reachedEnd = true;
+          continue;
+        }
         for (const it of arr) {
           const sym = String(it?.symbol || '').trim().toLowerCase();
           if (/^(sh|sz|bj)\d{6}$/.test(sym) && toNum(it?.trade, 0) > 0) {
@@ -2179,9 +2337,7 @@ async function fetchActiveCnUniverseSymbols(limit = 300) {
             pushSym(sym);
           }
         }
-        if (arr.length < 70) break;
-      } catch {
-        break;
+        if (arr.length < 70) reachedEnd = true;
       }
     }
   }

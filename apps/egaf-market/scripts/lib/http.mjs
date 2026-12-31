@@ -326,7 +326,7 @@ function decompressHttpBody(buf, contentEncoding) {
   return buf;
 }
 
-function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redirectsLeft = 3) {
+function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redirectsLeft = 3, method = 'GET', bodyBuf = null) {
   return new Promise((resolve, reject) => {
     let u;
     let p;
@@ -358,6 +358,7 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
     const reqHeaders = {
       'Accept-Encoding': 'gzip, deflate, br',
       Connection: 'close',
+      ...(bodyBuf ? { 'Content-Length': String(bodyBuf.length) } : {}),
       ...headers,
     };
 
@@ -367,10 +368,12 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
       if ([301, 302, 303, 307, 308].includes(st) && loc && redirectsLeft > 0) {
         res.resume();
         const nextUrl = new URL(loc, targetUrl).toString();
+        const nextMethod = st === 303 ? 'GET' : method;
+        const nextBody = st === 303 ? null : bodyBuf;
         clearTimeout(timer);
         settled = true;
         if (activeSock) { try { activeSock.destroy(); } catch { /* ignore */ } }
-        fetchViaHttpProxyBuffer(nextUrl, proxyUrl, headers, timeoutMs, redirectsLeft - 1)
+        fetchViaHttpProxyBuffer(nextUrl, proxyUrl, headers, timeoutMs, redirectsLeft - 1, nextMethod, nextBody)
           .then(resolve, reject);
         return;
       }
@@ -394,7 +397,7 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
         {
           host: p.hostname,
           port: Number(p.port) || 8080,
-          method: 'GET',
+          method,
           path: targetUrl,
           headers: { Host: u.host, ...reqHeaders },
         },
@@ -405,6 +408,7 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
         e.proxyConnectError = true;
         finish(e);
       });
+      if (bodyBuf) req.write(bodyBuf);
       req.end();
       return;
     }
@@ -433,7 +437,7 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
               hostname: u.hostname,
               port: u.port || 443,
               path: u.pathname + u.search,
-              method: 'GET',
+              method,
               headers: { Host: u.host, ...reqHeaders },
               createConnection: () => tlsSock,
               agent: false,
@@ -442,6 +446,7 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
           );
           activeReq = hreq;
           hreq.on('error', (e) => finish(e));
+          if (bodyBuf) hreq.write(bodyBuf);
           hreq.end();
         }
       );
@@ -456,11 +461,16 @@ function fetchViaHttpProxyBuffer(targetUrl, proxyUrl, headers, timeoutMs, redire
   });
 }
 
-async function fetchDirectBuffer(url, reqHeaders, timeoutMs) {
+async function fetchDirectBuffer(url, reqHeaders, timeoutMs, method = 'GET', bodyBuf = null) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { headers: reqHeaders, signal: ctrl.signal });
+    const res = await fetch(url, {
+      method,
+      headers: reqHeaders,
+      body: bodyBuf || undefined,
+      signal: ctrl.signal,
+    });
     if (!res.ok) {
       const statusErr = new Error(`HTTP ${res.status} for ${url}`);
       statusErr.status = res.status;
@@ -472,7 +482,17 @@ async function fetchDirectBuffer(url, reqHeaders, timeoutMs) {
   }
 }
 
-async function fetchText(url, { headers = {}, encoding = 'utf8', timeoutMs = 6500, retries = 2 } = {}) {
+async function fetchText(
+  url,
+  { method = 'GET', body = null, headers = {}, encoding = 'utf8', timeoutMs = 6500, retries = 2 } = {}
+) {
+  const effMethod = String(method || 'GET').toUpperCase();
+  const bodyBuf =
+    body === null || body === undefined
+      ? null
+      : Buffer.isBuffer(body)
+        ? body
+        : Buffer.from(String(body), 'utf8');
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (attempt > 0) {
@@ -487,21 +507,22 @@ async function fetchText(url, { headers = {}, encoding = 'utf8', timeoutMs = 650
       let buf;
       if (proxyUrl) {
         try {
-          buf = await fetchViaHttpProxyBuffer(url, proxyUrl, reqHeaders, timeoutMs);
+          buf = await fetchViaHttpProxyBuffer(url, proxyUrl, reqHeaders, timeoutMs, 3, effMethod, bodyBuf);
         } catch (pErr) {
-          // Only disable local proxy when the local proxy port itself is not
-          // listening (`ECONNREFUSED'); never poison proxy state for sibling
-          // requests when an upstream host resets a single CONNECT tunnel!
+          // Disable local proxy when the local proxy port itself is not listening (`ECONNREFUSED`),
+          // or fail over directly for this request if the proxy tunnel failed/timed out.
           if (pErr?.code === 'ECONNREFUSED') {
             _proxyCooldownUntil = Date.now() + 5000;
             refreshSystemProxyAsync();
-            buf = await fetchDirectBuffer(url, reqHeaders, timeoutMs);
+            buf = await fetchDirectBuffer(url, reqHeaders, timeoutMs, effMethod, bodyBuf);
+          } else if (pErr?.proxyConnectError || pErr?.code === 'ETIMEDOUT') {
+            buf = await fetchDirectBuffer(url, reqHeaders, timeoutMs, effMethod, bodyBuf);
           } else {
             throw pErr;
           }
         }
       } else {
-        buf = await fetchDirectBuffer(url, reqHeaders, timeoutMs);
+        buf = await fetchDirectBuffer(url, reqHeaders, timeoutMs, effMethod, bodyBuf);
       }
       if (encoding === 'gb18030' || encoding === 'gbk') {
         return GB_DECODER.decode(buf);

@@ -384,7 +384,10 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
            (lambda (hev)
              (egaf-market-ui-handle-item-hover
               app sym (eq (plist-get hev :type) 'hover-enter) hev
-              (list :allow-unshifted nil
+              (list :allow-unshifted 'preview-only
+                    :anchor-id (intern (format "mkt-bm-%s" sym))
+                    :placement (if at-bottom 'top-start 'bottom-start)
+                    :row bm
                     :on-select-fn (lambda (s) (egaf-market-ui-jump-to-symbol app s)))))
            :on-click (lambda (_e)
                        (egaf-market-ui-commit-shift-preview app)
@@ -689,9 +692,17 @@ into VISIBLE without ever exceeding the single-row width budget."
     (float_cap     :title "流通值"   :w 72.0  :align right :prio 15 :sort :float_cap)
     (total_cap     :title "总市值"   :w 74.0  :align right :prio 11 :sort :total_cap)
     (chg_5d        :title "5日%"     :w 62.0  :align right :prio 16 :sort :chg_5d)
+    (chg_10d       :title "10日%"    :w 62.0  :align right :prio 23 :sort :chg_10d)
+    (chg_20d       :title "20日%"    :w 62.0  :align right :prio 24 :sort :chg_20d)
+    (chg_60d       :title "60日%"    :w 62.0  :align right :prio 25 :sort :chg_60d)
+    (chg_mtd       :title "本月%"    :w 62.0  :align right :prio 26 :sort :chg_mtd)
     (chg_ytd       :title "年内%"    :w 64.0  :align right :prio 17 :sort :chg_ytd)
+    (chg_1y        :title "近1年%"   :w 66.0  :align right :prio 27 :sort :chg_1y)
+    (dd_52w_pct    :title "高点回撤" :w 68.0  :align right :prio 28 :sort :dd_52w_pct)
+    (amp_1y_pct    :title "年振幅%"  :w 66.0  :align right :prio 29 :sort :amp_1y_pct)
+    (zt_days_1y    :title "年涨停天" :w 64.0  :align right :prio 30 :sort :zt_days_1y)
     (industry      :title "所属行业" :w (:minmax 74.0 (:fr 0.9)) :align left :prio 12 :sort :industry))
-  "22-column Tongdaxin real-time quote grid catalog for wide watchlist.")
+  "30-column Tongdaxin real-time & multi-period quote catalog for watchlist.")
 
 (defun egaf-market-ui--open-watch-dock-menu (app ev)
   "Open EGAF dock placement menu for the Watchlist panel."
@@ -840,8 +851,18 @@ into VISIBLE without ever exceeding the single-row width budget."
                              (egaf-market-ui--short-code (plist-get row :symbol))
                              sec-col 'left nil nil)))
                  ('name
-                  (lambda (v _row is-sel _s)
-                    (funcall cell-box (or v "—") txt-col 'left is-sel t)))
+                  (lambda (v row is-sel _s)
+                    (let ((top-p (member (plist-get row :symbol)
+                                         (egaf-untracked (egaf-get app :pinned-top)))))
+                      (if (not top-p)
+                          (funcall cell-box (or v "—") txt-col 'left is-sel t)
+                        (egaf-hstack :width 'fill :height 29.0 :padding '(0 5) :gap 3.0
+                                     :align 'center :overflow 'hidden
+                          (egaf-text "⊤" :size 9.5 :weight 'bold
+                                     :color (egaf-style-get st :accent) :flex-shrink 0.0)
+                          (egaf-text (or v "—") :size 11.0
+                                     :weight (if is-sel 'bold 'medium)
+                                     :color txt-col :ellipsis t))))))
                  ('change_pct
                   (lambda (v _row _sel _s)
                     (funcall cell-box (egaf-market-ui--fmt-pct v)
@@ -862,7 +883,7 @@ into VISIBLE without ever exceeding the single-row width budget."
                                    (egaf-market-ui--fmt-delta v (plist-get row :last) dec)
                                  "—")
                                (egaf-market-ui--delta-color app st v) 'right))))
-                 ((or 'speed_pct 'chg_5d 'chg_ytd)
+                 ((or 'speed_pct 'chg_5d 'chg_10d 'chg_20d 'chg_60d 'chg_mtd 'chg_ytd 'chg_1y 'dd_52w_pct)
                   (lambda (v _row _sel _s)
                     (funcall cell-box
                              (if (numberp v) (egaf-market-ui--fmt-pct v) "—")
@@ -870,11 +891,19 @@ into VISIBLE without ever exceeding the single-row width budget."
                                  (egaf-market-ui--delta-color app st v)
                                mut-col)
                              'right (and (eq ck 'speed_pct) (numberp v) (>= (abs v) 1.0)))))
-                 ((or 'turnover_pct 'amplitude_pct)
+                 ((or 'turnover_pct 'amplitude_pct 'amp_1y_pct)
                   (lambda (v _row _sel _s)
                     (funcall cell-box
                              (if (numberp v) (format "%.2f%%" v) "—")
                              (if (numberp v) txt-col mut-col) 'right)))
+                 ('zt_days_1y
+                  (lambda (v _row _sel _s)
+                    (funcall cell-box
+                             (if (numberp v) (format "%d" (round v)) "—")
+                             (cond ((not (numberp v)) mut-col)
+                                   ((>= v 3) up-col)
+                                   (t sec-col))
+                             'right)))
                  ('vol_ratio
                   (lambda (v _row _sel _s)
                     (funcall cell-box
@@ -1055,6 +1084,11 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (full-p (eq eff-mode 'fullscreen))
          (mkt-filter (egaf-get app :watch-filter 'all))
          (groups (egaf-get app :watchlist-groups))
+         (pinned-top (egaf-get app :pinned-top))
+         (scroll-wrap (egaf-get app :scroll-wrap nil))
+         (bqueue (egaf-get app :browse-queue))
+         (bq-rows (and (consp bqueue) (plist-get bqueue :rows)))
+         (bq-active (and (consp bq-rows) (not wide-grid-p)))
          (flashes (egaf-get app :watch-flashes nil))
          (dark-p (egaf-style-get st :dark))
          (up-col (egaf-market-ui--up-color app st))
@@ -1063,10 +1097,15 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (px-col-w (if compact-p 50.0 56.0))
          (pct-col-w (if compact-p 64.0 74.0))
          (name-min-w (if compact-p 66.0 80.0))
-         (rows (egaf-get app :watchlist))
-         (active-grp (and (stringp mkt-filter)
+         (rows (if bq-active bq-rows (egaf-get app :watchlist)))
+         (active-grp (and (not bq-active)
+                          (stringp mkt-filter)
                           (cl-find mkt-filter groups :test #'equal
                                    :key (lambda (g) (plist-get g :id)))))
+         (grp-empty-p (and active-grp
+                           (null (let ((gsyms (plist-get active-grp :symbols)))
+                                   (cl-find-if (lambda (r) (member (plist-get r :symbol) gsyms))
+                                               rows)))))
          (all-tabs
           (append
            (mapcar (lambda (p) (list :id (car p) :label (cdr p) :group nil))
@@ -1083,15 +1122,18 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (ovf-tabs (cdr part))
          (row-wash-bg
           (lambda (sym)
-            (when-let* ((fl (and flashes (assoc sym flashes))))
-              (let* ((dir (nth 1 fl))
-                     (stage (or (nth 2 fl) 1))
-                     (base (if (eq dir 'up) up-col dn-col))
-                     (alpha (cond ((and (= stage 2) dark-p) 0.14)
-                                  ((= stage 2) 0.11)
-                                  (dark-p 0.06)
-                                  (t 0.05))))
-                (egaf-color-alpha base alpha))))))
+            (or (when-let* ((fl (and flashes (assoc sym flashes))))
+                  (let* ((dir (nth 1 fl))
+                         (stage (or (nth 2 fl) 1))
+                         (base (if (eq dir 'up) up-col dn-col))
+                         (alpha (cond ((and (= stage 2) dark-p) 0.14)
+                                      ((= stage 2) 0.11)
+                                      (dark-p 0.06)
+                                      (t 0.05))))
+                    (egaf-color-alpha base alpha)))
+                (when (and (not bq-active) pinned-top (member sym pinned-top))
+                  (egaf-color-alpha (egaf-style-get st :accent)
+                                    (if dark-p 0.052 0.036)))))))
     (egaf-vstack :key 'watch-pane :width 'fill :height 'fill :flex 1.0
                  :bg (egaf-style-get st :surface)
       (egaf-hstack :id 'mkt-watch-filter-bar
@@ -1114,14 +1156,28 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                disp-lbl :key (format "wf-%s" tid) :id cid
                :st st :active act
                :height 21.0 :pad-x 2.5 :radius 4.0 :font-size 10.5
-               :tooltip (when grp "左键筛选分组 · 右键重命名或删除分组")
-               :on-click (lambda (_e) (egaf-set app :watch-filter tid))
+               :tooltip (when grp "左键筛选分组 · 右键管理成分、排序、重命名或删除")
+               :on-click (lambda (_e)
+                           (egaf-batch
+                             (when bq-active (egaf-set app :browse-queue nil))
+                             (egaf-set app :watch-filter tid)))
                :on-context-menu
                (when grp
                  (lambda (ev)
                    (egaf-ui-popup-menu
                     app ev
-                    `((,(format "AI 横向对比「%s」分组标的" lbl)
+                    `((,(format "⊞ 管理「%s」成分与分组顺序…" lbl)
+                       ,(lambda (_e)
+                          (when (fboundp 'egaf-market-ui-open-group-manager)
+                            (egaf-market-ui-open-group-manager app tid))))
+                      (,(format "↓ 导入外部列表到「%s」…" lbl)
+                       ,(lambda (_e)
+                          (egaf-market-ui-open-watchlist-io app 'import lbl)))
+                      (,(format "← 左移「%s」标签" lbl)
+                       ,(lambda (_e) (egaf-market-api-group-reorder app tid -1)))
+                      (,(format "→ 右移「%s」标签" lbl)
+                       ,(lambda (_e) (egaf-market-api-group-reorder app tid 1)))
+                      (,(format "AI 横向对比「%s」分组标的" lbl)
                        ,(lambda (_e)
                           (let ((gs (seq-take (plist-get grp :symbols) 4)))
                             (if (< (length gs) 2)
@@ -1161,15 +1217,24 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                       (lambda (ev)
                         (egaf-ui-popup-menu
                          app ev
-                         (mapcar
-                          (lambda (it)
-                            (let ((tid (plist-get it :id))
-                                  (lbl (plist-get it :label)))
-                              (list (if (equal mkt-filter tid)
-                                        (format "✓ %s" lbl)
-                                      lbl)
-                                    (lambda (_e) (egaf-set app :watch-filter tid)))))
-                          ovf-tabs)))
+                         (append
+                          (mapcar
+                           (lambda (it)
+                             (let ((tid (plist-get it :id))
+                                   (lbl (plist-get it :label)))
+                               (list (if (equal mkt-filter tid)
+                                         (format "✓ %s" lbl)
+                                       lbl)
+                                     (lambda (_e)
+                                       (egaf-batch
+                                         (when bq-active (egaf-set app :browse-queue nil))
+                                         (egaf-set app :watch-filter tid))))))
+                           ovf-tabs)
+                          (when (fboundp 'egaf-market-ui-open-group-manager)
+                            `(separator
+                              ("⊞ 管理全部自选分组与排序…"
+                               ,(lambda (_e)
+                                  (egaf-market-ui-open-group-manager app))))))))
               (egaf-text "⋯" :size 11.0 :color (egaf-style-get st :text-secondary)
                          :ellipsis nil))))
          ;; Keep `+' immediately adjacent to the rightmost group tab, then right-align unified layout icons
@@ -1183,129 +1248,189 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                     (lambda (ev)
                       (egaf-ui-popup-menu
                        app ev
-                       `(( "+ 新建自定义自选分组…"
+                       `(("+ 新建自定义自选分组…"
                           ,(lambda (_e)
                              (egaf-ui-prompt
                               app
                               :title "新建自定义自选分组"
-                              :subtitle "当前选中标的将自动加入新分组；也可点击下方常用标签一键创建"
+                              :subtitle "输入名称快速创建；创建后可在分组管理中批量勾选移入或导入文件"
                               :placeholder "输入分组名称 (如 持仓 / 科技 / 医药 / 红利)…"
                               :choices '("持仓" "科技" "医药" "红利" "消费" "港美")
-                              :confirm-label "创建分组"
+                              :confirm-label "创建"
                               :on-submit
                               (lambda (gnm)
                                 (unless (string-empty-p (string-trim gnm))
-                                  (egaf-market-api-group-save
-                                   app gnm nil (egaf-untracked (egaf-get app :selected-symbol)))))))
+                                  (egaf-market-api-group-save app gnm)))))
                           :icon plus)
+                         ("⊞ 分组管理与批量勾选移入…"
+                          ,(lambda (_e)
+                             (when (fboundp 'egaf-market-ui-open-group-manager)
+                               (egaf-market-ui-open-group-manager
+                                app (and active-grp (plist-get active-grp :id))))))
+                         separator
                          ("↓ 导入东财 / 通达信 / 剪贴板自选 (.dat/.blk/.ebk/.csv)…"
-                          ,(lambda (_e) (egaf-market-ui-open-watchlist-io app 'import)))
+                          ,(lambda (_e)
+                             (egaf-market-ui-open-watchlist-io
+                              app 'import (and active-grp (plist-get active-grp :name)))))
                          ("↑ 导出自选股备份 (.blk/.ebk/.csv/.txt)…"
                           ,(lambda (_e) (egaf-market-ui-open-watchlist-io app 'export))))))
             (egaf-text "+" :size 12.0 :weight 'bold
                        :color (egaf-style-get st :text-secondary) :ellipsis nil))
           (egaf-spacer)
           (egaf-market-ui--render-watch-layout-icons app st eff-mode wide-grid-p))))
-      (egaf-ui-data-table
-       :key (if full-p 'watch-dt-full (if wide-grid-p 'watch-dt-wide 'watch-dt))
-       :id 'mkt-watch-table :scroll-id 'mkt-watch-scroll
-       :flex 1.0 :row-height (if wide-grid-p 31.0 35.0)
-       :resizable wide-grid-p
-       :row-id :symbol :bind :selected-symbol
-       :row-bg (lambda (row _is-sel _ridx _s)
-                 (funcall row-wash-bg (plist-get row :symbol)))
-       :dom-collection 'watchlist
-       :dom-title "Watchlist (C-x C-q reorder / add code / delete)"
-       :dom-editable t
-       :dom-format-row #'egaf-market-dom-format-watch
-       :on-dom-commit (lambda (diff rollback)
-                        (egaf-market-dom-commit-watch app diff rollback))
-       :where (cond
-               (active-grp
-                (let ((gsyms (plist-get active-grp :symbols)))
-                  (lambda (r) (member (plist-get r :symbol) gsyms))))
-               ((eq mkt-filter 'cn)   #'egaf-market-ui--watch-cn-p)
-               ((eq mkt-filter 'hkus) #'egaf-market-ui--watch-hkus-p)
-               ((eq mkt-filter 'fut)  #'egaf-market-ui--watch-fut-p)
-               (t nil))
-       :rows rows
-       :empty-title "当前分组暂无自选标的"
-       :empty-subtitle "按 / 搜索并收藏标的，或右键标的移入分组"
-       :on-scroll (lambda (&rest _)
-                    (egaf-market-ui-note-table-scroll app))
-       :on-select (lambda (row _id _idx)
-                    (egaf-market-ui-commit-shift-preview app)
-                    (when (fboundp 'egaf-market-ui-close-hover-preview-card)
-                      (egaf-market-ui-close-hover-preview-card app t))
-                    (egaf-market-api-select-symbol app (plist-get row :symbol)))
-       :on-row-hover
-       (lambda (row _id ridx entered-p &optional ev)
-         (egaf-market-ui-handle-item-hover
-          app (plist-get row :symbol) entered-p ev
-          (list :allow-unshifted t
-                :anchor-id (intern (format "mkt-watch-table-row-%d" ridx))
-                :placement (if (or full-p (eq eff-mode 'bottom))
-                               'top-start
-                             'right-start)
-                :row row)))
-       :on-activate (lambda (row _id _idx)
-                      (let ((sym (plist-get row :symbol)))
-                        (egaf-market-ui-commit-shift-preview app)
-                        (when (fboundp 'egaf-market-ui-close-hover-preview-card)
-                          (egaf-market-ui-close-hover-preview-card app t))
-                        (egaf-market-api-select-symbol app sym)
-                        (if full-p
-                            (egaf-set app :watch-maximized nil)
-                          (egaf-market-ui-switch-tab app 'f9))))
-       :on-context-menu
-       (lambda (ev row _id _idx)
-         (egaf-market-ui-cancel-hover-select)
-         (when (fboundp 'egaf-market-ui-close-hover-preview-card)
-           (egaf-market-ui-close-hover-preview-card app t))
-         (let ((sym (plist-get row :symbol))
-               (nm (or (plist-get row :name) "")))
-           (egaf-ui-popup-menu
-            app ev
-            (egaf-market-ui-stock-action-menu-items app sym nm row))))
-       :columns
-       (if wide-grid-p
-           (egaf-market-ui--build-wide-watch-columns app st watch-w up-col dn-col)
-         `((:key :name :title "标的" :width (:minmax ,name-min-w (:fr 1))
-            :render
-            ,(lambda (_v row is-sel s)
-               (let* ((sym (plist-get row :symbol))
-                      (nm (or (plist-get row :name) ""))
-                      (code (egaf-market-ui--short-code sym)))
-                 (egaf-vstack :width 'fill :height 33.0 :padding '(2 4) :gap 1.0
-                              :justify 'center :overflow 'hidden
-                   (egaf-text nm :size (if compact-p 11.0 11.5)
-                              :weight (if is-sel 'bold 'medium)
-                              :color (egaf-style-get s :text) :ellipsis t)
-                   (egaf-text code :size 9.0 :font (egaf-market-ui--num-font s)
-                              :color (egaf-style-get s :text-muted) :ellipsis t)))))
-           (:key :last :sort-key last :title "最新" :width ,px-col-w :align right :mono t
-            :render
-            ,(lambda (v row _sel s)
-               (egaf-box :width 'fill :height 33.0 :padding '(0 4)
-                         :align 'end :justify 'center
-                 (egaf-text (egaf-market-ui--fmt-price v (plist-get row :decimals))
-                            :size (if compact-p 10.5 11.0)
-                            :font (egaf-market-ui--num-font s) :weight 'medium
-                            :color (egaf-market-ui--delta-color app st (plist-get row :change_pct))
-                            :ellipsis nil))))
-           (:key :change_pct :sort-key pct :title "涨跌" :width ,pct-col-w :align right :mono t
-            :render
-            ,(lambda (v _row _sel s)
-               (let ((col (cond ((not (numberp v)) (egaf-style-get s :text-muted))
-                                ((> v 0.001) up-col)
-                                ((< v -0.001) dn-col)
-                                (t (egaf-style-get s :text-muted)))))
+      (when bq-active
+        (let* ((qttl (or (plist-get bqueue :title) "列表浏览"))
+               (sel-sym (egaf-get app :selected-symbol))
+               (qidx (cl-position sel-sym bq-rows :test #'equal
+                                  :key (lambda (r) (plist-get r :symbol))))
+               (pos-txt (if qidx
+                            (format "%d/%d" (1+ qidx) (length bq-rows))
+                          (format "%d只" (length bq-rows)))))
+          (egaf-hstack :id 'mkt-browse-queue-bar
+                       :width 'fill :height 25.0 :padding '(0 6)
+                       :justify 'between :align 'center
+                       :bg (egaf-style-get st :bg-subtle)
+                       :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+            (egaf-text (format "%s (%s)" qttl pos-txt)
+                       :size 10.2 :weight 'medium
+                       :color (egaf-style-get st :accent) :ellipsis t)
+            (egaf-market-ui--chip
+             "回自选 ×" :id 'mkt-browse-queue-clear :st st
+             :height 18.0 :pad-x 5.0 :radius 3.5 :font-size 9.5
+             :on-click (lambda (_e) (egaf-set app :browse-queue nil))))))
+      (if grp-empty-p
+          (let ((gid (plist-get active-grp :id))
+                (gnm (or (plist-get active-grp :name) "当前分组")))
+            (egaf-vstack :id 'mkt-watch-grp-empty
+                         :width 'fill :flex 1.0 :padding '(18 12) :gap 10.0
+                         :align 'center :justify 'center
+              (egaf-text (format "「%s」暂无成分股" gnm)
+                         :size 12.0 :weight 'bold :color (egaf-style-get st :text-secondary))
+              (egaf-text "可从全部自选批量勾选移入，或直接导入外部列表到此分组"
+                         :size 10.5 :color (egaf-style-get st :text-muted)
+                         :align 'center :wrap t)
+              (egaf-vstack :gap 6.0 :align 'center
+                (egaf-ui-button "从全部自选勾选移入…" :id 'mkt-wf-empty-pick
+                                :variant 'secondary :size 'xs :style st
+                                :on-click (lambda (_e)
+                                            (when (fboundp 'egaf-market-ui-open-group-manager)
+                                              (egaf-market-ui-open-group-manager app gid))))
+                (egaf-ui-button "导入文件 / 剪贴板到此组…" :id 'mkt-wf-empty-import
+                                :variant 'ghost :size 'xs :style st
+                                :on-click (lambda (_e)
+                                            (egaf-market-ui-open-watchlist-io app 'import gnm))))))
+        (egaf-ui-data-table
+         :key (if bq-active 'watch-dt-queue (if full-p 'watch-dt-full (if wide-grid-p 'watch-dt-wide 'watch-dt)))
+         :id 'mkt-watch-table :scroll-id 'mkt-watch-scroll
+         :flex 1.0 :row-height (if wide-grid-p 31.0 35.0)
+         :resizable wide-grid-p
+         :scroll-wrap scroll-wrap
+         :pinned-p (when (and (not bq-active) (consp pinned-top))
+                     (lambda (r) (not (null (member (plist-get r :symbol) pinned-top)))))
+         :row-id :symbol :bind :selected-symbol
+         :row-bg (lambda (row _is-sel _ridx _s)
+                   (funcall row-wash-bg (plist-get row :symbol)))
+         :dom-collection 'watchlist
+         :dom-title "Watchlist (C-x C-q reorder / add code / delete)"
+         :dom-editable (not bq-active)
+         :dom-format-row #'egaf-market-dom-format-watch
+         :on-dom-commit (lambda (diff rollback)
+                          (egaf-market-dom-commit-watch app diff rollback))
+         :where (cond
+                 (bq-active nil)
+                 (active-grp
+                  (let ((gsyms (plist-get active-grp :symbols)))
+                    (lambda (r) (member (plist-get r :symbol) gsyms))))
+                 ((eq mkt-filter 'cn)   #'egaf-market-ui--watch-cn-p)
+                 ((eq mkt-filter 'hkus) #'egaf-market-ui--watch-hkus-p)
+                 ((eq mkt-filter 'fut)  #'egaf-market-ui--watch-fut-p)
+                 (t nil))
+         :rows rows
+         :empty-title "当前分组暂无自选标的"
+         :empty-subtitle "按 / 搜索并收藏标的，或点 + 管理分组"
+         :on-scroll (lambda (&rest _)
+                      (egaf-market-ui-note-table-scroll app))
+         :on-select (lambda (row _id _idx)
+                      (egaf-market-ui-commit-shift-preview app)
+                      (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+                        (egaf-market-ui-close-hover-preview-card app t))
+                      (egaf-market-api-select-symbol app (plist-get row :symbol)))
+         :on-row-hover
+         (lambda (row _id ridx entered-p &optional ev)
+           (egaf-market-ui-handle-item-hover
+            app (plist-get row :symbol) entered-p ev
+            (list :allow-unshifted t
+                  :anchor-id (intern (format "mkt-watch-table-row-%d" ridx))
+                  :placement (if (or full-p (eq eff-mode 'bottom))
+                                 'top-start
+                               'right-start)
+                  :row row)))
+         :on-activate (lambda (row _id _idx)
+                        (let ((sym (plist-get row :symbol)))
+                          (egaf-market-ui-commit-shift-preview app)
+                          (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+                            (egaf-market-ui-close-hover-preview-card app t))
+                          (egaf-market-api-select-symbol app sym)
+                          (if full-p
+                              (egaf-set app :watch-maximized nil)
+                            (egaf-market-ui-switch-tab app 'f9))))
+         :on-context-menu
+         (lambda (ev row _id _idx)
+           (egaf-market-ui-cancel-hover-select)
+           (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+             (egaf-market-ui-close-hover-preview-card app t))
+           (let ((sym (plist-get row :symbol))
+                 (nm (or (plist-get row :name) "")))
+             (egaf-ui-popup-menu
+              app ev
+              (egaf-market-ui-stock-action-menu-items app sym nm row))))
+         :columns
+         (if wide-grid-p
+             (egaf-market-ui--build-wide-watch-columns app st watch-w up-col dn-col)
+           `((:key :name :title "标的" :width (:minmax ,name-min-w (:fr 1))
+              :render
+              ,(lambda (_v row is-sel s)
+                 (let* ((sym (plist-get row :symbol))
+                        (nm (or (plist-get row :name) ""))
+                        (code (egaf-market-ui--short-code sym))
+                        (top-p (and (not bq-active) pinned-top (member sym pinned-top))))
+                   (egaf-vstack :width 'fill :height 33.0 :padding '(2 4) :gap 1.0
+                                :justify 'center :overflow 'hidden
+                     (if top-p
+                         (egaf-hstack :width 'fill :gap 3.0 :align 'center :overflow 'hidden
+                           (egaf-text "⊤" :size 9.5 :weight 'bold
+                                      :color (egaf-style-get s :accent) :flex-shrink 0.0)
+                           (egaf-text nm :size (if compact-p 11.0 11.5)
+                                      :weight (if is-sel 'bold 'medium)
+                                      :color (egaf-style-get s :text) :ellipsis t))
+                       (egaf-text nm :size (if compact-p 11.0 11.5)
+                                  :weight (if is-sel 'bold 'medium)
+                                  :color (egaf-style-get s :text) :ellipsis t))
+                     (egaf-text code :size 9.0 :font (egaf-market-ui--num-font s)
+                                :color (egaf-style-get s :text-muted) :ellipsis t)))))
+             (:key :last :sort-key last :title "最新" :width ,px-col-w :align right :mono t
+              :render
+              ,(lambda (v row _sel s)
                  (egaf-box :width 'fill :height 33.0 :padding '(0 4)
                            :align 'end :justify 'center
-                   (egaf-text (egaf-market-ui--fmt-pct v)
-                              :size (if compact-p 10.0 10.5)
-                              :font (egaf-market-ui--num-font s) :weight 'bold
-                              :color col :ellipsis nil)))))))))))
+                   (egaf-text (egaf-market-ui--fmt-price v (plist-get row :decimals))
+                              :size (if compact-p 10.5 11.0)
+                              :font (egaf-market-ui--num-font s) :weight 'medium
+                              :color (egaf-market-ui--delta-color app st (plist-get row :change_pct))
+                              :ellipsis nil))))
+             (:key :change_pct :sort-key pct :title "涨跌" :width ,pct-col-w :align right :mono t
+              :render
+              ,(lambda (v _row _sel s)
+                 (let ((col (cond ((not (numberp v)) (egaf-style-get s :text-muted))
+                                  ((> v 0.001) up-col)
+                                  ((< v -0.001) dn-col)
+                                  (t (egaf-style-get s :text-muted)))))
+                   (egaf-box :width 'fill :height 33.0 :padding '(0 4)
+                             :align 'end :justify 'center
+                     (egaf-text (egaf-market-ui--fmt-pct v)
+                                :size (if compact-p 10.0 10.5)
+                                :font (egaf-market-ui--num-font s) :weight 'bold
+                                :color col :ellipsis nil))))))))))))
 
 (defun egaf-market-ui--dir-arrow-cmds (cx cy height up-p color)
   "Return GPU vector arrow commands at (CX, CY) with digit-matching HEIGHT."
@@ -3379,6 +3504,8 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (in-wl (egaf-market-ui--in-watchlist-p app sym))
          (raw-lq (egaf-get app :live-quote))
          (raw-lf5 (egaf-get app :live-f5))
+         (raw-br (egaf-get app :stock-brief))
+         (br (and (equal (plist-get raw-br :symbol) sym) raw-br))
          (q (or (and (equal (plist-get raw-lq :symbol) sym) raw-lq)
                 (and (equal (plist-get (plist-get kl :quote) :symbol) sym) (plist-get kl :quote))
                 (cl-find sym (append (egaf-untracked (egaf-get app :watchlist))
@@ -3390,7 +3517,16 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (sim-p (egaf-get app :live-simulating nil))
          (nm (or (plist-get q :name) (plist-get kl :name) sym))
          (mkt (or (plist-get q :market) "MKT"))
-         (ind-tag (plist-get f5 :industry))
+         (ind-tag (or (plist-get f5 :industry)
+                      (plist-get (car (plist-get br :industry_boards)) :name)))
+         (ind-bcode (or (plist-get f5 :industry_code)
+                        (plist-get (car (plist-get br :industry_boards)) :code)))
+         (risk-hints (seq-take (plist-get br :risk_hints) 2))
+         (ext-lbl (plist-get q :ext_label))
+         (ext-px (plist-get q :ext_price))
+         (ext-pct (plist-get q :ext_change_pct))
+         (has-ext (and (stringp ext-lbl) (not (string-empty-p ext-lbl))
+                       (numberp ext-px) (> ext-px 0)))
          (last (plist-get q :last))
          (dec (egaf-market-ui--price-decimals
                (or last (plist-get q :prev_close))
@@ -3451,9 +3587,37 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                                  (and (null (plist-get f5 :total_cap))
                                       (null (plist-get f5 :pe_ttm))
                                       (egaf-get app :f5-loading nil)))))
-           (list
-            (egaf-text slbl :id 'mkt-hero-session :size 10.5 :weight 'medium
-                       :color scol :ellipsis nil)
+           (append
+            (list
+             (egaf-text slbl :id 'mkt-hero-session :size 10.5 :weight 'medium
+                        :color scol :ellipsis nil))
+            (when (and has-ext sidebar-hero-p)
+              (let ((ecol (egaf-market-ui--delta-color app st ext-pct)))
+                (list
+                 (egaf-market-ui--meta-sep st 10.0)
+                 (egaf-hstack :id 'mkt-hero-ext-quote :gap 4.0 :align 'baseline
+                   (egaf-text ext-lbl :size 10.0 :color mut-col :ellipsis nil)
+                   (egaf-text (egaf-market-ui--fmt-price ext-px dec)
+                              :size 10.8 :font nfont :weight 'bold :color ecol :ellipsis nil)
+                   (egaf-text (egaf-market-ui--fmt-pct ext-pct)
+                              :size 10.2 :font nfont :weight 'medium :color ecol :ellipsis nil)))))
+            (cl-loop
+             for rh in risk-hints
+             for ridx from 0
+             for rlbl = (plist-get rh :label)
+             for rkind = (plist-get rh :kind)
+             for rcol = (if (member rkind '("unlock" "st"))
+                            (egaf-style-get st :warning)
+                          sec-col)
+             when (and (stringp rlbl) (not (string-empty-p rlbl)))
+             append
+             (list
+              (egaf-market-ui--meta-sep st 10.0)
+              (egaf-text rlbl :id (intern (format "mkt-hero-risk-%d" ridx))
+                         :size 10.0 :weight 'medium :color rcol :cursor 'hand
+                         :tooltip (or (plist-get rh :detail) "点击查看 F9 深度资料与财务排雷")
+                         :on-click (lambda (_e) (egaf-market-ui-switch-tab app 'f9))
+                         :ellipsis nil)))
             (when-let* ((orig-nm (egaf-get app :shift-origin-name)))
               (list
                (egaf-market-ui--meta-sep st 10.0)
@@ -3467,8 +3631,8 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                           :color (egaf-style-get st :accent) :ellipsis nil))))))
        (egaf-spacer)
        (egaf-hstack :gap 3.5 :align 'center :wrap t
-         (when (and (>= cw 480.0) (stringp ind-tag) (not (string-empty-p ind-tag)))
-           (let ((bcode (plist-get f5 :industry_code)))
+         (when (and (>= cw 460.0) (stringp ind-tag) (not (string-empty-p ind-tag)))
+           (let ((bcode ind-bcode))
              (egaf-market-ui--chip
               (format "%s ›" ind-tag)
               :id 'mkt-hero-industry :st st
@@ -3494,26 +3658,12 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
             :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.5
             :tooltip "打开当前标的原生 GPU 盘面随手记与 K 线时间轴 (n)"
             :on-click (lambda (_e) (egaf-market-ui-open-notes app sym))))
-         (egaf-market-ui--chip
-          "F9 深度 ›"
-          :id 'mkt-hero-f9 :st st
-          :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.5
-          :tooltip "打开个股六维宽屏深研工作区：全景 / 盘口 / 资讯 / 公告 / 研报 / 财务 / 资料 (3)"
-          :on-click (lambda (_e) (egaf-market-ui-switch-tab app 'f9)))
-         (egaf-market-ui--chip
-          "AI 诊股"
-          :id 'mkt-hero-ai :st st
-          :active (and (egaf-get app :ai-streaming)
-                       (equal (egaf-get app :ai-scope) "stock"))
-          :height 21.0 :pad-x 7.0 :radius 4.0 :font-size 10.5
-          :tooltip "基于当前标的实时五档、筹码峰与 F9 估值分位执行 AI 深度诊股 (A)"
-          :on-click (lambda (_e) (egaf-market-ui-open-ai app "stock" t)))
-         (when (>= cw 560.0)
+         (when (>= cw 440.0)
            (egaf-market-ui--chip
             "档案 ▾"
             :id 'mkt-hero-dossier :st st
             :height 21.0 :pad-x 7.0 :radius 4.0 :font-size 10.5
-            :tooltip "Org 投研档案、周期深链与高清 SVG 图表内联导出"
+            :tooltip "钉选管理、F9 深度资料与 Org 投研档案导出"
             :on-click
             (lambda (ev)
               (egaf-ui-popup-menu
@@ -3536,6 +3686,8 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                          (egaf-market-api-remove-benchmark app sym)
                        (egaf-market-api-add-benchmark app sym))))
                  separator
+                 ("打开 F9 深度基本面与同屏 PK (3)"
+                  ,(lambda (_e) (egaf-market-ui-switch-tab app 'f9)))
                  ("生成完整 Org 投研档案 (*Market Dossier*)"
                   ,(lambda (_e)
                      (when (fboundp 'egaf-market-export-dossier)
@@ -3552,18 +3704,30 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
      ;; (Omitted completely when `:hero-layout' is `'sidebar' so OHLC/turnover live exclusively in right `五档' with 0% duplication!)
      (unless sidebar-hero-p
        (egaf-hstack :width 'fill :gap (if (< cw 520.0) 10.0 14.0) :align 'center
-       (egaf-hstack :gap (if (< cw 460.0) 5.0 8.0) :align 'baseline :flex-shrink 0.0
-         (egaf-text (egaf-market-ui--fmt-price last dec)
-                    :id 'mkt-hero-px
-                    :size (if (< cw 440.0) 16.5 19.0) :font nfont :weight 'bold :color dcol :ellipsis nil)
-         (egaf-text (egaf-market-ui--fmt-pct pct)
-                    :id 'mkt-hero-pct
-                    :size (if (< cw 440.0) 12.0 13.0) :font nfont :weight 'bold :color dcol :ellipsis nil)
-         (when (>= cw 380.0)
-           (egaf-text (format "(%s)"
-                              (egaf-market-ui--fmt-delta chg (or last (plist-get q :prev_close)) dec))
-                      :id 'mkt-hero-chg
-                      :size 11.0 :font nfont :weight 'medium :color dcol :ellipsis nil)))
+       (egaf-vstack :gap 2.0 :flex-shrink 0.0
+         (egaf-hstack :gap (if (< cw 460.0) 5.0 8.0) :align 'baseline :flex-shrink 0.0
+           (egaf-text (egaf-market-ui--fmt-price last dec)
+                      :id 'mkt-hero-px
+                      :size (if (< cw 440.0) 16.5 19.0) :font nfont :weight 'bold :color dcol :ellipsis nil)
+           (egaf-text (egaf-market-ui--fmt-pct pct)
+                      :id 'mkt-hero-pct
+                      :size (if (< cw 440.0) 12.0 13.0) :font nfont :weight 'bold :color dcol :ellipsis nil)
+           (when (>= cw 380.0)
+             (egaf-text (format "(%s)"
+                                (egaf-market-ui--fmt-delta chg (or last (plist-get q :prev_close)) dec))
+                        :id 'mkt-hero-chg
+                        :size 11.0 :font nfont :weight 'medium :color dcol :ellipsis nil)))
+         (when has-ext
+           (let ((ecol (egaf-market-ui--delta-color app st ext-pct))
+                 (etm (plist-get q :ext_time)))
+             (egaf-hstack :id 'mkt-hero-ext-quote :gap 4.5 :align 'baseline
+               (egaf-text ext-lbl :size 9.8 :color mut-col :ellipsis nil)
+               (egaf-text (egaf-market-ui--fmt-price ext-px dec)
+                          :size 10.5 :font nfont :weight 'bold :color ecol :ellipsis nil)
+               (egaf-text (egaf-market-ui--fmt-pct ext-pct)
+                          :size 10.0 :font nfont :weight 'medium :color ecol :ellipsis nil)
+               (when (and (stringp etm) (not (string-empty-p etm)))
+                 (egaf-text etm :size 9.5 :font nfont :color mut-col :ellipsis nil))))))
        (when (>= cw 320.0)
          (egaf-box :width 1.0 :height 26.0 :flex-shrink 0.0
                    :bg (egaf-style-get st :border-subtle)))
@@ -3792,7 +3956,10 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                  (lambda (hev)
                    (egaf-market-ui-handle-item-hover
                     app rsym (eq (plist-get hev :type) 'hover-enter) hev
-                    (list :allow-unshifted nil
+                    (list :allow-unshifted 'preview-only
+                          :anchor-id (intern (format "mkt-sb-pin-%d" idx))
+                          :placement 'top-end
+                          :row r
                           :on-select-fn (lambda (s) (egaf-market-ui-jump-to-symbol app s)))))
                  :on-click (lambda (_e)
                              (egaf-market-ui-commit-shift-preview app)
@@ -4003,6 +4170,26 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                  :variant 'info :duration 1.6 :placement 'top-center))))))
        (when (and intra-p (egaf-market-api-cn-auction-capable-p sym period))
          (egaf-market-ui--meta-sep st 10.5))
+       (when (and intra-p (egaf-market-api-us-prepost-capable-p sym period))
+         (let ((pp-on (egaf-market-api-want-us-prepost-p app sym period)))
+           (egaf-market-ui--chip
+            "盘前盘后" :id 'mkt-btn-us-prepost :st st
+            :active pp-on
+            :height 21.0 :pad-x 6.5 :radius 4.0 :font-size 10.0
+            :tooltip "展开 / 折叠美股 04:00~20:00 ET 盘前与盘后全时段分时曲线"
+            :on-click
+            (lambda (_e)
+              (let ((nxt (not (egaf-untracked (egaf-get app :show-us-prepost nil)))))
+                (egaf-set app :show-us-prepost nxt)
+                (egaf-market-api-save-settings app)
+                (egaf-market-api-select-symbol app sym period adj t)
+                (egaf-ui-notify
+                 app (if nxt
+                         "已展开美股 04:00~20:00 ET 盘前盘后走势"
+                       "已切换为美股 09:30~16:00 常规时段分时")
+                 :variant 'info :duration 1.6 :placement 'top-center))))))
+       (when (and intra-p (egaf-market-api-us-prepost-capable-p sym period))
+         (egaf-market-ui--meta-sep st 10.5))
        (unless intra-p
          (egaf-market-ui--chip
           adj-lbl :id 'mkt-adj-menu :st st
@@ -4030,7 +4217,7 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                   ,(lambda (_e) (funcall set-adj "hfq")))))))))
        (unless intra-p
          (egaf-market-ui--meta-sep st 10.5))
-       (egaf-hstack :gap 2.5 :align 'center :flex-shrink 0.0
+       (egaf-hstack :gap 2.5 :row-gap 2.5 :wrap t :align 'center
          (egaf-market-ui--chip
           layout-lbl :id 'mkt-btn-layout :st st
           :active (not (eq clayout '1x1))

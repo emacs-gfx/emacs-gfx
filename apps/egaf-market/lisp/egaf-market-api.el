@@ -171,7 +171,41 @@
   :group 'egaf-market)
 
 (defcustom egaf-market-scroll-wrap nil
-  "When non-nil, scrolling or stepping past table bottom/top wraps around."
+  "Table scroll wrap mode (`nil' off, `edge' boundary wrap, or `ring'/`t')."
+  :type '(choice (const :tag "Off (Default)" nil)
+                 (const :tag "Boundary Edge Wrap (Tongdaxin Style)" edge)
+                 (const :tag "Seamless Continuous Ring" t)
+                 (const :tag "Seamless Continuous Ring (Symbol)" ring))
+  :group 'egaf-market)
+
+(defcustom egaf-market-float-persist t
+  "Non-nil auto-restores active corner float session when leaving `*egaf-market*'."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-sidebar-layout 'inherit
+  "Composable module layout for `egaf-market-sidebar' (`inherit' or module tree)."
+  :type 'sexp
+  :group 'egaf-market)
+
+(defcustom egaf-market-auto-overlay nil
+  "Auto-overlay benchmark when switching symbols (`nil' off or `industry')."
+  :type '(choice (const :tag "Off (Default)" nil)
+                 (const :tag "Primary Industry Board" industry))
+  :group 'egaf-market)
+
+(defcustom egaf-market-show-us-prepost nil
+  "Non-nil includes US `04:00-20:00 ET' pre/post sessions on `分时' (`1d')."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-show-cost-line t
+  "Non-nil projects active real/paper holding cost price line onto main chart."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-screener-preview nil
+  "Non-nil opens inline linked K-line preview split pane in wide Screener."
   :type 'boolean
   :group 'egaf-market)
 
@@ -595,15 +629,39 @@ and `:on-enable' (`(lambda (app))')."
                  (hm (+ (* 100 (nth 2 cst)) (nth 1 cst))))
             (and (>= dow 1) (<= dow 5) (>= hm 915) (<= hm 930)))))))))
 
+(defun egaf-market-api-us-prepost-capable-p (symbol period)
+  "Return non-nil when SYMBOL and PERIOD support US `04:00-20:00 ET' pre/post."
+  (and (equal period "1d")
+       (stringp symbol)
+       (let ((ls (downcase symbol)))
+         (and (string-prefix-p "yh_" ls)
+              (not (string-prefix-p "yh_^" ls))
+              (not (string-match-p "=\\(x\\|f\\)\\'" ls))))))
+
+(defun egaf-market-api-want-us-prepost-p (app &optional symbol period)
+  "Return non-nil when US `04:00-20:00 ET' pre/post session is active on APP."
+  (let* ((eff-sym (or symbol
+                      (and (egaf-live-p app)
+                           (egaf-untracked (egaf-get app :selected-symbol)))))
+         (eff-per (or period
+                      (and (egaf-live-p app)
+                           (egaf-untracked (egaf-get app :period)))
+                      "1D")))
+    (and (egaf-market-api-us-prepost-capable-p eff-sym eff-per)
+         (egaf-live-p app)
+         (not (null (egaf-untracked (egaf-get app :show-us-prepost nil)))))))
+
 (defun egaf-market-api--kline-cache-key (app symbol period adj)
   "Build canonical client LRU cache key for SYMBOL, PERIOD, ADJ, and APP preset."
   (let ((ind-preset (or (and (egaf-live-p app)
                              (egaf-untracked (egaf-get app :indicator-preset)))
                         'classic))
-        (auc (egaf-market-api-want-auction-p app symbol period)))
-    (format "kline:%s:%s:%s:%s%s"
+        (auc (egaf-market-api-want-auction-p app symbol period))
+        (pp (egaf-market-api-want-us-prepost-p app symbol period)))
+    (format "kline:%s:%s:%s:%s%s%s"
             symbol period (or adj "qfq") ind-preset
-            (if auc ":auc1" ""))))
+            (if auc ":auc1" "")
+            (if pp ":pp1" ""))))
 
 (defun egaf-market-api--cache-get (client key)
   "Return `(TS . DATA)' entry for KEY from CLIENT memory cache, or nil."
@@ -868,6 +926,7 @@ a strictly local cache directory while routing portable JSON/Org files there."
                            :benchmarks (egaf-untracked (egaf-get app :benchmarks))
                            :watchlist (egaf-untracked (egaf-get app :watchlist))
                            :watchlist_groups (egaf-untracked (egaf-get app :watchlist-groups))
+                           :pinned_top (egaf-untracked (egaf-get app :pinned-top))
                            :alerts (egaf-untracked (egaf-get app :alerts))
                            :kline slim-kl
                            :sectors (seq-take (egaf-untracked (egaf-get app :sectors)) 24)
@@ -1024,6 +1083,12 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-hover-select-symbol
     egaf-market-hover-open-overflow
     egaf-market-scroll-wrap
+    egaf-market-float-persist
+    egaf-market-sidebar-layout
+    egaf-market-auto-overlay
+    egaf-market-show-us-prepost
+    egaf-market-show-cost-line
+    egaf-market-screener-preview
     egaf-market-chart-periods
     egaf-market-float-layout
     egaf-market-float-placement
@@ -1104,6 +1169,13 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
   "Normalize `egaf-market-hover-select-symbol' value RAW (`nil', `preview', `t')."
   (cond ((null raw) nil)
         ((eq raw 'preview) 'preview)
+        (t t)))
+
+(defun egaf-market-api--normalize-scroll-wrap (raw)
+  "Normalize `egaf-market-scroll-wrap' value RAW (`nil', `edge', `ring', `t')."
+  (cond ((null raw) nil)
+        ((eq raw 'edge) 'edge)
+        ((eq raw 'ring) 'ring)
         (t t)))
 
 (defun egaf-market-api-read-prefs-state ()
@@ -1235,7 +1307,14 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :hover-select-symbol (egaf-market-api--normalize-hover-mode
                                 egaf-market-hover-select-symbol)
           :hover-open-overflow (not (null egaf-market-hover-open-overflow))
-          :scroll-wrap (not (null egaf-market-scroll-wrap))
+          :scroll-wrap (egaf-market-api--normalize-scroll-wrap
+                        egaf-market-scroll-wrap)
+          :float-persist (not (null egaf-market-float-persist))
+          :sidebar-layout (or egaf-market-sidebar-layout 'inherit)
+          :auto-overlay (when (eq egaf-market-auto-overlay 'industry) 'industry)
+          :show-us-prepost (not (null egaf-market-show-us-prepost))
+          :show-cost-line (not (null egaf-market-show-cost-line))
+          :screener-preview (not (null egaf-market-screener-preview))
           :chart-periods (egaf-market-api-normalize-chart-periods
                           egaf-market-chart-periods)
           :pulse-position pulse-pos
@@ -1317,7 +1396,20 @@ with zero `settings.json' file writes."
       (set 'egaf-market-hover-open-overflow
            (not (null (egaf-untracked (egaf-get app :hover-open-overflow nil)))))
       (set 'egaf-market-scroll-wrap
-           (not (null (egaf-untracked (egaf-get app :scroll-wrap nil)))))
+           (egaf-market-api--normalize-scroll-wrap
+            (egaf-untracked (egaf-get app :scroll-wrap nil))))
+      (set 'egaf-market-float-persist
+           (not (null (egaf-untracked (egaf-get app :float-persist t)))))
+      (set 'egaf-market-sidebar-layout
+           (or (egaf-untracked (egaf-get app :sidebar-layout)) 'inherit))
+      (set 'egaf-market-auto-overlay
+           (when (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry) 'industry))
+      (set 'egaf-market-show-us-prepost
+           (not (null (egaf-untracked (egaf-get app :show-us-prepost nil)))))
+      (set 'egaf-market-show-cost-line
+           (not (null (egaf-untracked (egaf-get app :show-cost-line t)))))
+      (set 'egaf-market-screener-preview
+           (not (null (egaf-untracked (egaf-get app :screener-preview nil)))))
       (set 'egaf-market-chart-periods
            (egaf-market-api-normalize-chart-periods
             (or (egaf-untracked (egaf-get app :chart-periods))
@@ -1817,13 +1909,15 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
          (idx-bds (list '(:code "BK0500" :name "沪深300"  :kind "index" :change_pct 0.97 :leader "紫金矿业")
                         '(:code "BK0611" :name "上证50"   :kind "index" :change_pct 0.42 :leader "贵州茅台")
                         '(:code "BK0821" :name "MSCI中国" :kind "index" :change_pct 0.35 :leader "招商银行"))))
-    (list :schema 5
+    (list :schema 6
           :symbol sym
           :boards (append ind-bds reg-bds con-bds idx-bds)
           :industry_boards ind-bds
           :region_boards reg-bds
           :concept_boards con-bds
           :index_boards idx-bds
+          :leader_peer '(:symbol "sh600547" :code "600547" :name "山东黄金" :last 28.40 :change_pct 2.35)
+          :risk_hints (list '(:kind "earnings" :label "5日后年报" :detail "预约披露 2027-01-06"))
           :live_peers (list '(:symbol "sh600547" :code "600547" :name "山东黄金" :last 28.40 :change_pct 2.35)
                             '(:symbol "sh600489" :code "600489" :name "中金黄金" :last 14.82 :change_pct 1.92)
                             '(:symbol "sh603993" :code "603993" :name "洛阳钼业" :last 12.15 :change_pct 1.48))
@@ -1974,7 +2068,7 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
            '(:symbol "sh601857" :name "中国石油" :market "CN" :last 8.42 :prev_close 8.51 :open 8.50 :high 8.54 :low 8.38 :change -0.09 :change_pct -1.06 :speed_pct -0.15 :turnover_pct 0.42 :vol_ratio 0.91 :amplitude_pct 1.88 :pe_dyn 9.15 :float_cap 1362000000000 :total_cap 1541000000000 :main_inflow -86400000 :chg_5d -1.85 :chg_ytd 14.50 :industry "油气开采" :volume 98000000 :amount 825000000 :bid 8.41 :ask 8.42)
            '(:symbol "hk00700" :name "腾讯控股" :market "HK" :last 426.80 :prev_close 419.20 :open 421.00 :high 429.40 :low 420.00 :change 7.60 :change_pct 1.81 :speed_pct 0.18 :turnover_pct 0.36 :vol_ratio 1.14 :amplitude_pct 2.24 :pe_dyn 19.40 :total_cap 3960000000000 :chg_5d 3.80 :chg_ytd 42.10 :industry "互联网" :volume 18500000 :amount 7860000000 :bid 426.60 :ask 426.80)
            '(:symbol "hk01810" :name "小米集团-W" :market "HK" :last 32.65 :prev_close 31.80 :open 31.95 :high 32.90 :low 31.85 :change 0.85 :change_pct 2.67 :speed_pct 0.31 :turnover_pct 0.68 :vol_ratio 1.42 :amplitude_pct 3.30 :pe_dyn 28.50 :total_cap 818000000000 :chg_5d 7.20 :chg_ytd 96.40 :industry "消费电子" :volume 92000000 :amount 2980000000 :bid 32.60 :ask 32.65)
-           '(:symbol "yh_NVDA" :name "英伟达" :market "US" :last 141.83 :prev_close 140.81 :open 140.02 :high 143.57 :low 139.88 :change 1.02 :change_pct 0.72 :amplitude_pct 2.62 :pe_dyn 44.20 :total_cap 3470000000000 :industry "半导体" :volume 116820000 :amount 16620000000 :bid 141.81 :ask 141.84)
+           '(:symbol "yh_NVDA" :name "英伟达" :market "US" :last 141.83 :prev_close 140.81 :open 140.02 :high 143.57 :low 139.88 :change 1.02 :change_pct 0.72 :ext_session "pre" :ext_label "盘前" :ext_price 143.12 :ext_change 1.29 :ext_change_pct 0.91 :ext_time "08:42" :amplitude_pct 2.62 :pe_dyn 44.20 :total_cap 3470000000000 :industry "半导体" :volume 116820000 :amount 16620000000 :bid 141.81 :ask 141.84)
            '(:symbol "yh_AAPL" :name "苹果" :market "US" :last 258.40 :prev_close 255.10 :open 255.80 :high 259.20 :low 254.90 :change 3.30 :change_pct 1.29 :amplitude_pct 1.69 :pe_dyn 36.80 :total_cap 3890000000000 :industry "消费电子" :volume 41200000 :amount 10640000000 :bid 258.38 :ask 258.42)
            '(:symbol "hf_GC" :name "COMEX黄金" :market "FUT" :last 2654.20 :prev_close 2638.50 :open 2640.00 :high 2661.80 :low 2637.10 :change 15.70 :change_pct 0.60 :amplitude_pct 0.94 :industry "贵金属期货" :volume 142000 :amount nil :bid 2654.10 :ask 2654.30)))
          (universe (append watch
@@ -2015,6 +2109,7 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
      :watchlist_groups
      (list '(:id "core" :name "持仓" :symbols ("sh601899" "sh600030" "hk00700"))
            '(:id "global" :name "科技" :symbols ("hk00700" "hk01810" "yh_NVDA" "yh_AAPL")))
+     :pinned_top nil
      :alerts
      (list '(:id "AL101" :symbol "sh601899" :name "紫金矿业" :kind "price_above"
              :threshold 19.20 :enabled t :triggered nil :triggered_at "" :note "突破前高加仓"))
@@ -2512,10 +2607,32 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                 (req-per (or (plist-get params :period) (plist-get params :scale)))
                 (req-auc (and (not (memq (plist-get params :include_auction) '(nil :false)))
                               (egaf-market-api-cn-auction-capable-p req-sym req-per)))
+                (req-pp (and (not (memq (plist-get params :include_prepost) '(nil :false)))
+                             (egaf-market-api-us-prepost-capable-p req-sym req-per)))
                 (d (egaf-market-api--mock-dashboard req-sym req-per))
                 (kl (copy-sequence (plist-get d :kline)))
                 (req-days (or (plist-get params :days) 180)))
            (cond
+            (req-pp
+             (let* ((base (or (plist-get (plist-get kl :quote) :last) 141.83))
+                    (pp-bars
+                     (cl-loop for i from 0 below 192
+                              for mins = (+ 240 (* i 5))
+                              for hhmm = (format "%02d:%02d" (/ mins 60) (mod mins 60))
+                              for sess = (cond ((< mins 570) "pre")
+                                               ((>= mins 960) "post")
+                                               (t "regular"))
+                              for px = (+ base (* 1.6 (sin (* i 0.08))))
+                              collect (list :day hhmm
+                                            :full_time (concat "2026-12-30 " hhmm)
+                                            :session sess
+                                            :open px :close px
+                                            :high (+ px 0.18) :low (- px 0.18)
+                                            :avg (+ base (* 0.7 (sin (* i 0.05))))
+                                            :volume (if (equal sess "regular") 85000 12000)
+                                            :amount (* px 40000.0)))))
+               (setq kl (plist-put kl :include_prepost t)
+                     kl (plist-put kl :bars pp-bars))))
             (req-auc
              (let ((base (or (plist-get (plist-get kl :quote) :last) 18.0)))
                (setq kl (plist-put kl :bars
@@ -2538,6 +2655,24 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                   nil))
         ("review"
          (pcase (or (plist-get params :kind) "telegraph")
+           ("hotlist"
+            (let ((mkt (or (plist-get params :market) "cn")))
+              (funcall callback t
+                       (list :kind "hotlist" :market mkt :date "2026-12-30" :count 3
+                             :rows (pcase mkt
+                                     ("hk"
+                                      (list '(:rank 1 :rank_delta 2 :symbol "hk00700" :code "00700" :name "腾讯控股" :market "HK" :last 426.80 :change_pct 1.81 :turnover_pct 0.36 :amount_yi 78.6 :industry "互联网" :tag "港股热榜 #1")
+                                            '(:rank 2 :rank_delta 0 :symbol "hk01810" :code "01810" :name "小米集团-W" :market "HK" :last 32.65 :change_pct 2.67 :turnover_pct 0.68 :amount_yi 29.8 :industry "消费电子" :tag "港股热榜 #2")
+                                            '(:rank 3 :rank_delta -1 :symbol "hk09992" :code "09992" :name "泡泡玛特" :market "HK" :last 141.30 :change_pct -0.21 :turnover_pct 0.52 :amount_yi 12.9 :industry "潮玩消费" :tag "港股热榜 #3")))
+                                     ("us"
+                                      (list '(:rank 1 :rank_delta 1 :symbol "yh_NVDA" :code "NVDA" :name "英伟达" :market "US" :last 141.83 :change_pct 0.72 :turnover_pct 1.42 :amount_yi 166.2 :industry "半导体" :tag "美股热榜 #1")
+                                            '(:rank 2 :rank_delta 0 :symbol "yh_AAPL" :code "AAPL" :name "苹果" :market "US" :last 258.40 :change_pct 1.29 :turnover_pct 0.48 :amount_yi 106.4 :industry "消费电子" :tag "美股热榜 #2")
+                                            '(:rank 3 :rank_delta 3 :symbol "yh_PDD" :code "PDD" :name "拼多多" :market "US" :last 90.13 :change_pct 0.28 :turnover_pct 0.86 :amount_yi 6.86 :industry "跨境电商" :tag "美股热榜 #3")))
+                                     (_
+                                      (list '(:rank 1 :rank_delta 0 :symbol "sh601899" :code "601899" :name "紫金矿业" :market "CN" :last 17.86 :change_pct 3.12 :turnover_pct 2.16 :amount_yi 34.8 :industry "有色金属" :tag "人气急升 · 主力净流入")
+                                            '(:rank 2 :rank_delta 3 :symbol "sz002594" :code "002594" :name "比亚迪" :market "CN" :last 286.20 :change_pct 1.92 :turnover_pct 1.62 :amount_yi 52.6 :industry "汽车整车" :tag "人气飙升 +3")
+                                            '(:rank 3 :rank_delta -1 :symbol "sh600030" :code "600030" :name "中信证券" :market "CN" :last 29.45 :change_pct 1.90 :turnover_pct 1.84 :amount_yi 41.8 :industry "证券" :tag "券商龙头")))))
+                       nil)))
            ("limitup"
             (funcall callback t
                      (list :kind "limitup" :date "2026-12-25"
@@ -2600,29 +2735,125 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                                         '(:id "t3" :time "14:18:30" :date "2026-12-26" :title "COMEX黄金期货突破关键整数关口，贵金属板块走强" :body "避险买盘与央行购金预期持续支撑金价。" :important t :symbol "hf_GC" :related_symbols ("hf_GC") :related_entities ((:symbol "hf_GC" :name "COMEX黄金")) :source "东财7×24")))
                      nil))))
         ("watchlist_group_save"
-         (funcall callback t
-                  (list :groups (list (list :id (or (plist-get params :id) "grp_new")
-                                            :name (or (plist-get params :name) "新分组")
-                                            :symbols (if (plist-get params :symbol)
-                                                         (list (plist-get params :symbol))
-                                                       '("sh601899")))))
-                  nil))
+         (let* ((capp (egaf-market-client-app client))
+                (cur (or (and (egaf-live-p capp)
+                              (copy-sequence (egaf-untracked (egaf-get capp :watchlist-groups))))
+                         (plist-get (egaf-market-api--mock-dashboard) :watchlist_groups)))
+                (gid (plist-get params :id))
+                (gname (or (plist-get params :name) "新分组"))
+                (init-syms (cond
+                            ((plist-member params :symbols)
+                             (append (plist-get params :symbols) nil))
+                            ((plist-get params :symbol)
+                             (list (plist-get params :symbol)))
+                            (t nil)))
+                (found nil)
+                (next
+                 (mapcar (lambda (g)
+                           (if (and gid (equal (plist-get g :id) gid))
+                               (progn
+                                 (setq found t)
+                                 (list :id gid :name gname
+                                       :symbols (if (plist-member params :symbols)
+                                                    init-syms
+                                                  (plist-get g :symbols))))
+                             g))
+                         cur)))
+           (unless found
+             (setq next (append next
+                                (list (list :id (or gid (format "grp_%d" (1+ (length next))))
+                                            :name gname
+                                            :symbols init-syms)))))
+           (funcall callback t (list :groups next) nil)))
         ("watchlist_group_delete"
-         (funcall callback t '(:groups ((:id "core" :name "持仓" :symbols ("sh601899")))) nil))
+         (let* ((capp (egaf-market-client-app client))
+                (cur (or (and (egaf-live-p capp)
+                              (egaf-untracked (egaf-get capp :watchlist-groups)))
+                         (plist-get (egaf-market-api--mock-dashboard) :watchlist_groups)))
+                (gid (plist-get params :id))
+                (next (cl-remove-if (lambda (g) (equal (plist-get g :id) gid)) cur)))
+           (funcall callback t (list :groups next) nil)))
+        ("watchlist_group_reorder"
+         (let* ((capp (egaf-market-client-app client))
+                (cur (copy-sequence
+                      (or (and (egaf-live-p capp)
+                               (egaf-untracked (egaf-get capp :watchlist-groups)))
+                          (plist-get (egaf-market-api--mock-dashboard) :watchlist_groups))))
+                (gid (plist-get params :id))
+                (dir (or (plist-get params :dir) -1))
+                (idx (cl-position gid cur :test #'equal
+                                  :key (lambda (g) (plist-get g :id))))
+                (tidx (and idx (+ idx (if (< dir 0) -1 1)))))
+           (when (and idx tidx (>= tidx 0) (< tidx (length cur)))
+             (cl-rotatef (nth idx cur) (nth tidx cur)))
+           (funcall callback t (list :groups cur) nil)))
+        ("watchlist_group_set_symbols"
+         (let* ((capp (egaf-market-client-app client))
+                (cur (or (and (egaf-live-p capp)
+                              (egaf-untracked (egaf-get capp :watchlist-groups)))
+                         (plist-get (egaf-market-api--mock-dashboard) :watchlist_groups)))
+                (gid (plist-get params :group_id))
+                (syms (cl-delete-duplicates (append (plist-get params :symbols) nil)
+                                            :test #'equal :from-end t))
+                (mode (or (plist-get params :mode) "replace"))
+                (next
+                 (mapcar (lambda (g)
+                           (if (not (equal (plist-get g :id) gid))
+                               g
+                             (let ((old (plist-get g :symbols)))
+                               (list :id gid :name (plist-get g :name)
+                                     :symbols
+                                     (pcase mode
+                                       ("add" (cl-delete-duplicates (append old syms)
+                                                                    :test #'equal :from-end t))
+                                       ("remove" (cl-remove-if (lambda (s) (member s syms)) old))
+                                       (_ syms))))))
+                         cur)))
+           (funcall callback t (list :groups next) nil)))
         ("watchlist_group_toggle_sym"
-         (funcall callback t
-                  (list :added t
-                        :groups (list (list :id (or (plist-get params :group_id) "core")
-                                            :name "持仓"
-                                            :symbols (list (or (plist-get params :symbol) "sh601899")))))
-                  nil))
+         (let* ((capp (egaf-market-client-app client))
+                (cur (or (and (egaf-live-p capp)
+                              (egaf-untracked (egaf-get capp :watchlist-groups)))
+                         (plist-get (egaf-market-api--mock-dashboard) :watchlist_groups)))
+                (gid (or (plist-get params :group_id) "core"))
+                (sym (or (plist-get params :symbol) "sh601899"))
+                (added nil)
+                (next
+                 (mapcar (lambda (g)
+                           (if (not (equal (plist-get g :id) gid))
+                               g
+                             (let* ((old (plist-get g :symbols))
+                                    (has (member sym old)))
+                               (setq added (not has))
+                               (list :id gid :name (plist-get g :name)
+                                     :symbols (if has
+                                                  (remove sym old)
+                                                (append old (list sym)))))))
+                         cur)))
+           (funcall callback t (list :added added :groups next) nil)))
         ("watchlist_pin_top"
-         (let* ((d (egaf-market-api--mock-dashboard))
+         (let* ((capp (egaf-market-client-app client))
+                (d (egaf-market-api--mock-dashboard))
                 (sym (or (plist-get params :symbol) "hk00700"))
-                (wl (plist-get d :watchlist))
-                (hit (cl-find sym wl :test #'equal :key (lambda (r) (plist-get r :symbol))))
-                (rest (cl-remove sym wl :test #'equal :key (lambda (r) (plist-get r :symbol)))))
-           (funcall callback t (list :symbol sym :watchlist (if hit (cons hit rest) wl)) nil)))
+                (wl (or (and (egaf-live-p capp)
+                             (egaf-untracked (egaf-get capp :watchlist)))
+                        (plist-get d :watchlist)))
+                (cur-pins (and (egaf-live-p capp)
+                               (egaf-untracked (egaf-get capp :pinned-top))))
+                (was-pinned (member sym cur-pins))
+                (next-pins (if was-pinned
+                               (remove sym cur-pins)
+                             (cons sym (remove sym cur-pins))))
+                (pin-rows (cl-remove-if-not
+                           (lambda (r) (member (plist-get r :symbol) next-pins)) wl))
+                (rest-rows (cl-remove-if
+                            (lambda (r) (member (plist-get r :symbol) next-pins)) wl)))
+           (funcall callback t
+                    (list :symbol sym
+                          :pinned (not was-pinned)
+                          :pinned_top next-pins
+                          :watchlist (append pin-rows rest-rows))
+                    nil)))
         ("alert_add"
          (let ((it (list :id (format "AL%d" (random 90000))
                          :symbol (or (plist-get params :symbol) "sh601899")
@@ -3245,16 +3476,36 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
                          (lambda (a b)
                            (> (or (plist-get a :amount_yi) 0.0)
                               (or (plist-get b :amount_yi) 0.0)))))
-                  (t base-rows))))
+                  (t base-rows)))
+                (pct-bkt (plist-get params :pct_bucket))
+                (eff-rows
+                 (if (or (null pct-bkt) (string-empty-p pct-bkt))
+                     mkt-rows
+                   (cl-remove-if-not
+                    (lambda (r)
+                      (let ((p (float (or (plist-get r :change_pct) 0.0))))
+                        (pcase pct-bkt
+                          ("zt" (>= p 9.8))
+                          ("u5p" (>= p 5.0))
+                          ("u1_5" (and (>= p 1.0) (< p 5.0)))
+                          ("u0_1" (and (> p 0.001) (< p 1.0)))
+                          ("fl" (<= (abs p) 0.001))
+                          ("d0_1" (and (< p -0.001) (> p -1.0)))
+                          ("d1_5" (and (<= p -1.0) (> p -5.0)))
+                          ("d5p" (<= p -5.0))
+                          ("dt" (<= p -9.8))
+                          (_ t))))
+                    mkt-rows))))
            (funcall callback t
                     (append
                      (list :preset preset
                            :board_code bcode
                            :board_name bname
-                           :total (length mkt-rows)
-                           :rows mkt-rows)
+                           :pct_bucket pct-bkt
+                           :total (length eff-rows)
+                           :rows eff-rows)
                      (when (string-prefix-p "pat_" preset)
-                       (list :pattern_mode t :scanned_count 128 :strict_count (length mkt-rows))))
+                       (list :pattern_mode t :scanned_count 128 :strict_count (length eff-rows))))
                     nil)))
         ("breadth"
          (let ((d (egaf-market-api--mock-dashboard)))
@@ -3534,6 +3785,7 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
       ("rsi_oversold"   (format "RSI6 ≤ %g 超卖" (if (> th 0) th 25)))
       ("vol_breakout"   (format "放量 ≥ %g×VMA5" (if (> th 0) th 2.0)))
       ("limit_open"     "涨停炸板开板")
+      ("sector_surge"   (format "热门板块急拉 ≥ +%g%%" (if (> th 0) th 1.8)))
       (_                (format "现价 ≥ %g" th)))))
 
 (defun egaf-market-api--notify-triggered-alerts (app triggered-list)
@@ -3935,6 +4187,9 @@ Pass IMMEDIATE-P non-nil to bypass debounce."
                        (list :symbol eff-sym :period eff-per :adj eff-adj
                              :include_auction
                              (if (egaf-market-api-want-auction-p app eff-sym eff-per)
+                                 t :false)
+                             :include_prepost
+                             (if (egaf-market-api-want-us-prepost-p app eff-sym eff-per)
                                  t :false))
                        (lambda (ok data _err)
                          (when (and ok (egaf-live-p app))
@@ -4056,6 +4311,8 @@ workspace lists without overwriting active symbol, period, or K-line."
             (when-let* ((wl (plist-get data :watchlist)))
               (egaf-market-api--bg-stash
                client :watchlist (egaf-market-api--merge-active-quote-into-wl app wl)))
+            (when (plist-member data :pinned_top)
+              (egaf-market-api--bg-stash client :pinned-top (plist-get data :pinned_top)))
             (when (plist-member data :alerts)
               (egaf-market-api--bg-stash client :alerts (plist-get data :alerts)))
             (when-let* ((sec (plist-get data :sectors)))
@@ -4091,6 +4348,8 @@ workspace lists without overwriting active symbol, period, or K-line."
               (egaf-set app :watchlist next-wl)))
           (when (plist-member data :watchlist_groups)
             (egaf-set app :watchlist-groups (plist-get data :watchlist_groups)))
+          (when (plist-member data :pinned_top)
+            (egaf-set app :pinned-top (plist-get data :pinned_top)))
           (when (plist-member data :alerts)
             (egaf-set app :alerts (plist-get data :alerts)))
           (when (and (not eff-poll-p) (plist-get data :active_symbol))
@@ -5459,7 +5718,8 @@ Optional MAX-BARS sets candle window size (default `1200').
 Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
   (when (and (egaf-db-available-p)
              (not (eq egfx-default-backend 'mock))
-             (stringp symbol) (not (string-empty-p symbol)))
+             (stringp symbol) (not (string-empty-p symbol))
+             (not (egaf-market-api-want-us-prepost-p app symbol (or period "1D"))))
     (let* ((db-path (expand-file-name "market.sqlite" (egaf-market-api--state-dir)))
            (db (and (file-readable-p db-path) (egaf-db-open db-path :readonly t)))
            (sv (and (egaf-db-live-p db) (egaf-db-get-meta db "schema_version" 0))))
@@ -6064,6 +6324,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                          :include_auction
                          (if (egaf-market-api-want-auction-p app symbol eff-period)
                              t :false)
+                         :include_prepost
+                         (if (egaf-market-api-want-us-prepost-p app symbol eff-period)
+                             t :false)
                          :indicator_cfg ind-cfg)
                    (lambda (ok data err)
                      (when (and (egaf-live-p app)
@@ -6118,6 +6381,31 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                            (egaf-ui-notify app (format "行情暂未就绪: %s" err)
                                         :variant 'warning :placement 'top-center)))))))))))))))
 
+(defun egaf-market-api--maybe-auto-overlay (app sym brief-pl)
+  "Auto-overlay primary industry board from BRIEF-PL onto APP when configured."
+  (when (and (egaf-live-p app)
+             (equal (egaf-untracked (egaf-get app :selected-symbol)) sym)
+             (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry))
+    (let* ((bds (or (plist-get brief-pl :industry_boards)
+                    (cl-remove-if-not
+                     (lambda (b) (equal (plist-get b :kind) "industry"))
+                     (plist-get brief-pl :boards))))
+           (bd (cl-find-if
+                (lambda (b)
+                  (let ((c (plist-get b :code)))
+                    (and (stringp c) (string-match-p "\\`BK[0-9]+\\'" c))))
+                bds)))
+      (if bd
+          (let* ((bcode (plist-get bd :code))
+                 (ovl-sym (downcase bcode))
+                 (cur-ovl (egaf-untracked (egaf-get app :overlay-symbol))))
+            (when (and (not (equal cur-ovl ovl-sym))
+                       (or (null cur-ovl)
+                           (egaf-untracked (egaf-get app :overlay-auto-p))))
+              (egaf-market-api-load-overlay app ovl-sym (or (plist-get bd :name) bcode) t)))
+        (when (egaf-untracked (egaf-get app :overlay-auto-p))
+          (egaf-market-api-load-overlay app nil))))))
+
 (defun egaf-market-api-load-stock-brief (app &optional symbol)
   "Hydrate and refresh Eastmoney-style deep stock brief & intraday flow on APP."
   (when (egaf-live-p app)
@@ -6129,7 +6417,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
            (raw-cached (or (cdr mem-hit) (cdr sql-hit)))
            (cached-pl (and raw-cached
                            (egaf-market-api--strip-stale-session-brief sym raw-cached)))
-           (v2-p (>= (or (plist-get cached-pl :schema) 0) 5))
+           (v2-p (>= (or (plist-get cached-pl :schema) 0) 6))
            (fresh-p (and v2-p
                          (or (and mem-hit (< (- (float-time) (car mem-hit)) 25.0))
                              (car sql-hit))))
@@ -6142,6 +6430,8 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
           (unless (equal (plist-get (egaf-untracked (egaf-get app :stock-brief)) :symbol) sym)
             (egaf-set app :stock-brief nil)))
         (egaf-set app :brief-loading (and need-rpc-p (not (egaf-market-client-mock-p client)) t)))
+      (when (and cached-pl (equal (plist-get cached-pl :symbol) sym))
+        (egaf-market-api--maybe-auto-overlay app sym cached-pl))
       (when need-rpc-p
         (egaf-market-api-call
          client "stock_brief" (list :symbol sym)
@@ -6153,7 +6443,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                (egaf-set app :brief-loading nil)
                (when (and ok data)
                  (egaf-market-api--cache-put client (format "brief:%s" sym) data)
-                 (egaf-set app :stock-brief data))))))))))
+                 (egaf-set app :stock-brief data)))
+             (when (and ok data)
+               (egaf-market-api--maybe-auto-overlay app sym data)))))))))
 
 (defun egaf-market-api-load-f9 (app &optional symbol)
   "Fetch deep F9 company fundamentals, financials, and shareholders onto APP."
@@ -6198,6 +6490,29 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                    (egaf-ui-notify app (format "F9 资料暂未就绪: %s" err)
                                 :variant 'warning :placement 'top-center)))))))))))
 
+(defun egaf-market-api-refresh-screener-preview (app &optional symbol period)
+  "Load linked mini-chart K-line for Screener's selected SYMBOL on APP."
+  (when (egaf-live-p app)
+    (let* ((rows (plist-get (egaf-untracked (egaf-get app :scr-data)) :rows))
+           (sym (or symbol
+                    (egaf-untracked (egaf-get app :scr-selected-sym))
+                    (plist-get (car rows) :symbol)))
+           (per (or period
+                    (egaf-untracked (egaf-get app :scr-preview-period))
+                    "1D")))
+      (when (and (stringp sym) (not (string-empty-p sym)))
+        (egaf-batch
+          (egaf-set app :scr-selected-sym sym)
+          (egaf-set app :scr-preview-period per))
+        (when (egaf-untracked (egaf-get app :screener-preview))
+          (egaf-market-api-load-preview-kline
+           app sym per
+           (lambda (_ok data)
+             (when (and (egaf-live-p app)
+                        (equal (egaf-untracked (egaf-get app :scr-selected-sym)) sym)
+                        (equal (egaf-untracked (egaf-get app :scr-preview-period)) per))
+               (egaf-set app :scr-preview-kline data)))))))))
+
 (defun egaf-market-api-load-screener (app &optional overrides)
   "Fetch multi-factor Eastmoney screener / board constituents onto APP."
   (when (egaf-live-p app)
@@ -6210,6 +6525,12 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
            (bname (if (plist-member overrides :board_name)
                       (plist-get overrides :board_name)
                     (egaf-untracked (egaf-get app :scr-board-name))))
+           (pct-bkt (cond
+                     ((plist-member overrides :pct_bucket)
+                      (plist-get overrides :pct_bucket))
+                     ((plist-member overrides :preset)
+                      nil)
+                     (t (egaf-untracked (egaf-get app :scr-pct-bucket)))))
            (mcap (or (plist-get overrides :mcap)
                      (egaf-untracked (egaf-get app :scr-mcap)) "all"))
            (pe (or (plist-get overrides :pe)
@@ -6218,15 +6539,20 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                     (egaf-untracked (egaf-get app :scr-chg)) "all"))
            (turn (or (plist-get overrides :turn)
                      (egaf-untracked (egaf-get app :scr-turn)) "all"))
-           (ckey (format "scr3:%s:%s:%s:%s:%s:%s:%s"
-                         preset (or bcode "") (or bname "") mcap pe chg turn))
-           (ds-key (if (and (equal preset "cbond")
-                            (string-empty-p (or bcode ""))
-                            (string-empty-p (or bname "")))
-                       "scr2:cbond::::all:all:all:all"
-                     ckey))
+           (ckey (format "scr4:%s:%s:%s:%s:%s:%s:%s:%s"
+                         preset (or bcode "") (or bname "") (or pct-bkt "")
+                         mcap pe chg turn))
+           (ds-key (cond
+                    ((and (equal preset "cbond")
+                          (string-empty-p (or bcode ""))
+                          (string-empty-p (or bname "")))
+                     "scr2:cbond::::all:all:all:all")
+                    ((string-empty-p (or pct-bkt ""))
+                     (format "scr3:%s:%s:%s:%s:%s:%s:%s"
+                             preset (or bcode "") (or bname "") mcap pe chg turn))
+                    (t ckey)))
            (mem-hit (egaf-market-api--cache-get client ckey))
-           (sql-hit (unless mem-hit
+           (sql-hit (unless (or mem-hit (not (string-empty-p (or pct-bkt ""))))
                       (egaf-market-api--read-local-dataset ds-key 'cn-settled)))
            (hit (or mem-hit
                     (when sql-hit
@@ -6235,28 +6561,39 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
            (old-preset (or (egaf-untracked (egaf-get app :scr-preset)) "cn_inflow"))
            (old-bcode (or (egaf-untracked (egaf-get app :scr-board-code)) ""))
            (old-bname (or (egaf-untracked (egaf-get app :scr-board-name)) ""))
+           (old-bkt (or (egaf-untracked (egaf-get app :scr-pct-bucket)) ""))
            (old-data-preset (plist-get (egaf-untracked (egaf-get app :scr-data)) :preset))
            (scope-changed-p (or (not (equal preset old-preset))
                                 (and old-data-preset (not (equal preset old-data-preset)))
                                 (not (equal (or bcode "") old-bcode))
-                                (not (equal (or bname "") old-bname))))
+                                (not (equal (or bname "") old-bname))
+                                (not (equal (or pct-bkt "") old-bkt))))
            (gen (cl-incf (egaf-market-client-scr-gen client))))
       (egaf-batch
         (egaf-set app :last-interact-ts (float-time))
         (egaf-set app :scr-preset preset)
         (egaf-set app :scr-board-code bcode)
         (egaf-set app :scr-board-name bname)
+        (egaf-set app :scr-pct-bucket pct-bkt)
         (egaf-set app :scr-mcap mcap)
         (egaf-set app :scr-pe pe)
         (egaf-set app :scr-chg chg)
         (egaf-set app :scr-turn turn)
         (if hit
-            (progn
-              (egaf-set app :scr-data (cdr hit))
-              (egaf-set app :scr-loading nil))
+            (let* ((hdata (cdr hit))
+                   (hrows (plist-get hdata :rows))
+                   (cur-sel (egaf-untracked (egaf-get app :scr-selected-sym))))
+              (egaf-set app :scr-data hdata)
+              (egaf-set app :scr-loading nil)
+              (unless (and cur-sel
+                           (cl-find cur-sel hrows :test #'equal
+                                    :key (lambda (r) (plist-get r :symbol))))
+                (egaf-set app :scr-selected-sym (plist-get (car hrows) :symbol))))
           (when scope-changed-p
             (egaf-set app :scr-data nil))
           (egaf-set app :scr-loading t)))
+      (when hit
+        (egaf-market-api-refresh-screener-preview app))
       (ignore-errors (egaf-scroll-to app 'mkt-screener-scroll 0.0))
       (unless (and hit (< (- (float-time) (car hit)) 10.0))
         (egaf-market-api-call
@@ -6265,19 +6602,28 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                  (when (and (stringp bcode) (not (string-empty-p bcode)))
                    (list :board_code bcode))
                  (when (and (stringp bname) (not (string-empty-p bname)))
-                   (list :board_name bname)))
+                   (list :board_name bname))
+                 (when (and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
+                   (list :pct_bucket pct-bkt)))
          (lambda (ok data err)
            (when (and (egaf-live-p app)
                       (= gen (egaf-market-client-scr-gen client)))
              (egaf-batch
                (egaf-set app :scr-loading nil)
                (if ok
-                   (progn
+                   (let* ((rows (plist-get data :rows))
+                          (cur-sel (egaf-untracked (egaf-get app :scr-selected-sym))))
                      (egaf-market-api--cache-put client ckey data)
-                     (egaf-set app :scr-data data))
+                     (egaf-set app :scr-data data)
+                     (unless (and cur-sel
+                                  (cl-find cur-sel rows :test #'equal
+                                           :key (lambda (r) (plist-get r :symbol))))
+                       (egaf-set app :scr-selected-sym (plist-get (car rows) :symbol))))
                  (unless hit
                    (egaf-ui-notify app (format "选股列表暂未就绪: %s" err)
-                                :variant 'warning :placement 'top-center)))))))))))
+                                :variant 'warning :placement 'top-center))))
+             (when ok
+               (egaf-market-api-refresh-screener-preview app)))))))))
 
 (defun egaf-market-api-load-boards (app &optional kind)
   "Load Industry (`\"industry\"') or Concept (`\"concept\"') boards onto APP."
@@ -6647,21 +6993,26 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                          (egaf-set app :kline
                                    (plist-put (copy-sequence cur-kl) :exhausted t)))))))))))))))
 
-(defun egaf-market-api-load-overlay (app &optional overlay-sym overlay-label)
+(defun egaf-market-api-load-overlay (app &optional overlay-sym overlay-label auto-p)
   "Load or clear normalized comparison overlay K-lines for OVERLAY-SYM on APP."
   (when (egaf-live-p app)
     (if (or (null overlay-sym) (string-empty-p overlay-sym))
         (egaf-batch
           (egaf-set app :overlay-symbol nil)
           (egaf-set app :overlay-label nil)
-          (egaf-set app :overlay-kline nil))
+          (egaf-set app :overlay-kline nil)
+          (egaf-set app :overlay-auto-p nil))
       (let* ((client (egaf-untracked (egaf-get app :client)))
              (per (or (egaf-untracked (egaf-get app :period)) "1D"))
              (ind-cfg (egaf-market-api-indicator-cfg app))
+             (same-ovl-p (equal overlay-sym
+                                (egaf-untracked (egaf-get app :overlay-symbol))))
              (eff-lbl (or overlay-label
-                          (and (equal overlay-sym
-                                      (egaf-untracked (egaf-get app :overlay-symbol)))
+                          (and same-ovl-p
                                (egaf-untracked (egaf-get app :overlay-label)))))
+             (eff-auto (if same-ovl-p
+                           (or auto-p (egaf-untracked (egaf-get app :overlay-auto-p)))
+                         (not (null auto-p))))
              (ckey (egaf-market-api--kline-cache-key app overlay-sym per "qfq"))
              (mem-hit (egaf-market-api--cache-get client ckey))
              (sql-hit (unless mem-hit
@@ -6674,6 +7025,7 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
         (egaf-batch
           (egaf-set app :overlay-symbol overlay-sym)
           (egaf-set app :overlay-label eff-lbl)
+          (egaf-set app :overlay-auto-p eff-auto)
           (egaf-set app :overlay-kline (and hit (cdr hit))))
         (unless (and hit (< (- (float-time) (car hit)) (egaf-market-api--period-cache-ttl per)))
           (egaf-market-api-call
@@ -6766,17 +7118,33 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
                (egaf-market-api--cache-put client ckey data)
                (funcall put-cell data)))))))))
 
-(defun egaf-market-api-load-review (app &optional kind)
-  "Fetch `复盘/快讯' workspace data for KIND (`\"telegraph\"', `\"radar\"', etc.)."
+(defun egaf-market-api-load-hotlist (app &optional market)
+  "Fetch standalone Eastmoney/HK/US hotlist rows onto APP `:hotlist-rows'."
+  (when (egaf-live-p app)
+    (let* ((client (egaf-untracked (egaf-get app :client)))
+           (mkt (or market (egaf-untracked (egaf-get app :hotlist-market)) "cn")))
+      (egaf-market-api-call
+       client "review" (list :kind "hotlist" :market mkt)
+       (lambda (ok data _err)
+         (when (and ok data (egaf-live-p app))
+           (egaf-set app :hotlist-rows (plist-get data :rows))
+           (run-hook-with-args 'egaf-market-data-hook app)))))))
+
+(defun egaf-market-api-load-review (app &optional kind market)
+  "Fetch `复盘/快讯' workspace data for KIND (`\"telegraph\"', `\"hotlist\"', etc.)."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (eff-k (or kind
                       (symbol-name (or (egaf-untracked (egaf-get app :review-sub)) 'telegraph))))
+           (hmkt (or market (egaf-untracked (egaf-get app :hotlist-market)) "cn"))
            (rscope (or (egaf-untracked (egaf-get app :radar-scope)) "all"))
            (rcat (or (egaf-untracked (egaf-get app :radar-category)) "all"))
-           (ckey (if (equal eff-k "radar")
-                     (format "review:radar:%s:%s" rscope rcat)
-                   (format "review:%s" eff-k)))
+           (ckey (cond
+                  ((equal eff-k "radar")
+                   (format "review:radar:%s:%s" rscope rcat))
+                  ((equal eff-k "hotlist")
+                   (format "review:hotlist:%s" hmkt))
+                  (t (format "review:%s" eff-k))))
            (mem-hit (egaf-market-api--cache-get client ckey))
            (settled-kind-p (member eff-k '("limitup" "lhb" "margin" "capital" "calendar")))
            (sql-hit (unless mem-hit
@@ -6790,20 +7158,29 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
            (gen (cl-incf (egaf-market-client-rev-gen client))))
       (egaf-batch
         (egaf-set app :last-interact-ts (float-time))
+        (when (and (equal eff-k "hotlist") market)
+          (egaf-set app :hotlist-market hmkt))
         (if hit
             (progn
               (egaf-set app :review-data (plist-put (copy-sequence (cdr hit)) :kind eff-k))
+              (when (equal eff-k "hotlist")
+                (egaf-set app :hotlist-rows (plist-get (cdr hit) :rows)))
               (egaf-set app :review-loading nil))
-          (unless (equal (plist-get cur-rev :kind) eff-k)
+          (unless (and (equal (plist-get cur-rev :kind) eff-k)
+                       (or (not (equal eff-k "hotlist"))
+                           (equal (plist-get cur-rev :market) hmkt)))
             (egaf-set app :review-data nil))
           (egaf-set app :review-loading t)))
       (unless (and hit (< (- (float-time) (car hit)) (if (equal eff-k "radar") 5.0 12.0)))
         (egaf-market-api-call
          client "review"
-         (if (equal eff-k "radar")
-             (list :kind eff-k :scope rscope :category rcat
-                   :symbol (or (egaf-untracked (egaf-get app :selected-symbol)) ""))
-           (list :kind eff-k))
+         (cond
+          ((equal eff-k "radar")
+           (list :kind eff-k :scope rscope :category rcat
+                 :symbol (or (egaf-untracked (egaf-get app :selected-symbol)) "")))
+          ((equal eff-k "hotlist")
+           (list :kind eff-k :market hmkt))
+          (t (list :kind eff-k)))
          (lambda (ok data err)
            (when (and (egaf-live-p app)
                       (= gen (egaf-market-client-rev-gen client)))
@@ -6814,10 +7191,14 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
                      (egaf-market-api--cache-put client ckey tagged)
                      (egaf-set app :review-data tagged)
                      (when (equal eff-k "radar")
-                       (egaf-set app :radar-items (plist-get data :items))))
+                       (egaf-set app :radar-items (plist-get data :items)))
+                     (when (equal eff-k "hotlist")
+                       (egaf-set app :hotlist-rows (plist-get data :rows))))
                  (unless hit
                    (egaf-ui-notify app (format "复盘快讯暂未就绪: %s" err)
-                                :variant 'warning :placement 'top-center)))))))))))
+                                :variant 'warning :placement 'top-center))))
+             (when (and ok (member eff-k '("radar" "hotlist")))
+               (run-hook-with-args 'egaf-market-data-hook app)))))))))
 
 (defun egaf-market-api-open-announcement (app ann)
   "Fetch announcement body for ANN plist and open centered GPU modal on APP."
@@ -6861,15 +7242,22 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
                    (funcall show-doc (plist-get data :content) (plist-get data :pdf_url)))
                (funcall show-doc "" "")))))))))
 
-(defun egaf-market-api-group-save (app name &optional id symbol)
-  "Create or rename custom watchlist group NAME (optional ID, initial SYMBOL)."
+(defun egaf-market-api-pinned-top-p (app symbol)
+  "Return non-nil when SYMBOL is frozen at the top of APP's watchlist."
+  (and (egaf-live-p app)
+       (stringp symbol)
+       (not (null (member symbol (egaf-untracked (egaf-get app :pinned-top)))))))
+
+(defun egaf-market-api-group-save (app name &optional id symbol symbols on-done)
+  "Create or rename custom watchlist group NAME (optional ID, SYMBOL, SYMBOLS)."
   (when (and (egaf-live-p app) (stringp name) (not (string-empty-p (string-trim name))))
     (let ((client (egaf-untracked (egaf-get app :client))))
       (egaf-market-api-call
        client "watchlist_group_save"
        (append (list :name (string-trim name))
                (when id (list :id id))
-               (when symbol (list :symbol symbol)))
+               (when symbol (list :symbol symbol))
+               (when symbols (list :symbols (vconcat symbols))))
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
            (let ((grps (plist-get data :groups)))
@@ -6877,10 +7265,12 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
              (when-let* ((last-g (car (last grps))))
                (unless id
                  (egaf-set app :watch-filter (plist-get last-g :id))))
+             (when (functionp on-done) (funcall on-done grps))
+             (run-hook-with-args 'egaf-market-data-hook app)
              (egaf-ui-notify app (format "已保存自选分组: %s" (string-trim name))
                           :variant 'success :placement 'top-center))))))))
 
-(defun egaf-market-api-group-delete (app id)
+(defun egaf-market-api-group-delete (app id &optional on-done)
   "Delete custom watchlist group ID on APP."
   (when (and (egaf-live-p app) (stringp id))
     (let ((client (egaf-untracked (egaf-get app :client))))
@@ -6888,13 +7278,50 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
        client "watchlist_group_delete" (list :id id)
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
-           (egaf-batch
-             (egaf-set app :watchlist-groups (plist-get data :groups))
-             (when (equal (egaf-untracked (egaf-get app :watch-filter)) id)
-               (egaf-set app :watch-filter 'all)))
-           (egaf-ui-notify app "已删除自选分组" :variant 'info :placement 'top-center)))))))
+           (let ((grps (plist-get data :groups)))
+             (egaf-batch
+               (egaf-set app :watchlist-groups grps)
+               (when (equal (egaf-untracked (egaf-get app :watch-filter)) id)
+                 (egaf-set app :watch-filter 'all)))
+             (when (functionp on-done) (funcall on-done grps))
+             (run-hook-with-args 'egaf-market-data-hook app)
+             (egaf-ui-notify app "已删除自选分组" :variant 'info :placement 'top-center))))))))
 
-(defun egaf-market-api-group-toggle-sym (app group-id symbol)
+(defun egaf-market-api-group-reorder (app id dir &optional on-done)
+  "Move custom watchlist group ID by DIR (`-1' left/up or `1' right/down)."
+  (when (and (egaf-live-p app) (stringp id))
+    (let ((client (egaf-untracked (egaf-get app :client))))
+      (egaf-market-api-call
+       client "watchlist_group_reorder" (list :id id :dir (if (< dir 0) -1 1))
+       (lambda (ok data _err)
+         (when (and ok (egaf-live-p app))
+           (let ((grps (plist-get data :groups)))
+             (egaf-set app :watchlist-groups grps)
+             (when (functionp on-done) (funcall on-done grps))
+             (run-hook-with-args 'egaf-market-data-hook app))))))))
+
+(defun egaf-market-api-group-set-symbols (app group-id symbols &optional mode on-done)
+  "Batch update symbols in custom watchlist GROUP-ID (`replace', `add', `remove')."
+  (when (and (egaf-live-p app) (stringp group-id))
+    (let ((client (egaf-untracked (egaf-get app :client))))
+      (egaf-market-api-call
+       client "watchlist_group_set_symbols"
+       (list :group_id group-id
+             :symbols (vconcat (or symbols nil))
+             :mode (or mode "replace"))
+       (lambda (ok data _err)
+         (when (and ok (egaf-live-p app))
+           (let ((grps (plist-get data :groups)))
+             (egaf-batch
+               (egaf-set app :watchlist-groups grps)
+               (when-let* ((wl (plist-get data :watchlist)))
+                 (egaf-set app :watchlist wl)))
+             (when (functionp on-done) (funcall on-done grps))
+             (run-hook-with-args 'egaf-market-data-hook app)
+             (egaf-ui-notify app "✓ 已更新分组内自选成分"
+                             :variant 'success :placement 'top-center))))))))
+
+(defun egaf-market-api-group-toggle-sym (app group-id symbol &optional on-done)
   "Toggle membership of SYMBOL in custom watchlist GROUP-ID on APP."
   (when (and (egaf-live-p app) group-id symbol)
     (let ((client (egaf-untracked (egaf-get app :client))))
@@ -6903,21 +7330,33 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
        (list :group_id group-id :symbol symbol)
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
-           (egaf-set app :watchlist-groups (plist-get data :groups))
-           (egaf-ui-notify app (if (plist-get data :added) "已移入自选分组" "已从该分组移除")
-                        :variant 'info :placement 'top-center)))))))
+           (let ((grps (plist-get data :groups)))
+             (egaf-set app :watchlist-groups grps)
+             (when (functionp on-done) (funcall on-done grps))
+             (run-hook-with-args 'egaf-market-data-hook app)
+             (egaf-ui-notify app (if (plist-get data :added) "已移入自选分组" "已从该分组移除")
+                          :variant 'info :placement 'top-center))))))))
 
 (defun egaf-market-api-watchlist-pin-top (app symbol)
-  "Pin SYMBOL to the top of APP's watchlist."
+  "Toggle frozen pinned-top status of SYMBOL in APP's watchlist."
   (when (and (egaf-live-p app) symbol)
     (let ((client (egaf-untracked (egaf-get app :client))))
       (egaf-market-api-call
        client "watchlist_pin_top" (list :symbol symbol)
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
-           (when-let* ((wl (plist-get data :watchlist)))
-             (egaf-set app :watchlist wl))
-           (egaf-ui-notify app "已置顶至自选首位" :variant 'info :placement 'top-center)))))))
+           (egaf-batch
+             (when-let* ((wl (plist-get data :watchlist)))
+               (egaf-set app :watchlist wl))
+             (when (plist-member data :pinned_top)
+               (egaf-set app :pinned-top (plist-get data :pinned_top))))
+           (run-hook-with-args 'egaf-market-data-hook app)
+           (egaf-ui-notify app
+                           (if (or (not (plist-member data :pinned))
+                                   (plist-get data :pinned))
+                               "⊤ 已置顶并冻结在自选顶部"
+                             "已取消自选置顶")
+                           :variant 'info :placement 'top-center)))))))
 
 (defun egaf-market-api-alert-add (app symbol kind threshold &optional name note on-done cooldown-min)
   "Create live price, %chg, or technical alert on APP and persist to `alerts.json'."

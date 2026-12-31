@@ -7,6 +7,7 @@ import { enrichTechnicalIndicators } from './indicators.mjs';
 import { loadAlerts, saveAlerts } from './state-files.mjs';
 import { fetchQuotesMap } from './quotes.mjs';
 import { fetchKline } from './kline.mjs';
+import { fetchSectorsAndBreadth } from './research.mjs';
 
 export const ALERT_KINDS = [
   'price_above',
@@ -19,6 +20,7 @@ export const ALERT_KINDS = [
   'rsi_oversold',
   'vol_breakout',
   'limit_open',
+  'sector_surge',
 ];
 
 export const TECH_ALERT_KINDS = new Set([
@@ -30,8 +32,11 @@ export const TECH_ALERT_KINDS = new Set([
 ]);
 
 const lastTechEvalByDir = new Map();
+const lastSectorEvalByDir = new Map();
+const _sectorPctRing = new Map(); // boardCode -> [{ ts, pct }]
 
 export function defaultCooldownMin(kind) {
+  if (kind === 'sector_surge') return 20;
   if (TECH_ALERT_KINDS.has(kind) || kind === 'limit_open') return 30;
   return 0;
 }
@@ -49,6 +54,7 @@ export function formatAlertRuleLabel(a) {
     case 'rsi_oversold': return `RSI6 ≤ ${th ?? 25} 超卖`;
     case 'vol_breakout': return `放量 ≥ ${th ?? 2}×VMA5 突破`;
     case 'limit_open': return '涨停炸板开板';
+    case 'sector_surge': return `热门板块急拉 ≥ +${th || 1.8}% & 主力净流入`;
     default: return String(a?.kind || '预警');
   }
 }
@@ -93,7 +99,7 @@ export function evaluatePriceAlerts(stateDir, quotesMap) {
   const hhmmss = stamp.slice(11, 19);
 
   for (const a of alerts) {
-    if (TECH_ALERT_KINDS.has(a.kind)) continue;
+    if (TECH_ALERT_KINDS.has(a.kind) || a.kind === 'sector_surge') continue;
     if (!canTriggerAlert(a, nowMs)) continue;
     const q = quotesMap[a.symbol];
     if (!q || !Number.isFinite(q.last)) continue;
@@ -208,13 +214,77 @@ export async function evaluateAllAlerts(stateDir, quotesMap = null, { force = fa
   const newly = [...priceRes.newly_triggered];
 
   const nowMs = Date.now();
+  let dirty = false;
+  const stamp = nowStamp();
+  const hhmmss = stamp.slice(11, 19);
+
+  // Evaluate objective Sector Rapid Surge monitors (`sector_surge`, default off unless user enabled)
+  const sectorDue = alerts.filter((a) => a.kind === 'sector_surge' && canTriggerAlert(a, nowMs));
+  if (sectorDue.length > 0) {
+    const lastSecAt = lastSectorEvalByDir.get(stateDir) || 0;
+    if (force || nowMs - lastSecAt >= 20000) {
+      lastSectorEvalByDir.set(stateDir, nowMs);
+      try {
+        const sb = await fetchSectorsAndBreadth('industry', stateDir);
+        const sectors = Array.isArray(sb?.sectors) ? sb.sectors : [];
+        const candidates = [];
+        for (const s of sectors.slice(0, 30)) {
+          const code = String(s.code || s.name || '');
+          const pct = toNum(s.change_pct);
+          if (!code || pct === null) continue;
+          let ring = _sectorPctRing.get(code);
+          if (!ring) {
+            ring = [];
+            _sectorPctRing.set(code, ring);
+          }
+          if (!ring.length || nowMs - ring[ring.length - 1].ts >= 12000) {
+            ring.push({ ts: nowMs, pct });
+            while (ring.length > 36 && nowMs - ring[0].ts > 360000) ring.shift();
+          }
+          let ref = ring[0];
+          for (let i = ring.length - 1; i >= 0; i--) {
+            if (nowMs - ring[i].ts >= 240000) {
+              ref = ring[i];
+              break;
+            }
+          }
+          const delta5m = ref && nowMs - ref.ts >= 30000 ? roundN(pct - ref.pct, 2) : null;
+          candidates.push({ ...s, delta5m });
+        }
+        for (const a of sectorDue) {
+          const th = toNum(a.threshold, 1.8) || 1.8;
+          const hitSec = candidates.find(
+            (c) =>
+              (c.inflow_yi == null || c.inflow_yi > 0) &&
+              ((c.delta5m !== null && c.delta5m >= th) ||
+               (c.delta5m === null && force && c.change_pct >= Math.max(2.5, roundN(th * 1.4, 2))))
+          );
+          if (hitSec) {
+            if (hitSec.leader_symbol) a.symbol = hitSec.leader_symbol;
+            a.name = `${hitSec.name}板块`;
+            const inflowPart = hitSec.inflow_yi != null ? `，主力净流入 +${hitSec.inflow_yi}亿` : '';
+            const leaderPart = hitSec.leader ? ` · 领涨：${hitSec.leader}` : '';
+            const msg =
+              hitSec.delta5m !== null
+                ? `${hitSec.name}板块 5分钟急拉 +${hitSec.delta5m}% (当日 +${hitSec.change_pct}%)${inflowPart}${leaderPart}`
+                : `${hitSec.name}板块强势拉升 +${hitSec.change_pct}%${inflowPart}${leaderPart}`;
+            newly.push(recordTrigger(stateDir, a, hitSec.change_pct, msg, nowMs, hhmmss, stamp));
+            dirty = true;
+          }
+        }
+      } catch { /* ignore transient sector fetch failure */ }
+    }
+  }
+
   const techDue = alerts.filter((a) => TECH_ALERT_KINDS.has(a.kind) && canTriggerAlert(a, nowMs));
   if (!techDue.length) {
+    if (dirty) saveAlerts(stateDir, alerts);
     return { alerts, newly_triggered: newly };
   }
 
   const lastAt = lastTechEvalByDir.get(stateDir) || 0;
   if (!force && nowMs - lastAt < 25000) {
+    if (dirty) saveAlerts(stateDir, alerts);
     return { alerts, newly_triggered: newly };
   }
   lastTechEvalByDir.set(stateDir, nowMs);
@@ -235,9 +305,6 @@ export async function evaluateAllAlerts(stateDir, quotesMap = null, { force = fa
     })
   );
 
-  let dirty = false;
-  const stamp = nowStamp();
-  const hhmmss = stamp.slice(11, 19);
   for (const a of techDue) {
     const bars = barsBySym.get(a.symbol);
     if (!bars) continue;

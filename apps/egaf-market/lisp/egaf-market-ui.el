@@ -109,87 +109,81 @@
          :body (when ticket-drawer
                  (egaf-market-ui--render-order-ticket app st t)))))))
 
-(defun egaf-market--render-sidebar (app st _vw _vh)
-  "Render compact ~36-col docked market watchlist & sparkline strip."
-  (let* ((bms (seq-take (egaf-get app :benchmarks) 4))
+(defun egaf-market--render-sidebar (app st vw vh)
+  "Render modular docked market companion sidebar sharing float's module tree."
+  (let* ((main (or (egaf-app-find 'egaf-market) app))
+         (eff-vw (float (or vw 288.0)))
+         (eff-vh (float (or vh 640.0)))
          (nfont (egaf-market-ui--num-font st))
-         (kl (egaf-get app :kline))
-         (all-bars (or (egaf-get app :kline-bars) (plist-get kl :bars)))
-         (bars (seq-take (last all-bars 32) 32))
-         (closes (mapcar (lambda (b) (or (plist-get b :close) 0.0)) bars))
-         (q (or (egaf-get app :live-quote) (plist-get kl :quote)))
-         (pct (or (plist-get q :change_pct) 0.0))
-         (dcol (egaf-market-ui--delta-color app st pct)))
+         (up-col (egaf-market-ui--up-color app st))
+         (dn-col (egaf-market-ui--down-color app st))
+         (sb-lay (egaf-get app :sidebar-layout 'inherit))
+         (raw-lay (if (eq sb-lay 'inherit)
+                      (or (egaf-get app :float-layout)
+                          egaf-market-float-layout
+                          '(indices hero watchlist))
+                    sb-lay))
+         (norm-tree (egaf-market-ui--normalize-float-layout raw-lay))
+         (act-mods (egaf-market-ui--float-layout-modules norm-tree))
+         (bms (seq-take (egaf-get app :benchmarks) (if (>= eff-vw 280.0) 2 1)))
+         (ctx (list :app main
+                    :fapp app
+                    :st st
+                    :nfont nfont
+                    :up-col up-col
+                    :dn-col dn-col
+                    :in-sidebar t
+                    :module-count (length act-mods))))
     (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
                  :on-pointer-move (lambda (ev)
-                                    (egaf-market-ui-check-pointer-modifiers app ev))
+                                    (egaf-market-ui-check-pointer-modifiers main ev))
                  :on-hover (lambda (ev)
                              (when (eq (plist-get ev :type) 'hover-leave)
-                               (egaf-market-ui-check-pointer-modifiers app ev)))
-      (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 1.0 :width 'fill
-                 :bg (egaf-style-get st :border-subtle)
-                 :border-bottom (list 1.0 (egaf-style-get st :border))
-        (mapcar
-         (lambda (bm)
-           (let ((c (egaf-market-ui--delta-color app st (plist-get bm :change_pct))))
-             (egaf-vstack :padding '(6 8) :gap 1.0 :cursor 'hand
-                          :bg (egaf-style-get st :surface)
-                          :on-click (lambda (_e)
-                                      (egaf-market-api-select-symbol app (plist-get bm :symbol)))
-               (egaf-text (replace-regexp-in-string "指数\\'" "" (or (plist-get bm :name) ""))
-                          :size 10.0 :color (egaf-style-get st :text-muted))
-               (egaf-hstack :width 'fill :justify 'between :align 'center
-                 (egaf-text (egaf-market-ui--fmt-price (plist-get bm :last))
-                            :size 11.0 :font nfont :weight 'bold :color c)
-                 (egaf-text (egaf-market-ui--fmt-pct (plist-get bm :change_pct))
-                            :size 10.0 :font nfont :color c)))))
-         bms))
-      (when (>= (length closes) 2)
-        (egaf-ui-chart
-         :key 'sb-spark :height 96.0
-         :title (or (plist-get q :name) (plist-get kl :name) "")
-         :right-label (format "%s (%s)"
-                              (egaf-market-ui--fmt-price (plist-get q :last))
-                              (egaf-market-ui--fmt-pct pct))
-         :format-y #'egaf-market-ui--fmt-price
-         :series `((:label "" :values ,closes :color ,dcol :fill-alpha 0.14))))
-      (egaf-ui-data-table
-       :key 'sb-watch :id 'mkt-sb-table :scroll-id 'mkt-sb-scroll
-       :flex 1.0 :row-height 28.0 :row-id :symbol :bind :selected-symbol
-       :rows (egaf-get app :watchlist)
-       :empty-title "暂无自选标的"
-       :on-select (lambda (r _id _idx)
-                    (let ((sym (plist-get r :symbol)))
-                      (egaf-market-ui-commit-shift-preview app)
-                      (egaf-market-api-select-symbol app sym)
-                      (when-let* ((main (egaf-app-find 'egaf-market)))
-                        (unless (eq main app)
-                          (egaf-market-ui-commit-shift-preview main)
-                          (egaf-market-api-select-symbol main sym)))))
-       :on-row-hover
-       (lambda (r _id _idx entered-p &optional ev)
-         (let ((sym (plist-get r :symbol)))
-           (egaf-market-ui-handle-item-hover
-            app sym entered-p ev
-            (list :allow-unshifted t
-                  :on-select-fn
-                  (lambda (s)
-                    (egaf-market-api-select-symbol app s)
-                    (when-let* ((main (egaf-app-find 'egaf-market)))
-                      (unless (eq main app)
-                        (egaf-market-api-select-symbol main s))))))))
-       :columns
-       `((:key :name :title "自选" :width (:minmax 74.0 (:fr 1)))
-         (:key :last :title "现价" :width 58.0 :align right :mono t
-          :format ,(lambda (v _r) (egaf-market-ui--fmt-price v)))
-         (:key :change_pct :title "涨跌" :width 58.0 :align right :mono t
-          :format ,(lambda (v _r) (egaf-market-ui--fmt-pct v))
-          :color ,(lambda (v _r _s) (egaf-market-ui--delta-color app st v)))))
+                               (egaf-market-ui-check-pointer-modifiers main ev)))
+      (egaf-hstack :width 'fill :height 30.0 :padding '(0 8) :gap 6.0
+                   :justify 'between :align 'center :flex-shrink 0.0
+                   :bg (egaf-style-get st :surface-chrome)
+                   :border-bottom (list 1.0 (egaf-style-get st :border))
+        (egaf-hstack :gap 6.0 :align 'center :overflow 'hidden
+          (if bms
+              (mapcar
+               (lambda (bm)
+                 (let ((bcol (egaf-market-ui--delta-color app st (plist-get bm :change_pct)))
+                       (bsym (plist-get bm :symbol)))
+                   (egaf-hstack :gap 3.0 :align 'center :cursor 'hand
+                                :on-click (lambda (_e)
+                                            (egaf-market-api-select-symbol main bsym))
+                     (egaf-text (replace-regexp-in-string
+                                 "指数\\'" "" (or (plist-get bm :name) ""))
+                                :size 10.0 :color (egaf-style-get st :text-secondary)
+                                :ellipsis nil)
+                     (egaf-text (egaf-market-ui--fmt-pct (plist-get bm :change_pct))
+                                :size 10.0 :font nfont :weight 'bold :color bcol
+                                :ellipsis nil))))
+               bms)
+            (egaf-text "侧栏看盘" :size 11.0 :weight 'bold
+                       :color (egaf-style-get st :text))))
+        (egaf-hstack :gap 4.0 :align 'center :flex-shrink 0.0
+          (egaf-market-ui--chip
+           "模块 ▾" :id 'mkt-sb-modules-btn :st st
+           :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 9.8
+           :tooltip "自由增减侧边栏看盘模块（走势 / 自选 / 人气榜 / 异动 / 涨跌分布 / 持仓）"
+           :on-click (lambda (ev)
+                       (egaf-market-ui--float-open-modules-menu main app ev t)))
+          (egaf-market-ui--chip
+           "主台 ›" :id 'mkt-sb-open-main :st st
+           :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 9.8
+           :tooltip "打开完整看盘工作台"
+           :on-click (lambda (_e)
+                       (egaf-market-ui-set-view-mode 'workstation main)))))
+      (egaf-market-ui--render-float-tree norm-tree ctx eff-vw (- eff-vh 54.0))
       (egaf-ui-statusbar
-       :left (egaf-text (format "自选 %d" (length (egaf-get app :watchlist)))
-                        :size 10.5 :color (egaf-style-get st :text-muted))
+       :left (egaf-text (format "自选 %d · %d模块"
+                                (length (egaf-get app :watchlist))
+                                (length act-mods))
+                        :size 10.2 :color (egaf-style-get st :text-muted))
        :right (egaf-text (or (egaf-get app :updated-at) "—")
-                         :size 10.5 :font nfont
+                         :size 10.2 :font nfont
                          :color (egaf-style-get st :text-muted))))))
 
 

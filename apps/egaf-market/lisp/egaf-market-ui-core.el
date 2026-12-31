@@ -861,18 +861,58 @@ automatically positioned left or right of X inside bounds W x H."
 
 ;;;; Unified Keyboard List Navigation (`j' / `k' / `RET')
 
+(defvar egaf-market-ui--hovered-bar-ymd nil
+  "Zero-overhead `(APP . YYYY-MM-DD)' cell tracking hovered daily K-line bar.")
+
+(declare-function egaf-market-ui-open-hist-intraday-modal "egaf-market-ui-modals"
+                  (app symbol date-ymd))
+(declare-function egaf-market-ui-open-group-manager "egaf-market-ui-modals"
+                  (app &optional initial-group-id))
+
+(defun egaf-market-ui-open-in-terminal-with-queue (app symbol &optional title-or-rows rows-or-title)
+  "Open SYMBOL in `看盘' terminal and attach contextual browse queue."
+  (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
+    (let* ((title (if (stringp title-or-rows)
+                      title-or-rows
+                    (and (stringp rows-or-title) rows-or-title)))
+           (rows (if (stringp title-or-rows)
+                     rows-or-title
+                   title-or-rows))
+           (clean-rows
+            (and (listp rows)
+                 (cl-remove-if-not
+                  (lambda (r)
+                    (let ((s (and (listp r) (plist-get r :symbol))))
+                      (and (stringp s) (not (string-empty-p s)))))
+                  rows))))
+      (egaf-batch
+        (when (and title (>= (length clean-rows) 2))
+          (egaf-set app :browse-queue
+                    (list :title title :rows clean-rows)))
+        (egaf-set app :tab 'terminal))
+      (egaf-market-api-select-symbol app symbol))))
+
 (defun egaf-market-ui--active-table-rows-and-key (app)
   "Return `(ROWS KEY-SPEC SEL-STATE-KEY SCROLL-ID ROW-H)' for active workspace."
   (let ((tab (egaf-untracked (egaf-get app :tab 'terminal))))
     (pcase tab
       ('terminal
-       (list (egaf-untracked (egaf-get app :watchlist)) :symbol :selected-symbol 'mkt-watch-scroll 35.0))
+       (let* ((bq (egaf-untracked (egaf-get app :browse-queue)))
+              (qrows (and (consp bq) (plist-get bq :rows))))
+         (list (or (and (consp qrows) qrows)
+                   (egaf-untracked (egaf-get app :watchlist)))
+               :symbol :selected-symbol 'mkt-watch-scroll 35.0)))
       ('screener
        (list (plist-get (egaf-untracked (egaf-get app :scr-data)) :rows) :symbol :scr-selected-sym 'mkt-screener-scroll 31.0))
       ('boards
        (list (egaf-untracked (egaf-get app :sectors)) :code :board-selected-code 'mkt-sectors-scroll 30.0))
       ('options
        (list (plist-get (egaf-untracked (egaf-get app :opt-chain)) :rows) :strike :opt-selected-strike 'mkt-options-scroll 29.0))
+      ('review
+       (let ((rsub (egaf-untracked (egaf-get app :review-sub 'telegraph)))
+             (rdata (egaf-untracked (egaf-get app :review-data))))
+         (when (memq rsub '(hotlist limitup lhb calendar))
+           (list (plist-get rdata :rows) :symbol :review-selected-sym 'mkt-review-scroll 31.0))))
       ('paper
        (if (eq (egaf-untracked (egaf-get app :paper-mode 'real)) 'real)
            (list (plist-get (egaf-untracked (egaf-get app :real-holdings)) :items) :symbol :real-selected-sym 'mkt-real-holdings-scroll 33.0)
@@ -1051,7 +1091,8 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
                                         (not (assq :modal (egaf-app-overlays app))))
                                (egaf-market-ui-open-hover-preview-card
                                 app symbol anc plc rpl))))))))
-               ((and hov-mode
+               ((and (eq hov-mode t)
+                     (eq allow-unshifted t)
                      (not (equal symbol (egaf-untracked (egaf-get app :selected-symbol)))))
                 (egaf-market-ui-cancel-hover-select)
                 (setq egaf-market-ui--hover-select-target (cons app symbol)
@@ -1097,8 +1138,11 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
            (egaf-market-api-select-symbol app sym)
            (egaf-market-ui-open-ai app "stock" t t)))
        ,@(when in-wl
-           `((,(format "▲ 置顶 %s 到自选首位" nm)
-              ,(lambda (_e) (egaf-market-api-watchlist-pin-top app sym)))))
+           (let ((top-p (egaf-market-api-pinned-top-p app sym)))
+             `((,(if top-p
+                     (format "✓ 取消置顶 %s" nm)
+                   (format "⊤ 置顶 %s 到自选顶部 (排序冻结)" nm))
+                ,(lambda (_e) (egaf-market-api-watchlist-pin-top app sym))))))
        (,(format "%s底栏盯盘 (%s)"
                  (if (member sym (egaf-untracked (egaf-get app :pinned-symbols)))
                      "✓ 取消钉选"
@@ -1155,6 +1199,12 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
                         (lambda (_e)
                           (egaf-market-api-group-toggle-sym app gid sym)))))
               groups)))
+     (when (fboundp 'egaf-market-ui-open-group-manager)
+       `(("⊞ 管理自选分组与批量移入…"
+          ,(lambda (_e)
+             (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+               (egaf-market-ui-close-hover-preview-card app t))
+             (egaf-market-ui-open-group-manager app)))))
      `(separator
        (,(if in-wl "从自选列表移除" "+ 加入自选列表")
         ,(lambda (_e) (egaf-market-ui-toggle-watchlist app sym))
@@ -1176,7 +1226,9 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
     (dolist (bd ind-bds)
       (let ((bc (string-trim (or (plist-get bd :code) "")))
             (bn (string-trim (or (plist-get bd :name) "")))
-            (lv (or (plist-get bd :level) "所属行业")))
+            (lv (or (plist-get bd :level_label)
+                    (and (stringp (plist-get bd :level)) (plist-get bd :level))
+                    "所属行业")))
         (when (and (string-match-p "\\`[Bb][Kk][0-9]\\{4\\}\\'" bc)
                    (not (string-empty-p bn))
                    (not (gethash (downcase bc) seen-codes)))
@@ -1186,6 +1238,16 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
             (push (list (format "叠加%s：%s (%s)" lv blbl (upcase bc))
                         (lambda (_e) (egaf-market-api-load-overlay app bkey blbl)))
                   board-items)))))
+    (when-let* ((leader (plist-get br :leader_peer))
+                (lsym (plist-get leader :symbol))
+                (lnm (or (plist-get leader :name) lsym)))
+      (when (and (stringp lsym) (not (string-empty-p lsym))
+                 (not (equal lsym (or sym (egaf-untracked (egaf-get app :selected-symbol))))))
+        (let ((lpct (plist-get leader :change_pct)))
+          (push (list (format "叠加同板块领涨：%s (%s)"
+                              lnm (egaf-market-ui--fmt-pct lpct))
+                      (lambda (_e) (egaf-market-api-load-overlay app lsym lnm)))
+                board-items))))
     (when (null board-items)
       (let* ((f5-bc (string-trim (or (plist-get f5 :industry_code) "")))
              (f5-bn (string-trim (or (plist-get f5 :industry) "")))
@@ -1225,7 +1287,22 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
           :icon close :danger t)
          separator))
      (when board-items
-       (append board-items '(separator)))
+       (append board-items
+               `((,(format "%s切股时自动叠加所属行业"
+                           (if (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry)
+                               "✓ " "  "))
+                  ,(lambda (_e)
+                     (let ((nxt (unless (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry)
+                                  'industry)))
+                       (egaf-set app :auto-overlay nxt)
+                       (egaf-market-api-save-settings app)
+                       (if nxt
+                           (egaf-market-api--maybe-auto-overlay
+                            app (egaf-untracked (egaf-get app :selected-symbol))
+                            (egaf-untracked (egaf-get app :stock-brief)))
+                         (when (egaf-untracked (egaf-get app :overlay-auto-p))
+                           (egaf-market-api-load-overlay app nil))))))
+                 separator)))
      `(("叠加 沪深300 (000300.SH)"
         ,(lambda (_e) (egaf-market-api-load-overlay app "sh000300" "沪深300")))
        ("叠加 上证指数 (000001.SH)"
@@ -1281,9 +1358,15 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
            (row (nth nxt rows))
            (rid (and row (plist-get row id-key))))
       (when rid
-        (if (eq sel-key :selected-symbol)
-            (egaf-market-api-select-symbol app rid)
-          (egaf-set app sel-key rid))
+        (cond
+         ((eq sel-key :selected-symbol)
+          (egaf-market-api-select-symbol app rid))
+         ((eq sel-key :scr-selected-sym)
+          (egaf-set app sel-key rid)
+          (when (egaf-untracked (egaf-get app :screener-preview))
+            (egaf-market-api-refresh-screener-preview app rid)))
+         (t
+          (egaf-set app sel-key rid)))
         (ignore-errors
           (egaf-scroll-into-view app scroll-id nxt row-h))))))
 
@@ -1292,12 +1375,42 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
   (let ((tab (egaf-untracked (egaf-get app :tab 'terminal))))
     (pcase tab
       ('terminal
-       (egaf-market-ui-switch-tab app 'f9))
+       (let ((per (egaf-untracked (egaf-get app :period "1D")))
+             (hymd (or (and (eq (car-safe egaf-market-ui--hovered-bar-ymd) app)
+                            (cdr egaf-market-ui--hovered-bar-ymd))
+                       (egaf-untracked (egaf-get app :chart-hover-ymd))))
+             (sym (egaf-untracked (egaf-get app :selected-symbol))))
+         (if (and (not (member per '("1d" "5d")))
+                  (stringp hymd)
+                  (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" hymd)
+                  (fboundp 'egaf-market-ui-open-hist-intraday-modal))
+             (egaf-market-ui-open-hist-intraday-modal app sym hymd)
+           (egaf-market-ui-switch-tab app 'f9))))
       ('screener
-       (when-let* ((sym (or (egaf-untracked (egaf-get app :scr-selected-sym))
-                            (plist-get (car (plist-get (egaf-untracked (egaf-get app :scr-data)) :rows)) :symbol))))
-         (egaf-set app :tab 'terminal)
-         (egaf-market-api-select-symbol app sym)))
+       (let* ((sdata (egaf-untracked (egaf-get app :scr-data)))
+              (rows (plist-get sdata :rows))
+              (sym (or (egaf-untracked (egaf-get app :scr-selected-sym))
+                       (plist-get (car rows) :symbol)))
+              (bname (egaf-untracked (egaf-get app :scr-board-name)))
+              (preset (egaf-untracked (egaf-get app :scr-preset "cn_inflow")))
+              (qtitle (cond ((and (stringp bname) (not (string-empty-p bname)))
+                             (format "板块:%s" bname))
+                            ((equal preset "all_cn") "全部A股")
+                            (t "选股结果"))))
+         (when sym
+           (egaf-market-ui-open-in-terminal-with-queue app sym qtitle rows))))
+      ('review
+       (let* ((rsub (egaf-untracked (egaf-get app :review-sub 'telegraph)))
+              (rows (plist-get (egaf-untracked (egaf-get app :review-data)) :rows))
+              (sym (or (egaf-untracked (egaf-get app :review-selected-sym))
+                       (plist-get (car rows) :symbol)))
+              (qtitle (pcase rsub
+                        ('hotlist "人气热榜")
+                        ('limitup "涨停复盘")
+                        ('lhb "龙虎榜")
+                        (_ "复盘列表"))))
+         (when sym
+           (egaf-market-ui-open-in-terminal-with-queue app sym qtitle rows))))
       ('boards
        (when-let* ((bcode (egaf-untracked (egaf-get app :board-selected-code)))
                    (sec (cl-find bcode (egaf-untracked (egaf-get app :sectors))

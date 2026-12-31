@@ -447,6 +447,8 @@ async function fetchTencentUsBatch(symbols) {
   if (!qList.length) return {};
   const txt = await fetchText(`https://qt.gtimg.cn/q=${qList.join(',')}`, { encoding: 'gb18030' });
   const out = {};
+  const usEquityCodes = [];
+  const gbToSym = new Map();
   for (const rawLine of txt.split(';')) {
     const line = rawLine.trim();
     if (!line.startsWith('v_')) continue;
@@ -470,6 +472,8 @@ async function fetchTencentUsBatch(symbols) {
       open: posNum(f[5]),
       high: posNum(f[33]),
       low: posNum(f[34]),
+      high_52w: posNum(f[48]),
+      low_52w: posNum(f[49]),
       change: toNum(f[31], 0),
       change_pct: toNum(f[32], 0),
       volume: toNum(f[6], 0),
@@ -481,6 +485,52 @@ async function fetchTencentUsBatch(symbols) {
       trade_date: normalizeTradeDateYmd((f[30] || '').split(' ')[0]),
       time: (f[30] || '').split(' ')[1] || '',
     };
+    if (/^[A-Z.]{1,8}$/.test(rawTicker) && !rawTicker.startsWith('^')) {
+      const gbc = `gb_${rawTicker.toLowerCase().replace('.', '$')}`;
+      gbToSym.set(gbc, sym);
+      usEquityCodes.push(gbc);
+    }
+  }
+  // Attach live US Pre-Market / After-Hours quote (`ext_session`, `ext_price`, `ext_change_pct`)
+  // in a single 35ms Sina `gb_*` batch request so `看盘` header & F5 show extended-hours pricing!
+  if (usEquityCodes.length > 0) {
+    try {
+      const gbTxt = await fetchText(`https://hq.sinajs.cn/list=${usEquityCodes.join(',')}`, {
+        headers: SINA_HEADERS,
+        encoding: 'gb18030',
+        timeoutMs: 1800,
+        retries: 0,
+      });
+      const re = /var hq_str_([^=]+)="([^"]*)";/g;
+      let m;
+      while ((m = re.exec(gbTxt)) !== null) {
+        const sym = gbToSym.get(m[1]);
+        const q = sym ? out[sym] : null;
+        if (!q || !m[2]) continue;
+        const sf = m[2].split(',');
+        const extPx = posNum(sf[21]);
+        const extPct = toNum(sf[22]);
+        const extChg = toNum(sf[23]);
+        const extTs = String(sf[24] || '').trim();
+        const hi52 = posNum(sf[8]);
+        const lo52 = posNum(sf[9]);
+        if (hi52 && !q.high_52w) q.high_52w = hi52;
+        if (lo52 && !q.low_52w) q.low_52w = lo52;
+        if (extPx && extPx > 0 && extTs) {
+          const isPre = /\b0?[4-8]:\d{2}AM\b|\b0?9:[0-2]\dAM\b/i.test(extTs);
+          const isPost = /\b0?[4-7]:\d{2}PM\b|\b0?8:00PM\b/i.test(extTs);
+          if (isPre || isPost) {
+            q.ext_session = isPre ? 'pre' : 'post';
+            q.ext_label = isPre ? '盘前' : '盘后';
+            q.ext_price = extPx;
+            q.ext_change = extChg ?? roundN(extPx - (q.last || extPx), 4);
+            q.ext_change_pct = extPct ?? (q.last > 0 ? roundN(((extPx - q.last) / q.last) * 100, 2) : 0);
+            q.ext_time = extTs;
+            q.ext_vol = toNum(sf[27], 0);
+          }
+        }
+      }
+    } catch { /* optional extended-hours enrichment */ }
   }
   return out;
 }
@@ -912,48 +962,87 @@ function deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir) {
     }
     if (typeof intraSpeed === 'number') q.speed_pct = intraSpeed;
   }
-  // 3. Cached daily `1D` reference closes for `chg_5d` (`5日%`) & `chg_ytd` (`年内%`)
-  if (q.chg_5d == null || q.chg_ytd == null) {
-    const td = q.trade_date || '';
-    let refEntry = _dailyReturnRefCache.get(sym);
-    if (!refEntry || refEntry.td !== td || now - refEntry.ts > 60000) {
-      let ref5d = null;
-      let refYtd = null;
-      try {
-        const hitD = queryOhlcvBars(stateDir, sym, '1D', 'qfq', { limit: 270 });
-        const bars = hitD?.bars || [];
-        if (bars.length >= 6) {
-          const lastBarDay = String(bars[bars.length - 1]?.day || '');
-          const idx5 = lastBarDay === td ? bars.length - 6 : bars.length - 5;
-          if (idx5 >= 0) ref5d = toNum(bars[idx5]?.close);
-        }
-        if (bars.length >= 10) {
-          const yr = (td || String(bars[bars.length - 1]?.day || '')).slice(0, 4);
-          let preYrClose = null;
-          let firstYrOpen = null;
-          for (let i = 0; i < bars.length; i++) {
-            const d = String(bars[i]?.day || '');
-            if (d.startsWith(yr)) {
-              if (i > 0) {
-                preYrClose = toNum(bars[i - 1]?.close);
-              } else if (d <= `${yr}-01-16`) {
-                firstYrOpen = toNum(bars[i]?.open) ?? toNum(bars[i]?.close);
-              }
-              break;
-            }
+  // 3. Cached daily `1D` reference closes & 1Y high/low/limit-up stats:
+  //    `chg_5d`, `chg_10d`, `chg_20d`, `chg_60d`, `chg_mtd`, `chg_ytd`, `chg_1y`,
+  //    `dd_52w_pct`, `amp_1y_pct`, and `zt_days_1y`.
+  const td = q.trade_date || '';
+  let refEntry = _dailyReturnRefCache.get(sym);
+  if (!refEntry || refEntry.td !== td || now - refEntry.ts > 90000) {
+    let ref5d = null, ref10d = null, ref20d = null, ref60d = null;
+    let refMtd = null, refYtd = null, ref1y = null;
+    let hi52w = null, lo52w = null, ztDays1y = null;
+    try {
+      const hitD = queryOhlcvBars(stateDir, sym, '1D', 'qfq', { limit: 270 });
+      const bars = hitD?.bars || [];
+      const n = bars.length;
+      if (n >= 4) {
+        const lastBarDay = String(bars[n - 1]?.day || '');
+        const hasToday = Boolean(td && lastBarDay === td);
+        const atBack = (k) => {
+          const idx = hasToday ? n - 1 - k : n - k;
+          return idx >= 0 ? toNum(bars[idx]?.close) : null;
+        };
+        ref5d = atBack(5);
+        ref10d = atBack(10);
+        ref20d = atBack(20);
+        ref60d = atBack(60);
+        ref1y = atBack(250) ?? (n >= 180 ? toNum(bars[0]?.close) : null);
+        const refDay = td || lastBarDay;
+        const yr = refDay.slice(0, 4);
+        const ym = refDay.slice(0, 7);
+        for (let i = 0; i < n; i++) {
+          const d = String(bars[i]?.day || '');
+          if (refYtd === null && yr && d.startsWith(yr)) {
+            refYtd = i > 0 ? toNum(bars[i - 1]?.close) : (d <= `${yr}-01-16` ? (toNum(bars[i]?.open) ?? toNum(bars[i]?.close)) : null);
           }
-          refYtd = preYrClose && preYrClose > 0 ? preYrClose : firstYrOpen;
+          if (refMtd === null && ym && d.startsWith(ym)) {
+            refMtd = i > 0 ? toNum(bars[i - 1]?.close) : (toNum(bars[i]?.open) ?? toNum(bars[i]?.close));
+          }
         }
-      } catch { /* ignore */ }
-      refEntry = { td, ts: now, ref5d, refYtd };
-      _dailyReturnRefCache.set(sym, refEntry);
-    }
-    if (q.chg_5d == null && refEntry.ref5d && refEntry.ref5d > 0) {
-      q.chg_5d = roundN(((q.last - refEntry.ref5d) / refEntry.ref5d) * 100, 2);
-    }
-    if (q.chg_ytd == null && refEntry.refYtd && refEntry.refYtd > 0) {
-      q.chg_ytd = roundN(((q.last - refEntry.refYtd) / refEntry.refYtd) * 100, 2);
-    }
+        const win = bars.slice(Math.max(0, n - 252));
+        const ztThresh = /^(sh688|sz30)/.test(sym) ? 19.5 : /^bj/.test(sym) ? 29.3 : 9.75;
+        const isCnEq = /^(sh|sz|bj)\d{6}$/.test(sym) && !/^(sh000|sz399|bj899)/.test(sym) && !isCnFundSym(sym);
+        let hi = -Infinity, lo = Infinity, zt = 0;
+        for (let i = 0; i < win.length; i++) {
+          const b = win[i];
+          const bh = toNum(b?.high, b?.close);
+          const bl = toNum(b?.low, b?.close);
+          if (bh !== null && bh > hi) hi = bh;
+          if (bl !== null && bl > 0 && bl < lo) lo = bl;
+          if (isCnEq && i > 0) {
+            const pc = toNum(win[i - 1]?.close);
+            const cc = toNum(b?.close);
+            if (pc && pc > 0 && cc && ((cc - pc) / pc) * 100 >= ztThresh) zt += 1;
+          }
+        }
+        if (Number.isFinite(hi) && hi > 0) hi52w = hi;
+        if (Number.isFinite(lo) && lo > 0 && lo < Infinity) lo52w = lo;
+        if (isCnEq && win.length >= 10) ztDays1y = zt;
+      }
+    } catch { /* ignore */ }
+    refEntry = { td, ts: now, ref5d, ref10d, ref20d, ref60d, refMtd, refYtd, ref1y, hi52w, lo52w, ztDays1y };
+    _dailyReturnRefCache.set(sym, refEntry);
+  }
+  const pctFrom = (ref) => (ref && ref > 0 ? roundN(((q.last - ref) / ref) * 100, 2) : null);
+  if (q.chg_5d == null && refEntry.ref5d) q.chg_5d = pctFrom(refEntry.ref5d);
+  if (q.chg_10d == null && refEntry.ref10d) q.chg_10d = pctFrom(refEntry.ref10d);
+  if (q.chg_20d == null && refEntry.ref20d) q.chg_20d = pctFrom(refEntry.ref20d);
+  if (q.chg_60d == null && refEntry.ref60d) q.chg_60d = pctFrom(refEntry.ref60d);
+  if (q.chg_mtd == null && refEntry.refMtd) q.chg_mtd = pctFrom(refEntry.refMtd);
+  if (q.chg_ytd == null && refEntry.refYtd) q.chg_ytd = pctFrom(refEntry.refYtd);
+  if (q.ytd_pct == null && q.chg_ytd != null) q.ytd_pct = q.chg_ytd;
+  if (q.chg_1y == null && refEntry.ref1y) q.chg_1y = pctFrom(refEntry.ref1y);
+  const effHi = Math.max(toNum(q.high_52w, 0) || 0, refEntry.hi52w || 0, toNum(q.high, 0) || 0, q.last);
+  const effLoCandidates = [toNum(q.low_52w), refEntry.lo52w, toNum(q.low), q.last].filter((x) => x !== null && x > 0);
+  const effLo = effLoCandidates.length ? Math.min(...effLoCandidates) : null;
+  if (q.dd_52w_pct == null && effHi > 0 && (refEntry.hi52w || q.high_52w)) {
+    q.dd_52w_pct = roundN(((q.last - effHi) / effHi) * 100, 2);
+  }
+  if (q.amp_1y_pct == null && effHi > 0 && effLo && effLo > 0 && (refEntry.lo52w || q.low_52w)) {
+    q.amp_1y_pct = roundN(((effHi - effLo) / effLo) * 100, 2);
+  }
+  if (q.zt_days_1y == null && refEntry.ztDays1y !== null) {
+    q.zt_days_1y = refEntry.ztDays1y;
   }
 }
 
@@ -2156,6 +2245,6 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
 
 export {
   isCnEquityLotHands, parseSinaRow, parseSinaOrderBook, guardFreshQuote, fetchSinaBatch, fetchTencentHkBatch, fetchYahooSingle,
-  fetchTencentUsBatch, fetchSinaFxQuote, fetchQuotesMap, enrichBatchQuoteMetrics, searchWithLiveQuotes, fetchF5Snapshot,
-  fetchFastQuoteAndBook, fetchFullDayTicks,
+  fetchTencentUsBatch, fetchSinaFxQuote, fetchQuotesMap, enrichBatchQuoteMetrics, deriveLocalPeriodReturnsAndSpeed,
+  searchWithLiveQuotes, fetchF5Snapshot, fetchFastQuoteAndBook, fetchFullDayTicks,
 };

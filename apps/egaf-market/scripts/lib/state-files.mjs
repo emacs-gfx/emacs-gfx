@@ -140,6 +140,7 @@ function stateFiles(stateDir) {
 function loadWatchlistGroups(stateDir) {
   const { groups } = stateFiles(stateDir);
   const existing = readJsonSafe(groups, null);
+  const prevPins = Array.isArray(existing?.pinned_top) ? existing.pinned_top : [];
   if (Array.isArray(existing?.groups)) {
     let migrated = false;
     const list = existing.groups.map((g) => {
@@ -153,7 +154,7 @@ function loadWatchlistGroups(stateDir) {
       }
       return g;
     });
-    if (migrated) writeJsonAtomic(groups, { groups: list });
+    if (migrated) writeJsonAtomic(groups, { groups: list, pinned_top: prevPins });
     return list;
   }
   const wl = loadWatchlist(stateDir);
@@ -169,11 +170,14 @@ function loadWatchlistGroups(stateDir) {
       symbols: wl.filter((s) => /^(hk|yh_)/.test(s)).slice(0, 6),
     },
   ];
-  writeJsonAtomic(groups, { groups: seeded });
+  writeJsonAtomic(groups, { groups: seeded, pinned_top: prevPins });
   return seeded;
 }
 
 function saveWatchlistGroups(stateDir, groupsList) {
+  const f = stateFiles(stateDir).groups;
+  const existing = readJsonSafe(f, null);
+  const prevPins = Array.isArray(existing?.pinned_top) ? existing.pinned_top : [];
   const clean = (Array.isArray(groupsList) ? groupsList : [])
     .map((g) => ({
       id: String(g.id || `g_${Date.now()}`).trim(),
@@ -181,7 +185,32 @@ function saveWatchlistGroups(stateDir, groupsList) {
       symbols: [...new Set((g.symbols || []).map((s) => normalizeSync(s) || s).filter(Boolean))],
     }))
     .filter((g) => g.id && g.name);
-  writeJsonAtomic(stateFiles(stateDir).groups, { groups: clean });
+  writeJsonAtomic(f, { groups: clean, pinned_top: prevPins });
+  return clean;
+}
+
+function loadWatchlistPinnedTop(stateDir) {
+  const f = stateFiles(stateDir).groups;
+  const existing = readJsonSafe(f, null);
+  if (!Array.isArray(existing?.pinned_top)) return [];
+  const wlSet = new Set(loadWatchlist(stateDir));
+  const out = [];
+  for (const s of existing.pinned_top) {
+    const n = normalizeSync(s) || String(s || '').trim();
+    if (n && wlSet.has(n) && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function saveWatchlistPinnedTop(stateDir, symbols) {
+  const f = stateFiles(stateDir).groups;
+  const groups = loadWatchlistGroups(stateDir);
+  const clean = [];
+  for (const s of symbols || []) {
+    const n = normalizeSync(s) || String(s || '').trim();
+    if (n && !clean.includes(n)) clean.push(n);
+  }
+  writeJsonAtomic(f, { groups, pinned_top: clean });
   return clean;
 }
 
@@ -348,6 +377,7 @@ export {
   DEFAULT_WATCHLIST, stateFiles,
   normalizeCloudSyncTarget, resolveSyncDir, getSyncDirStatus, configureSyncDir,
   loadWatchlistGroups, saveWatchlistGroups,
+  loadWatchlistPinnedTop, saveWatchlistPinnedTop,
   loadAlerts, saveAlerts,
   loadAllDrawings, loadSymbolDrawings, saveSymbolDrawings,
   loadAllNotes, loadSymbolNotes, saveSymbolNotes, scanSymbolOrgNoteDates,

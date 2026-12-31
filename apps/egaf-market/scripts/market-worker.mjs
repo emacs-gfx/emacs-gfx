@@ -17,7 +17,8 @@ import {
 } from './lib/symbols.mjs';
 import {
   stateFiles, resolveSyncDir, getSyncDirStatus, configureSyncDir,
-  loadWatchlistGroups, saveWatchlistGroups, loadAlerts, saveAlerts,
+  loadWatchlistGroups, saveWatchlistGroups, loadWatchlistPinnedTop, saveWatchlistPinnedTop,
+  loadAlerts, saveAlerts,
   loadSymbolDrawings, saveSymbolDrawings, loadSymbolNotes, saveSymbolNotes,
   scanSymbolOrgNoteDates, loadRealHoldingsRaw, saveRealHoldingsRaw,
   importPiMarketSeedIfNeeded, loadWatchlist, saveWatchlist,
@@ -82,6 +83,7 @@ async function fetchDashboard(stateDir, params = {}) {
     ? params.pinned_symbols.map((s) => String(s || '').trim()).filter(Boolean)
     : [];
   const watchGroups = loadWatchlistGroups(stateDir);
+  const pinnedTop = loadWatchlistPinnedTop(stateDir);
   const currentAlerts = loadAlerts(stateDir);
   const alertSyms = currentAlerts
     .filter((a) => a.enabled && !a.triggered && a.symbol)
@@ -116,6 +118,7 @@ async function fetchDashboard(stateDir, params = {}) {
           adj,
           days: Number(params.days) || 360,
           include_auction: Boolean(params.include_auction),
+          include_prepost: Boolean(params.include_prepost),
           indicator_cfg: params.indicator_cfg || null,
           state_dir: stateDir,
         }).catch((err) => ({
@@ -179,6 +182,7 @@ async function fetchDashboard(stateDir, params = {}) {
     watchlist,
     pinned_quotes: pinnedQuotes,
     watchlist_groups: watchGroups,
+    pinned_top: pinnedTop,
     alerts: alertEval.alerts,
     newly_triggered_alerts: alertEval.newly_triggered,
     active_symbol: activeSym,
@@ -261,15 +265,88 @@ async function dispatchRpc(msg) {
     case 'screener':
       return await fetchScreener(stateDir, p);
     case 'watchlist_groups_get':
-      return { groups: loadWatchlistGroups(stateDir) };
+      return { groups: loadWatchlistGroups(stateDir), pinned_top: loadWatchlistPinnedTop(stateDir) };
     case 'watchlist_group_save': {
       const groups = loadWatchlistGroups(stateDir);
       const gid = String(p.id || `grp_${Date.now() % 100000}`).trim();
       const gname = String(p.name || '新分组').trim();
+      let initSyms = null;
+      if (Array.isArray(p.symbols)) {
+        initSyms = [];
+        for (const raw of p.symbols) {
+          try {
+            const s = await resolveSymbol(raw);
+            if (s && !initSyms.includes(s)) initSyms.push(s);
+          } catch { /* skip */ }
+        }
+      } else if (p.symbol) {
+        initSyms = [await resolveSymbol(p.symbol)];
+      }
       const idx = groups.findIndex((g) => g.id === gid);
-      if (idx >= 0) groups[idx].name = gname;
-      else groups.push({ id: gid, name: gname, symbols: p.symbol ? [await resolveSymbol(p.symbol)] : [] });
+      if (idx >= 0) {
+        groups[idx].name = gname;
+        if (initSyms !== null) groups[idx].symbols = initSyms;
+      } else {
+        groups.push({ id: gid, name: gname, symbols: initSyms || [] });
+      }
+      if (initSyms && initSyms.length) {
+        const wl = loadWatchlist(stateDir);
+        const missing = initSyms.filter((s) => !wl.includes(s));
+        if (missing.length) saveWatchlist(stateDir, [...missing, ...wl]);
+      }
       return { groups: saveWatchlistGroups(stateDir, groups) };
+    }
+    case 'watchlist_group_reorder': {
+      const groups = loadWatchlistGroups(stateDir);
+      const gid = String(p.id || '').trim();
+      const dir = String(p.dir || 'up');
+      const idx = groups.findIndex((g) => g.id === gid);
+      if (idx >= 0) {
+        const swapIdx = dir === 'down' ? idx + 1 : idx - 1;
+        if (swapIdx >= 0 && swapIdx < groups.length) {
+          const tmp = groups[idx];
+          groups[idx] = groups[swapIdx];
+          groups[swapIdx] = tmp;
+        }
+      }
+      return { groups: saveWatchlistGroups(stateDir, groups) };
+    }
+    case 'watchlist_group_set_symbols': {
+      const groups = loadWatchlistGroups(stateDir);
+      const gid = String(p.group_id || '').trim();
+      const mode = String(p.mode || 'replace');
+      const g = groups.find((x) => x.id === gid);
+      const resolved = [];
+      for (const raw of Array.isArray(p.symbols) ? p.symbols : []) {
+        try {
+          const s = await resolveSymbol(raw);
+          if (s && !resolved.includes(s)) resolved.push(s);
+        } catch { /* skip */ }
+      }
+      if (g) {
+        if (mode === 'add') {
+          g.symbols = [...new Set([...resolved, ...(g.symbols || [])])];
+        } else if (mode === 'remove') {
+          const rmSet = new Set(resolved);
+          g.symbols = (g.symbols || []).filter((s) => !rmSet.has(s));
+        } else {
+          g.symbols = resolved;
+        }
+      }
+      const wl = loadWatchlist(stateDir);
+      if (mode !== 'remove' && resolved.length) {
+        const missing = resolved.filter((s) => !wl.includes(s));
+        if (missing.length) {
+          const nextWl = [...missing, ...wl];
+          saveWatchlist(stateDir, nextWl);
+          updateQuotesPulseTargets(nextWl, null);
+        }
+      }
+      return {
+        group_id: gid,
+        groups: saveWatchlistGroups(stateDir, groups),
+        watchlist_symbols: loadWatchlist(stateDir),
+      };
     }
     case 'watchlist_group_delete': {
       const groups = loadWatchlistGroups(stateDir).filter((g) => g.id !== String(p.id || ''));
@@ -296,13 +373,25 @@ async function dispatchRpc(msg) {
     }
     case 'watchlist_pin_top': {
       const sym = await resolveSymbol(p.symbol);
+      const curPins = loadWatchlistPinnedTop(stateDir);
+      const wasPinned = p.pinned !== undefined ? !p.pinned : curPins.includes(sym);
+      const nextPins = wasPinned
+        ? curPins.filter((x) => x !== sym)
+        : [sym, ...curPins.filter((x) => x !== sym)];
+      const savedPins = saveWatchlistPinnedTop(stateDir, nextPins);
       const cur = loadWatchlist(stateDir);
-      const next = [sym, ...cur.filter((x) => x !== sym)];
+      const pinSet = new Set(savedPins);
+      const next = [
+        ...savedPins.filter((x) => cur.includes(x) || x === sym),
+        ...cur.filter((x) => !pinSet.has(x)),
+      ];
       saveWatchlist(stateDir, next);
       updateQuotesPulseTargets(next, null);
       const qmap = await fetchQuotesMap(next);
       return {
         symbol: sym,
+        pinned: !wasPinned,
+        pinned_top: savedPins,
         watchlist: next.map((s) => qmap[s] || { symbol: s, name: s, market: marketTagOf(s) }),
       };
     }
@@ -313,12 +402,14 @@ async function dispatchRpc(msg) {
       return { ...res, history: listAlertHistory(stateDir, 60) };
     }
     case 'alert_add': {
-      const sym = await resolveSymbol(p.symbol);
-      const qmap = await fetchQuotesMap([sym]).catch(() => ({}));
+      const kind = ALERT_KINDS.includes(p.kind) ? p.kind : 'price_above';
+      const isSectorRule = kind === 'sector_surge';
+      const sym = isSectorRule && !p.symbol ? 'sh000001' : await resolveSymbol(p.symbol);
+      const qmap = isSectorRule ? {} : await fetchQuotesMap([sym]).catch(() => ({}));
       const q = qmap[sym];
       const alerts = loadAlerts(stateDir);
-      const kind = ALERT_KINDS.includes(p.kind) ? p.kind : 'price_above';
       const defaultTh =
+        kind === 'sector_surge' ? 1.8 :
         kind === 'rsi_overbought' ? 75 :
         kind === 'rsi_oversold' ? 25 :
         kind === 'vol_breakout' ? 2.0 :
@@ -331,7 +422,7 @@ async function dispatchRpc(msg) {
       const item = {
         id: `AL${Date.now() % 1000000}-${++alertIdSeq}`,
         symbol: sym,
-        name: String(p.name || q?.name || sym),
+        name: String(p.name || (isSectorRule ? '全市场热门板块' : q?.name || sym)),
         kind,
         threshold: roundN(toNum(p.threshold, defaultTh), 4),
         cooldown_min: cdMin,
@@ -582,11 +673,18 @@ async function dispatchRpc(msg) {
       const exists = cur.includes(sym);
       const next = exists ? cur.filter((x) => x !== sym) : [sym, ...cur];
       saveWatchlist(stateDir, next);
+      if (exists) {
+        const curPins = loadWatchlistPinnedTop(stateDir);
+        if (curPins.includes(sym)) {
+          saveWatchlistPinnedTop(stateDir, curPins.filter((x) => x !== sym));
+        }
+      }
       updateQuotesPulseTargets(next, null);
       const qmap = await fetchQuotesMap(next);
       return {
         symbol: sym,
         in_watchlist: !exists,
+        pinned_top: loadWatchlistPinnedTop(stateDir),
         watchlist: next.map((s) => qmap[s] || { symbol: s, name: s, market: marketTagOf(s) }),
       };
     }
