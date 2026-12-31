@@ -775,6 +775,22 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                (setq i (1+ i)))
              ok))))
 
+(defun egaf--dom-collect-mounted-rows (slb vcontent total item-h)
+  "Map logical row index `0..TOTAL-1' -> visible mounted row `egaf-lbox' in SLB."
+  (let ((ht (make-hash-table :test #'eql)))
+    (when vcontent
+      (let ((sy (float (or (egaf-lbox-scroll-y slb) 0.0)))
+            (vh (float (or (egaf-lbox-h slb) 0.0))))
+        (dolist (rlb (egaf-lbox-children vcontent))
+          (when-let* ((slot (egaf-lbox-virtual-idx rlb)))
+            (let* ((real-i (if (> total 0) (mod slot total) slot))
+                   (prev (gethash real-i ht))
+                   (ry (or (egaf-lbox-y rlb) 0.0))
+                   (vis-p (and (< ry (+ sy vh)) (> (+ ry item-h) sy))))
+              (when (or (null prev) vis-p)
+                (puthash real-i rlb ht)))))))
+    ht))
+
 (defun egaf--dom-project-virtual-scroll (app st slb lbox-runs inh-col-id)
   "Project virtual scroll SLB (off-screen rows + mounted GPU slice)."
   (let* ((vr (egaf-lbox-virtual-range slb))
@@ -804,7 +820,7 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
          (col-act (or (plist-get desc :on-activate)
                       (plist-get desc :on-select)))
          (vcontent (car (egaf-lbox-children slb)))
-         (mounted-ht (make-hash-table :test #'eql))
+         (mounted-ht (egaf--dom-collect-mounted-rows slb vcontent total item-h))
          (prev-blk (and fmt-sig (> total 0)
                         (gethash col-id (egaf--dom-state-col-cache st))))
          (blk-hit (and prev-blk
@@ -814,10 +830,6 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                         raw-items (plist-get prev-blk :raw-items))))
          (row-bounds (make-vector total nil))
          (out-spans nil))
-    (when vcontent
-      (dolist (rlb (egaf-lbox-children vcontent))
-        (when-let* ((ridx (egaf-lbox-virtual-idx rlb)))
-          (puthash ridx rlb mounted-ht))))
     (egaf--dom-ensure-bol)
     (let ((col-beg (point)))
       (if blk-hit
@@ -837,7 +849,7 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
                      (lbeg (+ (car pb) delta))
                      (lend (+ (cdr pb) delta))
                      (rid (aref prev-rids i))
-                     (rlb (and (>= i vfirst) (< i vlast) (gethash i mounted-ht))))
+                     (rlb (gethash i mounted-ht)))
                 (aset row-bounds i (if (= delta 0) pb (cons lbeg lend)))
                 (when (> lend lbeg)
                   (puthash (cons col-id rid) lbeg item-pos-ht))
@@ -911,7 +923,7 @@ identical rich propertized column alignment while binding LIVE-ENTRIES runs."
             (dotimes (i total)
               (let* ((obj (and (< i (length vvec)) (aref vvec i)))
                      (rid (funcall get-id obj i))
-                     (rlb (and (>= i vfirst) (< i vlast) (gethash i mounted-ht))))
+                     (rlb (gethash i mounted-ht)))
                 (aset rids-vec i rid)
                 (if (null rlb)
                     ;; Batched off-screen row emission: builds 1 contiguous string
@@ -1302,8 +1314,6 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                      (if (and (eq (egaf-node-type node) 'scroll)
                               (egaf-lbox-virtual-range lb))
                          (let* ((vr (egaf-lbox-virtual-range lb))
-                                (vfirst (plist-get vr :first))
-                                (vlast (plist-get vr :last))
                                 (item-h (float (or (plist-get vr :item-h) 36.0)))
                                 (pt (float (or (plist-get vr :pad-top) 0.0)))
                                 (vvec (plist-get vr :vvec))
@@ -1320,13 +1330,10 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                 (rbounds (gethash cid (egaf--dom-state-col-lines st)))
                                 (cbounds (gethash cid (egaf--dom-state-col-bounds st)))
                                 (vcontent (car (egaf-lbox-children lb)))
-                                (mounted-ht (make-hash-table :test #'eql)))
+                                (mounted-ht (egaf--dom-collect-mounted-rows
+                                             lb vcontent (length vvec) item-h)))
                            (when (and rbounds cbounds)
                              (push cbounds handled-ranges)
-                             (when vcontent
-                               (dolist (rlb (egaf-lbox-children vcontent))
-                                 (when-let* ((ridx (egaf-lbox-virtual-idx rlb)))
-                                   (puthash ridx rlb mounted-ht))))
                              (dotimes (i (length rbounds))
                                (let ((bp (aref rbounds i)))
                                  (when (and bp
@@ -1337,8 +1344,7 @@ offsets so clocks, hover, and scrolling cause zero buffer rewrites."
                                           (lend (cdr bp))
                                           (obj (and (< i (length vvec)) (aref vvec i)))
                                           (rid (funcall get-id obj i))
-                                          (rlb (and (>= i vfirst) (< i vlast)
-                                                    (gethash i mounted-ht))))
+                                          (rlb (gethash i mounted-ht)))
                                      (if (null rlb)
                                          (push (vector lbeg lend 'virtual
                                                        (list :scroll-id sid
@@ -2102,17 +2108,20 @@ falling back to C `split-string' vector line comparison in O(lines)."
         ('virtual
          (let* ((vt (aref sp 3))
                 (sid (plist-get vt :scroll-id))
+                (vidx (plist-get vt :index))
                 (ty (float (or (plist-get vt :y) 0.0)))
                 (ih (float (or (plist-get vt :item-h) 36.0)))
                 (slb (egaf--find-scroll-lbox (egaf-app-lbox app) sid))
                 (vh (if slb (egaf-lbox-h slb) 360.0))
-                (cur-sy (cdr (egaf-scroll-offset app sid)))
-                (next-sy (cond
-                          ((< ty cur-sy) (max 0.0 (- ty ih)))
-                          ((> (+ ty ih) (+ cur-sy vh))
-                           (max 0.0 (- (+ ty (* 2.0 ih)) vh)))
-                          (t (max 0.0 (- ty (* 0.35 vh)))))))
-           (egaf-scroll-to app sid next-sy nil)
+                (cur-sy (cdr (egaf-scroll-offset app sid))))
+           (if (and slb (integerp vidx) (egaf--scroll-ring-period slb))
+               (egaf-scroll-into-view app sid vidx ih nil)
+             (let ((next-sy (cond
+                             ((< ty cur-sy) (max 0.0 (- ty ih)))
+                             ((> (+ ty ih) (+ cur-sy vh))
+                              (max 0.0 (- (+ ty (* 2.0 ih)) vh)))
+                             (t (max 0.0 (- ty (* 0.35 vh)))))))
+               (egaf-scroll-to app sid next-sy nil)))
            (egaf--dom-rebind-virtual-and-live-runs app st)
            t))
         ('live

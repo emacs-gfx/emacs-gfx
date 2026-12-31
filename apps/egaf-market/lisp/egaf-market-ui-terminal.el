@@ -1624,16 +1624,7 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                                     (if (and (numberp p) (< (abs (- (/ p 18.0) cur-off)) 1.5))
                                         (float p)
                                       (* 18.0 cur-off))))
-                         (max-px (* 18.0 max-off))
-                         (wrap-p (and (> max-px 0.5)
-                                      (egaf-untracked (egaf-get app :scroll-wrap nil))))
-                         (next-px (min max-px
-                                       (max 0.0
-                                            (if wrap-p
-                                                (egaf-scroll-wrap-step
-                                                 'mkt-f5-ticks-vec base-px max-px
-                                                 step-px precise)
-                                              (+ base-px step-px)))))
+                         (next-px (min (* 18.0 max-off) (max 0.0 (+ base-px step-px))))
                          (next-off (min max-off (max 0 (round (/ next-px 18.0))))))
                     (egaf-set-value tick-px-ref next-px)
                     (unless (= next-off cur-off)

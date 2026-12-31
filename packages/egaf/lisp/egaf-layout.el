@@ -1941,12 +1941,38 @@ omits the final `MAX-LINE-W' measurement pass."
 
 ;;;; 2D Scrollable Viewport Layout (`overflow-x` + `overflow-y`)
 
+(defun egaf--ring-mod (val period)
+  "Wrap float VAL cleanly into `[0.0, PERIOD)'."
+  (if (<= period 0.0)
+      0.0
+    (let* ((v (float val))
+           (p (float period))
+           (r (- v (* p (floor (/ v p))))))
+      (if (or (< r 0.0) (>= r p)) 0.0 r))))
+
+(defun egaf--scroll-ring-period (slb)
+  "Return positive repeat period in `dp' when SLB wraps as a seamless ring."
+  (when (egaf-lbox-p slb)
+    (if-let* ((vr (egaf-lbox-virtual-range slb)))
+        (and (plist-get vr :ring) (plist-get vr :period))
+      (when-let* ((rep (cadr (egaf-lbox-children slb)))
+                  (rnode (and (egaf-lbox-p rep) (egaf-lbox-node rep))))
+        (plist-get (egaf-node-props rnode) :ring-period)))))
+
+(defun egaf--strip-lbox-ids (lb)
+  "Clear semantic `:id' slots on replica subtree LB so IDs stay unique."
+  (when (egaf-lbox-p lb)
+    (setf (egaf-lbox-id lb) nil)
+    (dolist (ch (egaf-lbox-children lb))
+      (egaf--strip-lbox-ids ch)))
+  lb)
+
 (defun egaf--layout-virtual-slice (node path-key box-w box-h pt pr pb pl
                                         vvec total item-h overscan sy
-                                        ctx &optional prev-rows-ht)
+                                        ctx &optional prev-rows-ht ring-p)
   "Lay out visible+overscan virtual rows for NODE at vertical offset SY.
-When PREV-ROWS-HT maps row index -> existing `egaf-lbox', overlapping rows are
-reused in O(1) without re-invoking `:render-item' or relayout.
+When RING-P is non-nil, slices seamlessly past `TOTAL' modulo `TOTAL' so row 0
+is attached directly below row `TOTAL - 1' with zero jump or seam.
 Returns `(VIS-LBOXES FIRST-IDX LAST-IDX)'."
   (let* ((props (egaf-node-props node))
          (render-fn (plist-get props :render-item))
@@ -1968,19 +1994,25 @@ Returns `(VIS-LBOXES FIRST-IDX LAST-IDX)'."
      ((and (> total 0) (functionp render-fn))
       (setq first-idx (max 0 (- (floor (/ (max 0.0 (- sy pt)) item-h)) overscan)))
       (let ((vis-count (+ (ceiling (/ (max 1.0 box-h) item-h)) (* 2 overscan) 1)))
-        (setq last-idx (min total (+ first-idx vis-count))))
+        (setq last-idx (if ring-p
+                           (+ first-idx vis-count)
+                         (min total (+ first-idx vis-count)))))
       (cl-loop for i from first-idx below last-idx do
                (let ((reused (and (hash-table-p prev-rows-ht)
                                   (gethash i prev-rows-ht))))
                  (if reused
                      (push reused vis-lboxes)
-                   (let ((raw-row (funcall render-fn (aref vvec i) i)))
+                   (let* ((real-idx (if ring-p (mod i total) i))
+                          (cycle (if ring-p (/ i total) 0))
+                          (raw-row (funcall render-fn (aref vvec real-idx) real-idx)))
                      (when (egaf-node-p raw-row)
                        (let* ((row-node (if (functionp egaf--virtual-row-prepare-fn)
                                             (funcall egaf--virtual-row-prepare-fn raw-row)
                                           raw-row))
-                              (rkey (format "%s/vr-%s" path-key
-                                            (or (egaf-node-key row-node) i)))
+                              (base-k (or (egaf-node-key row-node) real-idx))
+                              (rkey (if (= cycle 0)
+                                        (format "%s/vr-%s" path-key base-k)
+                                      (format "%s/vr-%s@%d" path-key base-k cycle)))
                               (rlb (egaf--layout-node row-node inner-w item-h rkey ctx)))
                          (setf (egaf-lbox-x rlb) pl
                                (egaf-lbox-y rlb) (+ pt (* (float i) item-h))
@@ -2011,6 +2043,8 @@ rest of the application tree.  Returns non-nil on success."
            (vvec (plist-get vr :vvec))
            (item-h (plist-get vr :item-h))
            (overscan (plist-get vr :overscan))
+           (ring-p (plist-get vr :ring))
+           (period (plist-get vr :period))
            (prev-ht (make-hash-table :test #'eql))
            (ctx (list :vw (float vw) :vh (float vh)
                       :scroll-offsets scroll-offsets
@@ -2021,13 +2055,14 @@ rest of the application tree.  Returns non-nil on success."
       (pcase-let ((`(,vis-lboxes ,first-idx ,last-idx)
                    (egaf--layout-virtual-slice
                     node path-key box-w box-h pt pr pb pl
-                    vvec total item-h overscan sy ctx prev-ht)))
+                    vvec total item-h overscan sy ctx prev-ht ring-p)))
         (setf (egaf-lbox-children vcontent) vis-lboxes
               (egaf-lbox-scroll-y slb) (float sy)
               (egaf-lbox-virtual-range slb)
               (list :first first-idx :last last-idx
                     :total total :item-h item-h :overscan overscan
                     :pad-top pt :pad-right pr :pad-bottom pb :pad-left pl
+                    :ring ring-p :period period
                     :vvec vvec))
         (remhash slb egaf--lbox-resolved-cache)
         (remhash vcontent egaf--lbox-resolved-cache)
@@ -2074,25 +2109,33 @@ rest of the application tree.  Returns non-nil on success."
                (overscan (max 0 (or (plist-get props :overscan) 8)))
                (empty-node (plist-get props :empty-node))
                (content-w box-w)
+               (period (* (float total) item-h))
                (content-h (if (and (= total 0) empty-node)
                               box-h
-                            (+ pt pb (* (float total) item-h))))
+                            (+ pt pb period)))
                (max-sx 0.0)
                (max-sy (max 0.0 (- content-h box-h)))
+               (ring-p (and (plist-get props :scroll-wrap)
+                            (> total 0)
+                            (> max-sy 0.5)
+                            (> period 0.5)))
                (sx 0.0)
-               (sy (max 0.0 (min max-sy raw-sy))))
+               (sy (if ring-p
+                       (egaf--ring-mod raw-sy period)
+                     (max 0.0 (min max-sy raw-sy)))))
           (when (and (hash-table-p offsets) (/= sy raw-sy))
             (puthash sid (cons sx sy) offsets))
           (pcase-let* ((`(,vis-lboxes ,first-idx ,last-idx)
                         (egaf--layout-virtual-slice
                          node path-key box-w box-h pt pr pb pl
-                         vvec total item-h overscan sy ctx))
+                         vvec total item-h overscan sy ctx nil ring-p))
                        (content-lb (egaf--lbox-make
                                     :node (egaf--node-make :type 'box
                                                            :key (format "%s:vcontent" path-key)
                                                            :props '(:direction column))
                                     :key (format "%s/vcontent" path-key)
-                                    :x 0.0 :y 0.0 :w content-w :h content-h
+                                    :x 0.0 :y 0.0 :w content-w
+                                    :h (if ring-p (+ content-h period box-h) content-h)
                                     :children vis-lboxes)))
             (egaf--lbox-make :node node :key path-key :id (egaf-node-id node)
                              :x 0.0 :y 0.0 :w box-w :h box-h
@@ -2103,20 +2146,22 @@ rest of the application tree.  Returns non-nil on success."
                              (list :first first-idx :last last-idx
                                    :total total :item-h item-h :overscan overscan
                                    :pad-top pt :pad-right pr :pad-bottom pb :pad-left pl
+                                   :ring ring-p :period (when ring-p period)
                                    :vvec vvec)
                              :children (list content-lb))))
       (let* ((dir (or (plist-get props :direction) 'column))
              (row-p (memq dir '(row row-reverse)))
+             (inner-props (append
+                           (list :direction dir
+                                 :width (if horiz-scroll nil box-w)
+                                 :padding (list pt pr pb pl)
+                                 :gap gap
+                                 :align (or (plist-get props :align) 'stretch))
+                           (when horiz-scroll (list :min-width box-w))))
              (inner-node (egaf--node-make
                           :type 'box
                           :key (format "%s:content" path-key)
-                          :props (append
-                                  (list :direction dir
-                                        :width (if horiz-scroll nil box-w)
-                                        :padding (list pt pr pb pl)
-                                        :gap gap
-                                        :align (or (plist-get props :align) 'stretch))
-                                  (when horiz-scroll (list :min-width box-w)))
+                          :props inner-props
                           :children (egaf-node-children node)))
              (content-lb (egaf--layout-node inner-node
                                             (if (and horiz-scroll row-p) nil box-w)
@@ -2127,6 +2172,13 @@ rest of the application tree.  Returns non-nil on success."
              (content-h (egaf-lbox-h content-lb))
              (max-sx (if horiz-scroll (max 0.0 (- content-w box-w)) 0.0))
              (max-sy (max 0.0 (- content-h box-h)))
+             (period (+ (- content-h pt pb) gap))
+             (ring-p (and (plist-get props :scroll-wrap)
+                          (not horiz-scroll)
+                          (not row-p)
+                          (consp (egaf-node-children node))
+                          (> max-sy 0.5)
+                          (> period 0.5)))
              (anchored-p nil)
              (_ (when (hash-table-p offsets)
                   (when-let* ((anchors (gethash offsets egaf--scroll-anchor-table))
@@ -2138,7 +2190,23 @@ rest of the application tree.  Returns non-nil on success."
                     (setq anchored-p t
                           raw-sy (- content-h (cdr cell))))))
              (sx (max 0.0 (min max-sx raw-sx)))
-             (sy (max 0.0 (min max-sy raw-sy))))
+             (sy (if ring-p
+                     (egaf--ring-mod raw-sy period)
+                   (max 0.0 (min max-sy raw-sy))))
+             (replica-lb
+              (when ring-p
+                (let* ((rep-node (egaf--node-make
+                                  :type 'box
+                                  :key (format "%s:content@1" path-key)
+                                  :props (append inner-props
+                                                 (list :dom-ignore t
+                                                       :ring-period period))
+                                  :children (egaf-node-children node)))
+                       (rlb (egaf--strip-lbox-ids
+                             (egaf--layout-node rep-node box-w nil
+                                                (format "%s/content@1" path-key) ctx))))
+                  (setf (egaf-lbox-y rlb) period)
+                  rlb))))
         (when (and (hash-table-p offsets)
                    (or anchored-p (/= sx raw-sx) (/= sy raw-sy)))
           (puthash sid (cons sx sy) offsets))
@@ -2149,7 +2217,9 @@ rest of the application tree.  Returns non-nil on success."
                          :content-w content-w :content-h content-h
                          :scroll-x sx :scroll-y sy
                          :max-scroll-x max-sx :max-scroll-y max-sy
-                         :children (list content-lb))))))
+                         :children (if replica-lb
+                                       (list content-lb replica-lb)
+                                     (list content-lb)))))))
 
 ;;;; Subtree Cloning (for Memoization) & Main Node Dispatcher
 
@@ -2632,6 +2702,16 @@ Returns a pure `egaf-lbox' tree with resolved screen coords and hoisted portals.
         (aset egaf--bench-sink 2
               (+ (aref egaf--bench-sink 2) (* 1000.0 (- (float-time) t0))))))))
 
+(defun egaf--lbox-visible-in-clip-p (lb)
+  "Return non-nil when LB vertically intersects its resolved `clip-rect'."
+  (let ((cr (egaf-lbox-clip-rect lb)))
+    (or (null cr)
+        (let ((ay (or (egaf-lbox-abs-y lb) 0.0))
+              (ah (or (egaf-lbox-h lb) 0.0))
+              (cy (nth 1 cr))
+              (ch (nth 3 cr)))
+          (and (< ay (+ cy ch -0.5)) (> (+ ay ah) (+ cy 0.5)))))))
+
 (defun egaf--lbox-ensure-index (lbox)
   "Return cached `(ID-HT . KEY-HT)' index pair for LBOX subtree."
   (or (gethash lbox egaf--lbox-index-cache)
@@ -2642,8 +2722,12 @@ Returns a pure `egaf-lbox' tree with resolved screen coords and hoisted portals.
                (when lb
                  (let ((id (egaf-lbox-id lb))
                        (k (egaf-lbox-key lb)))
-                   (when (and id (not (gethash id id-ht)))
-                     (puthash id lb id-ht))
+                   (when id
+                     (let ((prev (gethash id id-ht)))
+                       (when (or (null prev)
+                                 (and (not (egaf--lbox-visible-in-clip-p prev))
+                                      (egaf--lbox-visible-in-clip-p lb)))
+                         (puthash id lb id-ht))))
                    (when (and k (not (gethash k key-ht)))
                      (puthash k lb key-ht)))
                  (dolist (ch (egaf-lbox-children lb))

@@ -1836,7 +1836,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
             :bind :scroll-wrap :id 'mkt-set-scroll-wrap :style st
             :on-change (lambda (_v)
                          (egaf-market-api-save-settings app)))
-           :description "开启后自选、选股、板块、期权、持仓与浮窗列表滚到底部继续向下滚动自动回到顶部，反之亦然（默认关闭；对应 egaf-market-scroll-wrap）"
+           :description "开启后自选、选股、板块、期权、持仓与浮窗列表首尾无缝衔接，滚到末行后首行紧接在下方连续平滑滚动（默认关闭；对应 egaf-market-scroll-wrap）"
            :style st)
           (egaf-ui-settings-row
            "鼠标悬停自动展开 +N 溢出报价卡片"

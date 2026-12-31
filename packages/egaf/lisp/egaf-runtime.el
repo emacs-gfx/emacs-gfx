@@ -660,7 +660,8 @@ Passing `:overrides nil' explicitly clears prior style overrides cleanly."
            slb
            (- (egaf-lbox-abs-x slb) (egaf-lbox-x slb))
            (- (egaf-lbox-abs-y slb) (egaf-lbox-y slb))
-           (or (egaf-lbox-clip-rect slb) (list 0.0 0.0 vw vh))))))))
+           (or (egaf-lbox-clip-rect slb) (list 0.0 0.0 vw vh)))))
+      (clrhash egaf--lbox-index-cache))))
 
 (defun egaf-scene-patch-item (app node-id &rest prop-overrides)
   "Patch retained GPU item properties for NODE-ID on APP in O(1).
@@ -1914,14 +1915,16 @@ viewport updates `scroll-y' atomically inside `egaf-layout' before GPU paint."
              (vlast (plist-get vr :last))
              (item-h (plist-get vr :item-h))
              (pt (plist-get vr :pad-top))
+             (ring-p (plist-get vr :ring))
              (overscan (plist-get vr :overscan))
              (margin (if (>= overscan 4) (min 3 (max 1 (/ overscan 3))) 0))
              (vis-first (max 0 (floor (/ (max 0.0 (- ty pt)) item-h))))
-             (vis-last (min total
-                            (ceiling (/ (max 0.0 (+ (- ty pt) (egaf-lbox-h slb)))
-                                        item-h)))))
+             (raw-end (ceiling (/ (max 0.0 (+ (- ty pt) (egaf-lbox-h slb)))
+                                  item-h)))
+             (vis-last (if ring-p raw-end (min total raw-end))))
         (and (or (= vfirst 0) (>= vis-first (+ vfirst margin)))
-             (or (>= vlast total) (<= vis-last (- vlast margin))))))))
+             (or (and (not ring-p) (>= vlast total))
+                 (<= vis-last (- vlast margin))))))))
 
 (defun egaf--reslice-virtual-scroll-in-place (app slb ty)
   "Incrementally re-slice virtual scroll SLB in APP to TY, reusing rows."
@@ -2052,29 +2055,39 @@ viewport updates `scroll-y' atomically inside `egaf-layout' before GPU paint."
                     (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id)))
            (max-sx (if slb (or (egaf-lbox-max-scroll-x slb) 0.0) 1e9))
            (max-sy (if slb (or (egaf-lbox-max-scroll-y slb) 0.0) 1e9))
+           (ring-p (and slb (egaf--scroll-ring-period slb)))
            (cur (egaf-scroll-offset app scroll-id))
            (cur-sx (if slb (or (egaf-lbox-scroll-x slb) 0.0) (car cur)))
            (cur-sy (if slb (or (egaf-lbox-scroll-y slb) 0.0) (cdr cur)))
            (tx (max 0.0 (min max-sx (float (or x cur-sx)))))
-           (ty (max 0.0 (min max-sy (float (or y cur-sy))))))
+           (raw-y (float (or y cur-sy)))
+           (ty (if ring-p
+                   (egaf--ring-mod raw-y ring-p)
+                 (max 0.0 (min max-sy raw-y))))
+           (anim-target
+            (if ring-p
+                (+ cur-sy (- (egaf--ring-mod (+ (- ty cur-sy) (* 0.5 ring-p)) ring-p)
+                             (* 0.5 ring-p)))
+              ty)))
       (cond
-       ((and slb (< (abs (- tx cur-sx)) 0.5) (< (abs (- ty cur-sy)) 0.5))
+       ((and slb (< (abs (- tx cur-sx)) 0.5) (< (abs (- anim-target cur-sy)) 0.5))
         (puthash scroll-id (cons tx ty) (egaf-app-scroll-offsets app)))
        ((and (not animate) (> egaf--batch-depth 0))
         (egaf--clear-tooltip app nil t)
         (puthash scroll-id (cons tx ty) (egaf-app-scroll-offsets app))
         (egaf--enqueue-app-commit app nil))
-       ((and animate egaf-motion-enabled (> (abs (- ty cur-sy)) 1.0))
+       ((and animate egaf-motion-enabled (> (abs (- anim-target cur-sy)) 1.0))
         (egaf--clear-tooltip app t t)
         (egaf--motion-spring
          (egaf-app-motion app)
          (cons 'scroll-y scroll-id)
-         cur-sy ty
+         cur-sy anim-target
          :stiffness 320.0 :damping 32.0
          :on-update (lambda (val)
                       (egaf--apply-scroll-step
                        app (egaf--find-scroll-lbox (egaf-app-lbox app) scroll-id)
-                       scroll-id tx val))))
+                       scroll-id tx
+                       (if ring-p (egaf--ring-mod val ring-p) val)))))
        (t
         (egaf--clear-tooltip app t t)
         (egaf--apply-scroll-step app slb scroll-id tx ty)))
@@ -2100,13 +2113,28 @@ into view seamlessly."
                               28.0)))
                (vh (egaf-lbox-h slb))
                (cur-sy (or (egaf-lbox-scroll-y slb) 0.0))
+               (ring-p (egaf--scroll-ring-period slb))
                (rel-top (+ pad-top (* (float target-id) rh)))
                (rel-bot (+ rel-top rh)))
-          (cond
-           ((< (- rel-top pad-top) cur-sy)
-            (egaf-scroll-to app scroll-id (max 0.0 (- rel-top pad-top)) animate))
-           ((> (+ rel-bot pad-bot) (+ cur-sy vh))
-            (egaf-scroll-to app scroll-id (- (+ rel-bot pad-bot) vh) animate))))
+          (if ring-p
+              (let* ((k (floor (/ (- cur-sy rel-top) ring-p)))
+                     (c0-top (+ rel-top (* (float k) ring-p)))
+                     (c1-top (+ c0-top ring-p))
+                     (c0-vis (and (>= c0-top (- cur-sy 0.5))
+                                  (<= (+ c0-top rh) (+ cur-sy vh 0.5))))
+                     (c1-vis (and (>= c1-top (- cur-sy 0.5))
+                                  (<= (+ c1-top rh) (+ cur-sy vh 0.5)))))
+                (unless (or c0-vis c1-vis)
+                  (let ((up-dist (max 0.0 (- cur-sy c0-top)))
+                        (dn-dist (max 0.0 (- (+ c1-top rh) (+ cur-sy vh)))))
+                    (if (<= dn-dist up-dist)
+                        (egaf-scroll-to app scroll-id (+ cur-sy dn-dist) animate)
+                      (egaf-scroll-to app scroll-id (- cur-sy up-dist) animate)))))
+            (cond
+             ((< (- rel-top pad-top) cur-sy)
+              (egaf-scroll-to app scroll-id (max 0.0 (- rel-top pad-top)) animate))
+             ((> (+ rel-bot pad-bot) (+ cur-sy vh))
+              (egaf-scroll-to app scroll-id (- (+ rel-bot pad-bot) vh) animate)))))
       (when-let* ((tlb (egaf-lbox-find slb target-id)))
         (let* ((pad (float (or margin 16.0)))
                (vy (egaf-lbox-abs-y slb))
@@ -2862,116 +2890,6 @@ silently dropping the user's click."
                              (egaf--handle-double-click
                               app (append (list :type 'double-click :clicks clks) ev)))))))))))))))))))
 
-(defvar egaf--scroll-wrap-state (make-hash-table :test #'equal)
-  "Per-`scroll-id' precise wheel wrap state plist.")
-
-(defun egaf-scroll-wrap-step (scroll-id cur-sy max-sy step-y &optional precise now)
-  "Compute next vertical scroll offset with wrap-around for SCROLL-ID.
-Handles discrete wheel notches (`PRECISE' nil) and 120 Hz trackpad / momentum
-streams (`PRECISE' non-nil) without momentum blow-through after wrapping."
-  (let ((sid scroll-id)
-        (now (float (or now (float-time)))))
-    (cond
-     ((<= (abs step-y) 0.05)
-      cur-sy)
-     ((not precise)
-      (remhash sid egaf--scroll-wrap-state)
-      (cond
-       ((and (>= cur-sy (- max-sy 0.5)) (> step-y 0.5)) 0.0)
-       ((and (<= cur-sy 0.5) (< step-y -0.5)) max-sy)
-       (t (+ cur-sy step-y))))
-     (t
-      (let* ((st (gethash sid egaf--scroll-wrap-state))
-             (mode (plist-get st :mode))
-             (ts (or (plist-get st :ts) 0.0))
-             (t0 (or (plist-get st :t0) ts))
-             (last-mag (or (plist-get st :mag) 0.0))
-             (mag (abs step-y))
-             (env-mag (max mag (* 0.82 last-mag)))
-             (dt (- now ts)))
-        (cond
-         ;; 1. Post-wrap momentum absorber: keep parked at 0.0 / max-sy while the
-         ;;    gesture & OS momentum tail that triggered the wrap is streaming.
-         ((and (eq mode 'absorb-down) (> step-y 0.0))
-          (if (or (>= dt 0.15)
-                  (and (>= (- now t0) 0.18)
-                       (> mag (+ (* 1.35 last-mag) 4.0))))
-              (progn
-                (remhash sid egaf--scroll-wrap-state)
-                (+ cur-sy step-y))
-            (puthash sid (list :mode 'absorb-down :ts now :t0 t0 :mag env-mag)
-                     egaf--scroll-wrap-state)
-            0.0))
-         ((and (eq mode 'absorb-up) (< step-y 0.0))
-          (if (or (>= dt 0.15)
-                  (and (>= (- now t0) 0.18)
-                       (> mag (+ (* 1.35 last-mag) 4.0))))
-              (progn
-                (remhash sid egaf--scroll-wrap-state)
-                (+ cur-sy step-y))
-            (puthash sid (list :mode 'absorb-up :ts now :t0 t0 :mag env-mag)
-                     egaf--scroll-wrap-state)
-            max-sy))
-         ;; 2. At bottom edge (`cur-sy >= max-sy - 0.5') & scrolling down:
-         ((and (>= cur-sy (- max-sy 0.5)) (> step-y 0.0))
-          (if (and (eq mode 'coast-down)
-                   (< dt 0.11)
-                   (not (and (>= (- now t0) 0.10)
-                             (> mag (+ (* 1.35 last-mag) 3.0)))))
-              (progn
-                (puthash sid (list :mode 'coast-down :ts now :t0 t0 :mag env-mag :push 0.0)
-                         egaf--scroll-wrap-state)
-                max-sy)
-            (let ((push (+ (if (and (eq mode 'push-down) (< dt 0.35))
-                               (or (plist-get st :push) 0.0)
-                             0.0)
-                           step-y)))
-              (if (>= push 6.0)
-                  (progn
-                    (puthash sid (list :mode 'absorb-down :ts now :t0 now :mag mag)
-                             egaf--scroll-wrap-state)
-                    0.0)
-                (puthash sid (list :mode 'push-down :ts now :t0 now :mag mag :push push)
-                         egaf--scroll-wrap-state)
-                max-sy))))
-         ;; 3. At top edge (`cur-sy <= 0.5') & scrolling up:
-         ((and (<= cur-sy 0.5) (< step-y 0.0))
-          (if (and (eq mode 'coast-up)
-                   (< dt 0.11)
-                   (not (and (>= (- now t0) 0.10)
-                             (> mag (+ (* 1.35 last-mag) 3.0)))))
-              (progn
-                (puthash sid (list :mode 'coast-up :ts now :t0 t0 :mag env-mag :push 0.0)
-                         egaf--scroll-wrap-state)
-                0.0)
-            (let ((push (+ (if (and (eq mode 'push-up) (< dt 0.35))
-                               (or (plist-get st :push) 0.0)
-                             0.0)
-                           mag)))
-              (if (>= push 6.0)
-                  (progn
-                    (puthash sid (list :mode 'absorb-up :ts now :t0 now :mag mag)
-                             egaf--scroll-wrap-state)
-                    max-sy)
-                (puthash sid (list :mode 'push-up :ts now :t0 now :mag mag :push push)
-                         egaf--scroll-wrap-state)
-                0.0))))
-         ;; 4. Interior scroll: clamp & enter coast guard when hitting top/bottom wall
-         (t
-          (let ((ny (+ cur-sy step-y)))
-            (cond
-             ((and (< cur-sy (- max-sy 0.5)) (>= ny (- max-sy 0.5)))
-              (puthash sid (list :mode 'coast-down :ts now :t0 now :mag mag :push 0.0)
-                       egaf--scroll-wrap-state)
-              max-sy)
-             ((and (> cur-sy 0.5) (<= ny 0.5))
-              (puthash sid (list :mode 'coast-up :ts now :t0 now :mag mag :push 0.0)
-                       egaf--scroll-wrap-state)
-              0.0)
-             (t
-              (when st (remhash sid egaf--scroll-wrap-state))
-              ny))))))))))
-
 (defun egaf--handle-wheel (app ev)
   "Route 2D wheel EV (`:dx', `:dy', Shift+wheel) to deepest scroll container."
   (when (egaf-live-p app)
@@ -3028,16 +2946,10 @@ streams (`PRECISE' non-nil) without momentum blow-through after wrapping."
                                   (egaf-lbox-id sc-lb)
                                   (egaf-lbox-key sc-lb)))
                          (cur-sx (or (egaf-lbox-scroll-x sc-lb) 0.0))
-                         (cur-sy (or (egaf-lbox-scroll-y sc-lb) 0.0))
-                         (max-sy (or (egaf-lbox-max-scroll-y sc-lb) 0.0))
-                         (wrap-p (and (plist-get props :scroll-wrap) (> max-sy 0.5)))
-                         (next-sy (if wrap-p
-                                      (egaf-scroll-wrap-step
-                                       sid cur-sy max-sy step-y precise)
-                                    (+ cur-sy step-y))))
+                         (cur-sy (or (egaf-lbox-scroll-y sc-lb) 0.0)))
                     (egaf-scroll-to-2d app sid
                                        (+ cur-sx step-x)
-                                       next-sy
+                                       (+ cur-sy step-y)
                                        nil sc-lb)))))))))))
 
 ;;;; Minimal Skin-Agnostic Overlay Slot Host (Styled Overlays Live in `egaf-ui')

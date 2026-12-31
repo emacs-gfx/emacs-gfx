@@ -950,9 +950,7 @@ automatically positioned left or right of X inside bounds W x H."
             (egaf-market-api-select-symbol app rid)
           (egaf-set app sel-key rid))
         (ignore-errors
-          (if (zerop nxt)
-              (egaf-scroll-to app scroll-id 0.0)
-            (egaf-scroll-into-view app scroll-id nxt row-h)))))))
+          (egaf-scroll-into-view app scroll-id nxt row-h))))))
 
 (defun egaf-market-ui-activate-list (app)
   "Activate currently selected row in the active workspace table (`RET')."

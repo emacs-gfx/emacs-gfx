@@ -841,9 +841,7 @@
         (when sym
           (egaf-market-api-select-symbol app sym)
           (ignore-errors
-            (if (zerop nxt-idx)
-                (egaf-scroll-to app 'mkt-watch-scroll 0.0)
-              (egaf-scroll-into-view app 'mkt-watch-scroll nxt-idx 35.0))))))))
+            (egaf-scroll-into-view app 'mkt-watch-scroll nxt-idx 35.0)))))))
 
 (defun egaf-market--cycle-period (app delta)
   "Step active chart period on APP by DELTA across `egaf-market--periods'."

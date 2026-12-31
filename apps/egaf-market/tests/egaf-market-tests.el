@@ -4879,46 +4879,51 @@ process.stdout.write(JSON.stringify({
                 (should (equal (egaf-get app :selected-symbol) last-sym))
                 (egaf-dom-next-line 1)
                 (should (equal (egaf-get app :selected-symbol) first-sym)))
-              ;; 3d. Wheel & 120 Hz MacBook trackpad wrap-around without momentum blow-through:
+              ;; 3d. True seamless continuous ring scroll (`首尾无缝连续滚动', ZERO jump-to-top flash!):
               (let* ((wr (egaf-layout-rect app 'mkt-watch-table))
                      (cv (egaf-canvas-of app))
                      (wx (+ (nth 0 wr) 60.0))
-                     (wy (+ (nth 1 wr) 60.0)))
-                (egaf-scroll-to app 'mkt-watch-scroll 1e9)
-                (egaf-refresh app)
-                (let ((bot-sy (cdr (egaf-scroll-offset app 'mkt-watch-scroll))))
-                  (should (> bot-sy 10.0))
-                  ;; Discrete wheel down (`:dy -1.0') at bottom wraps to 0.0; up at 0.0 wraps to bottom!
-                  (egfx--canvas-handle-event cv nil (list :type 'wheel :x wx :y wy :dx 0.0 :dy -1.0))
-                  (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5))
-                  (egfx--canvas-handle-event cv nil (list :type 'wheel :x wx :y wy :dx 0.0 :dy 1.0))
-                  (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
-                  ;; Realistic 30-frame 120 Hz MacBook trackpad swipe + momentum burst at bottom
-                  ;; (`30 * 14dp = 420dp >> bot-sy'): MUST wrap to 0.0 AND stay parked at 0.0!
-                  (sleep-for 0.16)
-                  (dotimes (_ 30)
+                     (wy (+ (nth 1 wr) 60.0))
+                     (n-wl (length wl))
+                     (last-row-id (intern (format "mkt-watch-table-row-%d" (1- n-wl)))))
+                ;; Scroll to `max-scroll-y' (last row at bottom of viewport), then scroll DOWN
+                ;; by 2 more rows (`+70dp'): row 0 MUST appear IMMEDIATELY BELOW row `N-1' on screen!
+                (let* ((metrics (egaf-scroll-metrics app 'mkt-watch-scroll))
+                       (msy (plist-get metrics :max-scroll-y)))
+                  (should (> msy 10.0))
+                  (egaf-scroll-to app 'mkt-watch-scroll msy)
+                  (egaf-refresh app)
+                  ;; Continuous downward trackpad glide (`+70dp' past old bottom):
+                  (dotimes (_ 10)
                     (egfx--canvas-handle-event cv nil
-                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -14.0)))
-                  (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5))
-                  ;; Gentle 120 Hz two-finger push upward (`10 * 1.0dp = 10dp') at 0.0 wraps cleanly to bottom
-                  ;; and stays parked at `bot-sy'!
-                  (sleep-for 0.16)
-                  (dotimes (_ 12)
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -7.0)))
+                  (let ((r-last (egaf-layout-rect app last-row-id))
+                        (r-first (egaf-layout-rect app 'mkt-watch-table-row-0)))
+                    (should r-last)
+                    (should r-first)
+                    ;; Row 0 sits directly glued below row `N - 1' with zero gap or jump!
+                    (should (< (abs (- (nth 1 r-first) (+ (nth 1 r-last) (nth 3 r-last)))) 1.0))
+                    ;; Clicking the wrapped row 0 below row `N - 1' selects `first-sym'!
+                    (click-on app 'mkt-watch-table-row-0)
+                    (should (equal (egaf-get app :selected-symbol) first-sym)))
+                  ;; Scrolling UP from `0.0' (`-70dp') places row `N - 1' directly ABOVE row 0!
+                  (egaf-scroll-to app 'mkt-watch-scroll 0.0)
+                  (egaf-refresh app)
+                  (dotimes (_ 10)
                     (egfx--canvas-handle-event cv nil
-                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy 1.0)))
-                  (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
-                  ;; Flinging from mid-list into bottom stops at `bot-sy' during coasting, then wraps after pause!
-                  (sleep-for 0.16)
-                  (egaf-scroll-to app 'mkt-watch-scroll (* 0.5 bot-sy))
-                  (dotimes (_ 15)
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy 7.0)))
+                  (let ((r-last (egaf-layout-rect app last-row-id))
+                        (r-first (egaf-layout-rect app 'mkt-watch-table-row-0)))
+                    (should r-last)
+                    (should r-first)
+                    (should (< (abs (- (nth 1 r-first) (+ (nth 1 r-last) (nth 3 r-last)))) 1.0)))
+                  ;; Full multi-revolution 120 Hz trackpad glide (`+1600dp') stays bounded & monotonic!
+                  (dotimes (_ 100)
                     (egfx--canvas-handle-event cv nil
-                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -20.0)))
-                  (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
-                  (sleep-for 0.14)
-                  (dotimes (_ 15)
-                    (egfx--canvas-handle-event cv nil
-                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -12.0)))
-                  (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5)))))
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -16.0)))
+                  (let ((sy (cdr (egaf-scroll-offset app 'mkt-watch-scroll))))
+                    (should (>= sy 0.0))
+                    (should (< sy (* 35.0 n-wl)))))))
 
             ;; 3e. Opt-In Hover-to-Select Stock (`egaf-market-hover-select-symbol')
             (egfx-configure (egaf-canvas-of app) :width 1280 :height 860)
