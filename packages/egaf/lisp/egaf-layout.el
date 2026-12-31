@@ -2082,7 +2082,9 @@ rest of the application tree.  Returns non-nil on success."
          (gap (float (or (plist-get props :gap) 0.0)))
          (ov (plist-get props :overflow))
          (ov-x (or (plist-get props :overflow-x) (and (memq ov '(scroll auto)) 'auto)))
+         (ov-y (plist-get props :overflow-y))
          (horiz-scroll (memq ov-x '(scroll auto)))
+         (vert-scroll (not (eq ov-y 'hidden)))
          (spec-w (or force-w (egaf--resolve-dim (plist-get props :width) avail-w ctx)))
          (spec-h (or force-h (egaf--resolve-dim (plist-get props :height) avail-h ctx)))
          (min-w (egaf--resolve-dim (plist-get props :min-width) avail-w ctx))
@@ -2114,7 +2116,7 @@ rest of the application tree.  Returns non-nil on success."
                               box-h
                             (+ pt pb period)))
                (max-sx 0.0)
-               (max-sy (max 0.0 (- content-h box-h)))
+               (max-sy (if vert-scroll (max 0.0 (- content-h box-h)) 0.0))
                (ring-p (and (plist-get props :scroll-wrap)
                             (> total 0)
                             (> max-sy 0.5)
@@ -2171,7 +2173,7 @@ rest of the application tree.  Returns non-nil on success."
              (content-w (if horiz-scroll (max box-w raw-cw) box-w))
              (content-h (egaf-lbox-h content-lb))
              (max-sx (if horiz-scroll (max 0.0 (- content-w box-w)) 0.0))
-             (max-sy (max 0.0 (- content-h box-h)))
+             (max-sy (if vert-scroll (max 0.0 (- content-h box-h)) 0.0))
              (period (+ (- content-h pt pb) gap))
              (ring-p (and (plist-get props :scroll-wrap)
                           (not horiz-scroll)
@@ -2648,6 +2650,7 @@ on top and receive pointer hit-testing and ESC dismissal first."
                                    :key (format "%s:layer" pkey)
                                    :id (egaf-node-id pnode)
                                    :props (list :direction 'z :z z
+                                                :overscroll 'contain
                                                 :pointer-events
                                                 (or (plist-get pprops :pointer-events)
                                                     'box-none)

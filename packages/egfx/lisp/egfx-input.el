@@ -127,7 +127,8 @@ KEY-SYM is a canonical key symbol such as `a', `\\1', `minus', `up', or
                             :dy (plist-get raw :dy)
                             :code code
                             :precise (eq code 1)
-                            :phase phase)))
+                            :phase phase
+                            :momentum (eql (plist-get raw :clicks) 1))))
           ('pinch
            (append ev (list :scale (plist-get raw :dx)
                             :delta (plist-get raw :dy)
@@ -346,6 +347,8 @@ Preserves exact ordering around clicks, button changes, keys, and focus."
                  (eq pty 'wheel)
                  (equal (plist-get ev :code) (plist-get prev :code))
                  (equal (plist-get ev :modifiers) (plist-get prev :modifiers))
+                 (equal (plist-get ev :phase) (plist-get prev :phase))
+                 (equal (plist-get ev :momentum) (plist-get prev :momentum))
                  (<= (abs (- (float (or (plist-get ev :x) 0.0))
                              (float (or (plist-get prev :x) 0.0))))
                      16.0)

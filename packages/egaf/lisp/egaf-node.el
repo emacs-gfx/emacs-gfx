@@ -90,7 +90,8 @@ Supports `:display' (`flex', `grid', `none'), `:direction' (`column', `row',
 `:padding', `:gap', `:row-gap', `:col-gap', `:flex', `:flex-shrink',
 `:flex-basis', `:align', `:align-self', `:justify', `:wrap', `:cols',
 `:col', `:row', `:col-span', `:row-span', `:overflow', `:overflow-x',
-`:overflow-y', `:position' (`relative', `absolute', `sticky', `portal'),
+`:overflow-y', `:overscroll' (`contain', `none', `auto'), `:position'
+\(`relative', `absolute', `sticky', `portal'),
 `:top', `:right', `:bottom', `:left', `:z', `:clip', `:class', `:vars',
 `:bg', `:gradient', `:border', `:border-width', `:border-top',
 `:border-right', `:border-bottom', `:border-left', `:ring', `:radius'

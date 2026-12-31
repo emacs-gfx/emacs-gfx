@@ -2853,6 +2853,30 @@ Each entry in DIRTY-ROWS is `(ROW-IDX . CELLS)', where each cell is
            cv surf '(:type pointer-move :button nil :x 60.0 :y 20.0 :dx 30.0 :dy 0.0))
           (should (null (egfx-canvas-press-button cv))))))))
 
+(ert-deftest egfx-test-wheel-phase-and-momentum-coalescing ()
+  "Verify `wheel' normalization & batch coalescing preserve gesture/momentum boundaries."
+  (let ((batch (egfx--coalesce-event-batch
+                '((:type wheel :x 120.0 :y 200.0 :dx 0.0 :dy 0.0 :code 1 :phase 1 :clicks 0 :modifiers 0)
+                  (:type wheel :x 122.0 :y 200.0 :dx 0.0 :dy -4.0 :code 1 :phase 2 :clicks 0 :modifiers 0)
+                  (:type wheel :x 124.0 :y 200.0 :dx 0.0 :dy -6.0 :code 1 :phase 2 :clicks 0 :modifiers 0)
+                  (:type wheel :x 124.0 :y 200.0 :dx 0.0 :dy 0.0 :code 1 :phase 3 :clicks 0 :modifiers 0)
+                  (:type wheel :x 360.0 :y 200.0 :dx 0.0 :dy -5.0 :code 1 :phase 1 :clicks 1 :modifiers 0)
+                  (:type wheel :x 362.0 :y 200.0 :dx 0.0 :dy -3.0 :code 1 :phase 2 :clicks 1 :modifiers 0)
+                  (:type wheel :x 364.0 :y 200.0 :dx 0.0 :dy -2.0 :code 1 :phase 2 :clicks 1 :modifiers 0)))))
+    (should (= (length batch) 5))
+    (should (eq (plist-get (nth 0 batch) :phase) 'begin))
+    (should-not (plist-get (nth 0 batch) :momentum))
+    (should (eq (plist-get (nth 1 batch) :phase) 'changed))
+    (should (= (plist-get (nth 1 batch) :dy) -10.0))
+    (should-not (plist-get (nth 1 batch) :momentum))
+    (should (eq (plist-get (nth 2 batch) :phase) 'end))
+    (should-not (plist-get (nth 2 batch) :momentum))
+    (should (eq (plist-get (nth 3 batch) :phase) 'begin))
+    (should (eq (plist-get (nth 3 batch) :momentum) t))
+    (should (eq (plist-get (nth 4 batch) :phase) 'changed))
+    (should (eq (plist-get (nth 4 batch) :momentum) t))
+    (should (= (plist-get (nth 4 batch) :dy) -5.0))))
+
 (ert-deftest egfx-test-font-available-api ()
   "Verify cross-platform `egfx-font-available-p' contract across empty, absent, and system families."
   (should-not (egfx-font-available-p nil))

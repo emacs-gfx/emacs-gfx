@@ -1526,6 +1526,8 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	if (!h || !h->surf || atomic_load_explicit(&h->destroyed, memory_order_acquire))
 		return;
 	NSPoint p = [self convertPoint:ev.locationInWindow fromView:nil];
+	BOOL is_momentum = (ev.phase == NSEventPhaseNone
+	                    && ev.momentumPhase != NSEventPhaseNone);
 	egfx_input_event_t ie;
 	memset(&ie, 0, sizeof ie);
 	ie.type = EGFX_EV_WHEEL;
@@ -1534,8 +1536,9 @@ egfx_macos_emit_utf8_chunks (egfx_surface_t *surf, egfx_event_type_t type,
 	ie.dx = ev.scrollingDeltaX;
 	ie.dy = ev.scrollingDeltaY;
 	ie.code = ev.hasPreciseScrollingDeltas ? 1u : 0u;
+	ie.clicks = is_momentum ? 1 : 0;
 	ie.modifiers = egfx_macos_modifiers(ev.modifierFlags);
-	ie.phase = egfx_macos_phase(ev.phase != NSEventPhaseNone ? ev.phase : ev.momentumPhase);
+	ie.phase = egfx_macos_phase(is_momentum ? ev.momentumPhase : ev.phase);
 	egfx_surface_push_event(h->surf, &ie);
 }
 

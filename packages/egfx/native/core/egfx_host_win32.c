@@ -647,11 +647,26 @@ egfx_win32_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case 0x020E: /* WM_MOUSEHWHEEL */
 		if (h && !h->native_container && h->surf
 		    && atomic_load_explicit(&h->pointer_mode, memory_order_acquire) != EGFX_POINTER_PASS_THROUGH) {
+			POINT screen_pt = { (short) LOWORD(lp), (short) HIWORD(lp) };
+			POINT pt = screen_pt;
+			ScreenToClient(hwnd, &pt);
+			if (!h->pointer_locked) {
+				RECT cr = { 0, 0, 0, 0 };
+				GetClientRect(hwnd, &cr);
+				if (pt.x < 0 || pt.y < 0 || pt.x >= cr.right || pt.y >= cr.bottom) {
+					HWND target = WindowFromPoint(screen_pt);
+					if (target && target != hwnd && !IsChild(hwnd, target)) {
+						DWORD target_pid = 0;
+						GetWindowThreadProcessId(target, &target_pid);
+						if (target_pid == GetCurrentProcessId())
+							return SendMessageW(target, msg, wp, lp);
+					}
+					return 0;
+				}
+			}
 			egfx_input_event_t ev;
 			memset(&ev, 0, sizeof ev);
 			ev.type = EGFX_EV_WHEEL;
-			POINT pt = { (short) LOWORD(lp), (short) HIWORD(lp) };
-			ScreenToClient(hwnd, &pt);
 			double sc = h->scale > 0.0 ? h->scale : 1.0;
 			ev.x = (double) pt.x / sc;
 			ev.y = (double) pt.y / sc;

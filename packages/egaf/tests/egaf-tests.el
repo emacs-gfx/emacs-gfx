@@ -5865,5 +5865,142 @@ and restores seamlessly on exit (without flashing if closed before exit)."
       (when (egaf-live-p app) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-wheel-spatial-routing-containment-and-latching ()
+  "Verify wheel events strictly obey pointer hit chains, portal containment,
+orthogonal nested scroll axes, and trackpad gesture/momentum latching."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-wheel-routing-test*"))
+         (orig-canvas (symbol-function 'egfx-canvas))
+         (cap-wheel nil)
+         (app nil))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'egfx-canvas)
+                     (lambda (&rest args)
+                       (setq cap-wheel (plist-get args :on-wheel))
+                       (apply orig-canvas args))))
+            (setq app
+                  (egaf-mount
+                   :buffer buf :backend 'mock :width 960 :height 540
+                   :state '(:modal-open nil)
+                   :render
+                   (lambda (a _st _vw _vh)
+                     (egaf-vstack :width 'fill :height 'fill :gap 0.0
+                       ;; 1. Non-scrollable top toolbar
+                       (egaf-hstack :id 'hdr-bar :width 'fill :height 44.0 :padding '(0 12)
+                         (egaf-text "Static Header Toolbar"))
+                       ;; 2. Three-pane workspace
+                       (egaf-hstack :width 'fill :flex 1.0 :gap 0.0
+                         ;; 2a. `egaf-scroll' sidebar whose items fit (`max-scroll-y = 0')
+                         (egaf-scroll :id 'side-fit :scroll-id 'side-fit
+                                      :width 180.0 :height 'fill :padding 8.0
+                           (egaf-box :width 'fill :height 36.0 (egaf-text "Nav 1"))
+                           (egaf-box :width 'fill :height 36.0 (egaf-text "Nav 2")))
+                         ;; 2b. Scrollable middle list
+                         (egaf-scroll :id 'left-list :scroll-id 'left-list
+                                      :width 280.0 :height 'fill :padding 8.0 :gap 6.0
+                           (cl-loop for i from 0 below 30
+                                    collect (egaf-box :key (format "ll-%d" i)
+                                                      :width 'fill :height 34.0
+                                              (egaf-text (format "Left %d" i)))))
+                         ;; 2c. Scrollable right page with nested horizontal strip + nested vertical box
+                         (egaf-scroll :id 'right-page :scroll-id 'right-page
+                                      :flex 1.0 :height 'fill :padding 8.0 :gap 8.0
+                           (egaf-scroll :id 'horiz-strip :scroll-id 'horiz-strip
+                                        :direction 'row :overflow-x 'auto :overflow-y 'hidden
+                                        :width 'fill :height 56.0 :gap 8.0
+                             (cl-loop for i from 0 below 14
+                                      collect (egaf-box :key (format "chip-%d" i)
+                                                        :width 110.0 :height 48.0 :flex-shrink 0.0
+                                                (egaf-text (format "Chip %d" i)))))
+                           (egaf-scroll :id 'nested-sub :scroll-id 'nested-sub
+                                        :width 'fill :height 96.0 :gap 4.0
+                             (cl-loop for i from 0 below 12
+                                      collect (egaf-box :key (format "sub-%d" i)
+                                                        :width 'fill :height 28.0
+                                                (egaf-text (format "Sub %d" i)))))
+                           (cl-loop for i from 0 below 28
+                                    collect (egaf-box :key (format "rp-%d" i)
+                                                      :width 'fill :height 36.0
+                                              (egaf-text (format "Right %d" i))))))
+                       (when (egaf-get a :modal-open)
+                         (egaf-portal :id 'test-modal :backdrop "rgba(0,0,0,0.45)"
+                                      :placement 'center :z 200
+                           (egaf-vstack :id 'modal-card :width 320.0 :height 160.0 :padding 16.0
+                             (egaf-text "Non-scrollable Modal Dialog")))))))))
+          (should (functionp cap-wheel))
+          (let* ((hdr-r (egaf-layout-rect app 'hdr-bar))
+                 (side-r (egaf-layout-rect app 'side-fit))
+                 (left-r (egaf-layout-rect app 'left-list))
+                 (right-r (egaf-layout-rect app 'right-page))
+                 (horiz-r (egaf-layout-rect app 'horiz-strip))
+                 (sub-r (egaf-layout-rect app 'nested-sub))
+                 (cx (lambda (r) (+ (nth 0 r) (* 0.5 (nth 2 r)))))
+                 (cy (lambda (r) (+ (nth 1 r) (* 0.5 (nth 3 r))))))
+            ;; 1. Hovering non-scrollable toolbar or non-overflowing sidebar scrolls NOTHING!
+            (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx hdr-r) :y (funcall cy hdr-r) :dx 0.0 :dy -48.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx side-r) :y (funcall cy side-r) :dx 0.0 :dy -48.0))
+            (should (= (cdr (egaf-scroll-offset app 'side-fit)) 0.0))
+            (should (= (cdr (egaf-scroll-offset app 'left-list)) 0.0))
+            (should (= (cdr (egaf-scroll-offset app 'right-page)) 0.0))
+
+            ;; 2. Orthogonal nested scroll: vertical wheel over `horiz-strip' scrolls `right-page',
+            ;;    while horizontal wheel over `horiz-strip' scrolls `horiz-strip' only!
+            (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx horiz-r) :y (funcall cy horiz-r) :dx 0.0 :dy -32.0))
+            (should (= (car (egaf-scroll-offset app 'horiz-strip)) 0.0))
+            (should (= (cdr (egaf-scroll-offset app 'right-page)) 32.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx horiz-r) :y (+ (funcall cy horiz-r) -10.0) :dx -45.0 :dy 0.0))
+            (should (= (car (egaf-scroll-offset app 'horiz-strip)) 45.0))
+            (should (= (cdr (egaf-scroll-offset app 'right-page)) 32.0))
+            (egaf-scroll-to app 'right-page 0.0 nil)
+            (setq sub-r (egaf-layout-rect app 'nested-sub))
+
+            ;; 3. Same-axis nested scroll (`nested-sub') stays contained even past its bottom edge.
+            (dotimes (_ 10)
+              (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx sub-r) :y (funcall cy sub-r) :dx 0.0 :dy -60.0)))
+            (should (> (cdr (egaf-scroll-offset app 'nested-sub)) 100.0))
+            (should (= (cdr (egaf-scroll-offset app 'right-page)) 0.0))
+
+            ;; 4. Portal modal card AND its backdrop block background pane scrolling completely.
+            (egaf-set app :modal-open t)
+            (egaf-refresh app)
+            (let ((mc-r (egaf-layout-rect app 'modal-card)))
+              (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx mc-r) :y (funcall cy mc-r) :dx 0.0 :dy -60.0))
+              (funcall cap-wheel (list :type 'wheel :code 1 :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -60.0))
+              (should (= (cdr (egaf-scroll-offset app 'left-list)) 0.0))
+              (should (= (cdr (egaf-scroll-offset app 'right-page)) 0.0)))
+            (egaf-set app :modal-open nil)
+            (egaf-refresh app)
+
+            ;; 5. Trackpad gesture & momentum latching:
+            ;; 5a. Gesture started on non-scrollable `hdr-bar' (`:phase begin, :dy 0') never scrolls
+            ;;     `left-list' even when pointer moves over `left-list' mid-gesture and during momentum!
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'begin :x (funcall cx hdr-r) :y (funcall cy hdr-r) :dx 0.0 :dy 0.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -35.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'end :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy 0.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'begin :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -25.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -20.0))
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'end :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy 0.0))
+            (should (= (cdr (egaf-scroll-offset app 'left-list)) 0.0))
+
+            ;; 5b. Flick started on `right-page' keeps coasting on `right-page' even when pointer moves over `left-list'!
+            (let ((rx (+ (nth 0 right-r) 40.0))
+                  (ry (+ (nth 1 right-r) (- (nth 3 right-r) 40.0))))
+              (funcall cap-wheel (list :type 'wheel :code 1 :phase 'begin :x rx :y ry :dx 0.0 :dy -20.0))
+              (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :x rx :y ry :dx 0.0 :dy -30.0))
+              (funcall cap-wheel (list :type 'wheel :code 1 :phase 'end :x rx :y ry :dx 0.0 :dy 0.0))
+              (funcall cap-wheel (list :type 'wheel :code 1 :phase 'begin :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -25.0))
+              (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -15.0))
+              (funcall cap-wheel (list :type 'wheel :code 1 :phase 'end :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy 0.0))
+              (should (= (cdr (egaf-scroll-offset app 'right-page)) 90.0))
+              (should (= (cdr (egaf-scroll-offset app 'left-list)) 0.0)))
+
+            ;; 5c. Foreign unlatched momentum arriving from outside is ignored.
+            (funcall cap-wheel (list :type 'wheel :code 1 :phase 'changed :momentum t :x (funcall cx left-r) :y (funcall cy left-r) :dx 0.0 :dy -40.0))
+            (should (= (cdr (egaf-scroll-offset app 'left-list)) 0.0))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

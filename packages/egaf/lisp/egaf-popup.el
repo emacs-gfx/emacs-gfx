@@ -146,6 +146,16 @@ the outside click EVENT, so underlying canvas widgets do not misfire."
           (egaf-popup-abort top)))
       t)))
 
+(defun egaf--popup-blocks-wheel-p (&optional target-app)
+  "Return non-nil when an open modal `egaf-popup' blocks wheel on TARGET-APP."
+  (when-let* ((top (egaf-popup-active)))
+    (and (not (eq (egaf-popup-app top) target-app))
+         (not (active-minibuffer-window))
+         (not (egaf-popup-suspended-p top))
+         (or (null (egaf-popup-parent-frame top))
+             (null target-app)
+             (eq (egaf-popup-parent-frame top) (egaf--app-frame target-app))))))
+
 ;;;; Tooltip Drain & Frame Lifecycle Helpers
 
 (defun egaf--popup-dismiss-tooltip (&optional post-tick)

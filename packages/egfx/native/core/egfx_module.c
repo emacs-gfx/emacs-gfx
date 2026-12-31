@@ -359,12 +359,15 @@ egfx_surface_push_event (egfx_surface_t *s, const egfx_input_event_t *ev)
 			}
 			if (ev->type == EGFX_EV_WHEEL
 			    && prev->input.modifiers == ev->modifiers
-			    && prev->input.code == ev->code) {
+			    && prev->input.code == ev->code
+			    && prev->input.clicks == ev->clicks
+			    && prev->input.phase == ev->phase
+			    && fabs(ev->x - prev->input.x) <= 16.0
+			    && fabs(ev->y - prev->input.y) <= 16.0) {
 				prev->input.dx += ev->dx;
 				prev->input.dy += ev->dy;
 				prev->input.x = ev->x;
 				prev->input.y = ev->y;
-				prev->input.phase = ev->phase;
 				egfx_mutex_unlock(&s->mu);
 				egfx_notify_event_channel();
 				return;

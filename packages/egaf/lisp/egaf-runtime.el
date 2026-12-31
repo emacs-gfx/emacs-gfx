@@ -61,6 +61,7 @@
 (declare-function egaf-dom-object-at "egaf-dom" (&optional pos buffer))
 (declare-function egaf-dom-collection-at "egaf-dom" (&optional pos buffer))
 (declare-function egaf-popup-dismiss-outside "egaf-popup" (&optional target-app event))
+(declare-function egaf--popup-blocks-wheel-p "egaf-popup" (&optional target-app))
 (defvar egaf-dom-view-mode)
 
 (defvar egaf-state-sync-function nil
@@ -155,6 +156,7 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
   (press-click-targets nil)
   (last-pointer-x nil)
   (last-pointer-y nil)
+  (wheel-latch nil)
   (focused-id nil)
   (focus-visible nil)
   (focus-order nil)
@@ -209,6 +211,7 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
   (last-cursor 'default)
   (last-pointer-x nil)
   (last-pointer-y nil)
+  (wheel-latch nil)
   (recommit-timer nil))
 
 (defvar egaf--active-peer nil
@@ -2893,67 +2896,218 @@ silently dropping the user's click."
                              (egaf--handle-double-click
                               app (append (list :type 'double-click :clicks clks) ev)))))))))))))))))))
 
+(defconst egaf--wheel-latch-timeout 0.5
+  "Maximum idle gap in seconds before a phased wheel gesture latch expires.")
+
+(defun egaf--scroll-id-of (sc-lb)
+  "Return canonical scroll identifier for `scroll' layout box SC-LB."
+  (let* ((node (egaf-lbox-node sc-lb))
+         (props (egaf-node-props node)))
+    (or (plist-get props :scroll-id)
+        (egaf-node-key node)
+        (egaf-lbox-id sc-lb)
+        (egaf-lbox-key sc-lb))))
+
+(defun egaf--bounded-wheel-chain (chain)
+  "Return prefix of hit CHAIN up to the first `:overscroll' containment boundary.
+Stops propagation past any node (including hoisted `egaf-portal' overlay
+layers) whose `:overscroll' is `contain' or `none'."
+  (let ((out nil)
+        (stop nil))
+    (while (and chain (not stop))
+      (let* ((lb (car chain))
+             (props (egaf-node-props (egaf-lbox-node lb)))
+             (ov (plist-get props :overscroll)))
+        (push lb out)
+        (when (memq ov '(contain none))
+          (setq stop t)))
+      (setq chain (cdr chain)))
+    (nreverse out)))
+
+(defun egaf--resolve-wheel-target (lbox x y step-x step-y)
+  "Resolve spatial wheel target at `(X, Y)' on LBOX for `(STEP-X, STEP-Y)'.
+Walks strictly along the bounded ancestor hit chain directly under `(X, Y)';
+never falls back to sibling or off-pointer scroll containers."
+  (let ((bounded (egaf--bounded-wheel-chain (egaf--hit-chain lbox x y)))
+        (custom-lb nil)
+        (hx-lb nil)
+        (hy-lb nil))
+    (dolist (lb bounded)
+      (unless custom-lb
+        (let* ((node (egaf-lbox-node lb))
+               (props (egaf-node-props node)))
+          (cond
+           ((and (null hx-lb) (null hy-lb)
+                 (not (plist-get props :disabled))
+                 (functionp (plist-get props :on-wheel)))
+            (setq custom-lb lb))
+           ((eq (egaf-node-type node) 'scroll)
+            (let ((can-x (> (float (or (egaf-lbox-max-scroll-x lb) 0.0)) 0.5))
+                  (can-y (> (float (or (egaf-lbox-max-scroll-y lb) 0.0)) 0.5)))
+              (when (and (null hx-lb) (/= step-x 0.0) can-x)
+                (setq hx-lb lb))
+              (when (and (null hy-lb) (/= step-y 0.0) can-y)
+                (setq hy-lb lb))))))))
+    (cond
+     (custom-lb
+      (list :kind 'custom
+            :id (egaf-lbox-id custom-lb)
+            :key (egaf-lbox-key custom-lb)
+            :lbox custom-lb))
+     ((or hx-lb hy-lb)
+      (when (and hx-lb hy-lb (not (eq hx-lb hy-lb)))
+        (if (>= (abs step-x) (abs step-y))
+            (setq hy-lb nil)
+          (setq hx-lb nil)))
+      (let* ((sc-lb (or hx-lb hy-lb))
+             (can-x (> (float (or (egaf-lbox-max-scroll-x sc-lb) 0.0)) 0.5))
+             (can-y (> (float (or (egaf-lbox-max-scroll-y sc-lb) 0.0)) 0.5))
+             (axes (cond ((and can-x can-y) 'both)
+                         (can-x 'x)
+                         (t 'y))))
+        (list :kind 'scroll
+              :sid (egaf--scroll-id-of sc-lb)
+              :axes axes
+              :lbox sc-lb)))
+     (t
+      '(:kind none)))))
+
+(defun egaf--dispatch-wheel-target (app target lbox-root ev dx dy step-x step-y precise)
+  "Apply wheel deltas `(DX, DY, STEP-X, STEP-Y)' to resolved TARGET on APP."
+  (let ((root (egaf-app-lbox app)))
+    (pcase (plist-get target :kind)
+      ('custom
+       (let* ((cached-lb (and (eq lbox-root root) (plist-get target :lbox)))
+              (tid (plist-get target :id))
+              (tkey (plist-get target :key))
+              (target-lb (or (and (egaf-lbox-p cached-lb) cached-lb)
+                             (and tid (egaf-lbox-find root tid))
+                             (and tkey (egaf--find-lbox-by-key root tkey))))
+              (cb (and target-lb
+                       (plist-get (egaf-node-props (egaf-lbox-node target-lb))
+                                  :on-wheel))))
+         (when (functionp cb)
+           (funcall cb (append (egaf--make-pointer-event app 'wheel target-lb ev (list nil))
+                               (list :dx dx :dy dy
+                                     :code (plist-get ev :code)
+                                     :precise precise
+                                     :phase (plist-get ev :phase)
+                                     :momentum (and (plist-get ev :momentum) t)))))))
+      ('scroll
+       (let* ((sid (plist-get target :sid))
+              (cached-lb (and (eq lbox-root root) (plist-get target :lbox)))
+              (sc (egaf-app-scene app))
+              (sg-info (and sc (gethash sid (egaf--scene-scroll-groups sc))))
+              (sc-lb (or (and (egaf-lbox-p cached-lb) cached-lb)
+                         (and sg-info (plist-get sg-info :lbox))
+                         (egaf--find-scroll-lbox root sid))))
+         (when (egaf-lbox-p sc-lb)
+           (let* ((axes (plist-get target :axes))
+                  (cur-sx (float (or (egaf-lbox-scroll-x sc-lb) 0.0)))
+                  (cur-sy (float (or (egaf-lbox-scroll-y sc-lb) 0.0)))
+                  (eff-sx (if (memq axes '(both x)) (+ cur-sx step-x) cur-sx))
+                  (eff-sy (if (memq axes '(both y)) (+ cur-sy step-y) cur-sy)))
+             (egaf-scroll-to-2d app sid eff-sx eff-sy nil sc-lb))))))))
+
 (defun egaf--handle-wheel (app ev)
-  "Route 2D wheel EV (`:dx', `:dy', Shift+wheel) to deepest scroll container."
+  "Route 2D wheel EV strictly along pointer hit chain with gesture latching."
   (when (egaf-live-p app)
-    (let ((buf (egaf-app-buffer app)))
-      (when (buffer-live-p buf)
-        (with-current-buffer buf
-          (egaf--clear-tooltip app t t)
-          (let* ((x (float (or (plist-get ev :x) (* 0.5 (egaf-app-width app)))))
-                 (y (float (or (plist-get ev :y) (* 0.5 (egaf-app-height app)))))
-                 (raw-dx (float (or (plist-get ev :dx) 0.0)))
-                 (raw-dy (float (or (plist-get ev :dy) 0.0)))
-                 (mods (plist-get ev :modifiers))
-                 (precise (eq (plist-get ev :code) 1))
-                 (dx (if (and (memq 'shift mods) (zerop raw-dx)) raw-dy raw-dx))
-                 (dy (if (and (memq 'shift mods) (zerop raw-dx)) 0.0 raw-dy))
-                 (step-x (if precise (- dx)
-                           (* (- dx) (if (> (abs dx) 12.0) 1.0 36.0))))
-                 (step-y (if precise (- dy)
-                           (* (- dy) (if (> (abs dy) 12.0) 1.0 36.0))))
-                 (chain (egaf--hit-chain (egaf-app-lbox app) x y))
-                 (custom-target (cl-find-if
-                                 (lambda (lb)
-                                   (functionp (plist-get (egaf-node-props (egaf-lbox-node lb)) :on-wheel)))
-                                 chain)))
-            (if custom-target
-                (let ((cb (plist-get (egaf-node-props (egaf-lbox-node custom-target)) :on-wheel)))
-                  (funcall cb (append (egaf--make-pointer-event app 'wheel custom-target ev (list nil))
-                                      (list :dx dx :dy dy
-                                            :code (plist-get ev :code)
-                                            :precise precise))))
-              (let ((sc-lb (or (cl-find-if
-                                (lambda (lb)
-                                  (and (eq (egaf-node-type (egaf-lbox-node lb)) 'scroll)
-                                       (or (> (or (egaf-lbox-max-scroll-y lb) 0.0) 0.0)
-                                           (> (or (egaf-lbox-max-scroll-x lb) 0.0) 0.0))))
-                                chain)
-                               (let ((found nil))
-                                 (cl-labels
-                                     ((scan (lb)
-                                        (when (and lb (not found))
-                                          (if (and (eq (egaf-node-type (egaf-lbox-node lb)) 'scroll)
-                                                   (or (> (or (egaf-lbox-max-scroll-y lb) 0.0) 0.0)
-                                                       (> (or (egaf-lbox-max-scroll-x lb) 0.0) 0.0)))
-                                              (setq found lb)
-                                            (dolist (c (egaf-lbox-children lb))
-                                              (scan c))))))
-                                   (scan (egaf-app-lbox app)))
-                                 found))))
-                (when sc-lb
-                  (let* ((node (egaf-lbox-node sc-lb))
-                         (props (egaf-node-props node))
-                         (sid (or (plist-get props :scroll-id)
-                                  (egaf-node-key node)
-                                  (egaf-lbox-id sc-lb)
-                                  (egaf-lbox-key sc-lb)))
-                         (cur-sx (or (egaf-lbox-scroll-x sc-lb) 0.0))
-                         (cur-sy (or (egaf-lbox-scroll-y sc-lb) 0.0)))
-                    (egaf-scroll-to-2d app sid
-                                       (+ cur-sx step-x)
-                                       (+ cur-sy step-y)
-                                       nil sc-lb)))))))))))
+    (if (and (fboundp 'egaf--popup-blocks-wheel-p)
+             (egaf--popup-blocks-wheel-p app))
+        (setf (egaf-app-wheel-latch app) nil)
+      (let ((buf (egaf-app-buffer app)))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (egaf--sync-scroll-coords app)
+            (egaf--clear-tooltip app t t)
+            (let* ((ev-x (plist-get ev :x))
+                   (ev-y (plist-get ev :y))
+                   (lx (egaf-app-last-pointer-x app))
+                   (ly (egaf-app-last-pointer-y app))
+                   (x (float (or ev-x
+                                 (and (numberp lx) (>= lx 0.0) lx)
+                                 (* 0.5 (egaf-app-width app)))))
+                   (y (float (or ev-y
+                                 (and (numberp ly) (>= ly 0.0) ly)
+                                 (* 0.5 (egaf-app-height app)))))
+                   (raw-dx (float (or (plist-get ev :dx) 0.0)))
+                   (raw-dy (float (or (plist-get ev :dy) 0.0)))
+                   (mods (plist-get ev :modifiers))
+                   (precise (eq (plist-get ev :code) 1))
+                   (phase (plist-get ev :phase))
+                   (momentum (and (plist-get ev :momentum) t))
+                   (dx (if (and (memq 'shift mods) (zerop raw-dx)) raw-dy raw-dx))
+                   (dy (if (and (memq 'shift mods) (zerop raw-dx)) 0.0 raw-dy))
+                   (step-x (if precise (- dx)
+                             (* (- dx) (if (> (abs dx) 12.0) 1.0 36.0))))
+                   (step-y (if precise (- dy)
+                             (* (- dy) (if (> (abs dy) 12.0) 1.0 36.0))))
+                   (has-delta (or (/= step-x 0.0) (/= step-y 0.0)))
+                   (root (egaf-app-lbox app))
+                   (pcount (egaf--lbox-portal-count root))
+                   (now (float-time))
+                   (latch (egaf-app-wheel-latch app)))
+              (when (and (numberp ev-x) (numberp ev-y))
+                (setf (egaf-app-last-pointer-x app) x
+                      (egaf-app-last-pointer-y app) y))
+              (when (and latch
+                         (or (> (- now (float (or (plist-get latch :time) 0.0)))
+                                egaf--wheel-latch-timeout)
+                             (> pcount (or (plist-get latch :portal-count) 0))))
+                (setq latch nil)
+                (setf (egaf-app-wheel-latch app) nil))
+              (cond
+               ;; 1. Discrete mouse wheel (`:phase nil'): always hit-test live `(x, y)'.
+               ((and (null phase) (not momentum))
+                (setf (egaf-app-wheel-latch app) nil)
+                (when has-delta
+                  (let ((target (egaf--resolve-wheel-target root x y step-x step-y)))
+                    (egaf--dispatch-wheel-target
+                     app target root ev dx dy step-x step-y precise))))
+               ;; 2. Inertial trackpad momentum: honor prior finger latch; drop foreign coasting.
+               (momentum
+                (when latch
+                  (setq latch (plist-put latch :time now))
+                  (when (and (null (plist-get latch :target)) has-delta)
+                    (setq latch (plist-put
+                                 (plist-put latch :lbox-root root)
+                                 :target
+                                 (egaf--resolve-wheel-target
+                                  root
+                                  (plist-get latch :origin-x)
+                                  (plist-get latch :origin-y)
+                                  step-x step-y))))
+                  (when-let* ((target (and has-delta (plist-get latch :target))))
+                    (egaf--dispatch-wheel-target
+                     app target (plist-get latch :lbox-root)
+                     ev dx dy step-x step-y precise))
+                  (setf (egaf-app-wheel-latch app)
+                        (if (eq phase 'end) nil latch))))
+               ;; 3. Active physical trackpad gesture (`begin' / `changed' / `end').
+               (t
+                (when (or (eq phase 'begin)
+                          (and (null latch) (not (eq phase 'end))))
+                  (setq latch (list :origin-x x :origin-y y
+                                    :time now
+                                    :portal-count pcount
+                                    :lbox-root root
+                                    :target nil)))
+                (when latch
+                  (setq latch (plist-put latch :time now))
+                  (when (and (null (plist-get latch :target)) has-delta)
+                    (setq latch (plist-put
+                                 (plist-put latch :lbox-root root)
+                                 :target
+                                 (egaf--resolve-wheel-target
+                                  root
+                                  (plist-get latch :origin-x)
+                                  (plist-get latch :origin-y)
+                                  step-x step-y))))
+                  (setf (egaf-app-wheel-latch app) latch)
+                  (when-let* ((target (and has-delta (plist-get latch :target))))
+                    (egaf--dispatch-wheel-target
+                     app target (plist-get latch :lbox-root)
+                     ev dx dy step-x step-y precise))))))))))))
 
 ;;;; Minimal Skin-Agnostic Overlay Slot Host (Styled Overlays Live in `egaf-ui')
 
@@ -4519,6 +4673,7 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
   (cl-rotatef (egaf-app-last-cursor app) (egaf--peer-view-last-cursor peer))
   (cl-rotatef (egaf-app-last-pointer-x app) (egaf--peer-view-last-pointer-x peer))
   (cl-rotatef (egaf-app-last-pointer-y app) (egaf--peer-view-last-pointer-y peer))
+  (cl-rotatef (egaf-app-wheel-latch app) (egaf--peer-view-wheel-latch peer))
   (cl-rotatef (egaf-app-recommit-timer app) (egaf--peer-view-recommit-timer peer)))
 
 (defun egaf--call-with-peer-view (app peer fn)

@@ -121,6 +121,7 @@ or styles wrapper is accepted.  No declaration value is evaluated."
     (egaf/overflow         (:overflow)                        nil     nil (layout))
     (egaf/overflow-x       (:overflow-x)                      nil     nil (layout))
     (egaf/overflow-y       (:overflow-y)                      nil     nil (layout))
+    (egaf/overscroll       (:overscroll :overscroll-behavior) nil     nil (layout))
     (egaf/clip             (:clip)                            nil     nil (paint))
     ;; Box Paint, Gradients, 4-Corner Radius, Shadows, Transforms & Motion
     (egaf/bg               (:bg :background-color :background) nil    nil (paint))
