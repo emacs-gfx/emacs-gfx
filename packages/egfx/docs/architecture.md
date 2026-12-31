@@ -47,6 +47,7 @@ No raw C ABI pointers are returned to upper-layer code.
 
 - Static canvases hold zero Emacs timers and zero background CPU.
 - Killing the owner buffer or closing the canvas stops all active tweens and `egfx-on-frame` callbacks immediately and frees all OS resources.
+- Native container hosts (`'native-container`) never remove or re-add foreign child views' OS tracking areas (`NSView.trackingAreas` on macOS, where `NSToolTipManager` stores unretained `NSToolTip *` raw pointers inside `0x1000`-flagged `NSTrackingArea._userInfo`); Z-stacked hover/tooltip suppression delegates strictly to view-owned gating (`-egfxSetHoverSuspended:` / `-_setIgnoresMouseMoveEvents:` + `abortToolTip`).
 - No upper-layer package or example embeds shader source, C providers, or shared-memory scripts.
 
 ## Live GPU Verification

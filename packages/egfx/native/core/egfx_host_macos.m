@@ -25,6 +25,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 #include <math.h>
@@ -233,12 +234,17 @@ egfx_macos_restore_emacs_focus (NSView *view)
    Clipping container NSView (handles partial scrolling, corner radius, holes)
    ------------------------------------------------------------------------- */
 
+@interface NSObject (EgfxNativeHoverSuspension)
+- (void)egfxSetHoverSuspended:(BOOL)suspended;
+@end
+
 @interface EgfxClipView : NSView
 @property (nonatomic, assign) egfx_host_t *host;
 @property (nonatomic, assign) NSInteger zOrder;
-@property (nonatomic, strong) NSMapTable<NSView *, NSArray<NSTrackingArea *> *> *pausedTracking;
 @property (nonatomic, assign) BOOL trackingSuspended;
 @end
+
+static void egfx_macos_apply_subtree_hover_suspended (NSView *root, BOOL suspend);
 
 static BOOL
 egfx_macos_host_is_opaque (const egfx_host_t *h)
@@ -292,6 +298,13 @@ egfx_macos_host_is_opaque (const egfx_host_t *h)
 		    || h->last_pointer_mode == EGFX_POINTER_LOCK
 		    || h->last_keyboard_mode == EGFX_KEYBOARD_RAW
 		    || h->last_keyboard_mode == EGFX_KEYBOARD_IME);
+}
+
+- (void)didAddSubview:(NSView *)subview
+{
+	[super didAddSubview:subview];
+	if (_trackingSuspended && subview)
+		egfx_macos_apply_subtree_hover_suspended(subview, YES);
 }
 
 @end
@@ -418,95 +431,53 @@ egfx_macos_point_over_active_clip (NSView *emacs_view, NSPoint loc_in_win)
 	return egfx_macos_top_active_clip(win, loc_in_win) != nil;
 }
 
+/* Dismiss any active or pending native AppKit tooltip timer/panel without
+   mutating `_toolTipsByView' or any view's `trackingAreas'.
+   INVARIANT: L0 container hosts must NEVER call `removeTrackingArea:' or
+   `addTrackingArea:' on foreign child views — AppKit `NSToolTipManager' stores
+   unretained `NSToolTip *' pointers (`options & 0x1000') inside its private
+   `NSTrackingArea's, and `WKWebView' tracks a single `m_primaryTrackingArea'. */
 static void
-egfx_macos_pause_subtree_tracking (NSView *root,
-                                   NSMapTable<NSView *, NSArray<NSTrackingArea *> *> *table,
-                                   NSWindow *win,
-                                   NSPoint exit_loc)
+egfx_macos_abort_native_tooltips (void)
 {
-	if (!root || !table)
+	Class mgr_cls = NSClassFromString(@"NSToolTipManager");
+	SEL shared_sel = NSSelectorFromString(@"sharedToolTipManager");
+	if (!mgr_cls || ![mgr_cls respondsToSelector:shared_sel])
 		return;
-	if (root.trackingAreas.count > 0) {
-		NSArray<NSTrackingArea *> *cur = [root.trackingAreas copy];
-		NSArray<NSTrackingArea *> *prev = [table objectForKey:root];
-		NSMutableArray<NSTrackingArea *> *merged = prev
-			? [prev mutableCopy]
-			: [NSMutableArray arrayWithCapacity:cur.count];
-		NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
-		NSInteger wnum = win ? win.windowNumber : 0;
-		for (NSTrackingArea *ta in cur) {
-			[root removeTrackingArea:ta];
-			if (![merged containsObject:ta])
-				[merged addObject:ta];
-			if (win && (ta.options & NSTrackingMouseEnteredAndExited)
-			    && [ta.owner respondsToSelector:@selector(mouseExited:)]) {
-				NSEvent *ex = [NSEvent enterExitEventWithType:NSEventTypeMouseExited
-				                                     location:exit_loc
-				                                modifierFlags:0
-				                                    timestamp:ts
-				                                 windowNumber:wnum
-				                                      context:nil
-				                                  eventNumber:0
-				                               trackingNumber:(NSInteger) ta
-				                                     userData:NULL];
-				if (ex)
-					[ta.owner mouseExited:ex];
-			}
-		}
-		[table setObject:merged forKey:root];
-	}
-	for (NSView *sv in root.subviews)
-		egfx_macos_pause_subtree_tracking(sv, table, win, exit_loc);
+	id mgr = ((id (*)(id, SEL)) objc_msgSend)(mgr_cls, shared_sel);
+	SEL abort_sel = NSSelectorFromString(@"abortToolTip");
+	if (mgr && [mgr respondsToSelector:abort_sel])
+		((void (*)(id, SEL)) objc_msgSend)(mgr, abort_sel);
 }
 
 static void
-egfx_macos_set_clip_tracking_suspended (EgfxClipView *clip, BOOL suspend, NSEvent *ref_ev)
+egfx_macos_apply_subtree_hover_suspended (NSView *root, BOOL suspend)
+{
+	if (!root)
+		return;
+	if ([root respondsToSelector:@selector(egfxSetHoverSuspended:)]) {
+		[(id) root egfxSetHoverSuspended:suspend];
+	} else {
+		SEL ign_sel = NSSelectorFromString(@"_setIgnoresMouseMoveEvents:");
+		if ([root respondsToSelector:ign_sel])
+			((void (*)(id, SEL, BOOL)) objc_msgSend)(root, ign_sel, suspend);
+	}
+	for (NSView *sv in root.subviews)
+		egfx_macos_apply_subtree_hover_suspended(sv, suspend);
+}
+
+static void
+egfx_macos_set_clip_tracking_suspended (EgfxClipView *clip, BOOL suspend)
 {
 	if (!clip || !clip.host || !clip.host->native_container)
 		return;
-	NSWindow *win = clip.window;
-	NSPoint loc = ref_ev ? ref_ev.locationInWindow
-		: (win ? [win mouseLocationOutsideOfEventStream] : NSZeroPoint);
-	if (suspend) {
-		if (!clip.pausedTracking)
-			clip.pausedTracking = [NSMapTable weakToStrongObjectsMapTable];
-		egfx_macos_pause_subtree_tracking(clip, clip.pausedTracking, win, loc);
-		clip.trackingSuspended = YES;
-	} else if (clip.trackingSuspended) {
-		clip.trackingSuspended = NO;
-		NSMapTable<NSView *, NSArray<NSTrackingArea *> *> *table = clip.pausedTracking;
-		if (table && table.count > 0) {
-			BOOL pointer_on_clip = (win && egfx_macos_top_active_clip(win, loc) == clip);
-			NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
-			NSInteger wnum = win ? win.windowNumber : 0;
-			NSArray<NSView *> *views = [[table keyEnumerator] allObjects];
-			for (NSView *v in views) {
-				if (!v || ![v isDescendantOf:clip])
-					continue;
-				NSArray<NSTrackingArea *> *tas = [table objectForKey:v];
-				for (NSTrackingArea *ta in tas) {
-					if (![v.trackingAreas containsObject:ta])
-						[v addTrackingArea:ta];
-					if (pointer_on_clip
-					    && (ta.options & NSTrackingMouseEnteredAndExited)
-					    && [ta.owner respondsToSelector:@selector(mouseEntered:)]) {
-						NSEvent *ent = [NSEvent enterExitEventWithType:NSEventTypeMouseEntered
-						                                      location:loc
-						                                 modifierFlags:0
-						                                     timestamp:ts
-						                                  windowNumber:wnum
-						                                       context:nil
-						                                   eventNumber:0
-						                                trackingNumber:(NSInteger) ta
-						                                      userData:NULL];
-						if (ent)
-							[ta.owner mouseEntered:ent];
-					}
-				}
-			}
-			[table removeAllObjects];
-		}
-	}
+	BOOL want = suspend ? YES : NO;
+	if (clip.trackingSuspended == want)
+		return;
+	clip.trackingSuspended = want;
+	if (want)
+		egfx_macos_abort_native_tooltips();
+	egfx_macos_apply_subtree_hover_suspended(clip, want);
 }
 
 static BOOL
@@ -556,13 +527,18 @@ egfx_macos_reconcile_window_tracking (NSWindow *win)
 		EgfxClipView *clip = (EgfxClipView *) sv;
 		if (!clip.host || !clip.host->native_container)
 			continue;
+		if (!egfx_macos_clip_is_active_overlay(clip)) {
+			if (clip.trackingSuspended)
+				egfx_macos_set_clip_tracking_suspended(clip, NO);
+			continue;
+		}
 		BOOL occluded = egfx_macos_clip_fully_occluded_in_cv(cv, i, clip);
 		if (!occluded && clip != top_clip) {
 			NSPoint local = [clip convertPoint:pt_in_cv fromView:cv];
 			if (NSPointInRect(local, clip.bounds))
 				occluded = YES;
 		}
-		egfx_macos_set_clip_tracking_suspended(clip, occluded, nil);
+		egfx_macos_set_clip_tracking_suspended(clip, occluded);
 	}
 }
 
@@ -584,14 +560,19 @@ egfx_macos_reconcile_pointer_tracking (NSWindow *win, NSEvent *ev)
 		EgfxClipView *clip = (EgfxClipView *) sv;
 		if (!clip.host || !clip.host->native_container)
 			continue;
+		if (!egfx_macos_clip_is_active_overlay(clip)) {
+			if (clip.trackingSuspended)
+				egfx_macos_set_clip_tracking_suspended(clip, NO);
+			continue;
+		}
 		if (clip == top_clip) {
 			if (clip.trackingSuspended)
-				egfx_macos_set_clip_tracking_suspended(clip, NO, ev);
+				egfx_macos_set_clip_tracking_suspended(clip, NO);
 		} else if (!clip.trackingSuspended) {
 			NSPoint local = [clip convertPoint:pt_in_cv fromView:cv];
 			if (NSPointInRect(local, clip.bounds)
 			    || egfx_macos_clip_fully_occluded_in_cv(cv, i, clip))
-				egfx_macos_set_clip_tracking_suspended(clip, YES, ev);
+				egfx_macos_set_clip_tracking_suspended(clip, YES);
 		}
 	}
 }
@@ -2466,6 +2447,8 @@ egfx_host_configure (egfx_host_t *h,
 			NSWindow *prev_win = clip_view.window;
 			bool was_shown = prev_vis || !clip_view.isHidden;
 			if (!clip_view.isHidden) {
+				if (h->native_container)
+					egfx_macos_abort_native_tooltips();
 				[CATransaction begin];
 				[CATransaction setDisableActions:YES];
 				clip_view.hidden = YES;
@@ -2847,6 +2830,8 @@ egfx_host_destroy (egfx_host_t *h)
 		if (clip_view)
 			egfx_macos_restore_emacs_focus(clip_view);
 		NSWindow *old_win = clip_view ? clip_view.window : nil;
+		if (h->native_container)
+			egfx_macos_abort_native_tooltips();
 		if (clip_view || view) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];

@@ -23,6 +23,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 #include <fcntl.h>
 #include <math.h>
@@ -43,6 +44,9 @@ static void *kEgfxWvDlKVOContext = &kEgfxWvDlKVOContext;
 @class EgfxWKWebView;
 @class EgfxWKDelegate;
 @class EgfxInspectorSplitterView;
+
+@interface EgfxAuxWKWebView : WKWebView
+@end
 
 /* -------------------------------------------------------------------------
    Pending async request wrappers (every completionHandler called exactly once)
@@ -256,6 +260,7 @@ static NSMutableDictionary<NSString *, id> *g_macos_rule_cache = nil;
 	if (pv) {
 		pv.UIDelegate = nil;
 		[pv stopLoading];
+		[pv removeAllToolTips];
 		[pv removeFromSuperview];
 	}
 	NSPanel *p = self.panel;
@@ -361,8 +366,9 @@ egfx_macos_open_linked_popup (egfx_wv_t *wv,
 	ctrl.owner = wv;
 	ctrl.window = win;
 
-	WKWebView *popWV = [[WKWebView alloc] initWithFrame:win.contentView.bounds
-	                                      configuration:configuration];
+	WKWebView *popWV = (WKWebView *) [[EgfxAuxWKWebView alloc]
+		initWithFrame:win.contentView.bounds
+		configuration:configuration];
 	popWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 	if (openerView && openerView.customUserAgent && openerView.customUserAgent.length > 0)
 		popWV.customUserAgent = openerView.customUserAgent;
@@ -395,6 +401,7 @@ egfx_macos_open_linked_popup (egfx_wv_t *wv,
 		pv.UIDelegate = nil;
 		pv.navigationDelegate = nil;
 		[pv stopLoading];
+		[pv removeAllToolTips];
 		[pv removeFromSuperview];
 	}
 	NSWindow *w = self.window;
@@ -571,10 +578,12 @@ static void egfx_wv_emit_download (egfx_wv_t *wv, EgfxWKDownloadItem *item,
 @property (nonatomic, assign) egfx_wv_t *owner;
 @property (nonatomic, unsafe_unretained) NSWindow *observedWindow;
 @property (nonatomic, assign) BOOL observingWindow;
+@property (nonatomic, assign) BOOL egfxHoverSuspended;
 - (BOOL)egfxIsFocusedInWindow;
 - (BOOL)egfxInStandaloneHost;
 - (BOOL)egfxInExternalFullscreen;
 - (void)egfxDetachWindowObserver;
+- (void)egfxSetHoverSuspended:(BOOL)suspended;
 @end
 
 /* -------------------------------------------------------------------------
@@ -714,12 +723,14 @@ static const CGFloat kEgfxInspectorSplitterThickness = 8.0;
 @property (nonatomic, assign) BOOL hovered;
 @property (nonatomic, assign) BOOL dragging;
 @property (nonatomic, assign) BOOL cursorPushed;
+@property (nonatomic, assign) BOOL egfxHoverSuspended;
 @property (nonatomic, assign) NSPoint dragStartScreen;
 @property (nonatomic, assign) CGFloat dragStartSize;
 @property (nonatomic, assign) CGFloat lastAppliedSize;
 @property (nonatomic, assign) double lastJsSyncSec;
 @property (nonatomic, strong) NSTrackingArea *trackingArea;
 - (void)egfxTeardown;
+- (void)egfxSetHoverSuspended:(BOOL)suspended;
 @end
 
 static void egfx_macos_sync_splitter (egfx_wv_t *wv);
@@ -777,18 +788,38 @@ static void egfx_macos_apply_inspector_size (egfx_wv_t *wv, CGFloat target_size,
 - (void)resetCursorRects
 {
 	[super resetCursorRects];
+	if (self.egfxHoverSuspended)
+		return;
 	[self addCursorRect:self.bounds cursor:[self egfxResizeCursor]];
+}
+
+- (void)egfxSetHoverSuspended:(BOOL)suspended
+{
+	BOOL want = suspended ? YES : NO;
+	if (self.egfxHoverSuspended == want)
+		return;
+	self.egfxHoverSuspended = want;
+	if (want && self.hovered) {
+		self.hovered = NO;
+		[self setNeedsDisplay:YES];
+	}
+	if (self.window)
+		[self.window invalidateCursorRectsForView:self];
 }
 
 - (void)cursorUpdate:(NSEvent *)ev
 {
 	(void) ev;
+	if (self.egfxHoverSuspended)
+		return;
 	[[self egfxResizeCursor] set];
 }
 
 - (void)mouseEntered:(NSEvent *)ev
 {
 	(void) ev;
+	if (self.egfxHoverSuspended)
+		return;
 	self.hovered = YES;
 	[[self egfxResizeCursor] set];
 	[self setNeedsDisplay:YES];
@@ -1377,6 +1408,76 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	}
 }
 
+/* Work around Apple WebKit bug in WebKit::WebViewImpl::removeTrackingRect:
+   `-[WKWebView removeTrackingRect:tag]' silently skips forwarding to `NSView'
+   whenever `tag' differs from `WebViewImpl''s single cached `m_toolTipTag'
+   (for example, after an async `WebPageProxy::toolTipChanged' IPC arrives
+   while the view's `_interactiveBounds' is empty so `addToolTipRect:' returns
+   0 and AppKit's `recomputeToolTipsForView:remove:add:' later assigns a fresh
+   `NSTrackingArea *' tag behind `WebViewImpl''s back, or when multiple tooltip
+   tags / `NSView.toolTip' coexist).  AppKit's tooltip `NSTrackingArea' uses
+   private option bit `0x1000' (unretained `_userInfo = NSToolTip *'), so
+   stranding it in `view.trackingAreas' after `NSToolTipManager' frees the
+   `NSToolTip' triggers a use-after-free in `trackingRectOfToolTip' on the
+   next tracking-area update pass. */
+static void
+egfx_macos_purge_stranded_tracking_tag (NSView *view, NSTrackingRectTag tag)
+{
+	if (!view || tag == 0 || tag == (NSTrackingRectTag) 0x0badface)
+		return;
+	for (NSTrackingArea *ta in [view.trackingAreas copy]) {
+		if ((NSTrackingRectTag) (__bridge void *) ta == tag) {
+			[view removeTrackingArea:ta];
+			break;
+		}
+	}
+}
+
+static Class g_macos_wkinspector_super = Nil;
+
+static void
+egfx_macos_wkinspector_remove_tracking_rect (id self, SEL _cmd, NSTrackingRectTag tag)
+{
+	if (g_macos_wkinspector_super) {
+		struct objc_super sup = { self, g_macos_wkinspector_super };
+		((void (*)(struct objc_super *, SEL, NSTrackingRectTag))
+		 objc_msgSendSuper)(&sup, _cmd, tag);
+	}
+	if ([self isKindOfClass:[NSView class]])
+		egfx_macos_purge_stranded_tracking_tag((NSView *) self, tag);
+}
+
+static void
+egfx_macos_install_wkinspector_tracking_fix (void)
+{
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		Class insp_cls = NSClassFromString(@"WKInspectorWKWebView");
+		Class wk_cls = [WKWebView class];
+		if (!insp_cls || !wk_cls || ![insp_cls isSubclassOfClass:wk_cls])
+			return;
+		SEL sel = @selector(removeTrackingRect:);
+		Method wk_m = class_getInstanceMethod(wk_cls, sel);
+		Method insp_m = class_getInstanceMethod(insp_cls, sel);
+		if (wk_m && insp_m == wk_m) {
+			g_macos_wkinspector_super = class_getSuperclass(insp_cls);
+			class_addMethod(insp_cls, sel,
+			                (IMP) egfx_macos_wkinspector_remove_tracking_rect,
+			                method_getTypeEncoding(wk_m));
+		}
+	});
+}
+
+@implementation EgfxAuxWKWebView
+
+- (void)removeTrackingRect:(NSTrackingRectTag)tag
+{
+	[super removeTrackingRect:tag];
+	egfx_macos_purge_stranded_tracking_tag(self, tag);
+}
+
+@end
+
 @implementation EgfxWKWebView
 
 - (BOOL)acceptsFirstResponder
@@ -1452,6 +1553,78 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 		return NO;
 	NSWindow *hostWin = self.owner->parent_view.window;
 	return (hostWin != nil && win != hostWin);
+}
+
+- (void)egfxSetHoverSuspended:(BOOL)suspended
+{
+	BOOL want = suspended ? YES : NO;
+	if (self.egfxHoverSuspended == want)
+		return;
+	self.egfxHoverSuspended = want;
+	SEL ign_sel = NSSelectorFromString(@"_setIgnoresMouseMoveEvents:");
+	if ([self respondsToSelector:ign_sel])
+		((void (*)(id, SEL, BOOL)) objc_msgSend)(self, ign_sel, want);
+	if (want)
+		[self removeAllToolTips];
+}
+
+- (NSToolTipTag)addToolTipRect:(NSRect)rect
+                         owner:(id)owner
+                      userData:(void *)data
+{
+	if (self.egfxHoverSuspended || self.isHiddenOrHasHiddenAncestor)
+		return 0;
+	return [super addToolTipRect:rect owner:owner userData:data];
+}
+
+- (void)removeTrackingRect:(NSTrackingRectTag)tag
+{
+	[super removeTrackingRect:tag];
+	egfx_macos_purge_stranded_tracking_tag(self, tag);
+}
+
+- (NSString *)view:(NSView *)view
+  stringForToolTip:(NSToolTipTag)tag
+             point:(NSPoint)point
+          userData:(void *)data
+{
+	if (self.egfxHoverSuspended)
+		return nil;
+	if ([WKWebView instancesRespondToSelector:_cmd]) {
+		struct objc_super sup = { self, [WKWebView class] };
+		return ((NSString *(*)(struct objc_super *, SEL, NSView *,
+		                       NSToolTipTag, NSPoint, void *))
+		        objc_msgSendSuper)(&sup, _cmd, view, tag, point, data);
+	}
+	return nil;
+}
+
+- (void)mouseMoved:(NSEvent *)ev
+{
+	if (self.egfxHoverSuspended)
+		return;
+	[super mouseMoved:ev];
+}
+
+- (void)mouseEntered:(NSEvent *)ev
+{
+	if (self.egfxHoverSuspended)
+		return;
+	[super mouseEntered:ev];
+}
+
+- (void)mouseExited:(NSEvent *)ev
+{
+	if (self.egfxHoverSuspended)
+		return;
+	[super mouseExited:ev];
+}
+
+- (void)cursorUpdate:(NSEvent *)ev
+{
+	if (self.egfxHoverSuspended)
+		return;
+	[super cursorUpdate:ev];
 }
 
 - (void)egfxDetachWindowObserver
@@ -2359,8 +2532,9 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 			}
 		}
 
-		WKWebView *pipWV = [[WKWebView alloc] initWithFrame:panel.contentView.bounds
-		                                      configuration:configuration];
+		WKWebView *pipWV = (WKWebView *) [[EgfxAuxWKWebView alloc]
+			initWithFrame:panel.contentView.bounds
+			configuration:configuration];
 		pipWV.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 		pipWV.UIDelegate = ctrl;
 		@try {
@@ -2785,6 +2959,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 
 		EgfxWKDelegate *del = [[EgfxWKDelegate alloc] init];
 		del.owner = wv;
+		egfx_macos_install_wkinspector_tracking_fix();
 
 		WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
 		cfg.applicationNameForUserAgent = egfx_macos_default_safari_app_name();
@@ -3013,6 +3188,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 					[view closeAllMediaPresentationsWithCompletionHandler:nil];
 			}
 			[view stopLoading];
+			[view removeAllToolTips];
 			view.navigationDelegate = nil;
 			view.UIDelegate = nil;
 			view.owner = NULL;
