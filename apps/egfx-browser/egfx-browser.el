@@ -3,8 +3,8 @@
 ;; Copyright (C) 2026 ETAF contributors
 
 ;; Author: ETAF contributors
-;; Version: 0.8.36
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.35") (egaf "0.1.29"))
+;; Version: 0.8.37
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.36") (egaf "0.1.33"))
 ;; Keywords: hypermedia, web, tools
 ;; URL: https://github.com/emacs-gfx/egfx-browser
 
