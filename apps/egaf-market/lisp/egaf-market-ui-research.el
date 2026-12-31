@@ -2922,6 +2922,7 @@ unreadable skinny slivers."
                           imp-items))))
            (egaf-scroll :key 'mkt-telegraph-scroll :id 'mkt-telegraph-scroll
                         :scroll-id 'mkt-telegraph-scroll
+                        :scroll-wrap (egaf-get app :scroll-wrap nil)
                         :width 'fill :flex 1.0 :padding '(10 14)
              (if (null items)
                  (egaf-box :width 'fill :height 220.0 :align 'center :justify 'center

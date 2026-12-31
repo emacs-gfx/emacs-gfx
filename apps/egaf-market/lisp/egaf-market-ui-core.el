@@ -879,6 +879,53 @@ automatically positioned left or right of X inside bounds W x H."
          (list (plist-get (egaf-untracked (egaf-get app :portfolio)) :positions) :id :selected-pos-id 'mkt-positions-scroll 32.0)))
       (_ nil))))
 
+(defvar egaf-market-ui-hover-select-delay 0.09
+  "Dwell debounce seconds before `egaf-market-hover-select-symbol' switches.")
+
+(defvar egaf-market-ui--hover-select-timer nil
+  "Active dwell debounce timer for `egaf-market-hover-select-symbol'.")
+
+(defvar egaf-market-ui--hover-select-target nil
+  "Pending `(APP . SYMBOL)' currently awaiting hover-to-select dwell.")
+
+(defun egaf-market-ui-cancel-hover-select (&optional symbol-only)
+  "Cancel pending hover-to-select dwell timer (optionally for SYMBOL-ONLY)."
+  (when (or (null symbol-only)
+            (equal (cdr-safe egaf-market-ui--hover-select-target) symbol-only))
+    (when (timerp egaf-market-ui--hover-select-timer)
+      (cancel-timer egaf-market-ui--hover-select-timer))
+    (setq egaf-market-ui--hover-select-timer nil
+          egaf-market-ui--hover-select-target nil)))
+
+(defun egaf-market-ui-schedule-hover-select (app symbol entered-p &optional on-select-fn)
+  "Schedule opt-in hover-to-select of SYMBOL on APP when enabled."
+  (if (not entered-p)
+      (egaf-market-ui-cancel-hover-select symbol)
+    (when (and (egaf-live-p app)
+               (stringp symbol)
+               (not (string-empty-p symbol))
+               (egaf-untracked (egaf-get app :hover-select-symbol nil))
+               (not (assq :menu (egaf-app-overlays app)))
+               (not (assq :modal (egaf-app-overlays app)))
+               (not (equal symbol (egaf-untracked (egaf-get app :selected-symbol)))))
+      (egaf-market-ui-cancel-hover-select)
+      (setq egaf-market-ui--hover-select-target (cons app symbol)
+            egaf-market-ui--hover-select-timer
+            (run-at-time
+             (max 0.0 (float (or egaf-market-ui-hover-select-delay 0.09))) nil
+             (lambda ()
+               (setq egaf-market-ui--hover-select-timer nil
+                     egaf-market-ui--hover-select-target nil)
+               (when (and (egaf-live-p app)
+                          (egaf-untracked (egaf-get app :hover-select-symbol nil))
+                          (not (assq :menu (egaf-app-overlays app)))
+                          (not (assq :modal (egaf-app-overlays app)))
+                          (not (equal symbol
+                                      (egaf-untracked (egaf-get app :selected-symbol)))))
+                 (if (functionp on-select-fn)
+                     (funcall on-select-fn symbol)
+                   (egaf-market-api-select-symbol app symbol)))))))))
+
 (defun egaf-market-ui-step-list (app delta)
   "Move active workspace table selection by DELTA rows and keep it scrolled."
   (when-let* ((spec (egaf-market-ui--active-table-rows-and-key app))
@@ -903,8 +950,9 @@ automatically positioned left or right of X inside bounds W x H."
             (egaf-market-api-select-symbol app rid)
           (egaf-set app sel-key rid))
         (ignore-errors
-          (egaf-scroll-to app scroll-id
-                          (if (zerop nxt) 0.0 (* (max 0 (- nxt 3)) row-h))))))))
+          (if (zerop nxt)
+              (egaf-scroll-to app scroll-id 0.0)
+            (egaf-scroll-into-view app scroll-id nxt row-h)))))))
 
 (defun egaf-market-ui-activate-list (app)
   "Activate currently selected row in the active workspace table (`RET')."

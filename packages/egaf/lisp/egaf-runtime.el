@@ -2870,8 +2870,115 @@ silently dropping the user's click."
                              (egaf--handle-double-click
                               app (append (list :type 'double-click :clicks clks) ev)))))))))))))))))))
 
-(defvar egaf--scroll-edge-times (make-hash-table :test #'equal)
-  "Timestamp when each `scroll-id' clamped onto top/bottom during precise wheel.")
+(defvar egaf--scroll-wrap-state (make-hash-table :test #'equal)
+  "Per-`scroll-id' precise wheel wrap state plist.")
+
+(defun egaf-scroll-wrap-step (scroll-id cur-sy max-sy step-y &optional precise now)
+  "Compute next vertical scroll offset with wrap-around for SCROLL-ID.
+Handles discrete wheel notches (`PRECISE' nil) and 120 Hz trackpad / momentum
+streams (`PRECISE' non-nil) without momentum blow-through after wrapping."
+  (let ((sid scroll-id)
+        (now (float (or now (float-time)))))
+    (cond
+     ((<= (abs step-y) 0.05)
+      cur-sy)
+     ((not precise)
+      (remhash sid egaf--scroll-wrap-state)
+      (cond
+       ((and (>= cur-sy (- max-sy 0.5)) (> step-y 0.5)) 0.0)
+       ((and (<= cur-sy 0.5) (< step-y -0.5)) max-sy)
+       (t (+ cur-sy step-y))))
+     (t
+      (let* ((st (gethash sid egaf--scroll-wrap-state))
+             (mode (plist-get st :mode))
+             (ts (or (plist-get st :ts) 0.0))
+             (t0 (or (plist-get st :t0) ts))
+             (last-mag (or (plist-get st :mag) 0.0))
+             (mag (abs step-y))
+             (env-mag (max mag (* 0.82 last-mag)))
+             (dt (- now ts)))
+        (cond
+         ;; 1. Post-wrap momentum absorber: keep parked at 0.0 / max-sy while the
+         ;;    gesture & OS momentum tail that triggered the wrap is streaming.
+         ((and (eq mode 'absorb-down) (> step-y 0.0))
+          (if (or (>= dt 0.15)
+                  (and (>= (- now t0) 0.18)
+                       (> mag (+ (* 1.35 last-mag) 4.0))))
+              (progn
+                (remhash sid egaf--scroll-wrap-state)
+                (+ cur-sy step-y))
+            (puthash sid (list :mode 'absorb-down :ts now :t0 t0 :mag env-mag)
+                     egaf--scroll-wrap-state)
+            0.0))
+         ((and (eq mode 'absorb-up) (< step-y 0.0))
+          (if (or (>= dt 0.15)
+                  (and (>= (- now t0) 0.18)
+                       (> mag (+ (* 1.35 last-mag) 4.0))))
+              (progn
+                (remhash sid egaf--scroll-wrap-state)
+                (+ cur-sy step-y))
+            (puthash sid (list :mode 'absorb-up :ts now :t0 t0 :mag env-mag)
+                     egaf--scroll-wrap-state)
+            max-sy))
+         ;; 2. At bottom edge (`cur-sy >= max-sy - 0.5') & scrolling down:
+         ((and (>= cur-sy (- max-sy 0.5)) (> step-y 0.0))
+          (if (and (eq mode 'coast-down)
+                   (< dt 0.11)
+                   (not (and (>= (- now t0) 0.10)
+                             (> mag (+ (* 1.35 last-mag) 3.0)))))
+              (progn
+                (puthash sid (list :mode 'coast-down :ts now :t0 t0 :mag env-mag :push 0.0)
+                         egaf--scroll-wrap-state)
+                max-sy)
+            (let ((push (+ (if (and (eq mode 'push-down) (< dt 0.35))
+                               (or (plist-get st :push) 0.0)
+                             0.0)
+                           step-y)))
+              (if (>= push 6.0)
+                  (progn
+                    (puthash sid (list :mode 'absorb-down :ts now :t0 now :mag mag)
+                             egaf--scroll-wrap-state)
+                    0.0)
+                (puthash sid (list :mode 'push-down :ts now :t0 now :mag mag :push push)
+                         egaf--scroll-wrap-state)
+                max-sy))))
+         ;; 3. At top edge (`cur-sy <= 0.5') & scrolling up:
+         ((and (<= cur-sy 0.5) (< step-y 0.0))
+          (if (and (eq mode 'coast-up)
+                   (< dt 0.11)
+                   (not (and (>= (- now t0) 0.10)
+                             (> mag (+ (* 1.35 last-mag) 3.0)))))
+              (progn
+                (puthash sid (list :mode 'coast-up :ts now :t0 t0 :mag env-mag :push 0.0)
+                         egaf--scroll-wrap-state)
+                0.0)
+            (let ((push (+ (if (and (eq mode 'push-up) (< dt 0.35))
+                               (or (plist-get st :push) 0.0)
+                             0.0)
+                           mag)))
+              (if (>= push 6.0)
+                  (progn
+                    (puthash sid (list :mode 'absorb-up :ts now :t0 now :mag mag)
+                             egaf--scroll-wrap-state)
+                    max-sy)
+                (puthash sid (list :mode 'push-up :ts now :t0 now :mag mag :push push)
+                         egaf--scroll-wrap-state)
+                0.0))))
+         ;; 4. Interior scroll: clamp & enter coast guard when hitting top/bottom wall
+         (t
+          (let ((ny (+ cur-sy step-y)))
+            (cond
+             ((and (< cur-sy (- max-sy 0.5)) (>= ny (- max-sy 0.5)))
+              (puthash sid (list :mode 'coast-down :ts now :t0 now :mag mag :push 0.0)
+                       egaf--scroll-wrap-state)
+              max-sy)
+             ((and (> cur-sy 0.5) (<= ny 0.5))
+              (puthash sid (list :mode 'coast-up :ts now :t0 now :mag mag :push 0.0)
+                       egaf--scroll-wrap-state)
+              0.0)
+             (t
+              (when st (remhash sid egaf--scroll-wrap-state))
+              ny))))))))))
 
 (defun egaf--handle-wheel (app ev)
   "Route 2D wheel EV (`:dx', `:dy', Shift+wheel) to deepest scroll container."
@@ -2932,34 +3039,10 @@ silently dropping the user's click."
                          (cur-sy (or (egaf-lbox-scroll-y sc-lb) 0.0))
                          (max-sy (or (egaf-lbox-max-scroll-y sc-lb) 0.0))
                          (wrap-p (and (plist-get props :scroll-wrap) (> max-sy 0.5)))
-                         (now (float-time))
-                         (next-sy
-                          (cond
-                           ((and wrap-p (>= cur-sy (- max-sy 0.5)) (> step-y 1.5))
-                            (if (or (not precise)
-                                    (>= (- now (or (gethash sid egaf--scroll-edge-times) 0.0))
-                                        0.14))
-                                (progn
-                                  (remhash sid egaf--scroll-edge-times)
-                                  0.0)
-                              (puthash sid now egaf--scroll-edge-times)
-                              max-sy))
-                           ((and wrap-p (<= cur-sy 0.5) (< step-y -1.5))
-                            (if (or (not precise)
-                                    (>= (- now (or (gethash sid egaf--scroll-edge-times) 0.0))
-                                        0.14))
-                                (progn
-                                  (remhash sid egaf--scroll-edge-times)
-                                  max-sy)
-                              (puthash sid now egaf--scroll-edge-times)
-                              0.0))
-                           (t
-                            (let ((ny (+ cur-sy step-y)))
-                              (when (and wrap-p precise
-                                         (or (and (< cur-sy (- max-sy 0.5)) (>= ny (- max-sy 0.5)))
-                                             (and (> cur-sy 0.5) (<= ny 0.5))))
-                                (puthash sid now egaf--scroll-edge-times))
-                              ny)))))
+                         (next-sy (if wrap-p
+                                      (egaf-scroll-wrap-step
+                                       sid cur-sy max-sy step-y precise)
+                                    (+ cur-sy step-y))))
                     (egaf-scroll-to-2d app sid
                                        (+ cur-sx step-x)
                                        next-sy

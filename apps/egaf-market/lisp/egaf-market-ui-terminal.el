@@ -189,6 +189,11 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
                  :align 'center :radius 5.0 :cursor 'hand
                  :bg (when act (plist-get ov-st :accent-soft))
                  :hover (list :bg (plist-get ov-st :surface-hover))
+                 :on-hover
+                 (lambda (hev)
+                   (egaf-market-ui-schedule-hover-select
+                    app sym (eq (plist-get hev :type) 'hover-enter)
+                    (lambda (s) (egaf-market-ui-jump-to-symbol app s))))
                  :on-click (lambda (_e)
                              (egaf-market-ui--close-quote-overflow-popover app)
                              (egaf-market-ui-jump-to-symbol app sym))
@@ -373,6 +378,11 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
                              (egaf-color-alpha "#ffffff" 0.12)
                            (egaf-color-alpha "#0f172a" 0.08)))
            :hover (list :bg (egaf-style-get st :surface-hover))
+           :on-hover
+           (lambda (hev)
+             (egaf-market-ui-schedule-hover-select
+              app sym (eq (plist-get hev :type) 'hover-enter)
+              (lambda (s) (egaf-market-ui-jump-to-symbol app s))))
            :on-click (lambda (_e) (egaf-market-ui-jump-to-symbol app sym))
            :on-context-menu
            (lambda (ev)
@@ -1218,6 +1228,10 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
        :empty-subtitle "按 / 搜索并收藏标的，或右键标的移入分组"
        :on-select (lambda (row _id _idx)
                     (egaf-market-api-select-symbol app (plist-get row :symbol)))
+       :on-row-hover
+       (lambda (row _id _idx entered-p)
+         (egaf-market-ui-schedule-hover-select
+          app (plist-get row :symbol) entered-p))
        :on-activate (lambda (row _id _idx)
                       (let ((sym (plist-get row :symbol)))
                         (egaf-market-api-select-symbol app sym)
@@ -1610,7 +1624,16 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                                     (if (and (numberp p) (< (abs (- (/ p 18.0) cur-off)) 1.5))
                                         (float p)
                                       (* 18.0 cur-off))))
-                         (next-px (min (* 18.0 max-off) (max 0.0 (+ base-px step-px))))
+                         (max-px (* 18.0 max-off))
+                         (wrap-p (and (> max-px 0.5)
+                                      (egaf-untracked (egaf-get app :scroll-wrap nil))))
+                         (next-px (min max-px
+                                       (max 0.0
+                                            (if wrap-p
+                                                (egaf-scroll-wrap-step
+                                                 'mkt-f5-ticks-vec base-px max-px
+                                                 step-px precise)
+                                              (+ base-px step-px)))))
                          (next-off (min max-off (max 0 (round (/ next-px 18.0))))))
                     (egaf-set-value tick-px-ref next-px)
                     (unless (= next-off cur-off)
@@ -3756,6 +3779,11 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                  :hover (list :bg (egaf-style-get st :surface-hover))
                  :tooltip (format "%s (%s) · 左键切换盘面 · 右键取消钉选或管理"
                                   rnm (egaf-market-ui--short-code rsym))
+                 :on-hover
+                 (lambda (hev)
+                   (egaf-market-ui-schedule-hover-select
+                    app rsym (eq (plist-get hev :type) 'hover-enter)
+                    (lambda (s) (egaf-market-ui-jump-to-symbol app s))))
                  :on-click (lambda (_e)
                              (egaf-market-ui-jump-to-symbol app rsym))
                  :on-context-menu

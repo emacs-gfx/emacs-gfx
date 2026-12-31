@@ -129,6 +129,11 @@
   :type 'boolean
   :group 'egaf-market)
 
+(defcustom egaf-market-hover-select-symbol nil
+  "When non-nil, hovering over watchlist or ticker items selects that symbol."
+  :type 'boolean
+  :group 'egaf-market)
+
 (defcustom egaf-market-hover-open-overflow nil
   "When non-nil, hovering over `+N' overflow pills opens the quote popover."
   :type 'boolean
@@ -965,6 +970,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-benchmark-symbols
     egaf-market-pulse-position
     egaf-market-show-breadth
+    egaf-market-hover-select-symbol
     egaf-market-hover-open-overflow
     egaf-market-scroll-wrap
     egaf-market-float-layout
@@ -1152,6 +1158,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :hero-layout hero-lay
           :benchmark-symbols bms
           :show-breadth (not (null egaf-market-show-breadth))
+          :hover-select-symbol (not (null egaf-market-hover-select-symbol))
           :hover-open-overflow (not (null egaf-market-hover-open-overflow))
           :scroll-wrap (not (null egaf-market-scroll-wrap))
           :pulse-position pulse-pos
@@ -1223,6 +1230,8 @@ with zero `settings.json' file writes."
                               egaf-market-api-default-benchmarks)))
       (set 'egaf-market-pulse-position (or (egaf-untracked (egaf-get app :pulse-position)) 'top))
       (set 'egaf-market-show-breadth (not (null (egaf-untracked (egaf-get app :show-breadth t)))))
+      (set 'egaf-market-hover-select-symbol
+           (not (null (egaf-untracked (egaf-get app :hover-select-symbol nil)))))
       (set 'egaf-market-hover-open-overflow
            (not (null (egaf-untracked (egaf-get app :hover-open-overflow nil)))))
       (set 'egaf-market-scroll-wrap
@@ -1880,7 +1889,24 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
            '(:symbol "yh_NVDA" :name "英伟达" :market "US" :last 141.83 :prev_close 140.81 :open 140.02 :high 143.57 :low 139.88 :change 1.02 :change_pct 0.72 :amplitude_pct 2.62 :pe_dyn 44.20 :total_cap 3470000000000 :industry "半导体" :volume 116820000 :amount 16620000000 :bid 141.81 :ask 141.84)
            '(:symbol "yh_AAPL" :name "苹果" :market "US" :last 258.40 :prev_close 255.10 :open 255.80 :high 259.20 :low 254.90 :change 3.30 :change_pct 1.29 :amplitude_pct 1.69 :pe_dyn 36.80 :total_cap 3890000000000 :industry "消费电子" :volume 41200000 :amount 10640000000 :bid 258.38 :ask 258.42)
            '(:symbol "hf_GC" :name "COMEX黄金" :market "FUT" :last 2654.20 :prev_close 2638.50 :open 2640.00 :high 2661.80 :low 2637.10 :change 15.70 :change_pct 0.60 :amplitude_pct 0.94 :industry "贵金属期货" :volume 142000 :amount nil :bid 2654.10 :ask 2654.30)))
-         (universe (append watch egaf-market-api--mock-extra-stocks))
+         (universe (append watch
+                           egaf-market-api--mock-extra-stocks
+                           (mapcar (lambda (e)
+                                     (let* ((s (car e))
+                                            (pl (cdr e))
+                                            (px (or (plist-get pl :last) 100.0))
+                                            (chg (or (plist-get pl :change) 0.0)))
+                                       (list :symbol s
+                                             :name (plist-get pl :name)
+                                             :market (plist-get pl :market)
+                                             :last px
+                                             :prev_close (- px chg)
+                                             :open (- px (* 0.5 chg))
+                                             :high (* px 1.006)
+                                             :low (* px 0.994)
+                                             :change chg
+                                             :change_pct (plist-get pl :change_pct))))
+                                   egaf-market-api-benchmark-catalog)))
          (q (or (cl-find-if
                  (lambda (r)
                    (or (equal (plist-get r :symbol) sym)

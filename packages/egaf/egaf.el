@@ -1152,6 +1152,10 @@
 ;; Ensure node TARGET-ID is visible inside scroll container SCROLL-ID in APP.
 ;;;###autoload (autoload 'egaf-scroll-into-view "egaf" nil nil)
 ;;
+;; Function: egaf-scroll-wrap-step (scroll-id cur-sy max-sy step-y &optional precise now)
+;; Compute next vertical scroll offset with circular wrap-around for SCROLL-ID.
+;;;###autoload (autoload 'egaf-scroll-wrap-step "egaf" nil nil)
+;;
 ;; Function: egaf-preserve-scroll-anchor (app scroll-id)
 ;; Preserve bottom-relative scroll offset of SCROLL-ID across the next prepend.
 ;;;###autoload (autoload 'egaf-preserve-scroll-anchor "egaf" nil nil)

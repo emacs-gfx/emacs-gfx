@@ -101,9 +101,10 @@ All visual settings on the Settings (`S`) page share a single source of truth wi
 ```elisp
 (require 'egaf-market)
 
-;; Composable vertical & horizontal float layout + opt-in overflow hover & circular table scroll:
+;; Composable vertical & horizontal float layout + opt-in hover-select, overflow hover & circular table scroll:
 (setq egaf-market-float-layout '(:hstack (:vstack hero breadth holdings)
                                          (:vstack watchlist radar))
+      egaf-market-hover-select-symbol nil
       egaf-market-hover-open-overflow nil
       egaf-market-scroll-wrap nil)
 

@@ -416,6 +416,7 @@ modes, and numeric values (including formatted strings) sort numerically."
                                             tree-parent
                                             sort-by (sort-asc nil)
                                             on-sort on-select on-activate
+                                            on-row-hover
                                             on-context-menu on-toggle-expand
                                             on-scroll on-reach-end
                                             (row-height 28.0) (header-height 28.0)
@@ -955,6 +956,8 @@ modes, and numeric values (including formatted strings) sort numerically."
                           (t nil))))
           (egaf-grid
            :key (format "dtr-%s" rid)
+           :id (when (and id (symbolp id))
+                 (intern (format "%s-row-%d" id ridx)))
            :dom-item (list :collection col-id
                            :item-id rid
                            :index ridx
@@ -968,6 +971,10 @@ modes, and numeric values (including formatted strings) sort numerically."
                           (list 2.0 (egaf-ui--tok st :accent)))
            :cursor 'hand
            :hover (unless is-sel (list :bg hov-bg))
+           :on-hover (when (functionp on-row-hover)
+                       (lambda (ev)
+                         (funcall on-row-hover row rid ridx
+                                  (eq (plist-get ev :type) 'hover-enter))))
            :on-click (lambda (ev)
                        (if multi-select
                            (funcall toggle-row-multi rid ridx ev)

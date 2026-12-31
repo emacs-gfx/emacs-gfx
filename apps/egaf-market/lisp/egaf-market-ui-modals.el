@@ -1817,6 +1817,36 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                                 (egaf-style-get st :text-muted))
                        :wrap t)))
 
+         ;; Section 0.5: Interaction & High-Frequency Trading Ergonomics (Prominent Opt-In Switches)
+         (egaf-ui-settings-section
+          "看盘交互与操控习惯"
+          :id 'mkt-sec-interaction :style st
+          :subtitle "面向高频盯盘与通达信老用户的可选操控增强（默认全部关闭，开启后实时同步至上方 Elisp 变量）"
+          (egaf-ui-settings-row
+           "鼠标悬停自动切换股票盘面"
+           (egaf-ui-toggle
+            :bind :hover-select-symbol :id 'mkt-set-hover-select :style st
+            :on-change (lambda (_v)
+                         (egaf-market-api-save-settings app)))
+           :description "开启后鼠标悬停在自选列表、顶部指数条、底栏钉选或小浮窗标的上即自动切换 K 线与盘口显示，免去每次点击（默认关闭；对应 egaf-market-hover-select-symbol）"
+           :style st)
+          (egaf-ui-settings-row
+           "数据表格首尾循环滚动"
+           (egaf-ui-toggle
+            :bind :scroll-wrap :id 'mkt-set-scroll-wrap :style st
+            :on-change (lambda (_v)
+                         (egaf-market-api-save-settings app)))
+           :description "开启后自选、选股、板块、期权、持仓与浮窗列表滚到底部继续向下滚动自动回到顶部，反之亦然（默认关闭；对应 egaf-market-scroll-wrap）"
+           :style st)
+          (egaf-ui-settings-row
+           "鼠标悬停自动展开 +N 溢出报价卡片"
+           (egaf-ui-toggle
+            :bind :hover-open-overflow :id 'mkt-set-hover-ovf :style st
+            :on-change (lambda (_v)
+                         (egaf-market-api-save-settings app)))
+           :description "开启后鼠标移入顶部指数条或底栏钉选的 +N 按钮自动弹出红绿涨跌报价卡片（默认关闭，点击展开；对应 egaf-market-hover-open-overflow）"
+           :style st))
+
          ;; Section 1: Appearance, Price Color Convention & Financial Typography
          (egaf-ui-settings-section
           "外观、涨跌配色与金融排版"
@@ -2119,14 +2149,6 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                          (egaf-market-api-save-settings app)))
            :description "在顶部行情条最右侧显示沪深京上涨/下跌家数比例条与两市实时总成交额"
            :style st)
-          (egaf-ui-settings-row
-           "鼠标悬停自动展开 +N 溢出报价卡片"
-           (egaf-ui-toggle
-            :bind :hover-open-overflow :id 'mkt-set-hover-ovf :style st
-            :on-change (lambda (_v)
-                         (egaf-market-api-save-settings app)))
-           :description "开启后鼠标移入顶部指数条或底栏钉选的 +N 按钮自动弹出红绿涨跌报价卡片（默认关闭，点击展开；对应 egaf-market-hover-open-overflow）"
-           :style st)
           (let* ((flay (egaf-get app :float-layout '(hero watchlist)))
                  (fmods (egaf-market-ui--float-layout-modules flay))
                  (fhoriz (egaf-market-ui--float-layout-horizontal-p flay))
@@ -2403,14 +2425,6 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                           (egaf-update app :f5-dock-open #'not)
                           (egaf-market-api-save-settings app))))
            :description "窄分屏下右侧 F5 盘口会自动转为按需滑出抽屉，保证自选股与主图绝不挤压截断"
-           :style st)
-          (egaf-ui-settings-row
-           "数据表格首尾循环滚动"
-           (egaf-ui-toggle
-            :bind :scroll-wrap :id 'mkt-set-scroll-wrap :style st
-            :on-change (lambda (_v)
-                         (egaf-market-api-save-settings app)))
-           :description "开启后自选、选股、板块、期权、持仓与浮窗列表滚到底部继续滚动自动回到顶部（默认关闭；对应 egaf-market-scroll-wrap）"
            :style st))
 
          ;; Section 4: Polling Cadence, Local Data & Optional Broker Bridge
@@ -2979,6 +2993,7 @@ INITIAL-TAB selects `ticks' (`F1', default) or `levels' (`F2')."
              :height 520
              :state (list :sub init-sub
                           :filter 'all
+                          :scroll-wrap (not (null (egaf-untracked (egaf-get app :scroll-wrap nil))))
                           :newest-first (eq (egaf-untracked (egaf-get app :tick-order 'bottom)) 'top)
                           :level-sort 'vol
                           :selected-idx nil
@@ -4241,6 +4256,8 @@ INITIAL-MODE selects `import' (default) or `export'."
                           '(hero watchlist)))
             (egaf-set fapp :scroll-wrap
                       (not (null (egaf-untracked (egaf-get main :scroll-wrap nil)))))
+            (egaf-set fapp :hover-select-symbol
+                      (not (null (egaf-untracked (egaf-get main :hover-select-symbol nil)))))
             (egaf-set fapp :watchlist new-wl)
             (egaf-set fapp :watchlist-groups (egaf-untracked (egaf-get main :watchlist-groups)))
             (egaf-set fapp :real-holdings (egaf-untracked (egaf-get main :real-holdings)))
@@ -4698,6 +4715,14 @@ INITIAL-MODE selects `import' (default) or `export'."
                          (let ((rsym (plist-get row :symbol)))
                            (egaf-set fapp :selected-symbol rsym)
                            (egaf-market-api-select-symbol app rsym)))
+            :on-row-hover
+            (lambda (row _id _idx entered-p)
+              (let ((rsym (plist-get row :symbol)))
+                (egaf-market-ui-schedule-hover-select
+                 app rsym entered-p
+                 (lambda (s)
+                   (egaf-set fapp :selected-symbol s)
+                   (egaf-market-api-select-symbol app s)))))
             :on-activate (lambda (row _id _idx)
                            (let ((rsym (plist-get row :symbol)))
                              (egaf-market-ui-set-view-mode 'workstation app)
@@ -4788,6 +4813,14 @@ INITIAL-MODE selects `import' (default) or `export'."
                                  :width 'fill :height 23.0 :padding '(0 4) :gap 5.0
                                  :align 'center :radius 3.5 :cursor 'hand :overflow 'hidden
                                  :hover (list :bg (egaf-style-get st :surface-hover))
+                                 :on-hover
+                                 (lambda (hev)
+                                   (when rsym
+                                     (egaf-market-ui-schedule-hover-select
+                                      app rsym (eq (plist-get hev :type) 'hover-enter)
+                                      (lambda (s)
+                                        (egaf-set fapp :selected-symbol s)
+                                        (egaf-market-api-select-symbol app s)))))
                                  :on-click
                                  (lambda (_e)
                                    (when rsym
@@ -4852,6 +4885,14 @@ INITIAL-MODE selects `import' (default) or `export'."
                     (egaf-hstack :width 'fill :height 20.0 :padding '(0 4) :gap 6.0
                                  :align 'center :radius 3.0 :cursor 'hand
                                  :hover (list :bg (egaf-style-get st :surface-hover))
+                                 :on-hover
+                                 (lambda (hev)
+                                   (when isym
+                                     (egaf-market-ui-schedule-hover-select
+                                      app isym (eq (plist-get hev :type) 'hover-enter)
+                                      (lambda (s)
+                                        (egaf-set fapp :selected-symbol s)
+                                        (egaf-market-api-select-symbol app s)))))
                                  :on-click (lambda (_e)
                                              (when isym
                                                (egaf-set fapp :selected-symbol isym)
@@ -4889,6 +4930,13 @@ INITIAL-MODE selects `import' (default) or `export'."
                                :justify 'between :align 'center :radius 3.5 :cursor 'hand
                                :bg (egaf-style-get st :bg-subtle)
                                :hover (list :bg (egaf-style-get st :surface-hover))
+                               :on-hover
+                               (lambda (hev)
+                                 (egaf-market-ui-schedule-hover-select
+                                  app bsym (eq (plist-get hev :type) 'hover-enter)
+                                  (lambda (s)
+                                    (egaf-set fapp :selected-symbol s)
+                                    (egaf-market-api-select-symbol app s))))
                                :on-click (lambda (_e)
                                            (egaf-set fapp :selected-symbol bsym)
                                            (egaf-market-api-select-symbol app bsym))
@@ -4937,6 +4985,13 @@ INITIAL-MODE selects `import' (default) or `export'."
                     (egaf-hstack :width 'fill :height 21.0 :padding '(0 4) :gap 6.0
                                  :align 'center :radius 3.0 :cursor 'hand
                                  :hover (list :bg (egaf-style-get st :surface-hover))
+                                 :on-hover
+                                 (lambda (hev)
+                                   (egaf-market-ui-schedule-hover-select
+                                    app psym (eq (plist-get hev :type) 'hover-enter)
+                                    (lambda (s)
+                                      (egaf-set fapp :selected-symbol s)
+                                      (egaf-market-api-select-symbol app s))))
                                  :on-click (lambda (_e)
                                              (egaf-set fapp :selected-symbol psym)
                                              (egaf-market-api-select-symbol app psym))
@@ -5099,6 +5154,7 @@ Must be called inside `egaf-market-ui-set-view-mode' with transition guard."
                             :filter init-flt
                             :layout init-lay
                             :scroll-wrap (not (null (egaf-untracked (egaf-get app :scroll-wrap nil))))
+                            :hover-select-symbol (not (null (egaf-untracked (egaf-get app :hover-select-symbol nil))))
                             :custom-size (egaf-untracked (egaf-get app :float-size))
                             :breadth (egaf-untracked (egaf-get app :breadth))
                             :radar-items (egaf-untracked (egaf-get app :radar-items))

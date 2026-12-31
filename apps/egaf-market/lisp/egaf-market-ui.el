@@ -154,6 +154,16 @@
                       (when-let* ((main (egaf-app-find 'egaf-market)))
                         (unless (eq main app)
                           (egaf-market-api-select-symbol main sym)))))
+       :on-row-hover
+       (lambda (r _id _idx entered-p)
+         (let ((sym (plist-get r :symbol)))
+           (egaf-market-ui-schedule-hover-select
+            app sym entered-p
+            (lambda (s)
+              (egaf-market-api-select-symbol app s)
+              (when-let* ((main (egaf-app-find 'egaf-market)))
+                (unless (eq main app)
+                  (egaf-market-api-select-symbol main s)))))))
        :columns
        `((:key :name :title "自选" :width (:minmax 74.0 (:fr 1)))
          (:key :last :title "现价" :width 58.0 :align right :mono t

@@ -57,6 +57,9 @@
 ;; Variable: egaf-market-show-breadth
 ;; Non-nil displays A-share advance/decline bar and total turnover in pulse bar.
 ;;
+;; Variable: egaf-market-hover-select-symbol
+;; When non-nil, hovering over watchlist or ticker items switches active symbol.
+;;
 ;; Variable: egaf-market-hover-open-overflow
 ;; When non-nil, hovering over `+N' overflow pills opens the quote popover.
 ;;
@@ -832,10 +835,15 @@
              (idx (or (cl-position cur wl :test #'equal
                                    :key (lambda (r) (plist-get r :symbol)))
                       0))
-             (nxt (nth (mod (+ idx delta) n) wl))
+             (nxt-idx (mod (+ idx delta n) n))
+             (nxt (nth nxt-idx wl))
              (sym (plist-get nxt :symbol)))
         (when sym
-          (egaf-market-api-select-symbol app sym))))))
+          (egaf-market-api-select-symbol app sym)
+          (ignore-errors
+            (if (zerop nxt-idx)
+                (egaf-scroll-to app 'mkt-watch-scroll 0.0)
+              (egaf-scroll-into-view app 'mkt-watch-scroll nxt-idx 35.0))))))))
 
 (defun egaf-market--cycle-period (app delta)
   "Step active chart period on APP by DELTA across `egaf-market--periods'."

@@ -433,6 +433,7 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                 (should (egaf-layout-rect app 'mkt-settings-scroll))
                 (click-id 'mkt-set-cs-intl)
                 (should (eq (egaf-get app :color-scheme) 'intl))
+                (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-font-wenkai)
                 (click-id 'mkt-set-font-wenkai)
                 (should (eq (egaf-get app :font-preset) 'wenkai))
                 (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-bm-sh000688)
@@ -4758,12 +4759,21 @@ process.stdout.write(JSON.stringify({
                           found)))
 
             ;; 1. Bi-directional Elisp `defcustom' <-> Visual Settings page + 1-click Elisp export
+            (should-not egaf-market-hover-select-symbol)
             (should-not egaf-market-hover-open-overflow)
             (should-not egaf-market-scroll-wrap)
             (click-on app 'mkt-btn-settings)
             (should (eq (egaf-get app :tab) 'settings))
             (should (egaf-layout-rect app 'mkt-sec-elisp))
             (should (egaf-layout-rect app 'mkt-set-elisp-preview))
+            ;; Prominent top-of-page Interaction section (`看盘交互与操控习惯') visible immediately:
+            (should (egaf-layout-rect app 'mkt-sec-interaction))
+            (should (egaf-layout-rect app 'mkt-set-hover-select))
+            (should (egaf-layout-rect app 'mkt-set-scroll-wrap))
+            (should (egaf-layout-rect app 'mkt-set-hover-ovf))
+            (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-hover-select)
+            (click-on app 'mkt-set-hover-select)
+            (should (eq egaf-market-hover-select-symbol t))
             (egaf-scroll-into-view app 'mkt-settings-scroll 'mkt-set-hover-ovf)
             (click-on app 'mkt-set-hover-ovf)
             (should (eq egaf-market-hover-open-overflow t))
@@ -4774,11 +4784,13 @@ process.stdout.write(JSON.stringify({
             (click-on app 'mkt-set-copy-use-package)
             (let ((up-clip (current-kill 0 t)))
               (should (string-match-p "(use-package egaf-market" up-clip))
+              (should (string-match-p "(egaf-market-hover-select-symbol t)" up-clip))
               (should (string-match-p "(egaf-market-hover-open-overflow t)" up-clip))
               (should (string-match-p "(egaf-market-scroll-wrap t)" up-clip)))
             (click-on app 'mkt-set-copy-setq)
             (let ((sq-clip (current-kill 0 t)))
-              (should (string-match-p "(setq egaf-market-hover-open-overflow t" sq-clip))
+              (should (string-match-p "(setq egaf-market-hover-select-symbol t" sq-clip))
+              (should (string-match-p "egaf-market-hover-open-overflow t" sq-clip))
               (should (string-match-p "egaf-market-scroll-wrap t)" sq-clip)))
             (should-not (file-exists-p (expand-file-name "settings.json" tmp-dir)))
 
@@ -4855,7 +4867,19 @@ process.stdout.write(JSON.stringify({
               (should (equal (egaf-get app :selected-symbol) first-sym))
               (egaf-market-ui-step-list app -1)
               (should (equal (egaf-get app :selected-symbol) last-sym))
-              ;; Wheel wrap-around at scroll bottom edge:
+              ;; 3c. Spatial DOM `j' / `k' (`egaf-dom-next-line' / `egaf-dom-prev-line') also wraps!
+              (with-current-buffer buf
+                (egaf-dom-ensure-synced app)
+                (goto-char (point-min))
+                (egaf-dom-next-line 1)
+                (egaf-set app :selected-symbol first-sym)
+                (egaf-refresh app)
+                (egaf-dom-ensure-synced app)
+                (egaf-dom-prev-line 1)
+                (should (equal (egaf-get app :selected-symbol) last-sym))
+                (egaf-dom-next-line 1)
+                (should (equal (egaf-get app :selected-symbol) first-sym)))
+              ;; 3d. Wheel & 120 Hz MacBook trackpad wrap-around without momentum blow-through:
               (let* ((wr (egaf-layout-rect app 'mkt-watch-table))
                      (cv (egaf-canvas-of app))
                      (wx (+ (nth 0 wr) 60.0))
@@ -4864,19 +4888,74 @@ process.stdout.write(JSON.stringify({
                 (egaf-refresh app)
                 (let ((bot-sy (cdr (egaf-scroll-offset app 'mkt-watch-scroll))))
                   (should (> bot-sy 10.0))
-                  ;; Discrete wheel down (`:dy -1.0' -> `step-y +36') at bottom wraps to 0.0,
-                  ;; and discrete wheel up (`:dy +1.0' -> `step-y -36') at 0.0 wraps back to bottom!
+                  ;; Discrete wheel down (`:dy -1.0') at bottom wraps to 0.0; up at 0.0 wraps to bottom!
                   (egfx--canvas-handle-event cv nil (list :type 'wheel :x wx :y wy :dx 0.0 :dy -1.0))
                   (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5))
                   (egfx--canvas-handle-event cv nil (list :type 'wheel :x wx :y wy :dx 0.0 :dy 1.0))
                   (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
-                  ;; Trackpad precise wheel (`:code 1') clamps during inertia fling, then wraps after 0.14s pause!
-                  (puthash 'mkt-watch-scroll (float-time) egaf--scroll-edge-times)
-                  (egfx--canvas-handle-event cv nil (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -24.0))
+                  ;; Realistic 30-frame 120 Hz MacBook trackpad swipe + momentum burst at bottom
+                  ;; (`30 * 14dp = 420dp >> bot-sy'): MUST wrap to 0.0 AND stay parked at 0.0!
+                  (sleep-for 0.16)
+                  (dotimes (_ 30)
+                    (egfx--canvas-handle-event cv nil
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -14.0)))
+                  (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5))
+                  ;; Gentle 120 Hz two-finger push upward (`10 * 1.0dp = 10dp') at 0.0 wraps cleanly to bottom
+                  ;; and stays parked at `bot-sy'!
+                  (sleep-for 0.16)
+                  (dotimes (_ 12)
+                    (egfx--canvas-handle-event cv nil
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy 1.0)))
                   (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
-                  (puthash 'mkt-watch-scroll (- (float-time) 0.25) egaf--scroll-edge-times)
-                  (egfx--canvas-handle-event cv nil (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -24.0))
+                  ;; Flinging from mid-list into bottom stops at `bot-sy' during coasting, then wraps after pause!
+                  (sleep-for 0.16)
+                  (egaf-scroll-to app 'mkt-watch-scroll (* 0.5 bot-sy))
+                  (dotimes (_ 15)
+                    (egfx--canvas-handle-event cv nil
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -20.0)))
+                  (should (< (abs (- (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) bot-sy)) 1.0))
+                  (sleep-for 0.14)
+                  (dotimes (_ 15)
+                    (egfx--canvas-handle-event cv nil
+                                               (list :type 'wheel :code 1 :x wx :y wy :dx 0.0 :dy -12.0)))
                   (should (< (cdr (egaf-scroll-offset app 'mkt-watch-scroll)) 0.5)))))
+
+            ;; 3e. Opt-In Hover-to-Select Stock (`egaf-market-hover-select-symbol')
+            (egfx-configure (egaf-canvas-of app) :width 1280 :height 860)
+            (egaf-scroll-to app 'mkt-watch-scroll 0.0)
+            (egaf-refresh app)
+            (let* ((wl (egaf-get app :watchlist))
+                   (sym0 (plist-get (nth 0 wl) :symbol))
+                   (sym2 (plist-get (nth 2 wl) :symbol)))
+              ;; Default/disabled `nil': hovering watchlist row or benchmark does NOT switch stock
+              (setq egaf-market-hover-select-symbol nil)
+              (egaf-set app :selected-symbol sym0)
+              (egaf-refresh app)
+              (move-to app 'mkt-watch-table-row-2)
+              (sleep-for 0.13)
+              (should (equal (egaf-get app :selected-symbol) sym0))
+              ;; Move pointer off row 2, enable `egaf-market-hover-select-symbol = t'
+              (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                         '(:type pointer-move :x 640.0 :y 420.0))
+              (egaf-refresh app)
+              (setq egaf-market-hover-select-symbol t)
+              (should (eq (egaf-get app :hover-select-symbol) t))
+              ;; Quick sweep (`hover-enter' immediately followed by `hover-leave') cancels without switching:
+              (move-to app 'mkt-watch-table-row-2)
+              (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                         '(:type pointer-move :x 640.0 :y 420.0))
+              (egaf-refresh app)
+              (sleep-for 0.13)
+              (should (equal (egaf-get app :selected-symbol) sym0))
+              ;; Resting pointer on `mkt-watch-table-row-2' switches `:selected-symbol' to `sym2':
+              (move-to app 'mkt-watch-table-row-2)
+              (sleep-for 0.13)
+              (should (equal (egaf-get app :selected-symbol) sym2))
+              ;; Resting pointer on top benchmark `mkt-bm-sh000001' switches `:selected-symbol' to `sh000001':
+              (move-to app 'mkt-bm-sh000001)
+              (sleep-for 0.13)
+              (should (equal (egaf-get app :selected-symbol) "sh000001"))
+              (setq egaf-market-hover-select-symbol nil))
 
             ;; 4. Composable Vertical & Horizontal `egaf-market-float' + Custom User Module
             (egaf-market-register-float-module
