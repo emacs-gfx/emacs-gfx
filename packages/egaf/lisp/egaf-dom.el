@@ -1916,6 +1916,7 @@ falling back to C `split-string' vector line comparison in O(lines)."
                               (set-buffer-modified-p nil)
                               (setq-local buffer-read-only t
                                           buffer-undo-list t)
+                              (egaf--ensure-stealth-overlay)
                               (setf (egaf--dom-state-last-point st)
                                     (egaf--dom-effective-point buf))
                               (run-hooks 'egaf-dom-after-project-hook))))
@@ -2174,26 +2175,36 @@ falling back to C `split-string' vector line comparison in O(lines)."
     (cl-some (lambda (f) (and (symbolp f) (memq f targets))) face))
    (t nil)))
 
+(defun egaf--dom-has-user-overlays-p (ol)
+  "Return non-nil when `overlay-lists' pair OL has any non-stealth overlay."
+  (or (cl-some (lambda (ov) (not (overlay-get ov 'egaf-stealth))) (car ol))
+      (cl-some (lambda (ov) (not (overlay-get ov 'egaf-stealth))) (cdr ol))))
+
+(defun egaf--dom-overlay-priority-num (ov)
+  "Return comparable numeric priority for overlay OV."
+  (let ((p (overlay-get ov 'priority)))
+    (cond ((numberp p) p)
+          ((and (consp p) (numberp (car p))) (car p))
+          ((and (consp p) (numberp (cdr p))) (* 0.001 (cdr p)))
+          (t 0))))
+
 (defun egaf--dom-collect-buffer-overlays (buf span-vec &optional eff-pt)
   "Scan Emacs overlays in BUF; return `(SIGNATURE HIGHLIGHTS . BADGES)'."
   (with-current-buffer buf
     (let ((ol (overlay-lists)))
-      (if (and (null (car ol)) (null (cdr ol)))
+      (if (not (egaf--dom-has-user-overlays-p ol))
           (cons nil (cons nil nil))
         (let ((pt (or eff-pt (point)))
-              (ovs (overlays-in (point-min) (point-max)))
+              (ovs (cl-remove-if (lambda (ov) (overlay-get ov 'egaf-stealth))
+                                 (overlays-in (point-min) (point-max))))
               (sig-acc nil)
               (highlights nil)
               (badges nil))
       (when ovs
-        (setq ovs (sort (copy-sequence ovs)
+        (setq ovs (sort ovs
                         (lambda (a b)
-                          (< (or (let ((p (overlay-get a 'priority)))
-                                   (if (numberp p) p 0))
-                                 0)
-                             (or (let ((p (overlay-get b 'priority)))
-                                   (if (numberp p) p 0))
-                                 0)))))
+                          (< (egaf--dom-overlay-priority-num a)
+                             (egaf--dom-overlay-priority-num b)))))
         (dolist (ov ovs)
           (let ((obeg (overlay-start ov))
                 (oend (overlay-end ov))
@@ -2782,12 +2793,7 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
         (when cursor-type
           (setq-local cursor-type nil
                       cursor-in-non-selected-windows nil))
-        ;; Mask any faces defined by lazy-loaded search/jump packages (`swiper', `avy')
-        ;; before their very first `redisplay_internal' frame!
-        (when (and egaf--face-mask-entries
-                   (/= (length (face-list)) egaf--cached-body-face-total))
-          (when-let* ((bg (plist-get (egaf-app-style app) :bg)))
-            (egaf--sync-buffer-bg app bg))))
+        (egaf--ensure-stealth-overlay))
       (let* ((buf (egaf-app-buffer app))
              (tw (egaf--dom-target-window buf)))
         (when (or (null win) (null tw) (eq win tw))

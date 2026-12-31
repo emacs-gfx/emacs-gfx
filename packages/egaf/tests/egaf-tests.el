@@ -5209,8 +5209,9 @@ avoidance, and `egaf-ui-fold-strip' / `egaf-ui-search-bar :submit-label' /
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
 (ert-deftest egaf-test-dom-stealth-masking-explicit-view-and-zero-flash-unmount ()
-  "Verify DOM text stays 100% stealth-masked unless `egaf-dom-toggle-view' is
-explicitly toggled, across headless->GUI promotion, popup close, and unmount."
+  "Verify DOM text stays 100% stealth-masked via buffer-scoped overlay without
+polluting `face-remapping-alist' for `mode-line' / `doom-modeline' / inherited
+faces (`bold', `shadow', `warning'), across headless->GUI, view toggle & unmount."
   (let* ((egaf-dom-sync-delay 0.0)
          (egaf-motion-enabled nil)
          (buf (generate-new-buffer " *egaf-dom-stealth-test*"))
@@ -5220,9 +5221,10 @@ explicitly toggled, across headless->GUI promotion, popup close, and unmount."
           (cl-letf (((symbol-function 'display-graphic-p) (lambda (&optional _d) t))
                     ((symbol-function 'egfx-available-p)
                      (lambda (be &optional _f) (eq be 'native-gpu))))
-            ;; 1. Booting `:headless t' on a graphic display pre-masks ALL DOM &
-            ;;    overlay body faces (not just `default') while sparing `mode-line'
-            ;;    and `vertical-border'!
+            ;; 1. Booting `:headless t' on a graphic display pre-installs the
+            ;;    buffer-scoped stealth overlay + `:background'-only `default'
+            ;;    remap while leaving `face-remapping-alist' 100% free of body,
+            ;;    chrome, and inherited faces (`bold', `shadow', `warning', etc.)!
             (with-current-buffer buf (egaf-mode))
             (setq app
                   (egaf-mount
@@ -5243,29 +5245,38 @@ explicitly toggled, across headless->GUI promotion, popup close, and unmount."
                                    (:key :cpu  :title "CPU"  :width 72.0 :align right :format "%.1f")))))))
             (let ((bg (plist-get (egaf-app-style app) :bg)))
               (with-current-buffer buf
-                (dolist (f '(default
-                             egaf-dom-heading-face
-                             egaf-dom-primary-face
-                             egaf-dom-secondary-face
-                             egaf-dom-muted-face
-                             egaf-dom-badge-face
-                             egaf-dom-active-face
-                             swiper-line-face
-                             swiper-match-face-2
-                             avy-lead-face
-                             isearch
-                             region))
-                  (let ((entry (assq f face-remapping-alist)))
-                    (should entry)
-                    (should (equal (plist-get (cadr entry) :foreground) bg))
-                    (should (equal (plist-get (cadr entry) :background) bg))))
-                ;; Window-chrome faces MUST NOT be masked!
-                (should-not (assq 'mode-line face-remapping-alist))
-                (should-not (assq 'vertical-border face-remapping-alist))
+                (should (overlayp egaf--stealth-overlay))
+                (should (eq (overlay-buffer egaf--stealth-overlay) buf))
+                (should (= (overlay-start egaf--stealth-overlay) (point-min)))
+                (should (= (overlay-end egaf--stealth-overlay) (point-max)))
+                (should (equal (overlay-get egaf--stealth-overlay 'priority)
+                               '(1000000 . 1000000)))
+                (let ((ov-face (overlay-get egaf--stealth-overlay 'face)))
+                  (should (equal (plist-get ov-face :foreground) bg))
+                  (should (equal (plist-get ov-face :background) bg))
+                  (should (equal (plist-get ov-face :distant-foreground) bg)))
+                ;; Only `default' (`:background' only, never `:foreground') may
+                ;; appear in `face-remapping-alist' so `mode-line', `doom-modeline'
+                ;; (`:inherit bold' / `warning'), and `egaf-ncm' (`shadow') are
+                ;; never polluted!
+                (should (= (length face-remapping-alist) 1))
+                (let ((def-entry (assq 'default face-remapping-alist)))
+                  (should def-entry)
+                  (should (equal (plist-get (cadr def-entry) :background) bg))
+                  (should-not (plist-member (cadr def-entry) :foreground)))
+                (dolist (f '(mode-line mode-line-inactive mode-line-buffer-id
+                             mode-line-emphasis vertical-border
+                             bold italic shadow warning error success
+                             font-lock-doc-face font-lock-comment-face
+                             egaf-dom-heading-face egaf-dom-badge-face))
+                  (should-not (assq f face-remapping-alist)))
                 (should (null cursor-type))
-                (should (null cursor-in-non-selected-windows)))
+                (should (null cursor-in-non-selected-windows))
+                (should (null nobreak-char-display)))
               ;; 2. Promote headless -> GUI (simulating `native-gpu' canvas info)
-              ;;    and project full DOM text; stealth mask stays 100% active!
+              ;;    and project full DOM text; stealth overlay expands automatically
+              ;;    across `[(point-min), (point-max)]' and stays invisible to
+              ;;    `egaf--dom-collect-buffer-overlays'!
               (let ((orig-info (symbol-function 'egfx-canvas-info)))
                 (cl-letf (((symbol-function 'egfx-canvas-info)
                            (lambda (cv)
@@ -5276,16 +5287,28 @@ explicitly toggled, across headless->GUI promotion, popup close, and unmount."
                   (with-current-buffer buf
                     (should (> (buffer-size) 20))
                     (should-not egaf-dom-view-mode)
-                    (should (assq 'egaf-dom-badge-face face-remapping-alist))
-                    (should (assq 'egaf-dom-secondary-face face-remapping-alist))
+                    (should (overlayp egaf--stealth-overlay))
+                    (should (= (overlay-start egaf--stealth-overlay) (point-min)))
+                    (should (= (overlay-end egaf--stealth-overlay) (point-max)))
+                    (should (equal (egaf--dom-collect-buffer-overlays
+                                    buf (egaf--dom-state-span-vec (egaf-app-dom app)))
+                                   '(nil nil)))
+                    ;; Even if an external command runs bare `(remove-overlays)',
+                    ;; `egaf-dom--pre-redisplay' self-heals `egaf--stealth-overlay'!
+                    (remove-overlays)
+                    (should-not (overlay-buffer egaf--stealth-overlay))
+                    (egaf-dom--pre-redisplay nil)
+                    (should (eq (overlay-buffer egaf--stealth-overlay) buf))
+                    (should (= (overlay-start egaf--stealth-overlay) (point-min)))
+                    (should (= (overlay-end egaf--stealth-overlay) (point-max)))
                     (should (null cursor-type)))
-                  ;; 3. Explicit `egaf-dom-toggle-view' unmasks DOM faces, restores
-                  ;;    a visible text cursor, and hides the GPU canvas.
+                  ;; 3. Explicit `egaf-dom-toggle-view' removes the stealth overlay,
+                  ;;    restores a visible text cursor, and hides the GPU canvas.
                   (should (eq (egaf-dom-toggle-view app) t))
                   (with-current-buffer buf
                     (should egaf-dom-view-mode)
-                    (should-not (assq 'egaf-dom-badge-face face-remapping-alist))
-                    (should-not (assq 'egaf-dom-secondary-face face-remapping-alist))
+                    (should (null egaf--stealth-overlay))
+                    (should (null egaf--stealth-mask-bg))
                     (should cursor-type)
                     (should-not (plist-get (egfx-canvas-info (egaf-canvas-of app))
                                            :visible)))
@@ -5294,16 +5317,21 @@ explicitly toggled, across headless->GUI promotion, popup close, and unmount."
                   (with-current-buffer buf
                     (should (eq (egaf-dismiss-or-escape app) t))
                     (should-not egaf-dom-view-mode)
-                    (should (assq 'egaf-dom-badge-face face-remapping-alist))
+                    (should (overlayp egaf--stealth-overlay))
+                    (should (= (overlay-start egaf--stealth-overlay) (point-min)))
+                    (should (= (overlay-end egaf--stealth-overlay) (point-max)))
+                    (should (= (length face-remapping-alist) 1))
                     (should (null cursor-type))
                     (should (plist-get (egfx-canvas-info (egaf-canvas-of app))
                                        :visible)))
                   ;; 5. Unmounting erases all DOM shadow text immediately and keeps
-                  ;;    the stealth `:bg' mask intact (zero exposed DOM text on close!).
+                  ;;    the stealth overlay + `:bg' remap intact (zero flash!).
                   (egaf-unmount app)
                   (with-current-buffer buf
                     (should (= (buffer-size) 0))
-                    (should (assq 'egaf-dom-badge-face face-remapping-alist))
+                    (should (overlayp egaf--stealth-overlay))
+                    (should (eq (overlay-buffer egaf--stealth-overlay) buf))
+                    (should (= (length face-remapping-alist) 1))
                     (should (null cursor-type)))))))
         (when (and app (egaf-live-p app)) (egaf-unmount app))
         (when (buffer-live-p buf) (kill-buffer buf))))))

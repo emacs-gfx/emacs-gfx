@@ -237,30 +237,14 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
 (defvar-local egaf--buffer-app-name nil
   "Registered `egaf-defapp' symbol owning the current `egaf-mode' buffer.")
 
-(defvar-local egaf--face-mask-entries nil
-  "Buffer-local `face-remapping-alist' stealth entries keeping DOM text hidden.")
+(defvar-local egaf--stealth-overlay nil
+  "Buffer-wide overlay masking Spatial DOM text behind GPU canvases.")
 
-(defvar egaf--cached-body-face-total -1
-  "Cached `(length (face-list))' for `egaf--stealth-body-faces'.")
+(defvar-local egaf--stealth-mask-bg nil
+  "Active `#RRGGBB' stealth mask color in current buffer, or nil when unmasked.")
 
-(defvar egaf--cached-body-faces nil
-  "Cached non-chrome face list masked inside GUI `egaf-mode' buffers.")
-
-(defconst egaf--extra-lazy-overlay-faces
-  '(swiper-line-face
-    swiper-match-face-1 swiper-match-face-2
-    swiper-match-face-3 swiper-match-face-4
-    swiper-background-match-face-1 swiper-background-match-face-2
-    swiper-background-match-face-3 swiper-background-match-face-4
-    ivy-current-match
-    avy-lead-face avy-lead-face-0 avy-lead-face-1 avy-lead-face-2
-    avy-background-face
-    consult-preview-line consult-preview-match consult-highlight-match
-    orderless-match-face-0 orderless-match-face-1
-    orderless-match-face-2 orderless-match-face-3
-    pulse-highlight-face pulse-highlight-start-face
-    hl-line symbol-overlay-default-face iedit-occurrence)
-  "Lazy-loaded search/jump overlay faces pre-masked before package autoload.")
+(defvar-local egaf--buffer-bg-cookie nil
+  "Buffer-local `default' face-remap cookie synchronizing window body background.")
 
 (defvar egaf--retired-canvases nil
   "Native GPU canvases held at their frozen rect until Emacs redisplays.")
@@ -451,72 +435,81 @@ Automatically subscribes only the reading component (or root) to KEY."
   "Return the resolved style plist active on APP."
   (egaf-app-style app))
 
-(defun egaf--chrome-face-p (face)
-  "Return non-nil when FACE belongs to Emacs window chrome (`mode-line', etc.)."
-  (let ((s (symbol-name face)))
-    (or (memq face '(vertical-border fringe scroll-bar tool-bar menu
-                     border internal-border child-frame-border
-                     cursor mouse))
-        (string-match-p
-         "\\`\\(?:mode-line\\|header-line\\|tab-line\\|tab-bar\\|window-divider\\|minibuffer\\|tty-menu\\|doom-modeline\\|powerline\\|spaceline\\|moody\\|telephone-line\\|sml/\\|winum\\|anzu\\|eyebrowse\\|centaur-tabs\\|awesome-tab\\)"
-         s))))
+(defun egaf--stealth-face-spec (bg)
+  "Return full-override face plist masking buffer body glyphs to solid BG."
+  (list :foreground bg
+        :background bg
+        :distant-foreground bg
+        :underline nil
+        :overline nil
+        :strike-through nil
+        :box nil
+        :inverse-video nil
+        :extend t))
 
-(defun egaf--stealth-body-faces ()
-  "Return cached list of all non-chrome faces masked behind GPU canvases."
-  (let* ((all (face-list))
-         (n (length all)))
-    (unless (and (= n egaf--cached-body-face-total) egaf--cached-body-faces)
-      (let ((seen (make-hash-table :test #'eq :size (+ n 48)))
-            (out nil))
-        (dolist (f all)
-          (unless (or (gethash f seen) (egaf--chrome-face-p f))
-            (puthash f t seen)
-            (push f out)))
-        (dolist (f egaf--extra-lazy-overlay-faces)
-          (unless (or (gethash f seen) (egaf--chrome-face-p f))
-            (puthash f t seen)
-            (push f out)))
-        (setq egaf--cached-body-face-total n
-              egaf--cached-body-faces (nreverse out))))
-    egaf--cached-body-faces))
+(defun egaf--set-buffer-default-remap (&rest specs)
+  "Replace current buffer's `default' face-remap cookie with SPECS."
+  (when egaf--buffer-bg-cookie
+    (ignore-errors (face-remap-remove-relative egaf--buffer-bg-cookie))
+    (setq-local egaf--buffer-bg-cookie nil))
+  (when specs
+    (setq-local egaf--buffer-bg-cookie
+                (apply #'face-remap-add-relative 'default specs))))
 
-(defun egaf--clear-face-mask-entries ()
-  "Remove EGAF stealth face entries from current buffer's `face-remapping-alist'."
-  (when egaf--face-mask-entries
-    (let ((drop (make-hash-table :test #'eq :size (length egaf--face-mask-entries))))
-      (dolist (cell egaf--face-mask-entries)
-        (puthash cell t drop))
-      (setq-local face-remapping-alist
-                  (cl-remove-if (lambda (e) (gethash e drop))
-                                face-remapping-alist)))
-    (setq-local egaf--face-mask-entries nil)))
+(defun egaf--clear-stealth-overlay ()
+  "Delete `egaf--stealth-overlay' in current buffer and clear stealth state."
+  (setq-local egaf--stealth-mask-bg nil)
+  (when (overlayp egaf--stealth-overlay)
+    (ignore-errors (delete-overlay egaf--stealth-overlay)))
+  (setq-local egaf--stealth-overlay nil)
+  (kill-local-variable 'nobreak-char-display))
 
 (defun egaf--apply-stealth-mask-in-buffer (bg)
-  "Mask all non-chrome body faces in current buffer to solid BG."
+  "Mask buffer body text to solid BG via a buffer-scoped overlay.
+Uses a full-buffer high-priority overlay (`front-advance' nil, `rear-advance' t)
+plus a `:background'-only `default' remap so window chrome (`mode-line',
+`header-line', `tab-line', third-party modelines, and inherited faces such as
+`bold', `shadow', or `warning') never suffers `face-remapping-alist' pollution."
   (when (stringp bg)
-    (egaf--clear-face-mask-entries)
-    (let* ((spec (list :foreground bg
-                       :background bg
-                       :distant-foreground bg
-                       :underline nil
-                       :overline nil
-                       :strike-through nil
-                       :box nil
-                       :inverse-video nil
-                       :extend t))
-           (entries (mapcar (lambda (f) (list f spec))
-                            (egaf--stealth-body-faces))))
-      (setq-local egaf--face-mask-entries entries
-                  face-remapping-alist (append entries face-remapping-alist)
-                  cursor-type nil
-                  cursor-in-non-selected-windows nil))))
+    (egaf--set-buffer-default-remap :background bg)
+    (save-restriction
+      (widen)
+      (let ((ov (if (and (overlayp egaf--stealth-overlay)
+                         (eq (overlay-buffer egaf--stealth-overlay)
+                             (current-buffer)))
+                    (move-overlay egaf--stealth-overlay
+                                  (point-min) (point-max) (current-buffer))
+                  (make-overlay (point-min) (point-max)
+                                (current-buffer) nil t))))
+        (overlay-put ov 'egaf-stealth t)
+        (overlay-put ov 'evaporate nil)
+        (overlay-put ov 'priority '(1000000 . 1000000))
+        (overlay-put ov 'face (egaf--stealth-face-spec bg))
+        (setq-local egaf--stealth-overlay ov)))
+    (setq-local egaf--stealth-mask-bg bg
+                cursor-type nil
+                cursor-in-non-selected-windows nil
+                nobreak-char-display nil)))
+
+(defun egaf--ensure-stealth-overlay ()
+  "Keep active `egaf--stealth-overlay' anchored across `[1, (1+ (buffer-size))]'."
+  (when (stringp egaf--stealth-mask-bg)
+    (save-restriction
+      (widen)
+      (if (and (overlayp egaf--stealth-overlay)
+               (eq (overlay-buffer egaf--stealth-overlay) (current-buffer)))
+          (unless (and (= (overlay-start egaf--stealth-overlay) (point-min))
+                       (= (overlay-end egaf--stealth-overlay) (point-max)))
+            (move-overlay egaf--stealth-overlay
+                          (point-min) (point-max) (current-buffer)))
+        (egaf--apply-stealth-mask-in-buffer egaf--stealth-mask-bg)))))
 
 (defun egaf--sync-buffer-bg (app bg)
   "Synchronize APP buffer background and stealth DOM text mask to BG.
 Unless `egaf-dom-view-mode' is explicitly active or APP degraded to a non-GPU
-text backend, masks all non-chrome body faces (including `egaf-dom-*-face',
-search, and selection faces) to BG so Emacs never paints raw DOM glyphs behind
-the GPU layer during close, popup holes, window splits, or buffer transitions.
+text backend, masks buffer body text and search/selection overlays to BG via
+`egaf--stealth-overlay' while leaving `face-remapping-alist' completely free of
+non-`default' faces so `mode-line' and window chrome render natively.
 Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
   (let ((buf (egaf-app-buffer app)))
     (when (and (not (egaf-app-inline app)) (stringp bg) buf (buffer-live-p buf))
@@ -524,7 +517,6 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
         (when-let* ((old (egaf-app-face-cookie app)))
           (ignore-errors (face-remap-remove-relative old))
           (setf (egaf-app-face-cookie app) nil))
-        (egaf--clear-face-mask-entries)
         (let* ((cv (egaf-app-canvas app))
                (req-be (plist-get (egaf-app-host-options app) :backend))
                (dom-view-p (bound-and-true-p egaf-dom-view-mode))
@@ -544,18 +536,18 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
            (mask-fg
             (egaf--apply-stealth-mask-in-buffer bg))
            (dom-view-p
+            (egaf--clear-stealth-overlay)
             (let ((fg (or (plist-get (egaf-app-style app) :text)
                           (face-attribute 'default :foreground nil t))))
               (setq-local cursor-type (or (default-value 'cursor-type) '(bar . 2))
                           cursor-in-non-selected-windows t)
-              (setf (egaf-app-face-cookie app)
-                    (if (and (stringp fg)
-                             (not (member fg '("unspecified" "unspecified-fg"))))
-                        (face-remap-add-relative 'default :background bg :foreground fg)
-                      (face-remap-add-relative 'default :background bg)))))
+              (if (and (stringp fg)
+                       (not (member fg '("unspecified" "unspecified-fg"))))
+                  (egaf--set-buffer-default-remap :background bg :foreground fg)
+                (egaf--set-buffer-default-remap :background bg))))
            (t
-            (setf (egaf-app-face-cookie app)
-                  (face-remap-add-relative 'default :background bg)))))))))
+            (egaf--clear-stealth-overlay)
+            (egaf--set-buffer-default-remap :background bg))))))))
 
 (defun egaf--apply-style (app)
   "Recompute resolved style from APP's palette/aesthetic/typography/overrides."
@@ -4239,17 +4231,17 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
         (when (and (not (egaf-app-inline app)) (buffer-live-p buf))
           (with-current-buffer buf
             (when (bound-and-true-p egaf-dom-view-mode)
-              (setq-local egaf-dom-view-mode nil)
-              (when-let* ((bg (plist-get (egaf-app-style app) :bg)))
-                (egaf--sync-buffer-bg app bg)))
-            (setq-local cursor-type nil
-                        cursor-in-non-selected-windows nil)
+              (setq-local egaf-dom-view-mode nil))
             (let ((inhibit-read-only t)
                   (inhibit-modification-hooks t)
                   (buffer-undo-list t))
               (remove-overlays)
               (erase-buffer)
-              (set-buffer-modified-p nil)))))
+              (set-buffer-modified-p nil))
+            (if-let* ((bg (plist-get (egaf-app-style app) :bg)))
+                (egaf--sync-buffer-bg app bg)
+              (setq-local cursor-type nil
+                          cursor-in-non-selected-windows nil)))))
       (when (and (egaf-app-inline app) (egaf-app-face-cookie app))
         (when-let* ((buf (egaf-app-buffer app)))
           (when (buffer-live-p buf)
@@ -4536,6 +4528,9 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
                   right-margin-width 0
                   fringe-indicator-alist nil
                   fringe-cursor-alist nil
+                  indicate-empty-lines nil
+                  indicate-buffer-boundaries nil
+                  show-trailing-whitespace nil
                   vertical-scroll-bar nil
                   horizontal-scroll-bar nil
                   tab-line-format nil))
@@ -4560,6 +4555,8 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
               right-margin-width 0
               fringe-indicator-alist nil
               fringe-cursor-alist nil
+              indicate-empty-lines nil
+              indicate-buffer-boundaries nil
               vertical-scroll-bar nil
               horizontal-scroll-bar nil
               show-trailing-whitespace nil
