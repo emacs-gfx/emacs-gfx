@@ -1940,6 +1940,40 @@ egfx_host_configure (egfx_host_t *h,
 }
 
 void
+egfx_host_present_sync (egfx_host_t *h)
+{
+	if (!h || h->native_container
+	    || atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    || !atomic_load_explicit(&h->visible, memory_order_acquire))
+		return;
+	uint64_t target_gen = 0;
+	EnterCriticalSection(&h->mu);
+	target_gen = ++h->want_frame_gen;
+	LeaveCriticalSection(&h->mu);
+	atomic_store_explicit(&h->dirty, 1, memory_order_release);
+	if (h->wake_ev)
+		SetEvent(h->wake_ev);
+	if (g_w32_sync_batch_depth > 0) {
+		w32_batch_item_t *it = w32_batch_slot(h);
+		if (it) {
+			if (it->host != h) {
+				memset(it, 0, sizeof *it);
+				it->host = h;
+			}
+			it->wait_render = true;
+			if (target_gen > it->target_gen)
+				it->target_gen = target_gen;
+			if (h->using_dcomp)
+				g_w32_batch_dcomp_dirty = true;
+			return;
+		}
+	}
+	w32_wait_for_frame_gen(h, target_gen, GetTickCount64() + 40ULL);
+	if (h->using_dcomp)
+		w32_commit_dcomp_now();
+}
+
+void
 egfx_host_request_redraw (egfx_host_t *h)
 {
 	if (!h || h->native_container

@@ -287,7 +287,7 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
                (egaf-market-ui--text-est-w (format "▼%d" dn-n) 10.5 nfont)
                (if (memq br-mode '(turn full))
                    (+ 6.0
-                      (egaf-market-ui--text-est-w (format "两市 %d亿" (round turn-yi)) 10.5 nfont))
+                      (egaf-market-ui--text-est-w (format "三市 %d亿" (round turn-yi)) 10.5 nfont))
                  0.0)
                (if (eq br-mode 'full)
                    (+ 3.5 (egaf-market-ui--text-est-w d-txt 10.0 nfont 'bold))
@@ -448,7 +448,7 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
         :id 'mkt-breadth-btn :height 22.0 :padding '(0 6) :radius 3.5
         :gap 6.0 :align 'center :flex-shrink 0.0 :cursor 'hand
         :hover (list :bg (egaf-style-get st :surface-hover))
-        :tooltip "点击查看东方财富标准 9 档涨跌分布柱状图与量能对比"
+        :tooltip "点击查看东方财富标准沪深京三市 9 档涨跌分布与量能对比"
         :on-click (lambda (_e) (egaf-market-ui-open-breadth-popover app))
         (egaf-hstack :gap 3.0 :align 'center
           (egaf-text (format "▲%d" up-n) :size 10.5 :font nfont :color up-col :ellipsis nil)
@@ -461,7 +461,7 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
           (egaf-text (format "▼%d" dn-n) :size 10.5 :font nfont :color dn-col :ellipsis nil))
         (when (memq br-mode '(turn full))
           (egaf-hstack :gap 3.5 :align 'center
-            (egaf-text (format "两市 %d亿" (round turn-yi))
+            (egaf-text (format "三市 %d亿" (round turn-yi))
                        :size 10.5 :font nfont
                        :color (egaf-style-get st :text-secondary) :ellipsis nil)
             (when (eq br-mode 'full)
@@ -611,64 +611,87 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
         (concat (truncate-string-to-width s 9) "…")
       s)))
 
-(defun egaf-market-ui--chip-est-w (label &optional font-size pad-x st)
-  "Return exact upper-bound rendered dp width of filter chip LABEL."
+(defun egaf-market-ui--chip-est-w (label &optional font-size pad-x st active-p)
+  "Return rendered dp width estimate of watchlist filter chip LABEL."
   (+ (egaf-market-ui--text-est-w
       (egaf-market-ui--chip-label-compact label)
-      (or font-size 10.5) (and st (egaf-style-get st :font-sans)) 'bold)
-     (* 2.0 (float (or pad-x 2.5)))
-     1.5))
+      (or font-size 10.3) (and st (egaf-style-get st :font-sans))
+      (if active-p 'bold 'normal))
+     (* 2.0 (float (or pad-x 2.2)))
+     0.8))
 
-(defun egaf-market-ui--partition-watch-tabs (items active-id watch-w &optional st)
-  "Partition watchlist filter ITEMS into (VISIBLE . OVERFLOW) for WATCH-W.
-Keeps the bar on one crisp row aligned with the F5 header, promoting ACTIVE-ID
-into VISIBLE without ever exceeding the single-row width budget."
+(defun egaf-market-ui--partition-watch-tabs-multirow
+    (items active-id row1-budget full-row-budget &optional st max-extra-rows)
+  "Pack watchlist filter ITEMS across Row 1 and up to MAX-EXTRA-ROWS rows.
+Returns `(list ROW1-ITEMS EXTRA-ROWS OVERFLOW-ITEMS)' where:
+- When all ITEMS fit within ROW1-BUDGET, EXTRA-ROWS and OVERFLOW-ITEMS are nil
+  (preserving a single crisp `30dp' header bar aligned with F5!).
+- When ITEMS exceed ROW1-BUDGET, Row 1 packs up to ROW1-BUDGET without wasting
+  space on `⋯', and subsequent items flow onto up to MAX-EXTRA-ROWS (`2' by
+  default = 3 rows total, displaying 15-24+ groups directly!) before folding
+  any surplus into `⋯', guaranteeing ACTIVE-ID is always visible."
   (let* ((gap 1.0)
-         (pad-x 2.5)
-         (inner-w (max 96.0 (- (float watch-w) 6.0)))
-         ;; Reserve 18dp pinned `+' button + 1.0dp gap
-         (budget (- inner-w 19.0))
-         (widths (mapcar (lambda (it)
-                           (egaf-market-ui--chip-est-w
-                            (plist-get it :label) 10.5 pad-x st))
-                         items))
-         (total-w (+ (apply #'+ 0.0 widths)
-                     (* gap (max 0 (1- (length items)))))))
-    (if (<= total-w budget)
-        (cons items nil)
-      ;; Overflow needed: reserve 18dp `⋯' button + 1.0dp gap
-      (let ((vis-budget (- budget 19.0))
-            (used 0.0)
-            (vis nil)
-            (ovf nil))
-        (cl-loop for it in items
-                 for w in widths
-                 for need = (if vis (+ gap w) w)
-                 do (if (or (null vis) (<= (+ used need) vis-budget))
-                        (progn
-                          (setq used (+ used need))
-                          (push it vis))
-                      (push it ovf)))
-        (setq vis (nreverse vis)
-              ovf (nreverse ovf))
-        ;; Promote active filter into VISIBLE, popping enough trailing tabs so
-        ;; wider custom labels (e.g. 4-char group names) never clip `⋯' or `+'.
-        (when-let* ((act (cl-find active-id ovf :test #'equal
-                                  :key (lambda (it) (plist-get it :id)))))
-          (let ((act-w (egaf-market-ui--chip-est-w
-                        (plist-get act :label) 10.5 pad-x st))
-                (demoted nil))
-            (while (and vis
-                        (> (+ used gap act-w) vis-budget))
-              (let* ((d (car (last vis)))
-                     (dw (egaf-market-ui--chip-est-w
-                          (plist-get d :label) 10.5 pad-x st)))
-                (setq vis (butlast vis)
-                      used (max 0.0 (- used dw (if vis gap 0.0))))
-                (push d demoted)))
-            (setq vis (append vis (list act))
-                  ovf (append demoted (cl-remove act ovf :test #'eq)))))
-        (cons vis ovf)))))
+         (pad-x 2.2)
+         (max-extra (or max-extra-rows 2))
+         (w-of (lambda (it)
+                 (egaf-market-ui--chip-est-w
+                  (plist-get it :label) 10.3 pad-x st
+                  (equal (plist-get it :id) active-id))))
+         (pack-one-row
+          (lambda (rem budget reserve-more-p)
+            (let ((eff-b (max 48.0 (- (float budget) (if reserve-more-p 19.0 0.0))))
+                  (used 0.0)
+                  (taken nil)
+                  (rest rem))
+              (while (and rest
+                          (let* ((w (funcall w-of (car rest)))
+                                 (need (if taken (+ gap w) w)))
+                            (or (null taken) (<= (+ used need) eff-b))))
+                (let* ((it (pop rest))
+                       (w (funcall w-of it)))
+                  (setq used (+ used (if taken gap 0.0) w))
+                  (push it taken)))
+              (cons (nreverse taken) rest))))
+         (r1-res (funcall pack-one-row items row1-budget nil))
+         (row1 (car r1-res))
+         (rem (cdr r1-res)))
+    (if (null rem)
+        (list row1 nil nil)
+      (let ((extra-rows nil)
+            (row-idx 0))
+        (while (and rem (< row-idx max-extra))
+          (let* ((last-extra-p (= row-idx (1- max-extra)))
+                 (try-full (funcall pack-one-row rem full-row-budget nil)))
+            (if (or (not last-extra-p) (null (cdr try-full)))
+                (progn
+                  (push (car try-full) extra-rows)
+                  (setq rem (cdr try-full)))
+              (let ((with-more (funcall pack-one-row rem full-row-budget t)))
+                (push (car with-more) extra-rows)
+                (setq rem (cdr with-more)))))
+          (setq row-idx (1+ row-idx)))
+        (setq extra-rows (nreverse extra-rows))
+        ;; If active-id landed in remaining overflow (> 3 rows), promote it into last extra row
+        (when-let* ((act (and rem
+                              (cl-find active-id rem :test #'equal
+                                       :key (lambda (it) (plist-get it :id))))))
+          (let* ((act-w (funcall w-of act))
+                 (target-row (or (car (last extra-rows)) row1))
+                 (target-b (if extra-rows (- full-row-budget 19.0) (- row1-budget 19.0)))
+                 (demoted nil))
+            (while (and target-row
+                        (> (+ (apply #'+ 0.0 (mapcar w-of target-row))
+                              (* gap (length target-row))
+                              act-w)
+                           target-b))
+              (push (car (last target-row)) demoted)
+              (setq target-row (butlast target-row)))
+            (setq target-row (append target-row (list act))
+                  rem (append demoted (cl-remove act rem :test #'eq)))
+            (if extra-rows
+                (setf (car (last extra-rows)) target-row)
+              (setq row1 target-row))))
+        (list row1 extra-rows rem)))))
 
 (defconst egaf-market-ui--watch-column-catalog
   '((code          :title "代码"     :w 62.0  :align left  :prio 4)
@@ -1108,34 +1131,33 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                            :label (or (plist-get g :name) "分组")
                            :group g))
                    groups)))
-         (right-icons-w (if wide-grid-p 98.0 55.0))
-         (tab-budget (max 120.0 (- (float watch-w) right-icons-w)))
-         (part (egaf-market-ui--partition-watch-tabs all-tabs mkt-filter tab-budget st))
-         (vis-tabs (car part))
-         (ovf-tabs (cdr part))
-         (row-wash-bg
-          (lambda (sym)
-            (or (when-let* ((fl (and flashes (assoc sym flashes))))
-                  (let* ((dir (nth 1 fl))
-                         (stage (or (nth 2 fl) 1))
-                         (base (if (eq dir 'up) up-col dn-col))
-                         (alpha (cond ((and (= stage 2) dark-p) 0.14)
-                                      ((= stage 2) 0.11)
-                                      (dark-p 0.06)
-                                      (t 0.05))))
-                    (egaf-color-alpha base alpha)))
-                (when (and (not bq-active) pinned-top (member sym pinned-top))
-                  (egaf-color-alpha (egaf-style-get st :accent)
-                                    (if dark-p 0.052 0.036)))))))
-    (egaf-vstack :key 'watch-pane :width 'fill :height 'fill :flex 1.0
-                 :bg (egaf-style-get st :surface)
-      (egaf-hstack :id 'mkt-watch-filter-bar
-                   :width 'fill :height 30.0 :padding '(0 3)
-                   :gap 1.0 :align 'center :overflow 'hidden
-                   :bg (egaf-style-get st :surface)
-                   :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-        (append
-         (mapcar
+         ;; Exact width budget without double-subtracting `sliders' (`19dp')!
+         ;; Right dock controls = `52dp' (`sidebar` / `bottom`) or `98dp' (`wide-grid-p`),
+         ;; plus `20dp' `sliders' button + `6dp' horizontal bar padding.
+         (right-controls-w (+ (if wide-grid-p 98.0 52.0) 20.0 6.0))
+         (row1-budget (max 96.0 (- (float watch-w) right-controls-w)))
+         (full-row-budget (max 120.0 (- (float watch-w) 8.0)))
+         (part (egaf-market-ui--partition-watch-tabs-multirow
+                all-tabs mkt-filter row1-budget full-row-budget st (if wide-grid-p 1 2)))
+         (vis-tabs (nth 0 part))
+         (extra-tab-rows (nth 1 part))
+         (ovf-tabs (nth 2 part))
+         (cycle-watch-tab
+          (lambda (ev)
+            (let* ((dx (float (or (plist-get ev :dx) 0.0)))
+                   (dy (float (or (plist-get ev :dy) 0.0)))
+                   (delta (if (> (abs dx) (abs dy)) dx dy))
+                   (n-tabs (length all-tabs)))
+              (when (and (> n-tabs 1) (> (abs delta) 0.05))
+                (let* ((cur-i (or (cl-position mkt-filter all-tabs :test #'equal
+                                               :key (lambda (it) (plist-get it :id)))
+                                  0))
+                       (nxt-i (mod (+ cur-i (if (> delta 0) 1 -1)) n-tabs))
+                       (nxt-id (plist-get (nth nxt-i all-tabs) :id)))
+                  (egaf-batch
+                    (when bq-active (egaf-set app :browse-queue nil))
+                    (egaf-set app :watch-filter nxt-id)))))))
+         (render-tab-chip
           (lambda (it)
             (let* ((tid (plist-get it :id))
                    (lbl (plist-get it :label))
@@ -1148,10 +1170,10 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
               (egaf-market-ui--chip
                disp-lbl :key (format "wf-%s" tid) :id cid
                :st st :active act
-               :height 21.0 :pad-x 2.5 :radius 4.0 :font-size 10.5
+               :height 21.0 :pad-x 2.2 :radius 4.0 :font-size 10.3
                :tooltip (if grp
-                            "左键筛选分组 · 右键管理成分、排序、重命名或删除"
-                          "左键筛选分类 · 右键打开自选分组管理或隐藏分类标签")
+                            "左键筛选分组 · 滚轮切换分组 · 右键管理成分、排序、重命名或删除"
+                          "左键筛选分类 · 滚轮切换分组 · 右键打开自选分组管理或隐藏分类标签")
                :on-click (lambda (_e)
                            (egaf-batch
                              (when bq-active (egaf-set app :browse-queue nil))
@@ -1171,33 +1193,33 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                             (egaf-market-ui-open-watchlist-io app 'import lbl))
                          :icon download)
                         (,(format "AI 横向对比「%s」分组标的" lbl)
-                       ,(lambda (_e)
-                          (let ((gs (seq-take (plist-get grp :symbols) 4)))
-                            (if (< (length gs) 2)
-                                (egaf-ui-notify app "该分组少于 2 只标的，请先加入至少 2 只标的再做横向对比"
-                                                :variant 'info :placement 'top-center)
-                              (egaf-batch
-                                (egaf-set app :pk-symbols gs)
-                                (egaf-set app :f9-mode 'pk)
-                                (egaf-set app :tab 'f9))
-                              (egaf-market-api-load-pk app gs)
-                              (egaf-market-ui-open-ai app "pk" t t)))))
-                      (,(format "重命名分组「%s」…" lbl)
-                       ,(lambda (_e)
-                          (egaf-ui-prompt
-                           app
-                           :title (format "重命名自选分组「%s」" lbl)
-                           :placeholder "输入新分组名称 (建议 2-4 字，如 持仓 / 科技)"
-                           :initial lbl
-                           :confirm-label "保存"
-                           :on-submit
-                           (lambda (nn)
-                             (unless (string-empty-p (string-trim nn))
-                               (egaf-market-api-group-save app nn tid))))))
-                      separator
-                      (,(format "删除分组「%s」" lbl)
-                       ,(lambda (_e) (egaf-market-api-group-delete app tid))
-                       :icon close :danger t))))
+                         ,(lambda (_e)
+                            (let ((gs (seq-take (plist-get grp :symbols) 4)))
+                              (if (< (length gs) 2)
+                                  (egaf-ui-notify app "该分组少于 2 只标的，请先加入至少 2 只标的再做横向对比"
+                                                  :variant 'info :placement 'top-center)
+                                (egaf-batch
+                                  (egaf-set app :pk-symbols gs)
+                                  (egaf-set app :f9-mode 'pk)
+                                  (egaf-set app :tab 'f9))
+                                (egaf-market-api-load-pk app gs)
+                                (egaf-market-ui-open-ai app "pk" t t)))))
+                        (,(format "重命名分组「%s」…" lbl)
+                         ,(lambda (_e)
+                            (egaf-ui-prompt
+                             app
+                             :title (format "重命名自选分组「%s」" lbl)
+                             :placeholder "输入新分组名称 (建议 2-4 字，如 持仓 / 科技)"
+                             :initial lbl
+                             :confirm-label "保存"
+                             :on-submit
+                             (lambda (nn)
+                               (unless (string-empty-p (string-trim nn))
+                                 (egaf-market-api-group-save app nn tid))))))
+                        separator
+                        (,(format "删除分组「%s」" lbl)
+                         ,(lambda (_e) (egaf-market-api-group-delete app tid))
+                         :icon close :danger t))))
                  (lambda (ev)
                    (egaf-ui-popup-menu
                     app ev
@@ -1219,10 +1241,9 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                        ("↓ 导入外部自选列表 (.dat/.blk/.ebk/.csv)…"
                         ,(lambda (_e) (egaf-market-ui-open-watchlist-io app 'import)))
                        ("↑ 导出自选股备份 (.blk/.ebk/.csv/.txt)…"
-                        ,(lambda (_e) (egaf-market-ui-open-watchlist-io app 'export)))))))))))
-          vis-tabs)
-         (when ovf-tabs
-           (list
+                        ,(lambda (_e) (egaf-market-ui-open-watchlist-io app 'export))))))))))))
+         (render-more-btn
+          (lambda ()
             (egaf-box :key "wf-more" :id 'mkt-wf-more
                       :width 18.0 :height 20.0 :radius 3.5 :flex-shrink 0.0
                       :align 'center :justify 'center :cursor 'hand
@@ -1253,8 +1274,35 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                                :icon sliders))))))
               (egaf-icon 'more-horiz :size 11.0
                          :color (egaf-style-get st :text-secondary)))))
+         (row-wash-bg
+          (lambda (sym)
+            (or (when-let* ((fl (and flashes (assoc sym flashes))))
+                  (let* ((dir (nth 1 fl))
+                         (stage (or (nth 2 fl) 1))
+                         (base (if (eq dir 'up) up-col dn-col))
+                         (alpha (cond ((and (= stage 2) dark-p) 0.14)
+                                      ((= stage 2) 0.11)
+                                      (dark-p 0.06)
+                                      (t 0.05))))
+                    (egaf-color-alpha base alpha)))
+                (when (and (not bq-active) pinned-top (member sym pinned-top))
+                  (egaf-color-alpha (egaf-style-get st :accent)
+                                    (if dark-p 0.052 0.036)))))))
+    (egaf-vstack :key 'watch-pane :width 'fill :height 'fill :flex 1.0
+                 :bg (egaf-style-get st :surface)
+      (egaf-hstack :id 'mkt-watch-filter-bar
+                   :width 'fill :height 30.0 :padding '(0 3)
+                   :gap 1.0 :align 'center :overflow 'hidden
+                   :bg (egaf-style-get st :surface)
+                   :border-bottom (unless extra-tab-rows
+                                    (list 1.0 (egaf-style-get st :border-subtle)))
+                   :on-wheel cycle-watch-tab
+        (append
+         (mapcar render-tab-chip vis-tabs)
+         (when (and ovf-tabs (null extra-tab-rows))
+           (list (funcall render-more-btn)))
          ;; Semantically honest group & category settings trigger (`sliders' vector icon)
-         ;; immediately after the rightmost visible tab, opening Group Manager directly in 1 click!
+         ;; immediately after the rightmost Row-1 tab, opening Group Manager directly in 1 click!
          (list
           (egaf-box :key "wf-add-g" :id 'mkt-wf-add-group
                     :width 19.0 :height 20.0 :radius 4.0 :flex-shrink 0.0
@@ -1269,6 +1317,23 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                        :color (egaf-style-get st :text-secondary)))
           (egaf-spacer)
           (egaf-market-ui--render-watch-layout-icons app st eff-mode wide-grid-p))))
+      (when extra-tab-rows
+        (egaf-vstack :id 'mkt-watch-filter-extra-rows
+                     :width 'fill :padding '(0 3 3 3) :gap 1.5
+                     :bg (egaf-style-get st :surface)
+                     :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+                     :on-wheel cycle-watch-tab
+          (cl-loop for erow in extra-tab-rows
+                   for ridx from 0
+                   for last-r = (= ridx (1- (length extra-tab-rows)))
+                   collect
+                   (egaf-hstack :key (format "wf-erow-%d" ridx)
+                                :width 'fill :height 21.0 :gap 1.0
+                                :align 'center :overflow 'hidden
+                     (append
+                      (mapcar render-tab-chip erow)
+                      (when (and last-r ovf-tabs)
+                        (list (funcall render-more-btn))))))))
       (when bq-active
         (let* ((qttl (or (plist-get bqueue :title) "列表浏览"))
                (sel-sym (egaf-get app :selected-symbol))
@@ -4111,12 +4176,21 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
          (clayout (or (egaf-get app :chart-layout) '1x1))
          (cfg-periods (or (egaf-get app :chart-periods)
                           egaf-market-api-default-chart-periods))
-         (ovl-sym (egaf-get app :overlay-symbol))
-         (ovl-kl (egaf-get app :overlay-kline))
-         (ovl-nm (or (egaf-get app :overlay-label)
+         (ovls (egaf-get app :overlays))
+         (ovl-cnt (length ovls))
+         (ovl-sym (or (plist-get (car ovls) :symbol)
+                      (egaf-get app :overlay-symbol)))
+         (ovl-kl (or (plist-get (car ovls) :kline)
+                     (egaf-get app :overlay-kline)))
+         (ovl-nm (or (plist-get (car ovls) :label)
+                     (egaf-get app :overlay-label)
                      (plist-get ovl-kl :name)
                      (plist-get (plist-get ovl-kl :quote) :name)
                      ovl-sym))
+         (ovl-chip-lbl
+          (cond ((>= ovl-cnt 2) (format "对比(%d):%s+%d ▾" ovl-cnt ovl-nm (1- ovl-cnt)))
+                ((or (= ovl-cnt 1) ovl-sym) (format "对比:%s ▾" ovl-nm))
+                (t "+对比")))
          (ruler-on (or (egaf-get app :ruler-active)
                        (integerp (egaf-get app :ruler-a))))
          (dtool (egaf-get app :draw-tool nil))
@@ -4280,25 +4354,28 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                 ,(lambda (_e) (egaf-market-ui-set-chart-layout app 'mtf)))))))
          (when (eq clayout '1x1)
            (egaf-market-ui--chip
-            (if ovl-sym (format "对比:%s ×" ovl-nm) "+对比")
+            ovl-chip-lbl
             :id 'mkt-btn-overlay :st st
             :active (not (null ovl-sym))
             :height 21.0 :pad-x 6.5 :radius 4.0 :font-size 10.0
-            :tooltip "叠加对比：在当前分时或 K 线上叠加所属行业板块、大盘指数或任意标的相对强弱曲线"
+            :tooltip "多标的叠加对比：左键勾选/增删多条行业指数、大盘或同行个股曲线 · 右键一键清空"
+            :on-context-menu
+            (lambda (ev)
+              (egaf-stop-propagation ev)
+              (when (or ovls ovl-sym)
+                (egaf-market-api-load-overlay app nil)))
             :on-click
             (lambda (ev)
-              (if ovl-sym
-                  (egaf-market-api-load-overlay app nil)
-                (egaf-ui-popup-menu
-                 app ev
-                 (append
-                  (egaf-market-ui-build-overlay-menu-items app sym)
-                  `(separator
-                    ("⊞ 打开 2~4 只多股同屏深度 PK…"
-                     ,(lambda (_e)
-                        (egaf-set app :f9-mode 'pk)
-                        (egaf-market-ui-switch-tab app 'f9)
-                        (egaf-market-api-load-pk app))))))))))
+              (egaf-ui-popup-menu
+               app ev
+               (append
+                (egaf-market-ui-build-overlay-menu-items app sym)
+                `(separator
+                  ("⊞ 打开 2~4 只多股同屏深度 PK…"
+                   ,(lambda (_e)
+                      (egaf-set app :f9-mode 'pk)
+                      (egaf-market-ui-switch-tab app 'f9)
+                      (egaf-market-api-load-pk app)))))))))
          (when (and (eq clayout '1x1) (not intra-p))
            (egaf-market-ui--chip
             (cond ((eq dtool 'trend) "趋势线…")
@@ -4478,7 +4555,22 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
         (if (not (eq clayout '1x1))
             (egaf-market-ui--render-multi-chart-grid
              app st chart-w clayout main-ind sub-ind up-col dn-col)
-          (let ((ovl-kl (egaf-get app :overlay-kline)))
+          (let* ((ovls (egaf-get app :overlays))
+                 (ovl-kl (egaf-get app :overlay-kline))
+                 (chart-overlays
+                  (delq nil
+                        (mapcar (lambda (o)
+                                  (let* ((okl (plist-get o :kline))
+                                         (obars (plist-get okl :bars)))
+                                    (when (consp obars)
+                                      (list :symbol (plist-get o :symbol)
+                                            :label (or (plist-get o :label)
+                                                       (plist-get okl :name)
+                                                       (plist-get (plist-get okl :quote) :name)
+                                                       (plist-get o :symbol))
+                                            :color (plist-get o :color)
+                                            :bars obars))))
+                                ovls))))
             (egaf-market-kline-chart
              :key 'main-kline :id 'mkt-main-kline
              :flex 1.0 :chart-w chart-w
@@ -4496,6 +4588,7 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
              :draw-anchor (egaf-get app :draw-anchor nil)
              :note-dates (and kl-sym-ok (plist-get raw-kl :note_dates))
              :trade-markers (egaf-market-ui--collect-symbol-trade-markers app sym)
+             :overlays chart-overlays
              :overlay-bars (plist-get ovl-kl :bars)
              :overlay-name (or (egaf-get app :overlay-label)
                                (plist-get ovl-kl :name)

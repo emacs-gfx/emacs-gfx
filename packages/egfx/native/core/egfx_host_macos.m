@@ -2601,12 +2601,13 @@ egfx_host_configure (egfx_host_t *h,
 				egfx_core_resize_surface(h->surf, pw, ph, (double) scale);
 			}
 
-			/* Present resized built-in Metal surfaces synchronously inside the
-			   same CATransaction as view/layer geometry so minibuffer & split
-			   resizes never flash a stretched or un-relayouted intermediate frame. */
+			/* Present newly shown or resized built-in Metal surfaces synchronously
+			   inside the same CATransaction as view/layer/window geometry so modal
+			   popups, backdrop scrims, minibuffer, and split resizes commit on the
+			   exact same VSync with zero intermediate or desynchronized frames. */
 			bool sync_tx_present = !h->native_container
 				&& ml != nil
-				&& size_changed
+				&& (size_changed || vis_changed || win_changed)
 				&& needs_redraw
 				&& (!h->surf || !h->surf->vtable || !h->surf->vtable->name
 				    || (strcmp(h->surf->vtable->name, "egfx-2d") == 0
@@ -2621,7 +2622,8 @@ egfx_host_configure (egfx_host_t *h,
 				if (g_sync_batch_depth > 0) {
 					if (!g_sync_batch_tx_layers)
 						g_sync_batch_tx_layers = [[NSMutableArray alloc] init];
-					[g_sync_batch_tx_layers addObject:ml];
+					if (![g_sync_batch_tx_layers containsObject:ml])
+						[g_sync_batch_tx_layers addObject:ml];
 				} else {
 					egfx_macos_schedule_tx_layers_reset(@[ml]);
 				}
@@ -2658,6 +2660,41 @@ egfx_macos_drain_hidden (egfx_host_t *h)
 		return;
 	@autoreleasepool {
 		egfx_core_drain_hidden(h->surf);
+	}
+}
+
+void
+egfx_host_present_sync (egfx_host_t *h)
+{
+	if (!h || h->native_container
+	    || atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    || !atomic_load_explicit(&h->visible, memory_order_acquire))
+		return;
+	@autoreleasepool {
+		CAMetalLayer *ml = (__bridge CAMetalLayer *) h->layer_ref;
+		if (!ml || !h->surf)
+			return;
+		bool can_tx = !h->surf->vtable || !h->surf->vtable->name
+			|| strcmp(h->surf->vtable->name, "egfx-2d") == 0
+			|| strcmp(h->surf->vtable->name, "pixels") == 0;
+		if (!can_tx) {
+			egfx_host_request_redraw(h);
+			return;
+		}
+		[CATransaction begin];
+		[CATransaction setDisableActions:YES];
+		ml.presentsWithTransaction = YES;
+		atomic_store_explicit(&h->busy_retries, 0, memory_order_release);
+		egfx_macos_present_visible(h);
+		[CATransaction commit];
+		if (g_sync_batch_depth > 0) {
+			if (!g_sync_batch_tx_layers)
+				g_sync_batch_tx_layers = [[NSMutableArray alloc] init];
+			if (![g_sync_batch_tx_layers containsObject:ml])
+				[g_sync_batch_tx_layers addObject:ml];
+		} else {
+			egfx_macos_schedule_tx_layers_reset(@[ml]);
+		}
 	}
 }
 

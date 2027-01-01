@@ -1702,6 +1702,17 @@ f_surface_invalidate (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *
 	return e_sym(env, "t");
 }
 
+static emacs_value
+f_surface_present_sync (emacs_env *env, ptrdiff_t nargs, emacs_value *args, void *data)
+{
+	(void) nargs; (void) data;
+	egfx_surface_t *s = e_get_surf(env, args[0]);
+	if (!s || !s->host)
+		return e_sym(env, "nil");
+	egfx_host_present_sync(s->host);
+	return e_sym(env, "t");
+}
+
 /* Universal Elisp -> C Provider RPC:
    (egfx--native-surface-call HANDLE METHOD [ARG0 ARG1 ...])
    Returns `(t . VALUE)' on success, or `(nil . ERROR-STRING)' on failure. */
@@ -2195,6 +2206,7 @@ emacs_module_init (struct emacs_runtime *runtime)
 		{ "egfx--native-surface-set-provider",  2, 3,  f_surface_set_provider },
 		{ "egfx--native-surface-call",          2, 18, f_surface_call },
 		{ "egfx--native-surface-invalidate",    1, 1,  f_surface_invalidate },
+		{ "egfx--native-surface-present-sync",  1, 1,  f_surface_present_sync },
 		{ "egfx--native-surface-poll-events",   1, 1,  f_surface_poll_events },
 		{ "egfx--native-surface-grab-rgba",     3, 3,  f_surface_grab_rgba },
 		{ "egfx--native-surface-snapshot-tiff", 3, 3,  f_surface_snapshot_tiff },

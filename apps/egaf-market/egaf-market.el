@@ -611,10 +611,15 @@
            :grid-focus 0
            :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
            :grid-klines (list init-kl nil nil nil)
+           :overlays nil
            :overlay-symbol nil
            :overlay-label nil
            :overlay-kline nil
            :overlay-auto-p nil
+           :hover-preview-sym nil
+           :hover-preview-anchor nil
+           :hover-preview-period "1d"
+           :hover-preview-kline nil
            :chart-hover-ymd nil
            :draw-tool nil
            :draw-anchor nil

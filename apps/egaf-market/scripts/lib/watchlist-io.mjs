@@ -8,8 +8,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { ensureDir } from './http.mjs';
 import {
-  isCnFundSym, getCanonicalName, inferDirectTypeLabel,
-  normalizeSync, resolveSymbol, marketTagOf,
+  isCnFundSym, getCanonicalName, canonicalNameCache, inferDirectTypeLabel,
+  normalizeSync, resolveSymbol, searchSymbols, marketTagOf,
 } from './symbols.mjs';
 import {
   loadWatchlist, saveWatchlist, loadWatchlistGroups, saveWatchlistGroups,
@@ -480,6 +480,71 @@ function normalizeUserFilePath(rawPath) {
   return p;
 }
 
+function hasOrderedChars(candidateName, targetName, minShared = 3) {
+  const cand = String(candidateName || '').replace(/\s+/g, '');
+  const tgt = String(targetName || '').replace(/\s+/g, '');
+  if (!cand || !tgt) return false;
+  let ti = 0;
+  let matched = 0;
+  for (let ci = 0; ci < cand.length && ti < tgt.length; ci++) {
+    const pos = tgt.indexOf(cand[ci], ti);
+    if (pos >= 0) {
+      matched += 1;
+      ti = pos + 1;
+    }
+  }
+  return matched >= minShared && Math.abs(cand.length - tgt.length) <= 2;
+}
+
+async function resolveChineseStockToken(nm, stateDir = '') {
+  const clean = String(nm || '').trim();
+  if (!clean) return '';
+  getCanonicalName('__hydrate__', stateDir);
+  for (const [sym, cname] of canonicalNameCache.entries()) {
+    if (cname === clean) return sym;
+  }
+  const direct = await resolveSymbol(clean).catch(() => '');
+  if (direct) return direct;
+
+  // Typo-tolerant fallback for >= 4-char Chinese company names (e.g. `拓展维信息` -> `拓维信息`):
+  // try single-character deletion candidates and verify exact canonical match via `searchSymbols`.
+  if (/^[\u4e00-\u9fa5]{4,8}$/.test(clean)) {
+    const variants = [];
+    for (let i = 1; i < clean.length - 1 && variants.length < 4; i++) {
+      const dropped = clean.slice(0, i) + clean.slice(i + 1);
+      if (dropped.length >= 3 && !variants.includes(dropped)) variants.push(dropped);
+    }
+    for (const v of variants) {
+      const rows = await searchSymbols(v, 4).catch(() => []);
+      const hit = rows.find((r) => r?.symbol && (r.name === v || hasOrderedChars(r.name, clean, Math.max(3, clean.length - 1))));
+      if (hit?.symbol) return hit.symbol;
+    }
+  }
+  return '';
+}
+
+function detectInlineFilePath(rawText) {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed || /[\r\n]/.test(trimmed) || trimmed.length > 512) return '';
+  const unquoted = normalizeUserFilePath(trimmed);
+  if (!unquoted) return '';
+  const looksLikePath =
+    unquoted.startsWith('/') ||
+    unquoted.startsWith('~/') ||
+    unquoted.startsWith('./') ||
+    unquoted.startsWith('../') ||
+    /^[A-Za-z]:[\\/]/.test(unquoted) ||
+    /\.(?:blk|ebk|dat|sel|csv|txt)$/i.test(unquoted);
+  if (!looksLikePath) return '';
+  try {
+    const resolved = path.resolve(unquoted);
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+      return resolved;
+    }
+  } catch { /* treat as plain text */ }
+  return '';
+}
+
 export async function previewWatchlistImport(
   stateDir,
   { file_path = '', raw_text = '', text = '', resolve_quotes = true } = {}
@@ -488,9 +553,12 @@ export async function previewWatchlistImport(
   let extracted = { format: 'text', symbols: [], groups: [], unresolved_names: [] };
   let sourceLabel = '粘贴文本';
   let suggestedGroup = '';
+  const unrecognizedTokens = [];
 
-  const fp = normalizeUserFilePath(file_path);
   const effText = String(raw_text || text || '');
+  const explicitFp = normalizeUserFilePath(file_path);
+  const inlineFp = !explicitFp ? detectInlineFilePath(effText) : '';
+  const fp = explicitFp || inlineFp;
   if (fp) {
     const resolved = path.resolve(fp);
     if (!fs.existsSync(resolved)) {
@@ -512,16 +580,21 @@ export async function previewWatchlistImport(
     if (extracted.groups[0]?.name) suggestedGroup = extracted.groups[0].name;
   }
 
-  // Resolve up to 20 Chinese stock names in pasted text via symbol suggest
-  if (resolve_quotes && !fp && extracted.unresolved_names.length > 0 && extracted.symbols.length < 100) {
-    await Promise.all(
-      extracted.unresolved_names.slice(0, 20).map(async (nm) => {
-        try {
-          const s = await resolveSymbol(nm);
-          if (s && !extracted.symbols.includes(s)) extracted.symbols.push(s);
-        } catch { /* ignore non-symbol words */ }
+  // Resolve up to 30 Chinese stock names in pasted text via local cache + symbol suggest
+  if (resolve_quotes && !fp && extracted.unresolved_names.length > 0 && extracted.symbols.length < 120) {
+    const resolvedPairs = await Promise.all(
+      extracted.unresolved_names.slice(0, 30).map(async (nm) => {
+        const s = await resolveChineseStockToken(nm, stateDir);
+        return [nm, s];
       })
     );
+    for (const [nm, s] of resolvedPairs) {
+      if (s) {
+        if (!extracted.symbols.includes(s)) extracted.symbols.push(s);
+      } else {
+        unrecognizedTokens.push(nm);
+      }
+    }
   }
 
   const candidates = extracted.symbols.slice(0, 300);
@@ -567,6 +640,7 @@ export async function previewWatchlistImport(
     rejected_count: rejectedCount,
     suggested_group: suggestedGroup,
     detected_groups: extracted.groups,
+    unrecognized_tokens: unrecognizedTokens,
     symbols: validItems.map((it) => it.symbol),
     items: validItems,
   };

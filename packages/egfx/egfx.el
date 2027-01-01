@@ -243,6 +243,10 @@
 ;; Apply incremental delta OPS to CANVAS's native retained GPU scene in one call.
 ;;;###autoload (autoload 'egfx-scene-apply "egfx" nil nil)
 ;;
+;; Function: egfx-present-sync (canvas)
+;; Synchronously present CANVAS's latest GPU frame inside the active compositor batch.
+;;;###autoload (autoload 'egfx-present-sync "egfx" nil nil)
+;;
 ;; Function: egfx-scene-stats (canvas)
 ;; Return retained scene counters `(:items N :groups G :gen K)' for CANVAS.
 ;;;###autoload (autoload 'egfx-scene-stats "egfx" nil nil)

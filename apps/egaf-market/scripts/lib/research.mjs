@@ -490,8 +490,11 @@ function buildBreadthBuckets(ud) {
   ];
 }
 
-// Fast (~75ms) standalone A-share breadth, volume delta vs yesterday same-minute,
-// predicted full-day turnover, and Eastmoney-standard 9-bucket rise/fall histogram.
+let settledBreadthCache = null;
+
+// Fast (~75ms) standalone A-share 3-market (`沪深京三市`) breadth, volume delta vs
+// yesterday same-minute, predicted full-day turnover, and Eastmoney-standard 9-bucket
+// rise/fall histogram. Freezes deterministically on weekends, holidays, and post-close.
 async function fetchBreadthSnapshot() {
   const ckey = 'breadth_snapshot';
   const cached = cacheGet(ckey, 1500);
@@ -504,14 +507,32 @@ async function fetchBreadthSnapshot() {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
     weekday: 'short',
     hour12: false,
   });
   const shPts = Object.fromEntries(shFmt.formatToParts(new Date()).map((p) => [p.type, p.value]));
   const todayCompact = `${shPts.year}${shPts.month}${shPts.day}`;
-  const shHm = `${shPts.hour === '24' ? '00' : shPts.hour}:${shPts.minute}`;
+  const shHour = shPts.hour === '24' ? '00' : shPts.hour;
+  const shHm = `${shHour}:${shPts.minute}`;
+  const shHms = `${shHour}:${shPts.minute}:${shPts.second || '00'}`;
   const isCnWeekday = !['Sat', 'Sun'].includes(shPts.weekday);
-  const inMorningSessionOrAuction = isCnWeekday && shHm >= '09:15';
+  const inPossibleTradingClock = isCnWeekday && shHm >= '09:14' && shHm <= '15:05';
+
+  // Return immutable settled breadth immediately when outside trading hours, or on a
+  // verified weekday holiday (re-checked at most once every 10 minutes).
+  if (settledBreadthCache?.snapshot) {
+    if (!inPossibleTradingClock && settledBreadthCache.checkedCalendarDay === todayCompact) {
+      return settledBreadthCache.snapshot;
+    }
+    if (
+      settledBreadthCache.isHoliday &&
+      settledBreadthCache.checkedCalendarDay === todayCompact &&
+      Date.now() - settledBreadthCache.cachedAt < 10 * 60 * 1000
+    ) {
+      return settledBreadthCache.snapshot;
+    }
+  }
 
   const breadth = {
     up: 0,
@@ -530,26 +551,67 @@ async function fetchBreadthSnapshot() {
     market_degree: null,
     avg_rise_pct: null,
     profit_ratio: '',
+    is_closed: false,
+    trade_date: '',
+    checked_day: todayCompact,
     buckets: [],
-    updated_at: new Date().toTimeString().slice(0, 8),
+    updated_at: shHms,
   };
 
   let gotEmotion = false;
   let gotEmFenbu = false;
-  const [ulistRes, emRes, clsRes] = await Promise.allSettled([
+  const [sinaIdxRes, idxSessionRes, ulistRes, emRes, clsRes] = await Promise.allSettled([
+    fetchSinaBatch(['sh000001', 'sz399106', 'bj899050']),
     fetchEmJsonWithMirror(
-      'https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=1.000001,0.399001,0.899050&fields=f6,f12,f14,f104,f105,f106',
-      { timeoutMs: 2200 }
+      'https://push2.eastmoney.com/api/qt/stock/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&secid=1.000001&fields=f43,f48,f80,f86,f292',
+      { timeoutMs: 2800, retries: 1 }
+    ),
+    fetchEmJsonWithMirror(
+      'https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=1.000001,0.399106,0.899050&fields=f6,f12,f14,f104,f105,f106',
+      { timeoutMs: 2800, retries: 1 }
     ),
     fetchText('https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt', {
-      timeoutMs: 2400,
-      retries: 0,
+      timeoutMs: 2800,
+      retries: 1,
     }),
     fetchText('https://x-quote.cls.cn/v2/quote/a/stock/emotion?app=CailianpressWeb&os=web&sv=7.7.5', {
-      timeoutMs: 2600,
-      retries: 0,
+      timeoutMs: 2800,
+      retries: 1,
     }),
   ]);
+
+  // Extract authoritative active SSE trade date (`YYYYMMDD`), market status, and 3-exchange
+  // (`沪 + 深 + 北`) total turnover (`sh000001 + sz399106 + bj899050`). Using Sina's zero-WAF
+  // index batch guarantees reliable weekday-holiday detection and exact 3-market turnover even
+  // when `push2.eastmoney.com` drops TLS connections.
+  let liveIndexTradeDate = '';
+  let sseStatus = null;
+  let sinaTurnYi = 0;
+  if (sinaIdxRes.status === 'fulfilled' && sinaIdxRes.value) {
+    const sm = sinaIdxRes.value;
+    const rawTd = String(sm.sh000001?.trade_date || sm.sz399106?.trade_date || '').replace(/-/g, '');
+    if (/^\d{8}$/.test(rawTd)) liveIndexTradeDate = rawTd;
+    const sumAmt =
+      Math.max(0, toNum(sm.sh000001?.amount, 0)) +
+      Math.max(0, toNum(sm.sz399106?.amount, 0)) +
+      Math.max(0, toNum(sm.bj899050?.amount, 0));
+    if (sumAmt > 0) sinaTurnYi = sumAmt / 1e8;
+  }
+  if (idxSessionRes.status === 'fulfilled' && idxSessionRes.value?.data) {
+    const sd = idxSessionRes.value.data;
+    sseStatus = sd.f292 != null ? Number(sd.f292) : null;
+    const f80Str = String(sd.f80 || '');
+    const m80 = f80Str.match(/"b"\s*:\s*(\d{8})\d{4}/);
+    if (m80 && !liveIndexTradeDate) liveIndexTradeDate = m80[1];
+  }
+
+  const isHolidayToday = Boolean(
+    /^\d{8}$/.test(liveIndexTradeDate) && liveIndexTradeDate < todayCompact
+  );
+  const isMarketClosed =
+    !inPossibleTradingClock ||
+    isHolidayToday ||
+    (sseStatus !== null && [7, 8, 9, 13, 14].includes(sseStatus) && shHm >= '15:00');
 
   let ulistUp = 0;
   let ulistDown = 0;
@@ -564,17 +626,22 @@ async function fetchBreadthSnapshot() {
     }
   }
 
+  let emQdate = '';
   if (emRes.status === 'fulfilled' && emRes.value) {
     try {
       const emData = JSON.parse(emRes.value)?.data;
-      const emQdate = String(emData?.qdate || '').trim();
-      // During 09:15–09:29 call auction, `getTopicZDFenBu` still carries yesterday's `qdate`;
-      // reject stale `qdate` once today's auction opens (`09:15`) if live 3-exchange `ulist` is active!
+      emQdate = String(emData?.qdate || '').trim();
+      // Only reject `getTopicZDFenBu` during 09:15–09:29 call auction of an ACTUAL new
+      // trading day (`liveIndexTradeDate === todayCompact` while `emQdate < liveIndexTradeDate`).
+      // Never reject on statutory weekday holidays where `liveIndexTradeDate === emQdate`!
+      const refTradeDate = /^\d{8}$/.test(liveIndexTradeDate) ? liveIndexTradeDate : todayCompact;
       const fenbuStaleDuringAuction =
-        inMorningSessionOrAuction &&
+        !isMarketClosed &&
+        !isHolidayToday &&
         /^\d{8}$/.test(emQdate) &&
-        emQdate < todayCompact &&
-        (ulistUp + ulistDown > 0 || shHm < '09:31');
+        emQdate < refTradeDate &&
+        shHm >= '09:15' &&
+        shHm < '09:31';
       const emParsed = !fenbuStaleDuringAuction
         ? buildEastmoneyBreadthBucketsFromFenbu(emData?.fenbu)
         : null;
@@ -607,15 +674,6 @@ async function fetchBreadthSnapshot() {
             breadth.limit_up = clsZt;
             breadth.limit_down = clsDt;
             breadth.buckets = buildBreadthBuckets(ud);
-          } else {
-            // `wz.ztzt` counts natural non-ST limit-ups (`limit_up_natural`), whereas CLS `up_num`
-            // includes ST limit-ups for full-market parity with trading terminals.
-            if (clsZt !== null && (breadth.limit_up === null || clsZt >= breadth.limit_up)) {
-              breadth.limit_up = clsZt;
-            }
-            if (clsDt !== null && (breadth.limit_down === null || clsDt >= breadth.limit_down)) {
-              breadth.limit_down = clsDt;
-            }
           }
         }
         const turnYi = parseCnMoneyYi(ed.shsz_balance);
@@ -636,14 +694,18 @@ async function fetchBreadthSnapshot() {
     } catch { /* fallback below */ }
   }
 
-  // Authoritative real-time 3-exchange (`沪 + 深 + 北`) total rise/fall/flat & turnover (live at 09:25!)
-  if (ulistUp + ulistDown > 0) {
+  // Authoritative 3-exchange (`沪 + 深 + 北`) total turnover (`1.000001 + 0.399106 + 0.899050`).
+  // Only fall back to `ulist` rise/fall/flat counts during 09:15–09:29 call auction or if
+  // EastMoney `getTopicZDFenBu` (`沪深京三市 A 股` exact universe) was unreachable; never
+  // overwrite `gotEmFenbu` with `ulist` counts (which include B-shares and diverge from EastMoney).
+  const bestThreeExchTurnYi = Math.max(ulistTurnYi, sinaTurnYi);
+  if (bestThreeExchTurnYi > 0 && bestThreeExchTurnYi >= breadth.turnover_yi) {
+    breadth.turnover_yi = Math.round(bestThreeExchTurnYi);
+  }
+  if (!gotEmFenbu && breadth.up + breadth.down === 0 && ulistUp + ulistDown > 0) {
     breadth.up = ulistUp;
     breadth.down = ulistDown;
     breadth.flat = ulistFlat;
-    if (ulistTurnYi > 0 && ulistTurnYi >= breadth.turnover_yi) {
-      breadth.turnover_yi = Math.round(ulistTurnYi);
-    }
   }
 
   if (!gotEmotion || breadth.up + breadth.down === 0 || breadth.avg_rise_pct === null) {
@@ -659,7 +721,7 @@ async function fetchBreadthSnapshot() {
         if (ud.average_rise != null) {
           breadth.avg_rise_pct = roundN(toNum(ud.average_rise, 0) * 100, 2);
         }
-        if (breadth.up + breadth.down === 0 && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
+        if (!gotEmFenbu && breadth.up + breadth.down === 0 && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
           breadth.up = Math.round(toNum(ud.rise_num, 0));
           breadth.down = Math.round(toNum(ud.fall_num, 0));
           breadth.flat = Math.round(toNum(ud.flat_num, 0));
@@ -680,7 +742,30 @@ async function fetchBreadthSnapshot() {
     } catch { /* ignore */ }
   }
 
+  const rawDate = /^\d{8}$/.test(emQdate)
+    ? emQdate
+    : (/^\d{8}$/.test(liveIndexTradeDate) ? liveIndexTradeDate : '');
+  const tradeDateFmt = rawDate
+    ? `${rawDate.slice(0, 4)}-${rawDate.slice(4, 6)}-${rawDate.slice(6, 8)}`
+    : '';
+  breadth.trade_date = tradeDateFmt;
+  breadth.is_closed = Boolean(isMarketClosed);
+  if (isMarketClosed) {
+    breadth.updated_at = tradeDateFmt ? `${tradeDateFmt} 收盘` : '已休市';
+  }
+
   if (breadth.up + breadth.down > 0) {
+    if (isMarketClosed && gotEmFenbu) {
+      settledBreadthCache = {
+        tradeDate: rawDate,
+        checkedCalendarDay: todayCompact,
+        isHoliday: isHolidayToday,
+        cachedAt: Date.now(),
+        snapshot: breadth,
+      };
+    } else if (!isMarketClosed) {
+      settledBreadthCache = null;
+    }
     lastGoodSet('last_breadth_snapshot', breadth);
     return cacheSet(ckey, breadth);
   }
@@ -697,6 +782,10 @@ async function fetchSectorsAndBreadth(boardKind = 'industry', stateDir = getDefa
   if (isCnPostCloseSettled()) {
     const sqlHit = getCachedDataset(stateDir, dsKey, { maxAgeMs: 15 * 60 * 1000 });
     if (sqlHit?.payload?.sectors?.length && isCnPostCloseSettled('', sqlHit.updated_at)) {
+      const freshBr = await fetchBreadthSnapshot().catch(() => null);
+      if (freshBr && freshBr.up + freshBr.down > 0) {
+        sqlHit.payload.breadth = freshBr;
+      }
       return cacheSet(ckey, sqlHit.payload);
     }
   }

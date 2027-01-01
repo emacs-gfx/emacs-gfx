@@ -6485,9 +6485,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                      app symbol eff-period eff-adj ind-preset ind-cfg))
                 (run-hook-with-args 'egaf-market-data-hook app))
               (when (and (not (equal eff-period prev-per))
-                         (egaf-untracked (egaf-get app :overlay-symbol)))
-                (egaf-market-api-load-overlay
-                 app (egaf-untracked (egaf-get app :overlay-symbol))))
+                         (or (consp (egaf-untracked (egaf-get app :overlays)))
+                             (egaf-untracked (egaf-get app :overlay-symbol))))
+                (egaf-market-api-reload-overlays app))
               (when (memq layout '(1x2 2x2))
                 (let ((gs (copy-sequence (or (egaf-untracked (egaf-get app :grid-symbols))
                                              '("sh601899" "hk00700" "yh_NVDA" "sh000300")))))
@@ -6569,7 +6569,8 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                         :variant 'warning :placement 'top-center)))))))))))))))
 
 (defun egaf-market-api--maybe-auto-overlay (app sym brief-pl)
-  "Auto-overlay primary industry board from BRIEF-PL onto APP when configured."
+  "Auto-overlay primary industry board from BRIEF-PL onto APP when configured.
+Preserves any manual benchmark/sector/stock overlays pinned by the user."
   (when (and (egaf-live-p app)
              (equal (egaf-untracked (egaf-get app :selected-symbol)) sym)
              (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry))
@@ -6581,17 +6582,16 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                 (lambda (b)
                   (let ((c (plist-get b :code)))
                     (and (stringp c) (string-match-p "\\`BK[0-9]+\\'" c))))
-                bds)))
+                bds))
+           (cur-ovls (egaf-untracked (egaf-get app :overlays)))
+           (cur-auto (cl-find-if (lambda (o) (plist-get o :auto-p)) cur-ovls)))
       (if bd
           (let* ((bcode (plist-get bd :code))
-                 (ovl-sym (downcase bcode))
-                 (cur-ovl (egaf-untracked (egaf-get app :overlay-symbol))))
-            (when (and (not (equal cur-ovl ovl-sym))
-                       (or (null cur-ovl)
-                           (egaf-untracked (egaf-get app :overlay-auto-p))))
+                 (ovl-sym (downcase bcode)))
+            (unless (equal (plist-get cur-auto :symbol) ovl-sym)
               (egaf-market-api-load-overlay app ovl-sym (or (plist-get bd :name) bcode) t)))
-        (when (egaf-untracked (egaf-get app :overlay-auto-p))
-          (egaf-market-api-load-overlay app nil))))))
+        (when cur-auto
+          (egaf-market-api-remove-overlay app (plist-get cur-auto :symbol)))))))
 
 (defun egaf-market-api-load-stock-brief (app &optional symbol)
   "Hydrate and refresh Eastmoney-style deep stock brief & intraday flow on APP."
@@ -7180,49 +7180,173 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                          (egaf-set app :kline
                                    (plist-put (copy-sequence cur-kl) :exhausted t)))))))))))))))
 
-(defun egaf-market-api-load-overlay (app &optional overlay-sym overlay-label auto-p)
-  "Load or clear normalized comparison overlay K-lines for OVERLAY-SYM on APP."
+(defconst egaf-market-api--overlay-palette
+  '("#22d3ee" "#c084fc" "#f59e0b" "#f472b6" "#38bdf8" "#4ade80")
+  "Distinct high-contrast palette for multi-target comparison overlay curves.")
+
+(defconst egaf-market-api--max-overlays 6
+  "Maximum simultaneous relative-performance overlay curves on a chart.")
+
+(defun egaf-market-api--pick-overlay-color (existing-overlays)
+  "Choose the first unused color from `egaf-market-api--overlay-palette'."
+  (let ((used (mapcar (lambda (o) (plist-get o :color)) existing-overlays)))
+    (or (cl-find-if-not (lambda (c) (member c used))
+                        egaf-market-api--overlay-palette)
+        (nth (mod (length existing-overlays)
+                  (length egaf-market-api--overlay-palette))
+             egaf-market-api--overlay-palette))))
+
+(defun egaf-market-api--commit-overlays (app overlays)
+  "Commit OVERLAYS list on APP while keeping legacy `:overlay-*' keys in sync."
+  (let ((first (car overlays)))
+    (egaf-batch
+      (egaf-set app :overlays overlays)
+      (egaf-set app :overlay-symbol (plist-get first :symbol))
+      (egaf-set app :overlay-label (plist-get first :label))
+      (egaf-set app :overlay-kline (plist-get first :kline))
+      (egaf-set app :overlay-auto-p (plist-get first :auto-p)))))
+
+(defun egaf-market-api--fetch-overlay-entry (app overlay-sym per)
+  "Fetch K-line/intraday series for OVERLAY-SYM at PER and patch `:overlays'."
+  (when (and (egaf-live-p app) (stringp overlay-sym) (not (string-empty-p overlay-sym)))
+    (let* ((client (egaf-untracked (egaf-get app :client)))
+           (ind-cfg (egaf-market-api-indicator-cfg app))
+           (ckey (egaf-market-api--kline-cache-key app overlay-sym per "qfq"))
+           (mem-hit (egaf-market-api--cache-get client ckey))
+           (sql-hit (unless mem-hit
+                      (egaf-market-api--read-local-kline app overlay-sym per "qfq" ind-cfg)))
+           (hit (or mem-hit
+                    (when sql-hit
+                      (egaf-market-api--cache-put client ckey (cdr sql-hit))
+                      (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit))))))
+      (when hit
+        (let* ((cur (egaf-untracked (egaf-get app :overlays)))
+               (patched
+                (mapcar (lambda (o)
+                          (if (equal (plist-get o :symbol) overlay-sym)
+                              (let* ((kl (cdr hit))
+                                     (nm (or (plist-get o :label)
+                                             (plist-get kl :name)
+                                             (plist-get (plist-get kl :quote) :name)
+                                             overlay-sym)))
+                                (list :symbol overlay-sym
+                                      :label nm
+                                      :color (plist-get o :color)
+                                      :auto-p (plist-get o :auto-p)
+                                      :kline kl))
+                            o))
+                        cur)))
+          (egaf-market-api--commit-overlays app patched)))
+      (unless (and hit (< (- (float-time) (car hit)) (egaf-market-api--period-cache-ttl per)))
+        (egaf-market-api-call
+         client "kline"
+         (list :symbol overlay-sym :period per :adj "qfq" :days 750 :include_f5 :false)
+         (lambda (ok data _err)
+           (when (and ok (egaf-live-p app)
+                      (equal per (or (egaf-untracked (egaf-get app :period)) "1D")))
+             (egaf-market-api--cache-put client ckey data)
+             (let* ((cur (egaf-untracked (egaf-get app :overlays)))
+                    (still-on (cl-find overlay-sym cur :test #'equal
+                                       :key (lambda (o) (plist-get o :symbol)))))
+               (when still-on
+                 (let ((patched
+                        (mapcar (lambda (o)
+                                  (if (equal (plist-get o :symbol) overlay-sym)
+                                      (let ((nm (or (plist-get o :label)
+                                                    (plist-get data :name)
+                                                    (plist-get (plist-get data :quote) :name)
+                                                    overlay-sym)))
+                                        (list :symbol overlay-sym
+                                              :label nm
+                                              :color (plist-get o :color)
+                                              :auto-p (plist-get o :auto-p)
+                                              :kline data))
+                                    o))
+                                cur)))
+                   (egaf-market-api--commit-overlays app patched)))))))))))
+
+(defun egaf-market-api-remove-overlay (app &optional overlay-sym)
+  "Remove OVERLAY-SYM from APP's active `:overlays' (or clear all when nil)."
   (when (egaf-live-p app)
     (if (or (null overlay-sym) (string-empty-p overlay-sym))
-        (egaf-batch
-          (egaf-set app :overlay-symbol nil)
-          (egaf-set app :overlay-label nil)
-          (egaf-set app :overlay-kline nil)
-          (egaf-set app :overlay-auto-p nil))
-      (let* ((client (egaf-untracked (egaf-get app :client)))
-             (per (or (egaf-untracked (egaf-get app :period)) "1D"))
-             (ind-cfg (egaf-market-api-indicator-cfg app))
-             (same-ovl-p (equal overlay-sym
-                                (egaf-untracked (egaf-get app :overlay-symbol))))
+        (egaf-market-api--commit-overlays app nil)
+      (let* ((cur (egaf-untracked (egaf-get app :overlays)))
+             (rem (cl-remove overlay-sym cur :test #'equal
+                             :key (lambda (o) (plist-get o :symbol)))))
+        (egaf-market-api--commit-overlays app rem)))))
+
+(defun egaf-market-api-reload-overlays (app)
+  "Reload all active comparison `:overlays' on APP for the current `:period'."
+  (when (egaf-live-p app)
+    (let* ((per (or (egaf-untracked (egaf-get app :period)) "1D"))
+           (cur (egaf-untracked (egaf-get app :overlays)))
+           (legacy-sym (egaf-untracked (egaf-get app :overlay-symbol)))
+           (seed (or cur
+                     (when (and (stringp legacy-sym) (not (string-empty-p legacy-sym)))
+                       (list (list :symbol legacy-sym
+                                   :label (egaf-untracked (egaf-get app :overlay-label))
+                                   :color (car egaf-market-api--overlay-palette)
+                                   :auto-p (egaf-untracked (egaf-get app :overlay-auto-p))
+                                   :kline nil))))))
+      (when seed
+        (dolist (o seed)
+          (egaf-market-api--fetch-overlay-entry app (plist-get o :symbol) per))))))
+
+(defun egaf-market-api-load-overlay (app &optional overlay-sym overlay-label auto-p)
+  "Add or update OVERLAY-SYM in APP's `:overlays' (or clear all when nil).
+When AUTO-P is non-nil, updates only the automatic industry slot without
+removing user-selected benchmark, sector, or peer-stock overlays."
+  (when (egaf-live-p app)
+    (if (or (null overlay-sym) (string-empty-p overlay-sym))
+        (progn
+          (when-let* ((client (egaf-untracked (egaf-get app :client))))
+            (cl-incf (egaf-market-client-ovl-gen client)))
+          (egaf-market-api--commit-overlays app nil))
+      (let* ((per (or (egaf-untracked (egaf-get app :period)) "1D"))
+             (cur0 (egaf-untracked (egaf-get app :overlays)))
+             (base (if auto-p
+                       (cl-remove-if (lambda (o)
+                                       (and (plist-get o :auto-p)
+                                            (not (equal (plist-get o :symbol) overlay-sym))))
+                                     cur0)
+                     cur0))
+             (existing (cl-find overlay-sym base :test #'equal
+                                :key (lambda (o) (plist-get o :symbol))))
+             (col (or (plist-get existing :color)
+                      (egaf-market-api--pick-overlay-color base)))
              (eff-lbl (or overlay-label
-                          (and same-ovl-p
-                               (egaf-untracked (egaf-get app :overlay-label)))))
-             (eff-auto (if same-ovl-p
-                           (or auto-p (egaf-untracked (egaf-get app :overlay-auto-p)))
-                         (not (null auto-p))))
-             (ckey (egaf-market-api--kline-cache-key app overlay-sym per "qfq"))
-             (mem-hit (egaf-market-api--cache-get client ckey))
-             (sql-hit (unless mem-hit
-                        (egaf-market-api--read-local-kline app overlay-sym per "qfq" ind-cfg)))
-             (hit (or mem-hit
-                      (when sql-hit
-                        (egaf-market-api--cache-put client ckey (cdr sql-hit))
-                        (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit)))))
-             (gen (cl-incf (egaf-market-client-ovl-gen client))))
-        (egaf-batch
-          (egaf-set app :overlay-symbol overlay-sym)
-          (egaf-set app :overlay-label eff-lbl)
-          (egaf-set app :overlay-auto-p eff-auto)
-          (egaf-set app :overlay-kline (and hit (cdr hit))))
-        (unless (and hit (< (- (float-time) (car hit)) (egaf-market-api--period-cache-ttl per)))
-          (egaf-market-api-call
-           client "kline"
-           (list :symbol overlay-sym :period per :adj "qfq" :days 750 :include_f5 :false)
-           (lambda (ok data _err)
-             (when (and ok (egaf-live-p app)
-                        (= gen (egaf-market-client-ovl-gen client)))
-               (egaf-market-api--cache-put client ckey data)
-               (egaf-set app :overlay-kline data)))))))))
+                          (plist-get existing :label)
+                          (egaf-market-api-lookup-symbol-name overlay-sym)))
+             (entry (list :symbol overlay-sym
+                          :label eff-lbl
+                          :color col
+                          :auto-p (if existing
+                                      (and auto-p (plist-get existing :auto-p))
+                                    (not (null auto-p)))
+                          :kline (plist-get existing :kline)))
+             (next-list
+              (cond
+               (existing
+                (mapcar (lambda (o)
+                          (if (equal (plist-get o :symbol) overlay-sym) entry o))
+                        base))
+               (auto-p
+                (cons entry base))
+               ((>= (length base) egaf-market-api--max-overlays)
+                (append (cdr base) (list entry)))
+               (t
+                (append base (list entry))))))
+        (egaf-market-api--commit-overlays app next-list)
+        (egaf-market-api--fetch-overlay-entry app overlay-sym per)))))
+
+(defun egaf-market-api-toggle-overlay (app overlay-sym &optional overlay-label)
+  "Toggle OVERLAY-SYM inside APP's multi-series comparison `:overlays'."
+  (when (and (egaf-live-p app) (stringp overlay-sym) (not (string-empty-p overlay-sym)))
+    (let ((cur (egaf-untracked (egaf-get app :overlays))))
+      (if (cl-find overlay-sym cur :test #'equal
+                   :key (lambda (o) (plist-get o :symbol)))
+          (egaf-market-api-remove-overlay app overlay-sym)
+        (egaf-market-api-load-overlay app overlay-sym overlay-label nil)))))
 
 (defun egaf-market-api-load-hist-intraday (app symbol date-ymd callback)
   "Load historical single-day intraday curve for SYMBOL on DATE-YMD.

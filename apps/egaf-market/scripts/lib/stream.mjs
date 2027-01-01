@@ -281,7 +281,11 @@ function ensureQuotesPulse() {
     cycle += 1;
     try {
       const bf = getBreadthFetcher();
-      const wantBreadth = Boolean(bf) && (cycle === 1 || cycle % 2 === 0);
+      const settledClosed = Boolean(
+        lastBreadth?.is_closed &&
+        (!isMarketSessionOpenNow('sh000001') || cycle % 120 !== 0)
+      );
+      const wantBreadth = Boolean(bf) && !settledClosed && (cycle === 1 || cycle % 2 === 0);
       const [qm, br] = await Promise.all([
         fetchQuotesMap(allSyms),
         wantBreadth ? bf().catch(() => null) : Promise.resolve(null),

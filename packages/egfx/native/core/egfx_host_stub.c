@@ -31,6 +31,7 @@ void egfx_host_notify_frame_focus (egfx_host_t *host, bool focused) { (void) hos
 void egfx_host_sync_batch_begin (void) {}
 void egfx_host_sync_batch_end (void) {}
 void egfx_host_request_redraw (egfx_host_t *host) { (void) host; }
+void egfx_host_present_sync (egfx_host_t *host) { (void) host; }
 void egfx_host_set_cursor (egfx_host_t *host, int cursor_kind) { (void) host; (void) cursor_kind; }
 bool egfx_host_set_focus (egfx_host_t *host, bool focused) { (void) host; (void) focused; return false; }
 void egfx_host_set_ime_spot (egfx_host_t *host, bool active,

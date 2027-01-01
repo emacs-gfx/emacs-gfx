@@ -814,18 +814,21 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
 
 (add-hook 'delete-frame-functions #'egaf--popup-on-delete-frame)
 
-(defconst egaf--popup-spare-slots '(__egaf_spare_0__ __egaf_spare_1__)
-  "Two warm hidden child-frame popup slots per parent frame.")
+(defconst egaf--popup-spare-slots '(__egaf_spare_0__ __egaf_spare_1__ __egaf_spare_2__)
+  "Three warm hidden child-frame popup slots per parent frame.")
 
 (defvar egaf--popup-scrim-timers (make-hash-table :test #'eq :weakness 'key)
   "Legacy weak table retained for cleanup compatibility.")
 
 (defun egaf--popup-flush-scrim-now (scrim)
-  "Flush SCRIM app's GPU scene synchronously inside an active sync batch."
+  "Flush and present SCRIM app's GPU scene synchronously in the active sync batch."
   (when (and (egaf-live-p scrim)
-             (not (egaf-app-headless scrim))
-             (egaf-app-dirty scrim))
-    (egaf--flush-app scrim)))
+             (not (egaf-app-headless scrim)))
+    (when (egaf-app-dirty scrim)
+      (egaf--flush-app scrim))
+    (when-let* ((cv (egaf-canvas-of scrim)))
+      (when (fboundp 'egfx-present-sync)
+        (ignore-errors (egfx-present-sync cv))))))
 
 (defun egaf--popup-wrap-resizable-render (popup inner-render)
   "Wrap INNER-RENDER with 8 invisible OS-frame perimeter resize hit zones."
@@ -1034,13 +1037,15 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
                   (parent (egaf-popup-parent-frame pop))
                   (win (egaf-popup-source-window pop)))
               (egaf--popup-mount-scrim pop t)
-              (egaf--popup-flush-scrim-now (egaf-popup-scrim-app pop))
               (if (and (framep cframe) (frame-live-p cframe))
                   (progn
                     (egaf--popup-position-frame pop win)
                     (egaf-refresh app)
+                    (when (egaf-app-dirty app)
+                      (egaf--flush-app app))
                     (unless (frame-visible-p cframe)
                       (make-frame-visible cframe))
+                    (egaf--popup-flush-scrim-now (egaf-popup-scrim-app pop))
                     (unless (eq window-system 'ns)
                       (ignore-errors (raise-frame cframe)))
                     (when (and (framep parent) (frame-live-p parent)
@@ -1050,6 +1055,7 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
                                (eq (window-frame win) (selected-frame))
                                (not (eq (selected-window) win)))
                       (select-window win)))
+                (egaf--popup-flush-scrim-now (egaf-popup-scrim-app pop))
                 (egaf-refresh app))
               (when (and (egaf-popup-input-id pop) (not (egaf-popup-modeless pop)))
                 (egaf--sync-emulation-keymaps app))))
@@ -1284,7 +1290,39 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                     (rename-buffer (format " *egaf-popup:%s*" name) t)))
                 (puthash pool-key spare egaf--popup-pool)
                 (setq popup spare)
-                (egaf--popup-schedule-prewarm)))))))
+                (egaf--popup-schedule-prewarm)))))
+        ;; If all 3 spare slots were consumed before the idle timer replenished
+        ;; them and the pool already holds >= 4 closed popups on PARENT, recycle
+        ;; an idle closed non-modeless popup immediately instead of paying cold
+        ;; OS `make-frame' allocation latency.
+        (when (null popup)
+          (let ((idle-cands nil))
+            (maphash
+             (lambda (k v)
+               (when (and (consp k)
+                          (eq (car k) parent)
+                          (not (memq (cdr k) egaf--popup-spare-slots))
+                          (egaf-popup-p v)
+                          (not (egaf-popup-open-p v))
+                          (not (egaf-popup-modeless v))
+                          (not (memq v egaf--popup-stack))
+                          (egaf-live-p (egaf-popup-app v))
+                          (framep (egaf-popup-frame v))
+                          (frame-live-p (egaf-popup-frame v))
+                          (eq (frame-parent (egaf-popup-frame v)) parent))
+                 (push (cons k v) idle-cands)))
+             egaf--popup-pool)
+            (when (>= (length idle-cands) 4)
+              (let* ((pick (car idle-cands))
+                     (old-k (car pick))
+                     (recycled (cdr pick)))
+                (remhash old-k egaf--popup-pool)
+                (setf (egaf-popup-name recycled) name)
+                (when (buffer-live-p (egaf-popup-buffer recycled))
+                  (with-current-buffer (egaf-popup-buffer recycled)
+                    (rename-buffer (format " *egaf-popup:%s*" name) t)))
+                (puthash pool-key recycled egaf--popup-pool)
+                (setq popup recycled)))))))
     (unless popup
       (let* ((buf-name (format " *egaf-popup:%s*" name))
              (buf (generate-new-buffer buf-name))
@@ -1424,11 +1462,10 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
       (if (and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
           (let ((cframe (egaf-popup-frame popup)))
             (egfx-with-sync-inhibited
-              (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
-                (egaf--popup-flush-scrim-now prev-scrim))
-              (egaf--popup-flush-scrim-now eff-scrim)
               (egaf--popup-position-frame popup win)
               (egaf-refresh app)
+              (when (egaf-app-dirty app)
+                (egaf--flush-app app))
               (if suspend-now
                   (when (frame-visible-p cframe)
                     (make-frame-invisible cframe t))
@@ -1440,6 +1477,9 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
                   (select-frame parent))
                 (when (and (window-live-p win) (not (eq (selected-window) win)))
                   (select-window win)))
+              (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
+                (egaf--popup-flush-scrim-now prev-scrim))
+              (egaf--popup-flush-scrim-now eff-scrim)
               (when (fboundp 'egfx-refresh)
                 (egfx-refresh (frame-root-window cframe))
                 (when (and (egaf-live-p eff-scrim)

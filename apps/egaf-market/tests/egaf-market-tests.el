@@ -719,6 +719,9 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
                   (should (equal (egaf-get app :overlay-symbol) "sh000300"))
                   (should (consp (plist-get (egaf-get app :overlay-kline) :bars)))
                   (egaf-app-click app 'mkt-btn-overlay)
+                  (should (assq :popup (egaf-app-overlays app)))
+                  (egaf-overlay-clear app :popup)
+                  (egaf-market-api-toggle-overlay app "sh000300")
                   (should (null (egaf-get app :overlay-symbol)))
                   (let ((before-n (length (plist-get (egaf-get app :kline) :bars))))
                     (egaf-market-api-extend-kline-history app)
@@ -1991,7 +1994,8 @@ process.stdout.write(JSON.stringify({
               (should (egaf-layout-rect app 'mkt-bm-sz399006))
               (should (egaf-layout-rect app 'mkt-bm-more))
               (should (egaf-layout-rect app 'mkt-breadth-btn))
-              ;; Extra custom groups trigger clean `⋯' overflow while staying strictly 30px tall
+              ;; Extra custom groups flow directly onto compact 2nd row (`mkt-watch-filter-extra-rows')
+              ;; while keeping Row 1 strictly 30px tall and all 9 tabs visible without hiding behind `⋯'!
               (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
               (egaf-set app :watchlist-groups
                         (append (egaf-get app :watchlist-groups)
@@ -2000,7 +2004,9 @@ process.stdout.write(JSON.stringify({
                                   (:id "bio" :name "医药" :symbols ("sh603259")))))
               (egaf-refresh app)
               (should (= (nth 3 (egaf-layout-rect app 'mkt-watch-filter-bar)) 30.0))
-              (should (egaf-layout-rect app 'mkt-wf-more))
+              (should (egaf-layout-rect app 'mkt-watch-filter-extra-rows))
+              (dolist (gid '(mkt-wf-grp-ai mkt-wf-grp-div mkt-wf-grp-bio))
+                (should (egaf-layout-rect app gid)))
               ;; 2b. Clicking period / adj buttons while `:kline' still holds an older symbol
               ;;     MUST stay locked on `:selected-symbol' and NEVER jump back to the old stock!
               (egaf-set app :selected-symbol "sh600519")
@@ -5372,15 +5378,20 @@ process.stdout.write(JSON.stringify({
                   (egaf-db-close-all)
                   (ignore-errors (delete-directory boot-dir t)))))
 
-            (egaf-market-ui-open-watchlist-io app 'import "核心龙头")
+            (egaf-market-ui-open-watchlist-io app 'import "新导入主题")
             (let ((wpop (egaf-popup-active)))
               (should (egaf-popup-p wpop))
               (let ((wpapp (egaf-popup-app wpop)))
                 (egaf-refresh wpapp)
-                (should (equal (egaf-get wpapp :group-name) "核心龙头"))
-                ;; Click second editable input (`mkt-wlio-group-input') and verify focus moves to it!
-                (click-on wpapp 'mkt-wlio-group-input)
-                (should (eq (egaf-app-focused-id wpapp) 'mkt-wlio-group-input)))
+                (should (equal (egaf-get wpapp :group-name) "新导入主题"))
+                ;; Unified single-input design: only `mkt-wlio-paste-area' exists (zero redundant
+                ;; `mkt-wlio-file-input' or `mkt-wlio-group-input' text boxes), focused on open!
+                (should (eq (egaf-app-focused-id wpapp) 'mkt-wlio-paste-area))
+                (should-not (egaf-layout-rect wpapp 'mkt-wlio-file-input))
+                (should-not (egaf-layout-rect wpapp 'mkt-wlio-group-input))
+                (should (egaf-layout-rect wpapp 'mkt-wlio-pick-grp-custom))
+                (click-on wpapp 'mkt-wlio-pick-grp-none)
+                (should (equal (egaf-get wpapp :group-name) "")))
               (egaf-popup-close wpop))
 
             ;; 3. Honest Data Download Modal (`✓ 本地数据已最新' disabled until `强制重下修复')
@@ -5535,6 +5546,118 @@ process.stdout.write(JSON.stringify({
             (should-not (egaf-get app :float-session))))
       (egaf-market-api-reset-all-preferences)
       (ignore-errors (egaf-market-ui-close-float app))
+      (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-34-v217-multirow-groups-multi-overlay-breadth-hover ()
+  "Verify multi-row watchlist groups, multi-series overlays, sidebar header,
+EastMoney 3-market breadth ratio bar, and zero-stuck hover thumbnail watchdog."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-v217-" t))
+         (egaf-market-state-directory tmp-dir)
+         (egaf-market-sync-directory tmp-dir)
+         (egfx-default-backend 'mock)
+         (buf (generate-new-buffer " *mkt-v217-test*"))
+         app)
+    (unwind-protect
+        (progn
+          (egaf-market-api-reset-all-preferences)
+          (setq app (egaf-mount :name 'egaf-market-v217-test
+                                :buffer buf :in 'detached :backend 'mock
+                                :width 1280 :height 820
+                                :state (egaf-market--initial-state)
+                                :render #'egaf-market--render))
+          (egaf-refresh app)
+
+          ;; 1. Multi-row high-capacity watchlist group bar: 11 custom groups + 4 built-ins = 15 tabs
+          ;;    all display directly across Row 1 + extra rows with ZERO folding behind `⋯'!
+          (let ((many-groups
+                 (cl-loop for i from 1 to 11
+                          for nm in '("持仓" "科技" "测试" "医药" "算力" "高股息"
+                                      "消费" "军工" "半导体" "新能源" "有色")
+                          collect (list :id (format "g%d" i) :name nm
+                                        :symbols '("sh601899")))))
+            (egaf-set app :watchlist-groups many-groups)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-watch-filter-bar))
+            (should (egaf-layout-rect app 'mkt-watch-filter-extra-rows))
+            (dolist (gid '("g1" "g3" "g6" "g9" "g11"))
+              (should (egaf-layout-rect app (intern (format "mkt-wf-grp-%s" gid)))))
+            (should (null (egaf-layout-audit app))))
+
+          ;; 2. Docked `egaf-market-sidebar' has `模块 ▾' and NO `主台 ›' (`mkt-sb-open-main')
+          (let* ((sb-buf (generate-new-buffer " *mkt-sb-v217*"))
+                 (sb-app (egaf-mount :name 'egaf-market-sb-v217
+                                     :buffer sb-buf :in 'detached :backend 'mock
+                                     :width 288 :height 680
+                                     :state (egaf-market--initial-state)
+                                     :render #'egaf-market--render-sidebar)))
+            (unwind-protect
+                (progn
+                  (egaf-refresh sb-app)
+                  (should (egaf-layout-rect sb-app 'mkt-sb-modules-btn))
+                  (should-not (egaf-layout-rect sb-app 'mkt-sb-open-main))
+                  (should (null (egaf-layout-audit sb-app))))
+              (ignore-errors (egaf-unmount sb-app))
+              (kill-buffer sb-buf)))
+
+          ;; 3. Multi-target comparison overlays (`+对比'): stack 3 simultaneous overlays!
+          (egaf-market-api-load-overlay app "bk0478" "有色金属")
+          (egaf-market-api-load-overlay app "sh000300" "沪深300")
+          (egaf-market-api-load-overlay app "sz399006" "创业板指")
+          (egaf-refresh app)
+          (let ((ovls (egaf-get app :overlays)))
+            (should (= (length ovls) 3))
+            (should (equal (mapcar (lambda (o) (plist-get o :symbol)) ovls)
+                           '("bk0478" "sh000300" "sz399006")))
+            ;; Distinct colors assigned to all 3 curves
+            (should (= (length (delete-dups (mapcar (lambda (o) (plist-get o :color)) ovls))) 3))
+            ;; Legacy primary keys remain synchronized
+            (should (equal (egaf-get app :overlay-symbol) "bk0478")))
+          ;; Toggle off middle series (`sh000300') keeps the other two intact
+          (egaf-market-api-toggle-overlay app "sh000300" "沪深300")
+          (should (equal (mapcar (lambda (o) (plist-get o :symbol)) (egaf-get app :overlays))
+                         '("bk0478" "sz399006")))
+          ;; Clear all
+          (egaf-market-api-load-overlay app nil)
+          (should (null (egaf-get app :overlays)))
+          (should (null (egaf-get app :overlay-symbol)))
+
+          ;; 4. EastMoney 3-Market Breadth modal with horizontal `上涨 · 平盘 · 下跌' ratio bar
+          (let ((bpop (egaf-market-ui-open-breadth-popover app)))
+            (should (egaf-popup-p bpop))
+            (let ((bpapp (egaf-popup-app bpop)))
+              (egaf-refresh bpapp)
+              (should (egaf-layout-rect bpapp 'mkt-breadth-ratio-bar))
+              (should (null (egaf-layout-audit bpapp))))
+            (egaf-popup-close bpop))
+
+          ;; 5. Hover preview card (`mkt-hover-preview-card') zero-stuck regression guards
+          (egaf-set app :hover-select-symbol 'preview)
+          (egaf-market-ui-open-hover-preview-card app "sh600519" 'mkt-watch-table 'right-start)
+          (egaf-refresh app)
+          (should (equal (egaf-get app :hover-preview-sym) "sh600519"))
+          (should (egaf-layout-rect app 'mkt-hover-preview-card))
+          ;; Regression A: leaving a DIFFERENT row (`sz300750') must still close `sh600519'!
+          (setf (egaf-app-last-pointer-x app) nil
+                (egaf-app-last-pointer-y app) nil)
+          (egaf-market-ui-schedule-hover-preview-close app "sz300750" 0.01)
+          (sleep-for 0.03)
+          (when (timerp egaf-market-ui--hover-preview-close-timer)
+            (let ((fn (timer--function egaf-market-ui--hover-preview-close-timer))
+                  (args (timer--args egaf-market-ui--hover-preview-close-timer)))
+              (cancel-timer egaf-market-ui--hover-preview-close-timer)
+              (setq egaf-market-ui--hover-preview-close-timer nil)
+              (apply fn args)))
+          (should-not (egaf-get app :hover-preview-sym))
+          ;; Regression B: moving pointer > 48dp away onto right side of workstation closes in 0ms!
+          (egaf-market-ui-open-hover-preview-card app "sh600519" 'mkt-watch-table 'right-start)
+          (egaf-refresh app)
+          (should (egaf-get app :hover-preview-sym))
+          (egaf-market-ui-check-pointer-modifiers app '(:type pointer-move :x 1180.0 :y 520.0))
+          (should-not (egaf-get app :hover-preview-sym)))
+      (egaf-market-api-reset-all-preferences)
       (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
       (when (buffer-live-p buf) (kill-buffer buf))
       (egaf-db-close-all)

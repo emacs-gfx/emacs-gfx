@@ -627,7 +627,7 @@ export async function buildReviewMessages(stateDir, params = {}, cfg = {}) {
 
   const lines = [
     `## 全市场盘面广度、板块轮动与情绪快照`,
-    `- 两市广度: 上涨 ${br.up ?? '—'} 家 / 下跌 ${br.down ?? '—'} 家 / 平盘 ${br.flat ?? '—'} 家 · 实时成交 ${br.turnover_yi ?? '—'} 亿 (较昨日同刻 ${br.turnover_delta_text || '—'} · 预计全天 ${br.preview_turnover_text || '—'})`,
+    `- 沪深京三市广度: 上涨 ${br.up ?? '—'} 家 / 下跌 ${br.down ?? '—'} 家 / 平盘 ${br.flat ?? '—'} 家 · 三市成交 ${br.turnover_yi ?? '—'} 亿 (较昨日同刻 ${br.turnover_delta_text || '—'} · 预计全天 ${br.preview_turnover_text || '—'})`,
     `- 涨跌停情绪: 涨停 ${limitUp?.zt_count ?? br.limit_up ?? '—'} 家 · 跌停 ${limitUp?.dt_count ?? br.limit_down ?? '—'} 家 · 封板率 ${fmtNum(limitUp?.seal_rate_pct, 1, '%')} · 最高连板 ${limitUp?.max_boards ?? '—'} 板`,
     `- 领涨行业板块: ${topSec.map((s) => `${s.name}(${fmtSigned(s.change_pct, 2, '%')}, 领涨:${s.leader || '—'})`).join(' | ')}`,
     `- 领跌行业板块: ${botSec.map((s) => `${s.name}(${fmtSigned(s.change_pct, 2, '%')})`).join(' | ')}`,
@@ -655,7 +655,7 @@ export async function buildReviewMessages(stateDir, params = {}, cfg = {}) {
     contextMeta: {
       enable_trade_plan: false,
       known_symbols: knownSyms,
-      summary_line: `上涨 ${br.up ?? 0} / 下跌 ${br.down ?? 0} · 两市 ${br.turnover_yi ?? '—'} 亿 (${br.turnover_delta_text || '—'})`,
+      summary_line: `上涨 ${br.up ?? 0} / 下跌 ${br.down ?? 0} · 三市 ${br.turnover_yi ?? '—'} 亿 (${br.turnover_delta_text || '—'})`,
     },
     messages: [
       { role: 'system', content: baseSystemInstruction(cfg) },
@@ -709,7 +709,7 @@ export async function buildPortfolioMessages(stateDir, params = {}, cfg = {}) {
     useReal
       ? `- 组合总市值(折人民币): ${fmtNum(realSnap.total_value_cny, 2)} · 总成本: ${fmtNum(realSnap.total_cost_cny, 2)} · 累计浮盈亏: ${fmtSigned(realSnap.total_pnl_cny, 2)} (${fmtSigned(realSnap.total_return_pct ?? realSnap.total_pnl_pct, 2, '%')}) · 已实现盈亏: ${fmtSigned(realSnap.realized_pnl_cny, 2)} · 当日盈亏: ${fmtSigned(realSnap.today_pnl_cny, 2)}`
       : `- 账户总权益: ${fmtNum(simSnap?.equity, 2)} · 可用现金: ${fmtNum(simSnap?.cash, 2)} · 持仓市值: ${fmtNum(simSnap?.market_value, 2)} · 浮动盈亏: ${fmtSigned(simSnap?.unrealized_pnl, 2)} · 历史胜率: ${fmtNum(simSnap?.win_rate, 1, '%')}`,
-    `- 当日市场环境: 上涨 ${br.up ?? '—'} / 下跌 ${br.down ?? '—'} · 两市成交 ${br.turnover_yi ?? '—'} 亿`,
+    `- 当日市场环境: 上涨 ${br.up ?? '—'} / 下跌 ${br.down ?? '—'} · 三市成交 ${br.turnover_yi ?? '—'} 亿`,
   ];
 
   if (useReal) {
@@ -927,7 +927,7 @@ export async function buildAlertAttributionMessages(stateDir, params = {}, cfg =
     `## 预警触发事件：${name} (${sym}) · ${ruleLabel}`,
     `- 触发详情: ${trigMsg || ruleLabel} (时间: ${trigAt || '刚刚'})`,
     `- 标的实时盘口: 现价 ${fmtNum(q.last, 2)} (${fmtSigned(q.change_pct, 2, '%')}) · 量比 ${fmtNum(f5?.vol_ratio, 2)} · 换手 ${fmtNum(f5?.turnover_pct, 2, '%')} · 委比 ${fmtSigned(f5?.weibi, 2, '%')}${f5?.capital_flow ? ` · 当日主力净额 ${fmtSigned(toNum(f5.capital_flow.main_net, 0) / 1e4, 0, '万')}` : ''}`,
-    `- 大盘环境对照: 两市上涨 ${br.up ?? '—'} / 下跌 ${br.down ?? '—'} · 成交 ${br.turnover_yi ?? '—'} 亿 (${br.turnover_delta_text || '—'})`,
+    `- 大盘环境对照: 三市上涨 ${br.up ?? '—'} / 下跌 ${br.down ?? '—'} · 成交 ${br.turnover_yi ?? '—'} 亿 (${br.turnover_delta_text || '—'})`,
     matchedSector
       ? `- 所属板块联动 (${matchedSector.name}): 板块涨跌 ${fmtSigned(matchedSector.change_pct, 2, '%')} · 主力净额 ${fmtSigned(matchedSector.inflow_yi, 2, '亿')} · 板块内涨/跌家数 ${matchedSector.up_count}/${matchedSector.down_count} · 领涨股 ${matchedSector.leader || '—'}`
       : `- 行业排位参考: 领涨板块 ${sectors.slice(0, 3).map((s) => `${s.name}(${fmtSigned(s.change_pct, 2, '%')})`).join(' / ')}`,
@@ -954,7 +954,7 @@ export async function buildAlertAttributionMessages(stateDir, params = {}, cfg =
       ref_price: toNum(q.last),
       enable_trade_plan: false,
       known_symbols: [{ symbol: sym, name }],
-      summary_line: `${name} ${fmtSigned(q.change_pct, 2, '%')}${matchedSector ? ` · ${matchedSector.name} ${fmtSigned(matchedSector.change_pct, 2, '%')}` : ''} · 两市涨${br.up ?? '—'}/跌${br.down ?? '—'}`,
+      summary_line: `${name} ${fmtSigned(q.change_pct, 2, '%')}${matchedSector ? ` · ${matchedSector.name} ${fmtSigned(matchedSector.change_pct, 2, '%')}` : ''} · 三市涨${br.up ?? '—'}/跌${br.down ?? '—'}`,
     },
     messages: [
       { role: 'system', content: baseSystemInstruction(cfg) },

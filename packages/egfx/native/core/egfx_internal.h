@@ -274,6 +274,7 @@ bool egfx_host_configure (egfx_host_t *host,
                           const egfx_surface_config_t *cfg);
 void egfx_host_notify_frame_focus (egfx_host_t *host, bool focused);
 void egfx_host_request_redraw (egfx_host_t *host);
+void egfx_host_present_sync (egfx_host_t *host);
 void egfx_host_sync_batch_begin (void);
 void egfx_host_sync_batch_end (void);
 void egfx_host_set_cursor (egfx_host_t *host, int cursor_kind);

@@ -47,6 +47,11 @@
                              (< vw 920.0)
                              (egaf-get app :ticket-drawer-open nil))))
     (egaf-vstack :width 'fill :height 'fill :bg (egaf-style-get st :bg)
+                 :on-click (lambda (ev)
+                             (egaf-market-ui-dismiss-hover-preview-if-outside app ev))
+                 :on-wheel (lambda (_ev)
+                             (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+                               (egaf-market-ui-close-hover-preview-card app t)))
                  :on-pointer-move (lambda (ev)
                                     (egaf-market-ui-check-pointer-modifiers app ev))
                  :on-hover (lambda (ev)
@@ -169,13 +174,7 @@
            :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 9.8
            :tooltip "自由增减侧边栏看盘模块（走势 / 自选 / 人气榜 / 异动 / 涨跌分布 / 持仓）"
            :on-click (lambda (ev)
-                       (egaf-market-ui--float-open-modules-menu main app ev t)))
-          (egaf-market-ui--chip
-           "主台 ›" :id 'mkt-sb-open-main :st st
-           :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 9.8
-           :tooltip "打开完整看盘工作台"
-           :on-click (lambda (_e)
-                       (egaf-market-ui-set-view-mode 'workstation main)))))
+                       (egaf-market-ui--float-open-modules-menu main app ev t)))))
       (egaf-market-ui--render-float-tree norm-tree ctx eff-vw (- eff-vh 54.0))
       (egaf-ui-statusbar
        :left (egaf-text (format "自选 %d · %d模块"

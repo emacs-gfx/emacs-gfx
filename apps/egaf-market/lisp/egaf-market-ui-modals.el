@@ -1551,7 +1551,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
 
 (defconst egaf-market-ui--builtin-float-modules
   '((hero      :title "当前标的走势" :short "走势"     :flex nil  :nat-h 58)
-    (breadth   :title "涨跌分布图"   :short "涨跌分布" :flex nil  :nat-h 122)
+    (breadth   :title "涨跌分布图"   :short "涨跌分布" :flex nil  :nat-h 136)
     (watchlist :title "自选行情表"   :short "自选表"   :flex 1.35 :nat-h 246)
     (hotlist   :title "实时人气热榜" :short "人气榜"   :flex 0.95 :nat-h 148)
     (radar     :title "主力异动流"   :short "主力异动" :flex 0.95 :nat-h 142)
@@ -3039,9 +3039,82 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                    (push c cmds))))))
          (nreverse cmds))))))
 
+(defun egaf-market-ui--render-breadth-ratio-bar (st up-n fl-n dn-n up-col dn-col &optional compact-p id)
+  "Render EastMoney-style 3-segment proportional horizontal `上涨 · 平盘 · 下跌' bar."
+  (let* ((tot (max 1 (+ (max 0 up-n) (max 0 fl-n) (max 0 dn-n))))
+         (nfont (egaf-market-ui--num-font st))
+         (flat-col (egaf-color-alpha (egaf-style-get st :text-muted) 0.72))
+         (sec-col (egaf-style-get st :text-secondary))
+         (bar-h (if compact-p 5.5 7.5))
+         (tot-h (if compact-p 20.0 28.0)))
+    (egaf-vector
+     :key (format "br-ratio-%s-%d-%d-%d" (if compact-p "c" "f") up-n fl-n dn-n)
+     :id (or id (if compact-p 'mkt-float-breadth-ratio-bar 'mkt-breadth-ratio-bar))
+     :width 'fill :height tot-h :view-box 'pixel :pointer-events 'none
+     :render
+     (lambda (w _h)
+       (let* ((pad-x (if compact-p 8.0 10.0))
+              (pw (max 60.0 (- w (* 2.0 pad-x))))
+              (gap (if (> (+ (if (> up-n 0) 1 0)
+                             (if (> fl-n 0) 1 0)
+                             (if (> dn-n 0) 1 0))
+                          1)
+                       2.0
+                     0.0))
+              (seg-cnt (+ (if (> up-n 0) 1 0)
+                          (if (> fl-n 0) 1 0)
+                          (if (> dn-n 0) 1 0)))
+              (avail (max 24.0 (- pw (* gap (max 0 (1- seg-cnt))))))
+              (raw-uw (if (> up-n 0) (max 6.0 (* avail (/ (float up-n) tot))) 0.0))
+              (raw-fw (if (> fl-n 0) (max 4.5 (* avail (/ (float fl-n) tot))) 0.0))
+              (raw-dw (if (> dn-n 0) (max 6.0 (* avail (/ (float dn-n) tot))) 0.0))
+              (sum-w (max 1.0 (+ raw-uw raw-fw raw-dw)))
+              (scale (/ avail sum-w))
+              (uw (* raw-uw scale))
+              (fw (* raw-fw scale))
+              (dw (* raw-dw scale))
+              (y0 2.0)
+              (rad (* 0.5 bar-h))
+              (cur-x pad-x)
+              (lbl-y (if compact-p 14.5 20.5))
+              (fsz (if compact-p 8.6 10.0))
+              (cmds nil))
+         (when (> uw 0.5)
+           (push (list :rect :x cur-x :y y0 :w uw :h bar-h :radius rad :fill up-col) cmds)
+           (setq cur-x (+ cur-x uw gap)))
+         (when (> fw 0.5)
+           (push (list :rect :x cur-x :y y0 :w fw :h bar-h :radius 1.8 :fill flat-col) cmds)
+           (setq cur-x (+ cur-x fw gap)))
+         (when (> dw 0.5)
+           (push (list :rect :x cur-x :y y0 :w dw :h bar-h :radius rad :fill dn-col) cmds))
+         (push (list :text :x pad-x :y lbl-y
+                     :text (if compact-p
+                               (format "涨 %d家" up-n)
+                             (format "上涨 %d家 (%.1f%%)" up-n (* 100.0 (/ (float up-n) tot))))
+                     :size fsz :font nfont :weight 'bold :color up-col
+                     :align 'left :valign 'middle)
+               cmds)
+         (push (list :text :x (* 0.5 w) :y lbl-y
+                     :text (if compact-p
+                               (format "平 %d家" fl-n)
+                             (format "平盘 %d家 (%.1f%%)" fl-n (* 100.0 (/ (float fl-n) tot))))
+                     :size (if compact-p 8.4 9.6) :font nfont :weight 'medium :color sec-col
+                     :align 'center :valign 'middle)
+               cmds)
+         (push (list :text :x (- w pad-x) :y lbl-y
+                     :text (if compact-p
+                               (format "跌 %d家" dn-n)
+                             (format "下跌 %d家 (%.1f%%)" dn-n (* 100.0 (/ (float dn-n) tot))))
+                     :size fsz :font nfont :weight 'bold :color dn-col
+                     :align 'right :valign 'middle)
+               cmds)
+         (nreverse cmds))))))
+
 (defun egaf-market-ui-open-breadth-popover (app)
-  "Open live EGAF GPU Market Breadth, Volume Delta & 11-Bucket Histogram popup."
+  "Open live EGAF GPU 3-Market Breadth, Volume Delta & 9-Bucket Histogram popup."
   (when (egaf-live-p app)
+    (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+      (egaf-market-ui-close-hover-preview-card app t))
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (mock-p (and client (egaf-market-client-mock-p client)))
            (pal (egaf-untracked (egaf-get app :theme 'emacs)))
@@ -3061,7 +3134,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
        :backend (when (or mock-p (egaf-market-ui--mock-backend-p app)) 'mock)
        :placement 'center
        :width 672
-       :height 420
+       :height 456
        :state (list :opened t)
        :keymap
        (lambda (_papp popup)
@@ -3079,6 +3152,9 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                 (dn-n (or (plist-get br :down) 0))
                 (fl-n (or (plist-get br :flat) 0))
                 (tot (max 1 (+ up-n dn-n fl-n)))
+                (closed-p (not (null (plist-get br :is_closed))))
+                (upd-str (or (plist-get br :updated_at)
+                             (egaf-get app :updated-at "—")))
                 (turn-yi (or (plist-get br :turnover_yi) 0))
                 (d-yi (plist-get br :turnover_delta_yi))
                 (d-txt (or (plist-get br :turnover_delta_text) ""))
@@ -3094,9 +3170,9 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                 (d-col (cond ((and (numberp d-yi) (> d-yi 0.01)) up-col)
                              ((and (numberp d-yi) (< d-yi -0.01)) dn-col)
                              (t (egaf-style-get st :text-secondary))))
-                (vol-tag (cond ((and (numberp d-yi) (> d-yi 0.01)) "较昨同期放量")
-                               ((and (numberp d-yi) (< d-yi -0.01)) "较昨同期缩量")
-                               (t "较昨同期持平"))))
+                (vol-tag (cond ((and (numberp d-yi) (> d-yi 0.01)) "较上日放量")
+                               ((and (numberp d-yi) (< d-yi -0.01)) "较上日缩量")
+                               (t "较上日持平"))))
            (egaf-vstack :width 'fill :height 'fill
                         :bg (egaf-style-get st :surface)
                         :border (list 1.0 (egaf-style-get st :border-strong))
@@ -3106,7 +3182,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                           :bg (egaf-style-get st :surface-chrome)
                           :border-bottom (list 1.0 (egaf-style-get st :border))
                (egaf-hstack :gap 8.0 :align 'center
-                 (egaf-text "A 股市场广度与量能分布" :size 13.0 :weight 'bold
+                 (egaf-text "沪深京三市广度与量能分布" :size 13.0 :weight 'bold
                             :color (egaf-style-get st :text))
                  (when (numberp deg)
                    (list
@@ -3122,8 +3198,9 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                               :size 10.5 :font nfont :weight 'medium
                               :color (egaf-market-ui--delta-color app st avg-r))))
                (egaf-hstack :gap 8.0 :align 'center
-                 (egaf-text (format "实时同步 · %s" (or (plist-get br :updated_at)
-                                                        (egaf-get app :updated-at "—")))
+                 (egaf-text (format "%s · %s"
+                                    (if closed-p "休市定格" "实时同步")
+                                    upd-str)
                             :size 10.0 :font nfont :color (egaf-style-get st :text-muted))
                  (egaf-ui-button "关闭 ESC" :id 'mkt-breadth-close :variant 'ghost :size 'xs
                               :on-click (lambda (_e)
@@ -3136,11 +3213,12 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                  (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
                               :border (list 1.0 (egaf-style-get st :border-subtle))
-                   (egaf-text "两市实时成交" :size 10.0 :color (egaf-style-get st :text-muted))
+                   (egaf-text (if closed-p "沪深京三市成交" "三市实时成交")
+                              :size 10.0 :color (egaf-style-get st :text-muted))
                    (egaf-text (if (> turn-yi 0) (format "%d亿" (round turn-yi)) "—")
                               :size 15.0 :font nfont :weight 'bold
                               :color (egaf-style-get st :text))
-                   (egaf-text (format "总样本 %d 家" tot)
+                   (egaf-text (format "沪深京 A 股 %d 家" tot)
                               :size 9.5 :font nfont :color (egaf-style-get st :text-muted)))
                  (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
@@ -3150,66 +3228,63 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                               :size 15.0 :font nfont :weight 'bold :color d-col)
                    (egaf-text (if (and (numberp d-yi) (> (- turn-yi d-yi) 10))
                                   (format "同比 %+.1f%%" (* 100.0 (/ (float d-yi) (- turn-yi d-yi))))
-                                "同分钟对比昨日")
+                                "同分钟对比上日")
                               :size 9.5 :font nfont :color d-col))
                  (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
                               :border (list 1.0 (egaf-style-get st :border-subtle))
-                   (egaf-text "预计全天成交" :size 10.0 :color (egaf-style-get st :text-muted))
-                   (egaf-text (if (not (string-empty-p prev-txt)) prev-txt "—")
+                   (egaf-text (if closed-p "全天成交总额" "预计全天成交")
+                              :size 10.0 :color (egaf-style-get st :text-muted))
+                   (egaf-text (cond ((and closed-p (> turn-yi 0)) (format "%d亿" (round turn-yi)))
+                                    ((not (string-empty-p prev-txt)) prev-txt)
+                                    (t "—"))
                               :size 15.0 :font nfont :weight 'bold
                               :color (egaf-style-get st :text))
                    (egaf-text (if (not (string-empty-p prev-dtxt))
-                                  (format "较昨全天 %s" prev-dtxt)
-                                "实时动态推算")
+                                  (format "较上日全天 %s" prev-dtxt)
+                                (if closed-p "收盘最终结算" "实时动态推算"))
                               :size 9.5 :font nfont :color (egaf-style-get st :text-muted)))
                  (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
                               :border (list 1.0 (egaf-style-get st :border-subtle))
                    (egaf-text "涨跌停与封板率" :size 10.0 :color (egaf-style-get st :text-muted))
                    (egaf-hstack :gap 8.0 :align 'center
-                     (let ((lu-nat (plist-get br :limit_up_natural)))
-                       (egaf-text (cond ((and (numberp lu) (numberp lu-nat) (/= lu lu-nat))
-                                         (format "涨停 %d (非ST %d)" lu lu-nat))
-                                        ((numberp lu) (format "涨停 %d" lu))
-                                        (t "涨停 —"))
-                                  :size 12.0 :font nfont :weight 'bold :color up-col))
+                     (egaf-text (if (numberp lu) (format "涨停 %d" lu) "涨停 —")
+                                :size 12.0 :font nfont :weight 'bold :color up-col)
                      (egaf-text (format "跌停 %s" (if (numberp ld) (number-to-string ld) "—"))
                                 :size 12.0 :font nfont :weight 'bold :color dn-col))
                    (egaf-text (format "封板 %s%s"
                                       (if (not (string-empty-p seal)) seal "—")
                                       (if (numberp brk) (format " · 炸板 %d" brk) ""))
                               :size 9.5 :font nfont :color (egaf-style-get st :text-muted))))
-               ;; 11-Bucket Distribution Histogram Card
-               (egaf-vstack :width 'fill :flex 1.0 :padding '(8 10 4 10) :gap 4.0 :radius 5.0
+               ;; 9-Bucket Distribution Histogram + EastMoney 3-Segment Rise/Flat/Fall Bar
+               (egaf-vstack :width 'fill :flex 1.0 :padding '(8 10 8 10) :gap 6.0 :radius 5.0
                             :bg (egaf-style-get st :bg)
                             :border (list 1.0 (egaf-style-get st :border))
                  (egaf-hstack :width 'fill :justify 'between :align 'center
-                   (egaf-text "全市场涨跌幅分布 · 点击任意柱体直达选股查看该区间全部 A 股"
+                   (egaf-text "沪深京三市涨跌幅分布 · 点击任意柱体直达选股查看该区间全部 A 股"
                               :size 11.0 :weight 'bold
                               :color (egaf-style-get st :text))
-                   (egaf-hstack :gap 10.0 :align 'center
-                     (egaf-text (format "上涨 %d (%.1f%%)" up-n (* 100.0 (/ (float up-n) tot)))
-                                :size 10.0 :font nfont :weight 'bold :color up-col)
-                     (egaf-text (format "平 %d" fl-n)
-                                :size 10.0 :font nfont :color (egaf-style-get st :text-muted))
-                     (egaf-text (format "下跌 %d (%.1f%%)" dn-n (* 100.0 (/ (float dn-n) tot)))
-                                :size 10.0 :font nfont :weight 'bold :color dn-col)))
+                   (egaf-text "东方财富三市 A 股口径"
+                              :size 9.8 :color (egaf-style-get st :text-muted)))
                  (if (consp buckets)
-                     (egaf-market-breadth-hist-chart
-                      :key 'mkt-breadth-hist :buckets buckets :total tot
-                      :up-color up-col :down-color dn-col :height 186.0
-                      :on-pick
-                      (lambda (bkt)
-                        (when-let* ((bid (plist-get bkt :id)))
-                          (when-let* ((p (egaf-popup-active)))
-                            (egaf-popup-close p))
-                          (egaf-set app :tab 'screener)
-                          (egaf-market-api-load-screener
-                           app (list :preset "all_cn"
-                                     :pct_bucket bid
-                                     :board_code nil
-                                     :board_name nil)))))
+                     (list
+                      (egaf-market-breadth-hist-chart
+                       :key 'mkt-breadth-hist :buckets buckets :total tot
+                       :up-color up-col :down-color dn-col :height 180.0
+                       :on-pick
+                       (lambda (bkt)
+                         (when-let* ((bid (plist-get bkt :id)))
+                           (when-let* ((p (egaf-popup-active)))
+                             (egaf-popup-close p))
+                           (egaf-set app :tab 'screener)
+                           (egaf-market-api-load-screener
+                            app (list :preset "all_cn"
+                                      :pct_bucket bid
+                                      :board_code nil
+                                      :board_name nil)))))
+                      (egaf-market-ui--render-breadth-ratio-bar
+                       st up-n fl-n dn-n up-col dn-col nil 'mkt-breadth-ratio-bar))
                    (egaf-box :width 'fill :flex 1.0 :align 'center :justify 'center
                      (egaf-text "正在同步全市场涨跌分布数据…" :size 11.0
                                 :color (egaf-style-get st :text-muted))))))
@@ -4962,6 +5037,8 @@ INITIAL-TAB selects `ticks' (`F1', default) or `levels' (`F2')."
 INITIAL-MODE selects `import' (default) or `export'; optional PRESET-GROUP-NAME
 pre-fills the target group name."
   (when (egaf-live-p app)
+    (when (fboundp 'egaf-market-ui-close-hover-preview-card)
+      (egaf-market-ui-close-hover-preview-card app t))
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (mock-p (and client (egaf-market-client-mock-p client)))
            (pal (egaf-untracked (egaf-get app :theme 'emacs)))
@@ -4970,7 +5047,9 @@ pre-fills the target group name."
                  preset (egaf-market-ui--dark-palette-p app pal)))
            (src-win (get-buffer-window (egaf-app-buffer app) (selected-frame)))
            (default-exp (expand-file-name "egaf-watchlist.blk" "~/Downloads"))
-           (init-tab (if (eq initial-mode 'export) 'export 'import)))
+           (init-tab (if (eq initial-mode 'export) 'export 'import))
+           (debounce-box (list nil))
+           (req-gen-box (list 0)))
       (egaf-popup-open
        :name 'egaf-market-watchlist-io
        :scrim-app app
@@ -4983,7 +5062,12 @@ pre-fills the target group name."
        :placement 'center
        :width 696
        :height 512
-       :input-id 'mkt-wlio-file-input
+       :input-id 'mkt-wlio-paste-area
+       :on-close
+       (lambda (&rest _)
+         (when (timerp (car debounce-box))
+           (cancel-timer (car debounce-box))
+           (setcar debounce-box nil)))
        :state (list :mode init-tab
                     :file-path ""
                     :paste-text ""
@@ -5003,36 +5087,62 @@ pre-fills the target group name."
        :render
        (lambda (papp st _vw _vh)
          (let* ((mode (egaf-get papp :mode 'import))
+                (sel-fp (string-trim (or (egaf-get papp :file-path) "")))
                 (preview (egaf-get papp :preview))
                 (loading (egaf-get papp :loading nil))
                 (p-items (plist-get preview :items))
+                (unrec (plist-get preview :unrecognized_tokens))
+                (cur-gn (string-trim (or (egaf-get papp :group-name) "")))
                 (exp-fmt (egaf-get papp :exp-format "blk"))
                 (exp-grp (egaf-get papp :exp-group ""))
                 (groups (egaf-get app :watchlist-groups))
                 (nfont (egaf-market-ui--num-font st))
                 (run-preview
-                 (lambda ()
+                 (lambda (&optional quiet)
+                   (when (timerp (car debounce-box))
+                     (cancel-timer (car debounce-box))
+                     (setcar debounce-box nil))
                    (let ((fp (string-trim (or (egaf-untracked (egaf-get papp :file-path)) "")))
                          (tx (string-trim (or (egaf-untracked (egaf-get papp :paste-text)) ""))))
                      (if (and (string-empty-p fp) (string-empty-p tx))
-                         (egaf-ui-notify app "请先填写自选文件路径或粘贴股票代码/名称"
-                                         :variant 'warning :placement 'top-center)
-                       (egaf-set papp :loading t)
-                       (egaf-market-api-watchlist-import-preview
-                        app (list :file_path fp :text tx)
-                        (lambda (ok data err)
-                          (when (egaf-live-p papp)
-                            (egaf-batch
-                              (egaf-set papp :loading nil)
-                              (if ok
-                                  (progn
-                                    (egaf-set papp :preview data)
-                                    (when (and (string-empty-p
-                                                (string-trim (or (egaf-untracked (egaf-get papp :group-name)) "")))
-                                               (stringp (plist-get data :suggested_group)))
-                                      (egaf-set papp :group-name (plist-get data :suggested_group))))
-                                (egaf-ui-notify app (format "解析失败: %s" err)
-                                                :variant 'warning :placement 'top-center)))))))))))
+                         (progn
+                           (egaf-batch
+                             (egaf-set papp :loading nil)
+                             (egaf-set papp :preview nil))
+                           (unless quiet
+                             (egaf-ui-notify app "请先输入股票代码/简称、粘贴文本或选择自选文件"
+                                             :variant 'warning :placement 'top-center)))
+                       (let ((my-gen (cl-incf (car req-gen-box))))
+                         (egaf-set papp :loading t)
+                         (egaf-market-api-watchlist-import-preview
+                          app (list :file_path fp :text tx)
+                          (lambda (ok data err)
+                            (when (and (egaf-live-p papp)
+                                       (= my-gen (car req-gen-box)))
+                              (egaf-batch
+                                (egaf-set papp :loading nil)
+                                (if ok
+                                    (progn
+                                      (egaf-set papp :preview data)
+                                      (when (and (string-empty-p
+                                                  (string-trim (or (egaf-untracked (egaf-get papp :group-name)) "")))
+                                                 (stringp (plist-get data :suggested_group))
+                                                 (not (string-empty-p (plist-get data :suggested_group))))
+                                        (egaf-set papp :group-name (plist-get data :suggested_group))))
+                                  (unless quiet
+                                    (egaf-ui-notify app (format "解析失败: %s" err)
+                                                    :variant 'warning :placement 'top-center))))))))))))
+                (schedule-auto-preview
+                 (lambda ()
+                   (when (timerp (car debounce-box))
+                     (cancel-timer (car debounce-box)))
+                   (setcar debounce-box
+                           (run-at-time
+                            0.30 nil
+                            (lambda ()
+                              (setcar debounce-box nil)
+                              (when (egaf-live-p papp)
+                                (funcall run-preview t))))))))
            (egaf-vstack :width 'fill :height 'fill
                         :bg (egaf-style-get st :surface)
                         :border (list 1.0 (egaf-style-get st :border-strong))
@@ -5129,79 +5239,100 @@ pre-fills the target group name."
                                (egaf-ui-notify app "已将自选代码清单复制到系统剪贴板"
                                                :variant 'success :placement 'top-center))))))))
                    (egaf-spacer))
-               ;; Import Sub-Tab
+               ;; Import Sub-Tab (Single Unified Smart Input + Live Auto-Preview + Pill Group Selector)
                (egaf-vstack :width 'fill :flex 1.0
                  (egaf-vstack :width 'fill :padding '(10 14) :gap 8.0
                               :bg (egaf-style-get st :bg-subtle)
                               :border-bottom (list 1.0 (egaf-style-get st :border))
-                   (egaf-hstack :width 'fill :gap 8.0 :align 'center
-                     (egaf-ui-input :bind :file-path :id 'mkt-wlio-file-input
-                                    :flex 1.0 :height 26.0 :radius 5.0 :font-size 11.0
-                                    :placeholder "通达信 .ebk/.blk · 东财 User*.dat · CSV/TXT 文件路径 (支持带引号路径)…")
-                     (unless noninteractive
+                   (egaf-hstack :width 'fill :gap 8.0 :align 'center :justify 'between
+                     (if (not (string-empty-p sel-fp))
+                         (egaf-hstack :gap 6.0 :align 'center
+                           (egaf-text (format "已选文件: %s" (file-name-nondirectory sel-fp))
+                                      :size 11.0 :weight 'bold
+                                      :color (egaf-style-get st :accent))
+                           (egaf-market-ui--chip
+                            "清除文件 ×" :id 'mkt-wlio-clear-file :st st
+                            :height 20.0 :pad-x 6.0 :radius 3.5 :font-size 9.8
+                            :on-click (lambda (_e)
+                                        (egaf-batch
+                                          (egaf-set papp :file-path "")
+                                          (egaf-set papp :preview nil)))))
+                       (egaf-text "智能输入区 · 自动识别代码、中文简称、CSV 文本或本地文件路径"
+                                  :size 10.8 :weight 'medium
+                                  :color (egaf-style-get st :text-secondary)))
+                     (egaf-hstack :gap 6.0 :align 'center
+                       (unless noninteractive
+                         (egaf-ui-button
+                          "选文件…" :id 'mkt-wlio-browse :variant 'secondary :size 'xs
+                          :on-click
+                          (lambda (_e)
+                            (run-at-time
+                             0 nil
+                             (lambda ()
+                               (let* ((cur (string-trim
+                                            (or (egaf-untracked (egaf-get papp :file-path)) "")))
+                                      (init-dir
+                                       (cond
+                                        ((and (not (string-empty-p cur))
+                                              (file-directory-p cur))
+                                         (file-name-as-directory cur))
+                                        ((and (not (string-empty-p cur))
+                                              (file-name-directory cur)
+                                              (file-directory-p (file-name-directory cur)))
+                                         (file-name-directory cur))
+                                        (t nil)))
+                                      (f (ignore-errors
+                                           (read-file-name
+                                            "选择通达信(.ebk/.blk) / 东财(.dat) / CSV 自选文件: "
+                                            init-dir nil t))))
+                                 (when (and (stringp f)
+                                            (not (string-empty-p (string-trim f)))
+                                            (egaf-live-p papp))
+                                   (let ((ef (expand-file-name (string-trim f))))
+                                     (if (file-directory-p ef)
+                                         (egaf-ui-notify
+                                          app "请选择具体自选文件 (.ebk/.blk/.dat/.csv) 而非目录"
+                                          :variant 'warning :placement 'top-center)
+                                       (egaf-set papp :file-path ef)
+                                       (funcall run-preview))))))))))
                        (egaf-ui-button
-                        "选文件…" :id 'mkt-wlio-browse :variant 'secondary :size 'xs
+                        "读剪贴板" :id 'mkt-wlio-paste-clip :variant 'secondary :size 'xs
                         :on-click
                         (lambda (_e)
-                          (run-at-time
-                           0 nil
-                           (lambda ()
-                             (let* ((cur (string-trim
-                                          (or (egaf-untracked (egaf-get papp :file-path)) "")))
-                                    (init-dir
-                                     (cond
-                                      ((and (not (string-empty-p cur))
-                                            (file-directory-p cur))
-                                       (file-name-as-directory cur))
-                                      ((and (not (string-empty-p cur))
-                                            (file-name-directory cur)
-                                            (file-directory-p (file-name-directory cur)))
-                                       (file-name-directory cur))
-                                      (t nil)))
-                                    (f (ignore-errors
-                                         (read-file-name
-                                          "选择通达信(.ebk/.blk) / 东财(.dat) / CSV 自选文件: "
-                                          init-dir nil t))))
-                               (when (and (stringp f)
-                                          (not (string-empty-p (string-trim f)))
-                                          (egaf-live-p papp))
-                                 (let ((ef (expand-file-name (string-trim f))))
-                                   (if (file-directory-p ef)
-                                       (egaf-ui-notify
-                                        app "请选择具体自选文件 (.ebk/.blk/.dat/.csv) 而非目录"
-                                        :variant 'warning :placement 'top-center)
-                                     (egaf-set papp :file-path ef)
-                                     (funcall run-preview))))))))))
-                     (egaf-ui-button
-                      "读剪贴板" :id 'mkt-wlio-paste-clip :variant 'secondary :size 'xs
-                      :on-click
-                      (lambda (_e)
-                        (let ((clip (ignore-errors (current-kill 0 t))))
-                          (if (and (stringp clip) (not (string-empty-p (string-trim clip))))
-                              (progn
-                                (egaf-set papp :paste-text clip)
-                                (funcall run-preview))
-                            (egaf-ui-notify app "剪贴板为空" :variant 'warning :placement 'top-center)))))
-                     (egaf-ui-button
-                      (if loading "解析中…" "解析预览")
-                      :id 'mkt-wlio-preview-btn :variant 'primary :size 'xs
-                      :disabled loading
-                      :on-click (lambda (_e) (funcall run-preview))))
+                          (let ((clip (ignore-errors (current-kill 0 t))))
+                            (if (and (stringp clip) (not (string-empty-p (string-trim clip))))
+                                (progn
+                                  (egaf-batch
+                                    (egaf-set papp :file-path "")
+                                    (egaf-set papp :paste-text clip))
+                                  (funcall run-preview))
+                              (egaf-ui-notify app "剪贴板为空" :variant 'warning :placement 'top-center)))))
+                       (egaf-ui-button
+                        (if loading "解析中…" "重新解析")
+                        :id 'mkt-wlio-preview-btn :variant 'secondary :size 'xs
+                        :disabled loading
+                        :on-click (lambda (_e) (funcall run-preview)))))
                    (egaf-ui-textarea
                     :bind :paste-text :id 'mkt-wlio-paste-area
-                    :width 'fill :height 54.0
-                    :placeholder "或直接在此粘贴任意格式代码/名称列表 (如 603259 300347 159915 00700.HK NVDA 药明康德)…")
+                    :width 'fill :height 62.0
+                    :placeholder "直接输入或粘贴股票代码、中文名称列表 (如 东方财富 三羊马 常山北明 拓维信息 00700.HK NVDA)，或粘贴 .blk/.ebk/.dat/.csv 文件路径，自动实时解析预览…"
+                    :on-change
+                    (lambda (_val)
+                      (unless (string-empty-p (or (egaf-untracked (egaf-get papp :file-path)) ""))
+                        (egaf-set papp :file-path ""))
+                      (funcall schedule-auto-preview)))
                    (egaf-hstack :width 'fill :gap 8.0 :align 'center :justify 'between
-                     (egaf-hstack :gap 6.0 :align 'center :wrap t
-                       (egaf-text "同步归入分组 (可选):" :size 10.5
+                     (egaf-hstack :gap 5.0 :align 'center :wrap t
+                       (egaf-text "归入分组:" :size 10.5
                                   :color (egaf-style-get st :text-secondary))
-                       (egaf-ui-input :bind :group-name :id 'mkt-wlio-group-input
-                                      :width 138.0 :height 26.0 :radius 5.0 :font-size 11.0
-                                      :placeholder "输入或点选分组…")
+                       (egaf-market-ui--chip
+                        "仅全部自选" :id 'mkt-wlio-pick-grp-none
+                        :st st :active (string-empty-p cur-gn) :filled-idle t
+                        :height 22.0 :pad-x 7.0 :radius 4.0 :font-size 10.0
+                        :on-click (lambda (_e) (egaf-set papp :group-name "")))
                        (mapcar
                         (lambda (g)
                           (let* ((gnm (or (plist-get g :name) "分组"))
-                                 (cur-gn (egaf-get papp :group-name ""))
                                  (on-p (equal cur-gn gnm)))
                             (egaf-market-ui--chip
                              gnm :id (intern (format "mkt-wlio-pick-grp-%s" (plist-get g :id)))
@@ -5209,22 +5340,56 @@ pre-fills the target group name."
                              :height 22.0 :pad-x 7.0 :radius 4.0 :font-size 10.0
                              :on-click (lambda (_e)
                                          (egaf-set papp :group-name (if on-p "" gnm))))))
-                        (seq-take groups 5)))
-                     (when preview
-                       (egaf-text (format "识别 %d 只标的 (新增 %d · 已存在 %d)"
-                                          (or (plist-get preview :total) (length p-items))
-                                          (or (plist-get preview :new_count) 0)
-                                          (or (plist-get preview :existing_count) 0))
-                                  :size 10.5 :font nfont :weight 'medium
-                                  :color (egaf-style-get st :accent)))))
+                        (seq-take groups 8))
+                       (when (and (not (string-empty-p cur-gn))
+                                  (not (cl-find cur-gn groups :test #'equal
+                                                :key (lambda (g) (plist-get g :name)))))
+                         (egaf-market-ui--chip
+                          (format "新组:%s" cur-gn) :id 'mkt-wlio-pick-grp-custom
+                          :st st :active t :filled-idle t
+                          :height 22.0 :pad-x 7.0 :radius 4.0 :font-size 10.0
+                          :on-click (lambda (_e) (egaf-set papp :group-name ""))))
+                       (egaf-market-ui--chip
+                        "+ 新建分组…" :id 'mkt-wlio-new-group-btn
+                        :st st :active nil :filled-idle nil
+                        :height 22.0 :pad-x 7.0 :radius 4.0 :font-size 10.0
+                        :on-click
+                        (lambda (_e)
+                          (egaf-ui-prompt
+                           app
+                           :title "导入并归入新自选分组"
+                           :placeholder "输入新分组名称 (如 半导体 / 短线核心)"
+                           :initial cur-gn
+                           :confirm-label "选定此组"
+                           :on-submit
+                           (lambda (nn)
+                             (let ((clean (string-trim (or nn ""))))
+                               (when (and (not (string-empty-p clean)) (egaf-live-p papp))
+                                 (egaf-set papp :group-name clean))))))))
+                     (cond
+                      (loading
+                       (egaf-text "正在实时解析与核验行情…"
+                                  :size 10.5 :color (egaf-style-get st :text-muted)))
+                      (preview
+                       (egaf-text
+                        (concat
+                         (format "识别 %d 只 (新增 %d · 已在自选 %d)"
+                                 (or (plist-get preview :total) (length p-items))
+                                 (or (plist-get preview :new_count) 0)
+                                 (or (plist-get preview :existing_count) 0))
+                         (if (consp unrec)
+                             (format " · 未匹配: %s" (string-join (seq-take unrec 3) "、"))
+                           ""))
+                        :size 10.5 :font nfont :weight 'medium
+                        :color (egaf-style-get st :accent))))))
                  ;; Preview Data Table
                  (egaf-ui-data-table
                   :key 'mkt-wlio-prev-dt :id 'mkt-wlio-prev-table
                   :scroll-id 'mkt-wlio-prev-scroll
                   :flex 1.0 :row-height 27.0 :row-id :symbol :bind :sel-sym
                   :rows p-items
-                  :empty-title "支持东方财富 .dat (含压缩/二进制块)、通达信 .blk/.ebk、CSV 及自由文本代码自动识别"
-                  :empty-subtitle "上方选定文件或粘贴文本后点击「解析预览」，校验行情名称无误后一键去重导入"
+                  :empty-title "支持股票代码、中文股票简称、通达信 .blk/.ebk、东方财富 .dat 与 CSV 自动识别"
+                  :empty-subtitle "在上方输入框直接输入/粘贴或点「选文件…」，自动实时解析并核验行情名称"
                   :columns
                   `((:key :symbol :title "代码" :width 104.0 :mono t
                      :format ,(lambda (v _r) (egaf-market-ui--short-code v)))
@@ -6235,9 +6400,9 @@ pre-fills the target group name."
               (buckets (egaf-market-ui--float-synth-buckets fbr)))
          (egaf-vstack :key 'fmod-breadth :id 'mkt-float-mod-breadth
                       :width 'fill
-                      :height (unless force-flex 118.0)
+                      :height (unless force-flex 134.0)
                       :flex (when force-flex 1.0)
-                      :min-height 96.0
+                      :min-height 112.0
                       :flex-shrink 0.0 :overflow 'hidden
                       :bg (egaf-style-get st :surface)
                       :border-bottom bdr-b
@@ -6315,7 +6480,9 @@ pre-fills the target group name."
                                   :size 8.4 :font nfont :color muted
                                   :align 'center :valign 'middle)
                             cmds)))
-                (nreverse cmds)))))))
+                (nreverse cmds))))
+           (egaf-market-ui--render-breadth-ratio-bar
+            st up-n fl-n dn-n up-col dn-col t 'mkt-float-breadth-ratio-bar))))
 
       ('watchlist
        (let* ((wl (egaf-get fapp :watchlist))
@@ -6349,11 +6516,10 @@ pre-fills the target group name."
                 (mapcar (lambda (g)
                           (cons (plist-get g :id) (or (plist-get g :name) "分组")))
                         custom-grps)))
-              (max-flt-tabs (cond ((< col-vw 268.0) 3)
-                                  ((< col-vw 315.0) 4)
-                                  ((< col-vw 365.0) 5)
-                                  ((< col-vw 430.0) 6)
-                                  (t 8)))
+              (max-flt-tabs (cond ((< col-vw 240.0) 9)
+                                  ((< col-vw 320.0) 13)
+                                  ((< col-vw 420.0) 16)
+                                  (t 22)))
               (vis-ftabs (let ((head (seq-take all-flt-tabs max-flt-tabs)))
                            (if (or (assoc eff-flt head)
                                    (null (assoc eff-flt all-flt-tabs)))
@@ -6380,10 +6546,10 @@ pre-fills the target group name."
                       :width 'fill :flex 1.35 :min-height 118.0 :overflow 'hidden
                       :border-bottom bdr-b
            (egaf-hstack :id 'mkt-float-filter-bar
-                        :width 'fill :height 28.0
-                        :padding (if compact-w-p '(0 5) '(0 8))
-                        :gap (if compact-w-p 2.0 3.5)
-                        :align 'center :overflow 'hidden :flex-shrink 0.0
+                        :width 'fill :min-height 28.0
+                        :padding (if compact-w-p '(3 5) '(3 8))
+                        :gap (if compact-w-p 2.0 3.0) :row-gap 2.5 :wrap t
+                        :align 'center :flex-shrink 0.0
                         :bg (egaf-style-get st :surface)
                         :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
              (append
@@ -7556,27 +7722,38 @@ never coexist and never race with window/buffer hooks."
   (let ((eff-app (or app (egaf-app-find 'egaf-market))))
     (when (and (egaf-live-p eff-app)
                (egaf-untracked (egaf-get eff-app :hover-preview-sym)))
-      (egaf-batch
-        (egaf-set eff-app :hover-preview-sym nil)
-        (egaf-set eff-app :hover-preview-kline nil))
-      (egaf-overlay-clear eff-app :popup))))
+      (let ((card-owns-popup (or (egaf-layout-rect eff-app 'mkt-hover-preview-card)
+                                 (not (egaf-market-ui--popup-menu-open-p eff-app)))))
+        (egaf-batch
+          (egaf-set eff-app :hover-preview-sym nil)
+          (egaf-set eff-app :hover-preview-anchor nil)
+          (egaf-set eff-app :hover-preview-kline nil))
+        (when (and card-owns-popup
+                   (not (egaf-untracked (egaf-get eff-app :ovf-open-anchor))))
+          (egaf-overlay-clear eff-app :popup))))))
 
-(defun egaf-market-ui-schedule-hover-preview-close (app &optional symbol delay)
-  "Schedule gentle dismissal of hover preview card after DELAY seconds."
+(defun egaf-market-ui-schedule-hover-preview-close (app &optional _symbol delay)
+  "Schedule dismissal of hover preview card after DELAY seconds.
+Never filters on a stale row symbol so brushing briefly across an adjacent
+row under the dwell threshold cannot leave a previous card stranded."
   (egaf-market-ui--cancel-hover-preview-close-timer)
   (setq egaf-market-ui--hover-preview-close-timer
         (run-at-time
-         (or delay 0.22) nil
+         (or delay 0.18) nil
          (lambda ()
            (setq egaf-market-ui--hover-preview-close-timer nil)
            (when (and (egaf-live-p app)
-                      (or (null symbol)
-                          (equal (egaf-untracked (egaf-get app :hover-preview-sym))
-                                 symbol)))
-             ;; Keep card alive while user has opened its `⋯' action menu
-             (if (assq :menu (egaf-app-overlays app))
-                 (egaf-market-ui-schedule-hover-preview-close app nil 0.30)
-               (egaf-market-ui-close-hover-preview-card app)))))))
+                      (egaf-untracked (egaf-get app :hover-preview-sym)))
+             (cond
+              ;; Keep card state alive while a context popup menu is open
+              ((egaf-market-ui--popup-menu-open-p app)
+               (egaf-market-ui-schedule-hover-preview-close app nil 0.28))
+              ;; If live pointer re-entered the preview card or its active anchor, stay open
+              ((and (fboundp 'egaf-market-ui-pointer-near-hover-preview-p)
+                    (egaf-market-ui-pointer-near-hover-preview-p app 8.0))
+               nil)
+              (t
+               (egaf-market-ui-close-hover-preview-card app))))))))
 
 (defun egaf-market-ui--render-hover-mini-vector (st kl period up-col dn-col)
   "Render crisp `302x140 dp' intraday or candlestick mini vector chart for KL."
@@ -7770,9 +7947,11 @@ never coexist and never race with window/buffer hooks."
   "Open modeless floating mini-chart & quick-action preview card for SYMBOL."
   (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
     (egaf-market-ui--cancel-hover-preview-close-timer)
-    (let ((per (or (egaf-untracked (egaf-get app :hover-preview-period)) "1d")))
+    (let ((per (or (egaf-untracked (egaf-get app :hover-preview-period)) "1d"))
+          (eff-anc (or anchor-id 'mkt-watch-table)))
       (egaf-batch
         (egaf-set app :hover-preview-sym symbol)
+        (egaf-set app :hover-preview-anchor eff-anc)
         (egaf-set app :hover-preview-period per)
         (egaf-set app :hover-preview-kline nil))
       (egaf-overlay-set

@@ -3043,7 +3043,10 @@ init_fail:
 				wl_mapped = h->wayland;
 				last_render_failed = false;
 				last_frame_ns = lx_mono_ns();
-				atomic_fetch_add_explicit(&h->surf->frames, 1, memory_order_relaxed);
+				atomic_fetch_add_explicit(&h->surf->frames, 1, memory_order_release);
+				pthread_mutex_lock(&h->mu);
+				pthread_cond_broadcast(&h->done_cv);
+				pthread_mutex_unlock(&h->mu);
 			} else {
 				last_render_failed = (st == EGFX_RENDER_BUSY);
 			}
@@ -4175,6 +4178,37 @@ egfx_host_configure (egfx_host_t *h,
 	lx_wake_thread(h);
 	pthread_mutex_unlock(&h->mu);
 	return true;
+}
+
+void
+egfx_host_present_sync (egfx_host_t *h)
+{
+	if (!h || h->native_container || !h->surf || !h->thread_started
+	    || atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	    || !atomic_load_explicit(&h->visible, memory_order_acquire))
+		return;
+	if (pthread_equal(pthread_self(), h->thread)) {
+		egfx_host_request_redraw(h);
+		return;
+	}
+	uint64_t prev_frames = atomic_load_explicit(&h->surf->frames, memory_order_acquire);
+	atomic_store_explicit(&h->dirty, 1, memory_order_release);
+	pthread_mutex_lock(&h->mu);
+	lx_wake_thread(h);
+	struct timespec until;
+	clock_gettime(CLOCK_MONOTONIC, &until);
+	until.tv_nsec += 24000000L;
+	if (until.tv_nsec >= 1000000000L) {
+		until.tv_sec += 1;
+		until.tv_nsec -= 1000000000L;
+	}
+	while (!atomic_load_explicit(&h->destroyed, memory_order_acquire)
+	       && atomic_load_explicit(&h->visible, memory_order_acquire)
+	       && atomic_load_explicit(&h->surf->frames, memory_order_acquire) <= prev_frames) {
+		if (pthread_cond_timedwait(&h->done_cv, &h->mu, &until) == ETIMEDOUT)
+			break;
+	}
+	pthread_mutex_unlock(&h->mu);
 }
 
 void

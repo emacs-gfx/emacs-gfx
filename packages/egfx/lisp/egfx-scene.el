@@ -143,6 +143,26 @@ CURSOR is one of `default', `hand', `text', `ew-resize', `ns-resize', or `move'.
         (egfx--native-surface-set-cursor handle (or cursor 'default))
         t))))
 
+(declare-function egfx--native-surface-present-sync "egfx-core" (handle))
+
+(defun egfx-present-sync (canvas)
+  "Synchronously present CANVAS's latest GPU scene in the active compositor batch.
+Ensures backdrop scrims and modal child-frames commit on the exact same VSync
+across macOS `CATransaction', Windows DirectComposition, and Linux."
+  (when (and (egfx-canvas-p canvas) (egfx-live-p canvas))
+    (let ((surf (egfx-canvas-surface canvas)))
+      (pcase (egfx-surface-backend surf)
+        ('native-gpu
+         (when-let* ((handle (egfx-surface-native-handle surf)))
+           (egfx--ensure-native-sync-batch)
+           (if (fboundp 'egfx--native-surface-present-sync)
+               (egfx--native-surface-present-sync handle)
+             (when (fboundp 'egfx--native-surface-invalidate)
+               (egfx--native-surface-invalidate handle)))))
+        ('mock
+         (cl-incf (egfx-surface-frames surf)))))
+    t))
+
 (defun egfx--has-visible-child-frame-p ()
   "Return non-nil if the top-level frame has a visible focusable child-frame.
 Non-focusable overlays and docks (`no-accept-focus') do not block canvas focus."
