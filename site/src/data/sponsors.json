@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "monthly_goal_cny": 300,
+  "payment": {
+    "wechat_qr": "/sponsor/wechat-pay.webp",
+    "alipay_qr": "/sponsor/alipay.webp",
+    "alipay_url": "",
+    "afdian_url": "https://afdian.com/a/emacs-taf",
+    "contact_email": ""
+  },
+  "tiers": [
+    {
+      "id": "coffee",
+      "amount_cny": 15,
+      "min_cny": 1,
+      "featured": false
+    },
+    {
+      "id": "supporter",
+      "amount_cny": 30,
+      "min_cny": 30,
+      "featured": false
+    },
+    {
+      "id": "patron",
+      "amount_cny": 100,
+      "min_cny": 100,
+      "featured": true
+    }
+  ],
+  "survey_apps": [
+    { "id": "egaf-mesh", "label": "egaf-mesh" },
+    { "id": "egaf-monitor", "label": "egaf-monitor" },
+    { "id": "egfx-browser", "label": "egfx-browser" },
+    { "id": "egaf-telegram", "label": "egaf-telegram" },
+    { "id": "egaf-ncm", "label": "egaf-ncm" },
+    { "id": "egaf-podcast", "label": "egaf-podcast" },
+    { "id": "egaf-market", "label": "egaf-market" },
+    { "id": "reel", "label": "reel" },
+    { "id": "egfx-arcade", "label": "egfx-arcade" },
+    { "id": "egfx-game", "label": "egfx-game" },
+    { "id": "egfx-retro", "label": "egfx-retro" },
+    { "id": "egfx-doom", "label": "egfx-doom" },
+    { "id": "egfx-tyrian", "label": "egfx-tyrian" },
+    { "id": "egfx-bevy", "label": "egfx-bevy" },
+    { "id": "egfx", "label": "egfx" },
+    { "id": "egaf", "label": "egaf" },
+    { "id": "egaf-web", "label": "egaf-web" },
+    { "id": "egfx-mesh", "label": "egfx-mesh" },
+    { "id": "egfx-audio", "label": "egfx-audio" },
+    { "id": "egfx-wgpu", "label": "egfx-wgpu" },
+    { "id": "evoke", "label": "evoke" },
+    { "id": "egfx-abi", "label_en": "Custom app / ABI", "label_zh": "自研应用 / 原生扩展" }
+  ],
+  "sponsors": [],
+  "community_projects": []
+}

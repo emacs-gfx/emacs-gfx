@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">官网与参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="https://emacs-gfx.github.io/zh-cn/">官网与参考手册</a> · <a href="https://emacs-gfx.github.io/packages/">egfx 归档源</a> · <a href="https://emacs-gfx.github.io/zh-cn/sponsor/">赞助支持</a>
 </p>
 
 **Emacs GFX（`egfx`）** 是一套面向原版 **GNU Emacs 29.1+** 的原生图形与应用运行时体系。它在不修改 Emacs C 源码、不依赖外部 UI 框架、全程零 OpenGL 的前提下，把现代硬件加速渲染、声明式桌面 GUI、跨主机持久工作区与原生应用生态引入标准 Emacs 环境。
@@ -163,6 +163,10 @@ make check
 - **贡献指南**：见 [CONTRIBUTING.md](CONTRIBUTING.md)（monorepo 分层、`make check` / `make archive` / `make site-build` 与提交规范）
 - **网站源码**：[`site/`](site)（Astro + Starlight）
 - **兄弟生态**：[ETAF](https://etaf.top/zh-cn/) 在检测到 `egfx` 时以软可选方式接入硬件渲染与视频叠加，`emacs-gfx` 自身保持 100% 独立。
+
+## 赞助支持
+
+Emacs GFX 与本仓库内的全部包均按 GPL-3.0-or-later 免费开源。如果 EGFX 对你的日常工作有帮助，欢迎前往 [支持 EGFX 长期维护](https://emacs-gfx.github.io/zh-cn/sponsor/) 页面扫码赞助，公开致谢名单见 [赞助者页面](https://emacs-gfx.github.io/zh-cn/sponsors/)。
 
 ## 许可
 

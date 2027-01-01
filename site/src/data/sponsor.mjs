@@ -1,0 +1,503 @@
+// Single truth source loader and bilingual copy for the 2 standalone Emacs GFX
+// sponsor pages:
+//   1. /sponsor/  (/zh-cn/sponsor/)  — Sponsorship action page (in-place steps:
+//      amount & profile -> QR / card payment -> thank-you & optional quick chat)
+//   2. /sponsors/ (/zh-cn/sponsors/) — Sponsors wall (brands, projects,
+//      supporters, quotes and supporter-built GitHub / EGFX projects together)
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import registry from './sponsors.json' with { type: 'json' };
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.resolve(__dirname, '../../public');
+
+export const AFDIAN_URL = registry.payment.afdian_url;
+export const sponsorsRegistry = registry;
+export const sponsors = registry.sponsors;
+export const EGFX_SPONSOR_API_BASE = 'https://cn.etaf.top/api/egfx-sponsor';
+
+function paymentQrReady(urlPath) {
+  if (!urlPath || typeof urlPath !== 'string') return false;
+  if (urlPath.startsWith('https://')) return true;
+  if (!urlPath.startsWith('/')) return false;
+  const rel = urlPath.replace(/^\/+/, '');
+  return fs.existsSync(path.join(PUBLIC_DIR, rel));
+}
+
+export function resolveTierForAmount(amountCny) {
+  const n = Number(amountCny) || 0;
+  const sorted = [...registry.tiers].sort((a, b) => b.min_cny - a.min_cny);
+  for (const tier of sorted) {
+    if (n >= tier.min_cny) return tier.id;
+  }
+  return 'coffee';
+}
+
+export function partitionSponsors(entries = registry.sponsors) {
+  const publicEntries = (entries || []).filter((item) => item && item.public !== false);
+  const active = publicEntries.filter((item) => (item.status || 'active') === 'active');
+  const past = publicEntries.filter((item) => item.status === 'past');
+
+  const sortByContribution = (a, b) =>
+    (Number(b.amount_cny) || 0) - (Number(a.amount_cny) || 0) ||
+    String(a.since || '').localeCompare(String(b.since || '')) ||
+    String(a.name || '').localeCompare(String(b.name || ''));
+
+  const featured = active
+    .filter((item) => item.featured === true || item.tier === 'patron' || item.kind === 'brand' || item.kind === 'project')
+    .sort(sortByContribution);
+
+  const featuredIds = new Set(featured.map((item) => item.id));
+  const supporters = active
+    .filter((item) => !featuredIds.has(item.id))
+    .sort(sortByContribution);
+
+  past.sort(sortByContribution);
+
+  const activeTotalCny = active.reduce((sum, item) => sum + (Number(item.amount_cny) || 0), 0);
+  const goalCny = Number(registry.monthly_goal_cny) || 0;
+  const coveragePct = goalCny > 0 ? Math.min(100, Math.round((activeTotalCny / goalCny) * 100)) : 0;
+
+  return {
+    publicCount: publicEntries.length,
+    featured,
+    supporters,
+    past,
+    goalStats: {
+      goalCny,
+      activeTotalCny,
+      coveragePct,
+    },
+  };
+}
+
+export function landingSponsors(language) {
+  const { featured, supporters } = partitionSponsors();
+  const visible = featured.length > 0 ? featured : supporters.slice(0, 8);
+  return {
+    eyebrow: language === 'zh' ? '感谢赞助者' : 'Supported by',
+    cta: language === 'zh' ? '查看全部赞助者' : 'All sponsors',
+    href: language === 'zh' ? '/zh-cn/sponsors/' : '/sponsors/',
+    apiBase: EGFX_SPONSOR_API_BASE,
+    items: visible.map((s) => ({
+      id: s.id,
+      name: s.name,
+      href: s.url || s.github || '',
+      kind: s.kind || 'individual',
+      avatar: s.avatar || '',
+    })),
+  };
+}
+
+const copy = {
+  en: {
+    lang: 'en',
+    base: '/',
+    sponsorHref: '/sponsor/',
+    sponsorsHref: '/sponsors/',
+    otherSponsorHref: '/zh-cn/sponsor/',
+    otherSponsorsHref: '/zh-cn/sponsors/',
+    otherLabel: '简体中文',
+    pageMeta: {
+      sponsor: {
+        title: 'Sponsor EGFX',
+        heading: 'Support EGFX',
+        lead: 'Fund ongoing development, prebuilt binaries, and hosting via WeChat Pay or Alipay (0% fee).',
+        leadWithCard: 'One-time via WeChat Pay or Alipay (0% fee), or monthly by card.',
+        switchLabel: 'View sponsors',
+      },
+      sponsors: {
+        title: 'Sponsors — Emacs GFX',
+        heading: 'Sponsors',
+        lead: 'Companies, open-source projects, and developers backing Emacs GFX.',
+        switchLabel: 'Become a sponsor',
+      },
+    },
+    tierCopy: {
+      coffee: {
+        name: 'Supporter',
+        cadenceOnce: 'one-time',
+        cadenceMonthly: '/ mo',
+        perk: 'Optional credit on the Sponsors page, or stay anonymous.',
+      },
+      supporter: {
+        name: 'Supporter',
+        cadenceOnce: 'one-time',
+        cadenceMonthly: '/ mo',
+        perk: 'Listed on the Sponsors page and main GitHub README.',
+      },
+      patron: {
+        name: 'Featured Sponsor',
+        cadenceOnce: 'one-time',
+        cadenceMonthly: '/ mo',
+        perk: 'Featured with your logo and link on the Sponsors page, the Emacs GFX homepage, and GitHub.',
+      },
+    },
+    wizard: {
+      modeOnce: 'One-time · WeChat / Alipay',
+      modeMonthly: 'Monthly · Card',
+      amountLabel: 'Amount (CNY)',
+      customAmountPlaceholder: 'Custom',
+      optionalHint: 'Public credit (optional)',
+      nameLabel: 'Name, brand, or project',
+      namePlaceholder: 'Leave blank to stay anonymous',
+      logoPickBtn: 'Add logo',
+      logoPickedBtn: 'Logo added ×',
+      inviteBanner: 'Confirmed ¥{amount} contribution — add your public listing details below, or leave blank to stay anonymous.',
+      inviteSubmitBtn: 'Save listing',
+      urlLabel: 'Website or GitHub',
+      urlPlaceholder: 'https://...',
+      taglineLabel: 'Short bio or tagline',
+      taglinePlaceholder: 'Displayed on featured ¥100+ listings',
+      emailLabelOnce: 'Email (optional)',
+      emailLabelMonthly: 'Email (for receipts & cancellation)',
+      emailPlaceholderMonthly: 'you@example.com',
+      emailPlaceholderOnce: 'To edit your listing later',
+      nextOnceBtn: 'Pay with QR code',
+      nextMonthlyBtn: 'Continue to payment',
+      submittingBtn: 'Working...',
+      backBtn: 'Back',
+      cardMethodsHint: 'Visa · Mastercard · Amex · Apple Pay · Cancel anytime',
+      cardPanelHeading: 'Monthly support · {amount}',
+      cardPanelNote: 'Receipts and a one-click cancellation link go to {email}.',
+      cardHolderLabel: 'Name on card',
+      cardHolderPlaceholder: 'Full name',
+      cardNumberLabel: 'Card number',
+      cardExpiryLabel: 'Expiration (MM/YY)',
+      cardCvcLabel: 'Security code (CVC)',
+      cardConfirmBtn: 'Subscribe · {amount}',
+      cardFillTestBtn: 'Fill test card (4242)',
+      errorCardHolder: 'Enter the name on your card (no digits).',
+      errorCardNumber: 'Enter a valid card number.',
+      errorCardExpiry: 'Enter a valid expiration date (MM/YY).',
+      errorCardCvc: 'Enter a valid 3-digit security code (4 digits for Amex).',
+      errorInvalidEmail: 'Enter a valid email address (e.g. you@example.com).',
+      cardLocalFoot: 'Local preview does not charge real money. Live deployments use encrypted Creem checkout once CREEM_API_KEY is configured.',
+      payHeadingNamed: 'WeChat Pay or Alipay · {amount}',
+      payNoteNamed: 'Add "{name}" as a payment note so we can match your listing.',
+      payHeadingAnon: 'WeChat Pay or Alipay · {amount}',
+      payNoteAnon: 'Scan either QR code below — no payment note needed for anonymous support.',
+      wechatTitle: 'WeChat Pay',
+      alipayTitle: 'Alipay',
+      qrMissingWechat: 'WeChat Pay QR code unavailable.',
+      qrMissingAlipay: 'Alipay QR code unavailable.',
+      confirmPaidBtn: "I've completed payment",
+      confirmingBtn: 'Saving...',
+      cardGatewayPending: 'Monthly card billing is not enabled yet. Please use WeChat Pay or Alipay for now.',
+      errorInvalidAmount: 'Enter an amount between ¥1 and ¥100,000.',
+      errorInvalidUrl: 'Enter a valid https:// URL (e.g. https://github.com/yourname).',
+      errorNeedEmailMonthly: 'An email address is required for monthly receipts and cancellation.',
+      previewEyebrow: 'Listing preview',
+      previewAnonTitle: 'Anonymous',
+      previewAnonSub: 'Your name and link will not appear publicly.',
+      previewDefaultTagline: 'Your one-line description appears here.',
+      colophon: 'Every engine, framework, application, and game in Emacs GFX is free software under GPL-3.0. Sponsorships help cover prebuilt binary mirrors and ongoing cross-platform GPU maintenance across macOS, Linux, and Windows.',
+      thanksTitle: 'Thank you for supporting EGFX!',
+      thanksSub: 'A few optional questions below — fill in what you like, or skip straight to the Sponsors page.',
+      surveyQ1: 'Which EGFX packages do you use?',
+      surveyQ1Other: 'Other packages...',
+      surveyQ2Check: 'Showcase something I built with EGFX or EGAF alongside my name',
+      surveyBuiltName: 'Project name',
+      surveyBuiltUrl: 'Repository or website (https://...)',
+      surveyBuiltSummary: 'What it does, in one line',
+      surveyQ3: 'Note or feedback',
+      surveyQ3Placeholder: 'Share a note, feedback, or what you would like to see next...',
+      surveyPublicCheck: 'Display this note publicly under my name on the Sponsors page',
+      surveySubmitBtn: 'Save',
+      surveySkipBtn: 'Skip to Sponsors',
+      surveyDoneTitle: 'Saved — thank you!',
+      surveyDoneLead: 'Your details have been recorded.',
+      copyBadgeBtn: 'Copy GitHub badge Markdown',
+      copiedBadgeBtn: 'Copied!',
+    },
+    wall: {
+      featuredHeading: 'Featured Sponsors',
+      supportersHeading: 'Supporters',
+      pastHeading: 'Past Supporters',
+      usingLabel: 'Uses',
+      builtLabel: 'Built',
+      monthlyTag: 'Monthly',
+      empty: 'No public sponsors yet. Be the first to back EGFX and feature your project or website here.',
+    },
+    manage: {
+      triggerLink: 'Already a supporter? Edit your listing',
+      triggerLinkWithCard: 'Already a supporter? Edit your listing or manage billing',
+      dialogTitle: 'Manage sponsorship',
+      closeLabel: 'Close',
+      emailLabel: 'Email address',
+      emailPlaceholder: 'you@example.com',
+      lookupBtn: 'Send verification code',
+      codeSentHint: 'Enter the 6-digit code sent to your email.',
+      codeLabel: 'Verification code',
+      codePlaceholder: '123456',
+      verifyBtn: 'Continue',
+      sandboxCodePrefix: 'Local test code:',
+      summaryPrefix: 'Total contributed:',
+      portalBtn: 'Manage billing or cancel subscription',
+      copyBadgeBtn: 'Copy GitHub badge Markdown',
+      editHeading: 'Public listing',
+      publicToggleLabel: 'Display my name and link on the Sponsors page',
+      logoPickBtn: 'Update logo',
+      saveProfileBtn: 'Save changes',
+      savedImmediateMsg: 'Changes saved.',
+      savedQueuedMsg: 'Submitted — your current listing stays live while the new link or logo is reviewed.',
+    },
+    tierLabel: { patron: 'Featured Sponsor', supporter: 'Supporter', coffee: 'Supporter' },
+    nav: {
+      home: 'Home',
+      manual: 'Manual',
+      packages: 'Packages',
+      abi: 'Native ABI',
+      etaf: 'ETAF',
+      sponsor: 'Sponsor',
+    },
+    contact: {
+      github: 'https://github.com/emacs-gfx',
+      telegram: { label: 'Telegram Channel', href: 'https://t.me/vhkdzszh' },
+      archive: '/packages/',
+      abi: '/native-providers/',
+      etaf: { label: 'ETAF Ecosystem', href: 'https://etaf.top/' },
+    },
+    theme: 'Toggle color theme',
+  },
+  zh: {
+    lang: 'zh-CN',
+    base: '/zh-cn/',
+    sponsorHref: '/zh-cn/sponsor/',
+    sponsorsHref: '/zh-cn/sponsors/',
+    otherSponsorHref: '/sponsor/',
+    otherSponsorsHref: '/sponsors/',
+    otherLabel: 'English',
+    pageMeta: {
+      sponsor: {
+        title: '支持 EGFX 长期维护',
+        heading: '支持 EGFX 长期维护',
+        lead: '通过微信或支付宝扫码支持（0 手续费），可署名展示网站与 GitHub 项目，也可留空匿名。',
+        leadWithCard: '微信或支付宝单次扫码（0 手续费），或银行卡按月自动续费。',
+        switchLabel: '查看赞助者名单',
+      },
+      sponsors: {
+        title: '赞助者 — Emacs GFX',
+        heading: '赞助者',
+        lead: '支持 Emacs GFX 持续开发的品牌、开源项目与个人开发者。',
+        switchLabel: '支持 EGFX',
+      },
+    },
+    tierCopy: {
+      coffee: {
+        name: '日常支持',
+        cadenceOnce: '单次',
+        cadenceMonthly: '/ 月',
+        perk: '可署名列入支持者名单，也可留空匿名。',
+      },
+      supporter: {
+        name: '个人支持',
+        cadenceOnce: '单次',
+        cadenceMonthly: '/ 月',
+        perk: '列入官网赞助者名单与 GitHub 主仓 README。',
+      },
+      patron: {
+        name: '品牌与项目',
+        cadenceOnce: '单次',
+        cadenceMonthly: '/ 月',
+        perk: '独立栏目展示名称、链接与简介，同步至官网首页与 GitHub 组织主页。',
+      },
+    },
+    wizard: {
+      modeOnce: '单次 · 微信 / 支付宝',
+      modeMonthly: '按月 · 银行卡',
+      amountLabel: '金额（元）',
+      customAmountPlaceholder: '自定义',
+      optionalHint: '公开署名（选填）',
+      nameLabel: '称呼 / 品牌或项目名',
+      namePlaceholder: '留空则匿名',
+      logoPickBtn: '上传图标',
+      logoPickedBtn: '已选图标 ×',
+      inviteBanner: '已确认 ¥{amount} 支持，请填写公开展示信息（留空则匿名）。',
+      inviteSubmitBtn: '保存展示信息',
+      urlLabel: '网站或 GitHub',
+      urlPlaceholder: 'https://...',
+      taglineLabel: '一句话简介',
+      taglinePlaceholder: '¥100 及以上随品牌或项目展示',
+      emailLabelOnce: '邮箱（选填）',
+      emailLabelMonthly: '邮箱（接收账单与退订）',
+      emailPlaceholderMonthly: 'you@example.com',
+      emailPlaceholderOnce: '方便日后自助修改展示信息',
+      nextOnceBtn: '扫码付款',
+      nextMonthlyBtn: '下一步：银行卡付款',
+      submittingBtn: '稍候...',
+      backBtn: '返回修改',
+      cardMethodsHint: '支持 Visa · Mastercard · Amex · Apple Pay · 随时可自助取消下月续费',
+      cardPanelHeading: '银行卡按月自动续费 · {amount}',
+      cardPanelNote: '每月账单收据与一键退订链接发送至 {email}。',
+      cardHolderLabel: '持卡人姓名',
+      cardHolderPlaceholder: '卡面拼音或姓名',
+      cardNumberLabel: '银行卡号',
+      cardExpiryLabel: '有效期 (MM/YY)',
+      cardCvcLabel: '安全码 (CVC)',
+      cardConfirmBtn: '确认开通按月支持（{amount}）',
+      cardFillTestBtn: '填入测试卡号',
+      errorCardHolder: '请填写有效的持卡人姓名（仅限中英文姓名，不含数字）。',
+      errorCardNumber: '银行卡号无效，请检查发卡行卡号位数与数字。',
+      errorCardExpiry: '请填写未过期的有效年月（格式 MM/YY，如 08/29）。',
+      errorCardCvc: '请填写有效的安全码（银联/Visa/Mastercard 为 3 位，Amex 为 4 位）。',
+      errorInvalidEmail: '邮箱格式不正确（如 you@example.com）。',
+      cardLocalFoot: '本机预览环境不产生真实扣款；线上配置 CREEM_API_KEY 后自动接入加密刷卡通道。',
+      payHeadingNamed: '微信或支付宝扫码 · {amount}',
+      payNoteNamed: '转账备注填「{name}」，核对后即加入赞助者名单。',
+      payHeadingAnon: '微信或支付宝扫码 · {amount}',
+      payNoteAnon: '匿名支持无需填备注，直接扫下方任一收款码即可。',
+      wechatTitle: '微信支付',
+      alipayTitle: '支付宝',
+      qrMissingWechat: '微信收款码暂未上传。',
+      qrMissingAlipay: '支付宝收款码暂未上传。',
+      confirmPaidBtn: '我已付款',
+      confirmingBtn: '保存中...',
+      cardGatewayPending: '银行卡按月通道暂未开启，请先使用微信或支付宝扫码支持。',
+      errorInvalidAmount: '请输入 1 到 100000 之间的金额。',
+      errorInvalidUrl: '链接需以 https:// 开头（如 https://github.com/你的账号）。',
+      errorNeedEmailMonthly: '按月支持需填写邮箱，用于接收账单与随时退订。',
+      previewEyebrow: '名单展示预览',
+      previewAnonTitle: '匿名',
+      previewAnonSub: '不公开显示名字与链接。',
+      previewDefaultTagline: '品牌或项目的一句话简介显示在这里。',
+      colophon: 'Emacs GFX 全系引擎、应用与游戏均按 GPL-3.0 免费开源。赞助用于分担预编译镜像、基础设施与三端 GPU 日常维护开销，确认后同步至赞助者名单与 GitHub。',
+      thanksTitle: '感谢你的支持！',
+      thanksSub: '顺便聊聊（完全选填，不想填可直接跳去赞助者页）：',
+      surveyQ1: '你平时在用哪些 EGFX 包或应用？',
+      surveyQ1Other: '其他在用的包...',
+      surveyQ2Check: '顺便展示我基于 EGFX / EGAF 写的项目（会挂在我的赞助信息里）',
+      surveyBuiltName: '项目名称',
+      surveyBuiltUrl: '项目链接（https://...）',
+      surveyBuiltSummary: '一句话说明它是做什么的',
+      surveyQ3: '留言或建议',
+      surveyQ3Placeholder: '随便说两句鼓励的话，或者希望改进的地方...',
+      surveyPublicCheck: '允许作为公开寄语显示在赞助者页我的名字下方（不勾则仅作者私下可见）',
+      surveySubmitBtn: '保存提交',
+      surveySkipBtn: '跳过，去看赞助者页',
+      surveyDoneTitle: '已保存，再次感谢！',
+      surveyDoneLead: '你的赞助信息与留言都已记录。',
+      copyBadgeBtn: '复制 GitHub 支持者徽章 Markdown',
+      copiedBadgeBtn: '已复制 Markdown',
+    },
+    wall: {
+      featuredHeading: '品牌与项目赞助',
+      supportersHeading: '个人支持者',
+      pastHeading: '历史支持者',
+      usingLabel: '在用',
+      builtLabel: '项目',
+      monthlyTag: '按月订阅',
+      empty: '目前还没有公开署名的赞助者，欢迎成为第一位支持者并展示你的品牌网站或 GitHub 项目。',
+    },
+    manage: {
+      triggerLink: '已赞助？修改公开展示信息',
+      triggerLinkWithCard: '已赞助？修改展示信息 / 管理银行卡按月订阅',
+      dialogTitle: '管理我的赞助',
+      closeLabel: '关闭',
+      emailLabel: '赞助时填写的邮箱',
+      emailPlaceholder: 'you@example.com',
+      lookupBtn: '发送 6 位验证码',
+      codeSentHint: '请输入发送到邮箱的 6 位数字验证码。',
+      codeLabel: '6 位验证码',
+      codePlaceholder: '123456',
+      verifyBtn: '验证并进入管理',
+      sandboxCodePrefix: '本地沙盒验证码（点击填入）：',
+      summaryPrefix: '累计支持：',
+      portalBtn: '打开银行卡账单中心（换卡 / 取消下月自动续费）',
+      copyBadgeBtn: '复制 GitHub 支持者徽章 Markdown',
+      editHeading: '修改公开展示名片',
+      publicToggleLabel: '在赞助者名单公开展示我的名称与链接',
+      logoPickBtn: '上传或更换图标',
+      saveProfileBtn: '保存修改',
+      savedImmediateMsg: '展示信息已更新。',
+      savedQueuedMsg: '已提交修改；当前线上展示保持不变，新外链或新图标确认安全后自动替换。',
+    },
+    tierLabel: { patron: '品牌与项目赞助', supporter: '支持者', coffee: '支持者' },
+    nav: {
+      home: '首页',
+      manual: '参考手册',
+      packages: '软件源',
+      abi: '扩展 ABI',
+      etaf: 'ETAF',
+      sponsor: '赞助',
+    },
+    contact: {
+      github: 'https://github.com/emacs-gfx',
+      telegram: { label: 'Telegram 频道', href: 'https://t.me/vhkdzszh' },
+      archive: '/packages/',
+      abi: '/zh-cn/native-providers/',
+      etaf: { label: 'ETAF 生态', href: 'https://etaf.top/zh-cn/' },
+    },
+    theme: '切换明暗主题',
+  },
+};
+
+export function sponsorData(language, view = 'sponsor') {
+  const normalizedView = view === 'sponsors' ? 'sponsors' : 'sponsor';
+  const base = copy[language];
+  const isWall = normalizedView === 'sponsors';
+  const pagePath = isWall ? base.sponsorsHref : base.sponsorHref;
+  const otherHref = isWall ? base.otherSponsorsHref : base.otherSponsorHref;
+  const switchHref = isWall ? base.sponsorHref : base.sponsorsHref;
+  const meta = base.pageMeta[normalizedView];
+  const partitioned = partitionSponsors(registry.sponsors);
+  const tiers = registry.tiers.map((tier) => ({
+    ...tier,
+    ...base.tierCopy[tier.id],
+    price: `¥${tier.amount_cny}`,
+  }));
+  const surveyApps = registry.survey_apps.map((app) => ({
+    id: app.id,
+    label: language === 'zh' ? (app.label_zh || app.label) : (app.label_en || app.label),
+  }));
+  const payment = {
+    ...registry.payment,
+    wechat_qr_ready: paymentQrReady(registry.payment.wechat_qr),
+    alipay_qr_ready: paymentQrReady(registry.payment.alipay_qr),
+  };
+
+  return {
+    ...base,
+    view: normalizedView,
+    pagePath,
+    switchHref,
+    switchLabel: meta.switchLabel,
+    other: { label: base.otherLabel, href: otherHref },
+    title: meta.title,
+    heading: meta.heading,
+    lead: meta.lead,
+    description: meta.lead,
+    afdianUrl: AFDIAN_URL,
+    payment,
+    tiers,
+    surveyApps,
+    sponsors: registry.sponsors,
+    ...partitioned,
+    clientConfig: {
+      lang: language,
+      view: normalizedView,
+      leadDefault: meta.lead,
+      leadWithCard: meta.leadWithCard || meta.lead,
+      sponsorHref: base.sponsorHref,
+      sponsorsHref: base.sponsorsHref,
+      apiBase: EGFX_SPONSOR_API_BASE,
+      siteOrigin: 'https://emacs-gfx.github.io',
+      payment,
+      tiers: tiers.map((t) => ({
+        id: t.id,
+        amount_cny: t.amount_cny,
+        min_cny: t.min_cny,
+        name: t.name,
+        perk: t.perk,
+        cadenceOnce: t.cadenceOnce,
+        cadenceMonthly: t.cadenceMonthly,
+      })),
+      tierLabel: base.tierLabel,
+      wizard: base.wizard,
+      wall: base.wall,
+      manage: base.manage,
+    },
+  };
+}

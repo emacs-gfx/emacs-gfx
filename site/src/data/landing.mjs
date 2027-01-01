@@ -25,6 +25,7 @@ export function landing(language) {
         abi: '扩展 ABI',
         manual: '参考手册',
         etaf: 'ETAF',
+        sponsor: '赞助',
       },
       install: {
         label: '快速开始',
@@ -34,6 +35,7 @@ export function landing(language) {
         telegram: { label: 'Telegram 频道', href: 'https://t.me/vhkdzszh' },
         group: { label: 'Telegram 群组', href: 'https://t.me/+4X48uOJC0KBkOWY1' },
         etaf: { label: 'ETAF 生态', href: 'https://etaf.top/zh-cn/' },
+        sponsor: { label: '赞助', href: '/zh-cn/sponsor/' },
       },
       hero: {
         image: '/showcase/egfx-hero.webp',
@@ -142,6 +144,7 @@ export function landing(language) {
       abi: 'Native ABI',
       manual: 'Manual',
       etaf: 'ETAF',
+      sponsor: 'Sponsor',
     },
     install: {
       label: 'Get Started',
@@ -151,6 +154,7 @@ export function landing(language) {
       telegram: { label: 'Telegram Channel', href: 'https://t.me/vhkdzszh' },
       group: { label: 'Telegram Group', href: 'https://t.me/+4X48uOJC0KBkOWY1' },
       etaf: { label: 'ETAF Ecosystem', href: 'https://etaf.top/' },
+      sponsor: { label: 'Sponsor', href: '/sponsor/' },
     },
     hero: {
       image: '/showcase/egfx-hero.webp',

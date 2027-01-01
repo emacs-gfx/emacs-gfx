@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://emacs-gfx.github.io">Website &amp; Manual</a> · <a href="https://emacs-gfx.github.io/packages/">egfx Archive</a> · <a href="https://emacs-gfx.github.io/sponsor/">Sponsor</a>
 </p>
 
 **Emacs GFX (`egfx`)** is a native graphics and application runtime stack for stock **GNU Emacs 29.1+**. Without patching Emacs's C core, pulling in external UI toolkits, or touching OpenGL, it brings hardware-accelerated GPU rendering, declarative 120 FPS desktop interfaces, persistent multi-host workspaces, and native OS child-view applications directly into standard Emacs windows.
@@ -163,6 +163,10 @@ make check
 - **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for monorepo layout, checks (`make check`, `make archive`, `make site-build`), and commit conventions.
 - **Website Source**: [`site/`](site) (Astro + Starlight)
 - **Sibling Ecosystem**: [ETAF](https://etaf.top) optionally consumes `egfx` for GPU surfaces and hardware video overlays while `emacs-gfx` remains 100% standalone.
+
+## Sponsor
+
+Emacs GFX and every package in this monorepo are free software under GPL-3.0-or-later. If EGFX is useful to your daily workflow, consider [supporting ongoing development](https://emacs-gfx.github.io/sponsor/) and see everyone backing the project on the [Sponsors page](https://emacs-gfx.github.io/sponsors/).
 
 ## License
 
