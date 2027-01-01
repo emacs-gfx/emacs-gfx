@@ -1399,7 +1399,7 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
                             :right-frame (or rthumb "")
                             :transition (or (plist-get right-c :transition) 'none))))
           (egaf-set app :trim-preview state)
-          (unless (egaf-headless-p app)
+          (when (egaf-has-view-p app)
             (let ((w (reel-model-ensure-worker app)))
               (when (and (not (string-empty-p lf)) (file-exists-p lf))
                 (egaf-worker-call
@@ -1703,7 +1703,7 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
 
 (defun reel-model-sync-monitor (app)
   "Synchronize headless `mpv' audio monitor with APP's live playhead & clip."
-  (when (and app (egaf-live-p app) (not (egaf-headless-p app)))
+  (when (and app (egaf-has-view-p app))
     (egaf-untracked
       (let* ((playing (egaf-get app :playing))
              (muted (egaf-get app :monitor-muted))
@@ -1740,7 +1740,7 @@ When LIST-KEY is `:clips' and RIPPLE-OLD is non-nil, triggers ripple sync."
 
 (defun reel-model-schedule-exact-frame (app &optional fast-scrub)
   "Debounce a crisp `1280px' (or `768px' FAST-SCRUB) VideoToolbox frame decode."
-  (when (and app (egaf-live-p app) (not (egaf-headless-p app)))
+  (when (and app (egaf-has-view-p app))
     (when-let* ((old (gethash app reel-model--exact-timers)))
       (when (timerp old) (ignore-errors (cancel-timer old))))
     (when (or fast-scrub (not (egaf-untracked (egaf-get app :playing))))

@@ -3195,7 +3195,7 @@
      :tx-follow (list active-tx auto-follow scroll-id)
      (lambda ()
        (when (and auto-follow (>= active-tx 0) scroll-id
-                  (egaf-live-p app) (not (egaf-headless-p app)))
+                  (egaf-has-view-p app))
          (let ((seg-id (intern (format "pod-tx-seg-%d" active-tx))))
            (when (egaf-layout-rect app seg-id)
              (ignore-errors

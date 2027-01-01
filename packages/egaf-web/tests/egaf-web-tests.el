@@ -40,6 +40,8 @@
                  :symbol "sh600519"
                  :theme 'emacs
                  :font-preset 'wenkai
+                 :inline-modal-open nil
+                 :drawer-open nil
                  :query ""
                  :drag-dx 0
                  :modal-val ""
@@ -63,6 +65,10 @@
    (cons "t" (lambda (a) (egaf-cycle-palette a '(emacs dark light))))
    (cons "+" (lambda (a) (egaf-set-scale a '(:fixed . 1.25))))
    (cons "w" (lambda (_a) (setq egaf-web-test-workspace-limit 88)))
+   (cons "d" (lambda (a)
+               (let ((nxt (not (egaf-untracked (egaf-get a :inline-modal-open)))))
+                 (egaf-set a :inline-modal-open nxt)
+                 (egaf-set a :drawer-open nxt))))
    (cons "b" (lambda (_a) (ding t)))
    (cons "a" (lambda (a)
                (egaf-ui-notify a "突破预警 600519" :variant 'warning)))
@@ -114,12 +120,21 @@
   (lambda (app st _vw _vh)
     (egaf-vstack :width 'fill :height 'fill :padding 16.0 :gap 12.0
                  :bg (egaf-style-get st :bg)
-      (egaf-text (format "View:%s|%s"
+      (egaf-text (format "View:%s|%s|Font:%s"
                          (egaf-get app :tab)
-                         (egaf-get app :symbol)))
-      (egaf-ui-button (format "Hits: %d" (egaf-get app :count 0))
-                      :id 'web-demo-btn :width 140.0 :size 'md
-                      :on-click (lambda (_e) (egaf-update app :count #'1+)))
+                         (egaf-get app :symbol)
+                         (egaf-get app :font-preset)))
+      (egaf-hstack :gap 12.0 :align 'center
+        (egaf-ui-button (format "Hits: %d" (egaf-get app :count 0))
+                        :id 'web-demo-btn :width 140.0 :size 'md
+                        :on-click (lambda (_e) (egaf-update app :count #'1+)))
+        (egaf-ui-button "SwitchFont"
+                        :id 'web-demo-font-btn :width 140.0 :size 'md
+                        :on-click
+                        (lambda (_e)
+                          (egaf-set app :theme 'light)
+                          (egaf-set app :font-preset 'sarasa)
+                          (egaf-set-style app :palette 'light :typography 'sarasa))))
       (egaf-ui-search-bar :bind :query :id 'web-demo-search
                           :input-id 'web-demo-input :width 220.0)
       (egaf-scroll :key 'web-demo-sc :id 'web-demo-scroll
@@ -148,7 +163,17 @@
         (egaf-text (format "Drag:%d" (egaf-get app :drag-dx 0))))
       (egaf-text (format "ModalVal:%s|Imp:%s"
                          (egaf-get app :modal-val "")
-                         (egaf-get app :imported ""))))))
+                         (egaf-get app :imported "")))
+      (egaf-ui-modal (egaf-get app :inline-modal-open)
+                     :key 'web-demo-inline-modal
+                     :title "AnimatedInlineModal"
+                     :on-close (lambda () (egaf-set app :inline-modal-open nil))
+                     :body (egaf-text "ModalBodyReady"))
+      (egaf-ui-drawer (egaf-get app :drawer-open)
+                      :key 'web-demo-drawer
+                      :title "AnimatedDrawer"
+                      :on-close (lambda () (egaf-set app :drawer-open nil))
+                      :body (egaf-text "DrawerBodyReady")))))
 
 (ert-deftest egaf-web-test-zero-advices-when-inactive ()
   "Verify loading `egaf-web' installs zero global advices until `egaf-web-serve'."
@@ -284,6 +309,22 @@
                  "  t1.frames.length = 0;\n"
                  "  t1.ws.send(JSON.stringify({ t: 'key', key: 'n' }));\n"
                  "  await t1.nextFrame((f) => hasText(f, 'Hits: 1', 0), 't1-hit1');\n"
+                 "  // 1b. Mouse-click SwitchFont (`egaf-set-style` inside peer click!) & animated modal/drawer (`egaf-animate-signal`)\n"
+                 "  t1.frames.length = 0; t1.host.length = 0;\n"
+                 "  t1.ws.send(JSON.stringify({ t: 'down', x: 225, y: 60, btn: 'left', clicks: 1, mods: 0 }));\n"
+                 "  t1.ws.send(JSON.stringify({ t: 'up', x: 225, y: 60, btn: 'left', clicks: 1, mods: 0 }));\n"
+                 "  await t1.nextFrame((f) => hasText(f, 'Font:sarasa', 0), 't1-click-style-flush');\n"
+                 "  await t1.nextHost((m) => m.op === 'device_prefs' && m.prefs && m.prefs.fontPreset === 'sarasa', 't1-click-font-pref');\n"
+                 "  t1.frames.length = 0;\n"
+                 "  t1.ws.send(JSON.stringify({ t: 'key', key: 'd' }));\n"
+                 "  await t1.nextFrame((f) => hasText(f, 'AnimatedInlineModal', 0), 't1-anim-modal-open');\n"
+                 "  t1.ws.send(JSON.stringify({ t: 'key', key: 'd' }));\n"
+                 "  // 1c. Floating `egaf-popup` (`sid=1`) opened from peer key + popup button mutating host (`sid=0`)\n"
+                 "  t1.frames.length = 0;\n"
+                 "  t1.ws.send(JSON.stringify({ t: 'key', key: 'm' }));\n"
+                 "  await t1.nextFrame((f) => hasText(f, 'WebModalTitle', 1), 't1-popup-surface-open');\n"
+                 "  t1.ws.send(JSON.stringify({ t: 'key', key: '<escape>' }));\n"
+                 "  await t1.nextFrame((f) => f.destroyed.includes(1), 't1-popup-surface-close');\n"
                  "  // 2. Device prefs (`+` -> 1.25x scale) emit `device_prefs`, workspace `w` writes custom.el\n"
                  "  t1.host.length = 0;\n"
                  "  t1.ws.send(JSON.stringify({ t: 'key', key: '+' }));\n"

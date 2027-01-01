@@ -257,7 +257,7 @@ Automatically starts a zero-window headless `egaf-ncm' session if needed."
     (setq egaf-ncm--mode-line-string "")
     (force-mode-line-update t))
   (when-let* ((gui (egaf-app-find 'egaf-ncm)))
-    (unless (egaf-headless-p gui)
+    (when (egaf-has-view-p gui)
       (egaf-update gui :cover-ambient-tick #'1+))))
 
 ;;;; 3. Transport, Audio, EQ, Speed, Quality, Repeat & Like Commands
@@ -854,7 +854,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
            (choice (completing-read "切换歌单: " items nil t))
            (pl (cdr (assoc choice items))))
       (when pl
-        (unless (egaf-headless-p app)
+        (when (egaf-has-view-p app)
           (egaf-ncm-ui--open-playlist app pl))
         (egaf-ncm-api-play-playlist-id
          cl app (plist-get pl :id) (plist-get pl :name))))))
@@ -949,7 +949,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
            (cond
             ((and (stringp query) (not (string-empty-p (string-trim query))))
              (egaf-ncm-quick-search query))
-            ((not (egaf-headless-p a))
+            ((egaf-has-view-p a)
              (egaf-batch
                (when (egaf-untracked (egaf-get a :lyrics-open))
                  (egaf-set a :lyrics-open nil))
@@ -960,9 +960,9 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          :doc "聚焦曲库搜索框（无窗口时从 minibuffer 搜索）" :keys "/")
    (list :settings
          (lambda (a)
-           (if (egaf-headless-p a)
-               (egaf-ncm-settings)
-             (egaf-ncm-ui-toggle-settings a)))
+           (if (egaf-has-view-p a)
+               (egaf-ncm-ui-toggle-settings a)
+             (egaf-ncm-settings)))
          :doc "打开或关闭偏好设置页" :keys ",")
    (list :set-repeat
          (lambda (a mode)
@@ -1009,7 +1009,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          :doc "跳转指定 GUI 视图")
    (list :toggle-lyrics
          (lambda (a)
-           (if (egaf-headless-p a)
+           (if (not (egaf-has-view-p a))
                (egaf-ncm-goto-lyrics)
              (egaf-update a :lyrics-open #'not)
              (when-let* ((s (egaf-untracked (egaf-get a :current-song))))
@@ -1017,7 +1017,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          :doc "开关全屏黑胶同步歌词" :keys "l")
    (list :toggle-comments
          (lambda (a)
-           (if (egaf-headless-p a)
+           (if (not (egaf-has-view-p a))
                (egaf-ncm-goto-comments)
              (if (egaf-untracked (egaf-get a :comments-open))
                  (egaf-batch
@@ -1029,7 +1029,7 @@ Also inserts the active lyric quote when available unless NO-LYRIC is non-nil."
          :doc "开关当前歌曲评论抽屉" :keys "c")
    (list :toggle-queue
          (lambda (a)
-           (if (egaf-headless-p a)
+           (if (not (egaf-has-view-p a))
                (egaf-ncm-goto 'queue)
              (let ((open (not (egaf-untracked (egaf-get a :queue-open)))))
                (egaf-batch

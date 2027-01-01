@@ -761,7 +761,7 @@ When ENSURE is any other non-nil value (such as t), silently starts
   (list
    (list :focus-search
          (lambda (a)
-           (let ((gui (if (egaf-headless-p a) (egaf-telegram-app 'gui) a)))
+           (let ((gui (if (egaf-has-view-p a) a (egaf-telegram-app 'gui))))
              (when gui (egaf-focus gui 'tg-chat-search))))
          :doc "Focus chat search input" :keys "/")
    (list :search (lambda (_a) (egaf-telegram-search))

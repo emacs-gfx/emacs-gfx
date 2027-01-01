@@ -28,20 +28,27 @@
                                 (breakpoint 760.0) key id style)
   "Create a responsive 3-slot desktop toolbar (`left', `center', `right')."
   (let* ((st (egaf-ui--st style))
-         (vw (car (egaf-use-viewport)))
-         (compact (and breakpoint (< vw (float breakpoint)) (or left right))))
+         (vw (float (or (car (egaf-use-viewport)) 1280.0)))
+         (bp (and breakpoint (float breakpoint)))
+         (compact (and bp (< vw bp) (or left right)))
+         ;; Use intrinsic `(auto (:fr 1) auto)' tracks on medium viewports or when
+         ;; `left' is empty so an empty/short left slot never reserves a phantom
+         ;; `1fr' track equal to a wider right utility cluster.
+         (intrinsic-cols-p (or (null left)
+                               (null right)
+                               (< vw (max 1080.0 (+ (or bp 760.0) 320.0))))))
     (if compact
         (egaf-vstack
          :key (or key 'egaf-toolbar) :id (or id 'egaf-toolbar)
-         :width 'fill :padding '(6 10) :gap 6.0
+         :width 'fill :padding '(6 10) :gap 5.0
          :bg (egaf-ui--tok st :surface)
          :border-bottom (list 1.0 (egaf-ui--tok st :border))
          (when center
-           (egaf-hstack :key 'tb-c :width 'fill :min-height 30.0
+           (egaf-hstack :key 'tb-c :width 'fill :min-height 28.0
                         :wrap t :row-gap 4.0
                         :align 'center :justify 'center
              center))
-         (egaf-hstack :key 'tb-sub :width 'fill :min-height 28.0
+         (egaf-hstack :key 'tb-sub :width 'fill :min-height 26.0
                       :wrap t :gap 6.0 :row-gap 4.0
                       :align 'center
                       :justify (cond ((and left right) 'between)
@@ -53,19 +60,22 @@
              (egaf-hstack :key 'tb-r :wrap t :gap 6.0 :row-gap 4.0 :align 'center :justify 'end right))))
       (egaf-grid
        :key (or key 'egaf-toolbar) :id (or id 'egaf-toolbar)
-       :cols '((:fr 1) auto (:fr 1))
-       :gap 12.0
-       :width 'fill :height height :padding padding
+       :cols (if intrinsic-cols-p '(auto (:fr 1) auto) '((:fr 1) auto (:fr 1)))
+       :gap (if (< vw 860.0) 8.0 12.0)
+       :width 'fill :height height
+       :padding (if (< vw 860.0) '(0 8) padding)
        :bg (egaf-ui--tok st :surface)
        :border-bottom (list 1.0 (egaf-ui--tok st :border))
-       (egaf-hstack :key 'tb-l :width 'fill :height height
-                    :gap 8.0 :align 'center :justify 'start :overflow 'hidden
+       (egaf-hstack :key 'tb-l :width (unless intrinsic-cols-p 'fill) :height height
+                    :gap (if (< vw 860.0) 5.0 8.0)
+                    :align 'center :justify 'start :overflow 'hidden
          left)
-       (egaf-hstack :key 'tb-c :height height
+       (egaf-hstack :key 'tb-c :width (when intrinsic-cols-p 'fill) :height height
                     :gap 8.0 :align 'center :justify 'center
          center)
-       (egaf-hstack :key 'tb-r :width 'fill :height height
-                    :gap 8.0 :align 'center :justify 'end :overflow 'hidden
+       (egaf-hstack :key 'tb-r :width (unless intrinsic-cols-p 'fill) :height height
+                    :gap (if (< vw 860.0) 5.0 8.0)
+                    :align 'center :justify 'end :overflow 'hidden
          right)))))
 
 (cl-defun egaf-ui-scope-bar (&key left right (height 32.0) (padding '(3 14))
@@ -2076,7 +2086,9 @@ optional 1-click preset CHOICES (`(\"标签\" ...)' or `((VAL . \"标签\") ...)
              (eff-ovr (or style-overrides
                           (and (egaf-live-p host-app)
                                (egaf-app-style-overrides host-app))))
-             (eff-hl (or headless (and (egaf-live-p host-app) (egaf-headless-p host-app))))
+             (eff-hl (or headless
+                         (and (egaf-live-p host-app)
+                              (not (egaf-has-view-p host-app)))))
              (mock-p (or (eq backend 'mock) (eq egfx-default-backend 'mock) eff-hl))
              (init-q (string-trim (or initial-query "")))
              (seed-items (if (functionp items) (funcall items) items))

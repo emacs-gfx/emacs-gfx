@@ -478,7 +478,7 @@ When ENSURE is any other non-nil value (such as t), silently starts
                       (if (> (length lst) 60) (cl-subseq lst 0 60) lst))))
     (egaf-ui-omnibox-open
      :name 'egaf-podcast-omnibox
-     :host-app (when (and a (not (egaf-headless-p a))) a)
+     :host-app (when (and a (egaf-has-view-p a)) a)
      :placeholder "搜索章节、书签、待播队列、已订阅播客，或输入新词搜公开目录…"
      :empty-text "无本机匹配项（按 RET 可在公开播客目录中搜索）"
      :footer-hint "RET 播放/跳转 · C-n/C-p 选择"
@@ -1140,7 +1140,7 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
          :doc "强制刷新 RSS 订阅与发现目录" :keys "g")
    (list :focus-search
          (lambda (a)
-           (let ((gui (if (egaf-headless-p a) (egaf-podcast-app 'gui) a)))
+           (let ((gui (if (egaf-has-view-p a) a (egaf-podcast-app 'gui))))
              (when gui (egaf-focus gui 'pod-search-input))))
          :doc "聚焦顶部播客与单集搜索框" :keys "/")
    (list :set-font
@@ -1153,9 +1153,9 @@ When FILE is non-nil, writes to FILE; otherwise opens `*Podcast Notes*'."
          :doc "切换到指定中英文字体组合")
    (list :open-settings
          (lambda (a)
-           (if (egaf-headless-p a)
-               (egaf-podcast-settings)
-             (egaf-podcast-ui-toggle-settings a)))
+           (if (egaf-has-view-p a)
+               (egaf-podcast-ui-toggle-settings a)
+             (egaf-podcast-settings)))
          :doc "打开或关闭播客偏好设置视图" :keys ",")
    (list :adjust-volume
          (lambda (a d)

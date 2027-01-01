@@ -600,7 +600,7 @@ conversation workspace with zero QR login screen flash."
 
 (defun egaf-telegram-api-notify (app msg &optional variant duration)
   "Display non-blocking toast MSG centered above composer on APP."
-  (when (and app (egaf-live-p app) (not (egaf-headless-p app)))
+  (when (and app (egaf-has-view-p app))
     (egaf-ui-notify app msg
                     :variant (or variant 'info)
                     :duration (or duration 2.2)
@@ -2579,7 +2579,7 @@ conversation workspace with zero QR login screen flash."
 
 (defun egaf-telegram-api-scroll-bottom (app)
   "Scroll message timeline of APP to the latest bottom message after layout."
-  (when (and app (egaf-live-p app) (not (egaf-headless-p app)))
+  (when (and app (egaf-has-view-p app))
     (egaf-batch
       (egaf-set app :scrolled-up nil)
       (egaf-set app :msg-win-range nil))

@@ -897,6 +897,10 @@
 ;; Return non-nil when APP is running headlessly without a GPU canvas.
 ;;;###autoload (autoload 'egaf-headless-p "egaf" nil nil)
 ;;
+;; Function: egaf-has-view-p (app)
+;; Return non-nil when APP owns at least one live local or remote viewport.
+;;;###autoload (autoload 'egaf-has-view-p "egaf" nil nil)
+;;
 ;; Function: egaf-live-p (app)
 ;; Return non-nil when APP is a live mounted or headless `egaf-app'.
 ;;;###autoload (autoload 'egaf-live-p "egaf" nil nil)

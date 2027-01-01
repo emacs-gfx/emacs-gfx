@@ -229,18 +229,32 @@ so concurrent tabs or devices never interfere with each other's view state."
          sg-ht)
         zones))))
 
+(defun egaf-remote--app-style-fn (app)
+  "Return `<app-name>-ui-apply-style' function for custom brand APP, or nil."
+  (when-let* ((nm (and (egaf-app-p app) (egaf-app-name app)))
+              (base (string-remove-suffix "-sidebar" (symbol-name nm)))
+              (fn (intern-soft (concat base "-ui-apply-style"))))
+    (and (fboundp fn) fn)))
+
 (defun egaf-remote-app-appearance (app)
   "Return appearance snapshot plist `(:theme :font-preset :scale :bg)' for APP."
   (when (egaf-app-p app)
     (let* ((psrc (egaf-app-palette-source app))
+           (st-th (let ((v (egaf-untracked (egaf-get app :theme 'egaf--none))))
+                    (and (symbolp v) (not (eq v 'egaf--none)) v)))
            (theme (or (and (keywordp psrc)
                            (not (memq psrc '(:dark :light :emacs)))
                            (egaf-untracked (egaf-get app psrc)))
-                      (egaf-app-palette-spec app)
+                      st-th
+                      (and (symbolp (egaf-app-palette-spec app))
+                           (egaf-app-palette-spec app))
                       'emacs))
            (tsrc (egaf-app-typography-source app))
+           (st-fp (let ((v (egaf-untracked (egaf-get app :font-preset 'egaf--none))))
+                    (and (not (eq v 'egaf--none)) v)))
            (raw-typo (or (and (keywordp tsrc)
                               (egaf-untracked (egaf-get app tsrc)))
+                         st-fp
                          (egaf-app-typography-spec app)
                          'system))
            (font-id (egaf-normalize-typography-id raw-typo))
@@ -267,17 +281,26 @@ so concurrent tabs or devices never interfere with each other's view state."
     (let ((egaf--headless-theme-mode
            (if (memq headless-theme '(light dark))
                headless-theme
-             egaf--headless-theme-mode)))
-      (when (and theme (memq theme '(emacs dark light)))
-        (let ((psrc (egaf-app-palette-source app)))
-          (when (and (keywordp psrc) (not (memq psrc '(:dark :light :emacs))))
-            (egaf-set app psrc theme)))
-        (egaf-set-palette app theme))
-      (when (and font-preset (symbolp font-preset))
-        (let ((tsrc (egaf-app-typography-source app)))
-          (when (keywordp tsrc)
-            (egaf-set app tsrc font-preset)))
-        (egaf-set-typography app font-preset))
+             egaf--headless-theme-mode))
+          (style-fn (egaf-remote--app-style-fn app)))
+      (cond
+       ((and style-fn (or (and theme (symbolp theme))
+                          (and font-preset (symbolp font-preset))))
+        (funcall style-fn app
+                 (and (symbolp theme) theme)
+                 (and (symbolp font-preset) font-preset)))
+       (t
+        (when (and theme (symbolp theme))
+          (let ((psrc (egaf-app-palette-source app)))
+            (when (and (keywordp psrc) (not (memq psrc '(:dark :light :emacs))))
+              (egaf-set app psrc theme)))
+          (when (memq theme '(emacs dark light))
+            (egaf-set-palette app theme)))
+        (when (and font-preset (symbolp font-preset))
+          (let ((tsrc (egaf-app-typography-source app)))
+            (when (keywordp tsrc)
+              (egaf-set app tsrc font-preset)))
+          (egaf-set-typography app font-preset))))
       (when scale
         (let ((spec (cond
                      ((and (numberp scale) (>= scale 0.5) (<= scale 3.0))
@@ -292,8 +315,11 @@ so concurrent tabs or devices never interfere with each other's view state."
       (when (and headless-theme
                  (not theme)
                  (not (display-graphic-p))
-                 (eq (egaf-app-palette-spec app) 'emacs))
-        (egaf--apply-style app))
+                 (or (eq (egaf-app-palette-spec app) 'emacs)
+                     (eq (egaf-untracked (egaf-get app :theme)) 'emacs)))
+        (if style-fn
+            (funcall style-fn app nil nil)
+          (egaf--apply-style app)))
       (egaf-remote-app-appearance app))))
 
 (defun egaf-remote-app-route (app)

@@ -512,10 +512,10 @@ substituted, or a function `(lambda (audio-src out-dir episode-plist) -> cmd)'."
         :loading t))
 
 (defun egaf-podcast--ensure-home-on-gui (app)
-  "Trigger `egaf-podcast-api-load-home' when APP mounts or promotes to GUI."
+  "Trigger `egaf-podcast-api-load-home' when APP mounts or attaches a view."
   (when (and (egaf-live-p app)
              (eq (egaf-app-name app) 'egaf-podcast)
-             (not (egaf-headless-p app))
+             (egaf-has-view-p app)
              (not (egaf-untracked (egaf-get app :home-requested))))
     (egaf-set app :home-requested t)
     (egaf-podcast-api-load-home (egaf-untracked (egaf-get app :client)) app)))

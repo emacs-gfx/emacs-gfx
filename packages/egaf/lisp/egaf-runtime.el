@@ -241,6 +241,12 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
 (defvar egaf--active-peer nil
   "Bound to the active `egaf--peer-view' while dispatching on a secondary window.")
 
+(defsubst egaf--app-active-peer (app)
+  "Return `egaf--active-peer' when it belongs to APP, else nil."
+  (and egaf--active-peer
+       (egaf-app-p app)
+       (car (memq egaf--active-peer (egaf-app-peers app)))))
+
 (defvar egaf--window-hosted-apps nil
   "Live window-hosted `egaf-app' instances tracked for split-window sync.")
 
@@ -370,7 +376,7 @@ reset Emacs's internal `current-idle-time' clock."
   "Flush APP immediately if budget allows, else coalesce to next 120 Hz frame."
   (when (and (egaf-live-p app) (egaf--app-has-views-p app))
     (cond
-     (egaf--active-peer
+     ((egaf--app-active-peer app)
       (setf (egaf-app-dirty app) t))
      ((or noninteractive (not (display-graphic-p)) egaf--sync-peer-input-p)
       (egaf--flush-app app))
@@ -464,6 +470,10 @@ Automatically subscribes only the reading component (or root) to KEY."
 (defun egaf-headless-p (app)
   "Return non-nil when APP is a live headless `egaf-app' without a GPU canvas."
   (and (egaf-app-p app) (not (null (egaf-app-headless app)))))
+
+(defun egaf-has-view-p (app)
+  "Return non-nil when APP owns at least one live local or remote viewport."
+  (and (egaf-live-p app) (not (null (egaf--app-has-views-p app)))))
 
 (defun egaf-live-p (app)
   "Return non-nil when APP is a live mounted or headless `egaf-app'."
@@ -606,7 +616,7 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
         (when (egfx-live-p pcv)
           (egfx-configure pcv :background bg))))
     (when-let* ((cv (egaf-app-canvas app)))
-      (when (and (not (egaf-app-headless app)) (egfx-live-p cv))
+      (when (egfx-live-p cv)
         (egfx-configure cv :background bg)))
     (when (egaf--app-has-views-p app)
       (egaf-refresh app))
@@ -719,7 +729,7 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
   (when (and (egaf-live-p app)
              (egaf--app-has-views-p app)
              patches)
-    (if egaf--active-peer
+    (if (egaf--app-active-peer app)
         (when (and (egaf-app-canvas app)
                    (egfx-live-p (egaf-app-canvas app)))
           (egaf--scene-patch-batch
@@ -741,7 +751,7 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
 (defun egaf-layout-rect (app id)
   "Return resolved screen rect `(X Y W H)' for node ID in APP, or nil."
   (when (and (egaf-app-p app)
-             (null egaf--active-peer)
+             (null (egaf--app-active-peer app))
              (gethash app egaf--primary-commit-timers))
     (egaf--cancel-primary-commit-timer app)
     (egaf--commit-primary-concrete app))
@@ -836,12 +846,13 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
   (when lbox
     (let* ((node (egaf-lbox-node lbox))
            (props (egaf-node-props node)))
-      (when (and (not (plist-get props :disabled))
-                 (or (plist-get props :focusable)
-                     (eq (egaf-node-type node) 'editable)))
-        (push (or (egaf-lbox-id lbox) (egaf-lbox-key lbox)) (car acc))))
-    (dolist (ch (egaf-lbox-children lbox))
-      (egaf--collect-focusable ch acc))))
+      (unless (eq (plist-get props :pointer-events) 'none)
+        (when (and (not (plist-get props :disabled))
+                   (or (plist-get props :focusable)
+                       (eq (egaf-node-type node) 'editable)))
+          (push (or (egaf-lbox-id lbox) (egaf-lbox-key lbox)) (car acc)))
+        (dolist (ch (egaf-lbox-children lbox))
+          (egaf--collect-focusable ch acc))))))
 
 (defun egaf--find-lbox-by-key (lbox key)
   "Find `egaf-lbox' with exact path KEY in LBOX tree."
@@ -900,42 +911,44 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
     (cl-labels
         ((walk (lb)
            (when lb
-             (let ((node (egaf-lbox-node lb)))
-               (when (eq (egaf-node-type node) 'editable)
-                 (let* ((ident (egaf--editable-ident lb))
-                        (props (egaf-node-props node))
-                        (ext (egaf--editable-external-value props))
-                        (cur (gethash ident emap))
-                        (is-foc (and fid (or (equal ident fid)
-                                             (equal (egaf-lbox-key lb) fid))))
-                        (txt (if (and cur is-foc (equal (plist-get cur :last-ext) ext))
-                                 (plist-get cur :text)
-                               ext))
-                        (len (length txt))
-                        (caret (min len (max 0 (or (and cur (plist-get cur :caret)) len))))
-                        (mark (and cur is-foc (plist-get cur :mark)
-                                   (min len (max 0 (plist-get cur :mark))))))
-                   (puthash ident t seen)
-                   (puthash ident
-                            (list :id ident
-                                  :key (egaf-lbox-key lb)
-                                  :text txt
-                                  :last-ext ext
-                                  :caret caret
-                                  :mark mark
-                                  :preedit (and cur is-foc (plist-get cur :preedit))
-                                  :preedit-caret (and cur is-foc (plist-get cur :preedit-caret))
-                                  :undo (and cur (plist-get cur :undo))
-                                  :focused is-foc
-                                  :node node
-                                  :lbox lb)
-                            emap)
-                   ;; Also alias by lbox key so scene lookup by key succeeds.
-                   (unless (equal ident (egaf-lbox-key lb))
-                     (puthash (egaf-lbox-key lb) (gethash ident emap) emap)
-                     (puthash (egaf-lbox-key lb) t seen)))))
-             (dolist (ch (egaf-lbox-children lb))
-               (walk ch)))))
+             (let* ((node (egaf-lbox-node lb))
+                    (nprops (egaf-node-props node)))
+               (unless (eq (plist-get nprops :pointer-events) 'none)
+                 (when (eq (egaf-node-type node) 'editable)
+                   (let* ((ident (egaf--editable-ident lb))
+                          (props nprops)
+                          (ext (egaf--editable-external-value props))
+                          (cur (gethash ident emap))
+                          (is-foc (and fid (or (equal ident fid)
+                                               (equal (egaf-lbox-key lb) fid))))
+                          (txt (if (and cur is-foc (equal (plist-get cur :last-ext) ext))
+                                   (plist-get cur :text)
+                                 ext))
+                          (len (length txt))
+                          (caret (min len (max 0 (or (and cur (plist-get cur :caret)) len))))
+                          (mark (and cur is-foc (plist-get cur :mark)
+                                     (min len (max 0 (plist-get cur :mark))))))
+                     (puthash ident t seen)
+                     (puthash ident
+                              (list :id ident
+                                    :key (egaf-lbox-key lb)
+                                    :text txt
+                                    :last-ext ext
+                                    :caret caret
+                                    :mark mark
+                                    :preedit (and cur is-foc (plist-get cur :preedit))
+                                    :preedit-caret (and cur is-foc (plist-get cur :preedit-caret))
+                                    :undo (and cur (plist-get cur :undo))
+                                    :focused is-foc
+                                    :node node
+                                    :lbox lb)
+                              emap)
+                     ;; Also alias by lbox key so scene lookup by key succeeds.
+                     (unless (equal ident (egaf-lbox-key lb))
+                       (puthash (egaf-lbox-key lb) (gethash ident emap) emap)
+                       (puthash (egaf-lbox-key lb) t seen))))
+                 (dolist (ch (egaf-lbox-children lb))
+                   (walk ch)))))))
       (walk lbox))
     (let ((stale nil))
       (maphash (lambda (k _v) (unless (gethash k seen) (push k stale))) emap)
@@ -3452,6 +3465,37 @@ dialogs reuse their exact `eq' vnode across frames."
         (not (null (funcall (egaf-app-on-escape a) a))))
        (t nil)))))
 
+(defun egaf--sync-focus-trap (app lbox)
+  "Update focus order, modal focus-trap lifecycle, and prune dead focus on APP."
+  (let* ((trap (egaf--find-top-focus-trap lbox))
+         (was-trap (egaf-app-focus-trap-active app))
+         (foc-acc (list nil)))
+    (egaf--collect-focusable (or trap lbox) foc-acc)
+    (let ((order (nreverse (car foc-acc))))
+      (setf (egaf-app-focus-order app) order
+            (egaf-app-focus-trap-active app) (and trap t))
+      (cond
+       ((and trap (not was-trap))
+        (let ((cur (egaf-app-focused-id app)))
+          (setf (egaf-app-pre-trap-focus app)
+                (and cur (not (member cur order)) cur))
+          (when (and order (not (member cur order)))
+            (let ((first-ed (cl-find-if
+                             (lambda (fid)
+                               (gethash fid (egaf-app-editable-map app)))
+                             order)))
+              (setf (egaf-app-focused-id app) (or first-ed (car order))
+                    (egaf-app-focus-visible app) nil)))))
+       ((and (not trap) was-trap)
+        (let ((prev (egaf-app-pre-trap-focus app)))
+          (setf (egaf-app-focused-id app) (and prev (member prev order) prev)
+                (egaf-app-pre-trap-focus app) nil
+                (egaf-app-focus-visible app) nil)))
+       ((and (egaf-app-focused-id app)
+             (not (member (egaf-app-focused-id app) order)))
+        (setf (egaf-app-focused-id app) nil
+              (egaf-app-focus-visible app) nil))))))
+
 (defun egaf--commit-primary-concrete (app)
   "Lay out and commit APP's `concrete-tree' onto its primary host canvas."
   (when (and (egaf-live-p app)
@@ -3512,27 +3556,7 @@ dialogs reuse their exact `eq' vnode across frames."
                          (not (null (egaf--find-lbox-by-key lbox tkey)))))))
             (unless still-valid
               (egaf--clear-tooltip app t))))
-        (let* ((trap (egaf--find-top-focus-trap lbox))
-               (was-trap (egaf-app-focus-trap-active app))
-               (foc-acc (list nil)))
-          (egaf--collect-focusable (or trap lbox) foc-acc)
-          (let ((order (nreverse (car foc-acc))))
-            (setf (egaf-app-focus-order app) order
-                  (egaf-app-focus-trap-active app) (and trap t))
-            (cond
-             ((and trap (not was-trap))
-              (setf (egaf-app-pre-trap-focus app) (egaf-app-focused-id app))
-              (when (and order (not (member (egaf-app-focused-id app) order)))
-                (let ((first-ed (cl-find-if
-                                 (lambda (fid)
-                                   (gethash fid (egaf-app-editable-map app)))
-                                 order)))
-                  (setf (egaf-app-focused-id app) (or first-ed (car order))
-                        (egaf-app-focus-visible app) nil))))
-             ((and (not trap) was-trap)
-              (when-let* ((prev (egaf-app-pre-trap-focus app)))
-                (setf (egaf-app-focused-id app) prev
-                      (egaf-app-pre-trap-focus app) nil))))))
+        (egaf--sync-focus-trap app lbox)
         (egaf--sync-emulation-keymaps app)
         (egaf--scene-flush
          (egaf-app-scene app) cv lbox (plist-get style :bg)
@@ -3635,31 +3659,32 @@ dialogs reuse their exact `eq' vnode across frames."
 (defun egaf--schedule-recommit (app)
   "Schedule a frame-coalesced scene recommit on APP (synchronous in batch/ERT)."
   (when (egaf-live-p app)
-    (if (or noninteractive
-            (not (display-graphic-p))
-            egaf--sync-peer-input-p
-            (and egaf--active-peer (egaf--peer-view-external egaf--active-peer)))
-        (egaf--recommit-scene app)
-      (let ((target-peer egaf--active-peer))
-        (unless (timerp (egaf-app-recommit-timer app))
-          (setf (egaf-app-recommit-timer app)
-                (run-at-time
-                 0.010 nil
-                 (lambda ()
-                   (cond
-                    (target-peer
-                     (setf (egaf--peer-view-recommit-timer target-peer) nil)
-                     (when (and (egaf-live-p app)
-                                (memq target-peer (egaf-app-peers app))
-                                (egfx-live-p (egaf--peer-view-canvas target-peer)))
-                       (egaf--call-with-peer-view
-                        app target-peer
-                        (lambda () (egaf--recommit-scene app)))))
-                    (t
-                     (when (egaf-app-p app)
-                       (setf (egaf-app-recommit-timer app) nil))
-                     (when (egaf-live-p app)
-                       (egaf--recommit-scene app))))))))))))
+    (let ((own-peer (egaf--app-active-peer app)))
+      (if (or noninteractive
+              (not (display-graphic-p))
+              egaf--sync-peer-input-p
+              (and own-peer (egaf--peer-view-external own-peer)))
+          (egaf--recommit-scene app)
+        (let ((target-peer own-peer))
+          (unless (timerp (egaf-app-recommit-timer app))
+            (setf (egaf-app-recommit-timer app)
+                  (run-at-time
+                   0.010 nil
+                   (lambda ()
+                     (cond
+                      (target-peer
+                       (setf (egaf--peer-view-recommit-timer target-peer) nil)
+                       (when (and (egaf-live-p app)
+                                  (memq target-peer (egaf-app-peers app))
+                                  (egfx-live-p (egaf--peer-view-canvas target-peer)))
+                         (egaf--call-with-peer-view
+                          app target-peer
+                          (lambda () (egaf--recommit-scene app)))))
+                      (t
+                       (when (egaf-app-p app)
+                         (setf (egaf-app-recommit-timer app) nil))
+                       (when (egaf-live-p app)
+                         (egaf--recommit-scene app)))))))))))))
 
 (defun egaf--app-frame (app)
   "Return host parent Emacs frame for EGAF APP."
@@ -3822,7 +3847,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
            (plist-get st :bg)
            (egaf--scene-state-for app st))
           (egaf--sync-ime-cursor-spot app))
-        (unless egaf--active-peer
+        (unless (egaf--app-active-peer app)
           (dolist (peer (egaf-app-peers app))
             (when (and (egfx-live-p (egaf--peer-view-canvas peer))
                        (egaf--peer-view-lbox peer))
@@ -3912,7 +3937,7 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                                 :scroll-offsets (egaf-app-scroll-offsets app))))
         (when lbox
           (setf (egaf-app-lbox app) lbox)
-          (unless egaf--active-peer
+          (unless (egaf--app-active-peer app)
             (egaf--sync-editables app lbox))
           (egaf--recommit-scene app))))))
 
@@ -4353,7 +4378,9 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
   (when (egaf-live-p app)
     (setf (egaf-app-root-dirty app) t)
     (when (egaf--app-has-views-p app)
-      (egaf--flush-app app))))
+      (if (egaf--app-active-peer app)
+          (setf (egaf-app-dirty app) t)
+        (egaf--flush-app app)))))
 
 ;;;; Emacs Hybrid Minibuffer Input (Optional Fallback) & Base Mode
 
@@ -4989,9 +5016,9 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
       (unwind-protect
           (funcall fn)
         (egaf--swap-peer-slots app peer)))
-    (when (and (null egaf--active-peer)
+    (when (and (null (egaf--app-active-peer app))
                (egaf-live-p app)
-               (egaf-app-dirty app))
+               (or (egaf-app-dirty app) (egaf-app-root-dirty app)))
       (egaf--schedule-app-flush app))))
 
 (defun egaf--peer-for-canvas (app cv)
@@ -5195,27 +5222,7 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
                   (egaf-app-concrete-tree app) concrete)
             (egaf--sync-ensure-visible app lbox)
             (egaf--sync-editables app lbox)
-            (let* ((trap (egaf--find-top-focus-trap lbox))
-                   (was-trap (egaf-app-focus-trap-active app))
-                   (foc-acc (list nil)))
-              (egaf--collect-focusable (or trap lbox) foc-acc)
-              (let ((order (nreverse (car foc-acc))))
-                (setf (egaf-app-focus-order app) order
-                      (egaf-app-focus-trap-active app) (and trap t))
-                (cond
-                 ((and trap (not was-trap))
-                  (setf (egaf-app-pre-trap-focus app) (egaf-app-focused-id app))
-                  (when (and order (not (member (egaf-app-focused-id app) order)))
-                    (let ((first-ed (cl-find-if
-                                     (lambda (fid)
-                                       (gethash fid (egaf-app-editable-map app)))
-                                     order)))
-                      (setf (egaf-app-focused-id app) (or first-ed (car order))
-                            (egaf-app-focus-visible app) nil))))
-                 ((and (not trap) was-trap)
-                  (when-let* ((prev (egaf-app-pre-trap-focus app)))
-                    (setf (egaf-app-focused-id app) prev
-                          (egaf-app-pre-trap-focus app) nil))))))
+            (egaf--sync-focus-trap app lbox)
             (egaf--sync-emulation-keymaps app))
           (when (or (egaf--peer-view-hovered-keys peer)
                     (and (numberp (egaf--peer-view-last-pointer-x peer))
@@ -5265,7 +5272,8 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
   (when (and (egaf-live-p app)
              (eq (plist-get ev :type) 'key-down))
     (let* ((kstr (plist-get ev :key))
-           (peer (egaf--peer-for-canvas app cv))
+           (peer (or (egaf--app-active-peer app)
+                     (egaf--peer-for-canvas app cv)))
            (ext-p (and peer (egaf--peer-view-external peer)))
            (ed-focused (egaf--focused-editable-entry app)))
       (when (and (stringp kstr) (not (string-empty-p kstr)))
@@ -5481,7 +5489,8 @@ WIDTH and HEIGHT are raw CSS viewport dimensions in pixels; logical `dp'
 dimensions are derived automatically from APP's resolved UI scale."
   (unless (and (egaf-app-p app) (egaf-live-p app))
     (user-error "Cannot attach remote peer to dead EGAF app: %S" app))
-  (let* ((buf (egaf-app-buffer app))
+  (let* ((had-views (egaf--app-has-views-p app))
+         (buf (egaf-app-buffer app))
          (min-dim (egaf--min-viewport-dim app))
          (raw-w (max min-dim (float (or width 1280.0))))
          (raw-h (max min-dim (float (or height 800.0))))
@@ -5516,6 +5525,8 @@ dimensions are derived automatically from APP's resolved UI scale."
     (if (or (egaf-app-headless app) (null (egaf-app-raw-tree app)))
         (egaf-refresh app)
       (egaf--flush-peer-view app peer))
+    (when (and (egaf-app-headless app) (not had-views))
+      (run-hook-with-args 'egaf-app-mount-hook app))
     (cons peer cv)))
 
 (defun egaf--detach-remote-peer (app peer)
@@ -5827,6 +5838,12 @@ RENDER is `(lambda (app style width height) -> egaf-node)'."
                :on-unmount on-unmount
                :on-gamepad on-gamepad
                :on-key on-key)))
+    (setf (egaf-app-motion app)
+          (egaf--motion-make
+           :canvas nil
+           :on-tick (lambda ()
+                      (when (egaf-live-p app)
+                        (egaf--recommit-scene app)))))
     (let ((p state))
       (while p
         (puthash (car p)

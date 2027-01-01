@@ -84,7 +84,7 @@
 
 (defun egaf-podcast-api-notify (app msg &optional variant duration)
   "Show a non-blocking toast MSG on APP."
-  (when (and app (egaf-live-p app) (not (egaf-headless-p app)))
+  (when (and app (egaf-has-view-p app))
     (egaf-ui-notify app msg
                     :variant (or variant 'info)
                     :duration (or duration 2.0)

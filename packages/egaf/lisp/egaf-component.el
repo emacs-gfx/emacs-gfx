@@ -216,6 +216,8 @@ calls `(funcall done DATA)' when finished."
                                    (not (car busy-cell))
                                    (or force
                                        (null app)
+                                       (and (fboundp 'egaf-has-view-p)
+                                            (egaf-has-view-p app))
                                        (let ((b (egaf-app-buffer app)))
                                          (and (buffer-live-p b)
                                               (get-buffer-window b t)))))
