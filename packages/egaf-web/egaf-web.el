@@ -7,7 +7,7 @@
 ;; Version: 0.1.0
 ;; URL: https://github.com/emacs-gfx/egaf-web
 ;; Keywords: convenience, tools, comm, multimedia, hypermedia, gui
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.38") (egaf "0.1.36"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.39") (egaf "0.1.37"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

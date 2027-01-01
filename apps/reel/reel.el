@@ -4,10 +4,10 @@
 
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.3.1
+;; Version: 0.3.2
 ;; URL: https://github.com/emacs-gfx/emacs-gfx
 ;; Keywords: multimedia, video, tools, gui, graphics
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.36") (egaf "0.1.34"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.39") (egaf "0.1.37"))
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
