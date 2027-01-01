@@ -166,7 +166,7 @@ make check
 
 ## 赞助支持
 
-Emacs GFX 与本仓库内的全部包均按 GPL-3.0-or-later 免费开源。如果 EGFX 对你的日常工作有帮助，欢迎前往 [支持 EGFX 长期维护](https://emacs-gfx.github.io/zh-cn/sponsor/) 页面扫码赞助（无论金额大小均展示在官网与 GitHub），公开致谢名单见 [赞助者页面](https://emacs-gfx.github.io/zh-cn/sponsors/)。
+Emacs GFX 与本仓库内的全部包均按 GPL-3.0-or-later 免费开源。如果 EGFX 对你的日常工作有帮助，欢迎前往 [支持 EGFX 长期维护](https://emacs-gfx.github.io/zh-cn/sponsor/) 页面扫码赞助（确认后展示在官网首页底部与 GitHub），公开致谢名单见 [赞助者页面](https://emacs-gfx.github.io/zh-cn/sponsors/)。
 
 <p align="center">
   <a href="https://emacs-gfx.github.io/zh-cn/sponsors/"><img src="https://cn.etaf.top/api/egfx-sponsor/sponsors.svg" alt="Emacs GFX Sponsors" width="840"></a>
