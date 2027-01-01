@@ -9,7 +9,7 @@ export function landing(language) {
       title: 'EGFX',
       fullName: 'Emacs Native Graphics & Application Ecosystem',
       gloss: 'GNU Emacs 原生图形引擎、应用框架与多机工作区',
-      headline: '给原版 Emacs 装上现代原生 GPU 管线',
+      headline: '在 Emacs 里构建\u200b原生图形应用',
       tagline:
         '零 OpenGL、零外部 UI 框架依赖、不改 Emacs 二进制。用纯 Emacs Lisp 写 120 FPS 原生桌面应用与持久终端，或零拷贝嵌入系统浏览器与游戏引擎。',
       description:
@@ -128,7 +128,7 @@ export function landing(language) {
     title: 'EGFX',
     fullName: 'Emacs Native Graphics & Application Ecosystem',
     gloss: '',
-    headline: 'Modern native GPU graphics inside stock Emacs',
+    headline: 'Build native graphical apps in Emacs',
     tagline:
       'Zero OpenGL, zero UI framework lock-in, zero Emacs patches. Build 120 FPS declarative GUI apps and persistent terminals in pure Emacs Lisp, or host native WebViews and game engines with zero pixel copies.',
     description:
