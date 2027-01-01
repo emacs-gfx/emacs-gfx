@@ -166,7 +166,11 @@ make check
 
 ## Sponsor
 
-Emacs GFX and every package in this monorepo are free software under GPL-3.0-or-later. If EGFX is useful to your daily workflow, consider [supporting ongoing development](https://emacs-gfx.github.io/sponsor/) and see everyone backing the project on the [Sponsors page](https://emacs-gfx.github.io/sponsors/).
+Emacs GFX and every package in this monorepo are free software under GPL-3.0-or-later. If EGFX is useful to your daily workflow, consider [supporting ongoing development](https://emacs-gfx.github.io/sponsor/) — every public supporter is featured on the [Sponsors page](https://emacs-gfx.github.io/sponsors/) and GitHub regardless of amount.
+
+<p align="center">
+  <a href="https://emacs-gfx.github.io/sponsors/"><img src="https://cn.etaf.top/api/egfx-sponsor/sponsors.svg" alt="Emacs GFX Sponsors" width="840"></a>
+</p>
 
 ## License
 
