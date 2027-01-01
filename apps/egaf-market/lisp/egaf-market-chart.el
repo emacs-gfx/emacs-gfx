@@ -650,6 +650,73 @@ or missing segments."
                   best-rel i))))
       best-rel)))
 
+(defun egaf-market-ui--prepare-visible-overlays
+    (eff-overlays bar-vec start-idx vis-n intra-p period prev-close bg-col)
+  "Align comparison EFF-OVERLAYS onto visible `[START-IDX .. START-IDX+VIS-N)'.
+On `1d' intraday, anchors both main stock and overlay to their respective
+`prev_close' (`昨收', `0.00%').  On `5d' and multi-bar K-lines, anchors both
+`anchor-main' and `base-ov' at the EXACT SAME first matched visible bar
+`anchor-i' (`anchor-day'), eliminating vertical jumps when zooming beyond an
+overlay's listing date or across market holidays."
+  (when (and (consp eff-overlays) (> vis-n 2))
+    (let* ((is-1d (and intra-p (equal period "1d")))
+           (ref-1d (and is-1d
+                        (if (and (numberp prev-close) (> prev-close 0))
+                            (float prev-close)
+                          (float (or (plist-get (aref bar-vec start-idx) :open)
+                                     (plist-get (aref bar-vec start-idx) :close)
+                                     0.0)))))
+           (prepared nil))
+      (dolist (ov eff-overlays)
+        (let ((obars (plist-get ov :bars)))
+          (when (consp obars)
+            (let ((ov-ht (make-hash-table :test #'equal))
+                  (anchor-i nil)
+                  (anchor-day nil)
+                  (anchor-main nil)
+                  (base-ov nil)
+                  (ov-prev (plist-get ov :prev-close))
+                  (pts nil)
+                  (last-ov-pct nil))
+              (dolist (ob obars)
+                (when-let* ((od (plist-get ob :day))
+                            (oc (plist-get ob :close)))
+                  (when (and (numberp oc) (> oc 0))
+                    (puthash od (float oc) ov-ht))))
+              (dotimes (i vis-n)
+                (let* ((b (aref bar-vec (+ start-idx i)))
+                       (bd (plist-get b :day))
+                       (mc (plist-get b :close))
+                       (ov-c (and bd (gethash bd ov-ht))))
+                  (when (and (numberp ov-c) (> ov-c 0)
+                             (or is-1d (and (numberp mc) (> mc 0))))
+                    (unless base-ov
+                      (setq anchor-i i
+                            anchor-day bd
+                            anchor-main (if is-1d ref-1d (float mc))
+                            base-ov (if (and is-1d (numberp ov-prev) (> ov-prev 0))
+                                        (float ov-prev)
+                                      (float ov-c))))
+                    (when (and (numberp anchor-main) (> anchor-main 0.0)
+                               (numberp base-ov) (> base-ov 0.0))
+                      (let* ((ov-pct (/ (- (float ov-c) base-ov) base-ov))
+                             (mpx (* anchor-main (+ 1.0 ov-pct))))
+                        (when (> mpx 0.0)
+                          (setq last-ov-pct (* 100.0 ov-pct))
+                          (push (list i b mpx (* 100.0 ov-pct)) pts)))))))
+              (when (>= (length pts) 2)
+                (push (list :label (or (plist-get ov :label) "对比")
+                            :color (egaf-color-legible
+                                    (or (plist-get ov :color) "#22d3ee") bg-col 3.8)
+                            :anchor-i anchor-i
+                            :anchor-day anchor-day
+                            :anchor-main anchor-main
+                            :base-ov base-ov
+                            :last-pct last-ov-pct
+                            :samples (nreverse pts))
+                      prepared))))))
+      (nreverse prepared))))
+
 (defun egaf-market-ui--decollide-overlay-labels (labels min-y max-y min-gap)
   "De-collide right-edge overlay LABELS vertically inside `[MIN-Y, MAX-Y]'."
   (if (<= (length labels) 1)
@@ -857,105 +924,119 @@ or missing segments."
                      (when-let* ((mv (plist-get b mk)))
                        (when (> mv 0.0)
                          (setq p-max (max p-max mv) p-min (min p-min mv))))))))
-             (when (and (consp eff-overlays) (> vis-n 2))
-               (let ((b-main (if (and intra-p (numberp prev-close) (> prev-close 0))
-                                 (float prev-close)
-                               (float (or (plist-get (aref bar-vec start-idx) :close) 0.0)))))
-                 (when (> b-main 0.0)
-                   (dolist (ov eff-overlays)
-                     (let ((obars (plist-get ov :bars)))
-                       (when (consp obars)
-                         (let ((ov-ht (make-hash-table :test #'equal))
-                               (b-ov nil))
-                           (dolist (ob obars)
-                             (when (plist-get ob :day)
-                               (puthash (plist-get ob :day) (plist-get ob :close) ov-ht)))
-                           (dotimes (i vis-n)
-                             (let* ((b (aref bar-vec (+ start-idx i)))
-                                    (ov-c (gethash (plist-get b :day) ov-ht)))
-                               (when (and (numberp ov-c) (> ov-c 0))
-                                 (unless b-ov (setq b-ov (float ov-c)))
-                                 (let ((mpx (* b-main (+ 1.0 (/ (- (float ov-c) b-ov) b-ov)))))
-                                   (when (> mpx 0.0)
-                                     (setq p-max (max p-max mpx)
-                                           p-min (min p-min mpx))))))))))))))
-             (when (>= p-min p-max)
-               (setq p-min 0.0 p-max 1.0 raw-lo 0.0 raw-hi 1.0))
-             (let* ((p-min-data p-min)
-                    (p-max-data p-max))
-               (setq v-max (* v-max 1.12))
-               (when (and intra-p (numberp prev-close) (> prev-close 0))
-                 (let ((dev (max (* prev-close 0.004)
-                                 (abs (- p-max prev-close))
-                                 (abs (- prev-close p-min)))))
-                   (setq p-max (+ prev-close (* dev 1.08))
-                         p-min (max 0.0 (- prev-close (* dev 1.08))))))
-               (let* ((span (max 1e-4 (- p-max p-min)))
-                      (top-hr (if (consp eff-overlays) 0.14 0.06))
-                      (y-hi (if intra-p p-max (+ p-max (* span top-hr))))
-                      (y-lo (if intra-p p-min (max 0.0 (- p-min (* span 0.06)))))
-                      (y-span (max 1e-4 (- y-hi y-lo)))
-                      (price-to-y (lambda (p)
-                                    (+ top-pad (* price-h (- 1.0 (/ (- (float p) y-lo) y-span))))))
-                      (step (/ plot-w (float (max 1 slot-n))))
-                      (body-w (max 1.4 (min 13.0 (* step 0.70))))
-                      (grid-col (egaf-style-get st :border-subtle))
-                      (border-col (egaf-style-get st :border))
-                      (muted-col (egaf-style-get st :text-muted))
-                      (ref-px (if (and (numberp prev-close) (> prev-close 0))
-                                  (float prev-close)
-                                (float (or (plist-get (aref bar-vec start-idx) :open) 0.0))))
-                      (last-b (aref bar-vec (1- end-idx)))
-                      (last-c (float (or (plist-get last-b :close) ref-px)))
-                      (dec (egaf-market-ui--price-decimals
-                            (or (and (> ref-px 0.0) ref-px) last-c) decimals))
-                      (intra-up-p (>= last-c ref-px))
-                      (geom (list :w w :h h :axis-w axis-w :plot-w plot-w
-                                  :top-pad top-pad :bot-axis-h bot-axis-h
-                                  :sep-y sep-y :sub-top sub-top :sub-h sub-h :price-h price-h
-                                  :y-lo y-lo :y-hi y-hi :y-span y-span
-                                  :p-min-data p-min-data :p-max-data p-max-data
-                                  :raw-lo raw-lo :raw-hi raw-hi :hi-i hi-i :lo-i lo-i
-                                  :v-max v-max :step step :body-w body-w :slot-n slot-n
-                                  :intra-1d-kind intra-1d-kind
-                                  :intra-up-p intra-up-p :dec dec
-                                  :sub-panes sub-panes
-                                  :start start-idx :end end-idx :count vis-n
-                                  :total total :offset eff-off :max-offset max-off)))
-                 ;; 2. Gridlines & Right Price Gutter (+ Left Symmetrical %Chg Axis on Intraday)
-                 (push (list :line :x1 plot-w :y1 0.0 :x2 plot-w :y2 h
-                             :stroke border-col :line-width 1.0)
-                       cmds)
-                 (push (list :line :x1 0.0 :y1 sep-y :x2 w :y2 sep-y
-                             :stroke border-col :line-width 1.0)
-                       cmds)
-                 (dotimes (gi 5)
-                   (let* ((frac (/ (float gi) 4.0))
-                          (gy (+ top-pad (* price-h frac)))
-                          (gp (- y-hi (* y-span frac))))
-                     (push (list :line :x1 0.0 :y1 gy :x2 plot-w :y2 gy
-                                 :stroke grid-col :line-width 1.0)
-                           cmds)
-                     (push (list :text :x (- w 4.0) :y gy
-                                 :text (egaf-market-ui--fmt-price gp dec)
-                                 :size 9.5 :font nfont
-                                 :color (if (and intra-p (numberp prev-close) (> prev-close 0))
-                                            (cond ((> gp (+ prev-close 1e-4)) up-color)
-                                                  ((< gp (- prev-close 1e-4)) down-color)
-                                                  (t muted-col))
-                                          muted-col)
-                                 :align 'right :valign 'middle)
-                           cmds)
-                     (when (and intra-p (numberp prev-close) (> prev-close 0) (>= plot-w 340.0))
-                       (let* ((pct (* 100.0 (/ (- gp prev-close) prev-close)))
-                              (pcol (cond ((> pct 0.02) up-color)
-                                          ((< pct -0.02) down-color)
-                                          (t muted-col))))
-                         (push (list :text :x 5.0 :y (if (= gi 4) (- gy 6.0) (if (= gi 0) (+ gy 5.0) gy))
-                                     :text (egaf-market-ui--fmt-pct pct)
-                                     :size 9.0 :font nfont :color pcol
-                                     :align 'left :valign 'middle)
-                               cmds)))))
+             (let ((prep-overlays
+                    (egaf-market-ui--prepare-visible-overlays
+                     eff-overlays bar-vec start-idx vis-n
+                     intra-p period prev-close bg-col)))
+               (dolist (pov prep-overlays)
+                 (dolist (smp (plist-get pov :samples))
+                   (let ((mpx (nth 2 smp)))
+                     (setq p-max (max p-max mpx)
+                           p-min (min p-min mpx)))))
+               (when (>= p-min p-max)
+                 (setq p-min 0.0 p-max 1.0 raw-lo 0.0 raw-hi 1.0))
+               (let* ((p-min-data p-min)
+                      (p-max-data p-max))
+                 (setq v-max (* v-max 1.12))
+                 (when (and intra-p (numberp prev-close) (> prev-close 0))
+                   (let ((dev (max (* prev-close 0.004)
+                                   (abs (- p-max prev-close))
+                                   (abs (- prev-close p-min)))))
+                     (setq p-max (+ prev-close (* dev 1.08))
+                           p-min (max 0.0 (- prev-close (* dev 1.08))))))
+                 (let* ((span (max 1e-4 (- p-max p-min)))
+                        (top-hr (if (consp prep-overlays) 0.14 0.06))
+                        (y-hi (if intra-p p-max (+ p-max (* span top-hr))))
+                        (y-lo (if intra-p p-min (max 0.0 (- p-min (* span 0.06)))))
+                        (y-span (max 1e-4 (- y-hi y-lo)))
+                        (price-to-y (lambda (p)
+                                      (+ top-pad (* price-h (- 1.0 (/ (- (float p) y-lo) y-span))))))
+                        (step (/ plot-w (float (max 1 slot-n))))
+                        (body-w (max 1.4 (min 13.0 (* step 0.70))))
+                        (grid-col (egaf-style-get st :border-subtle))
+                        (border-col (egaf-style-get st :border))
+                        (muted-col (egaf-style-get st :text-muted))
+                        (ref-px (if (and (numberp prev-close) (> prev-close 0))
+                                    (float prev-close)
+                                  (float (or (plist-get (aref bar-vec start-idx) :open) 0.0))))
+                        (last-b (aref bar-vec (1- end-idx)))
+                        (last-c (float (or (plist-get last-b :close) ref-px)))
+                        (ov-ref-main (and (not intra-p)
+                                          (consp prep-overlays)
+                                          (plist-get (car prep-overlays) :anchor-main)))
+                        (dec (egaf-market-ui--price-decimals
+                              (or (and (> ref-px 0.0) ref-px) last-c) decimals))
+                        (intra-up-p (>= last-c ref-px))
+                        (geom (list :w w :h h :axis-w axis-w :plot-w plot-w
+                                    :top-pad top-pad :bot-axis-h bot-axis-h
+                                    :sep-y sep-y :sub-top sub-top :sub-h sub-h :price-h price-h
+                                    :y-lo y-lo :y-hi y-hi :y-span y-span
+                                    :p-min-data p-min-data :p-max-data p-max-data
+                                    :raw-lo raw-lo :raw-hi raw-hi :hi-i hi-i :lo-i lo-i
+                                    :v-max v-max :step step :body-w body-w :slot-n slot-n
+                                    :intra-1d-kind intra-1d-kind
+                                    :intra-up-p intra-up-p :dec dec
+                                    :sub-panes sub-panes
+                                    :start start-idx :end end-idx :count vis-n
+                                    :total total :offset eff-off :max-offset max-off)))
+                   ;; 2. Gridlines & Right Price Gutter (+ Left `%Chg' Axis on Intraday OR `+对比' K-Lines)
+                   (push (list :line :x1 plot-w :y1 0.0 :x2 plot-w :y2 h
+                               :stroke border-col :line-width 1.0)
+                         cmds)
+                   (push (list :line :x1 0.0 :y1 sep-y :x2 w :y2 sep-y
+                               :stroke border-col :line-width 1.0)
+                         cmds)
+                   (dotimes (gi 5)
+                     (let* ((frac (/ (float gi) 4.0))
+                            (gy (+ top-pad (* price-h frac)))
+                            (gp (- y-hi (* y-span frac)))
+                            (kline-ov-pct
+                             (and (not intra-p)
+                                  (numberp ov-ref-main) (> ov-ref-main 0.0)
+                                  (* 100.0 (/ (- gp ov-ref-main) ov-ref-main))))
+                            (py (if kline-ov-pct
+                                    (cond ((= gi 0) (+ gy 1.0))
+                                          ((= gi 4) (- gy 11.5))
+                                          (t        (- gy 4.5)))
+                                  gy)))
+                       (push (list :line :x1 0.0 :y1 gy :x2 plot-w :y2 gy
+                                   :stroke grid-col :line-width 1.0)
+                             cmds)
+                       (push (list :text :x (- w 4.0) :y py
+                                   :text (egaf-market-ui--fmt-price gp dec)
+                                   :size (if kline-ov-pct 9.1 9.5) :font nfont
+                                   :color (if (and intra-p (numberp prev-close) (> prev-close 0))
+                                              (cond ((> gp (+ prev-close 1e-4)) up-color)
+                                                    ((< gp (- prev-close 1e-4)) down-color)
+                                                    (t muted-col))
+                                            muted-col)
+                                   :align 'right :valign 'middle)
+                             cmds)
+                       ;; On K-lines with `+对比', stack cumulative `%` right underneath
+                       ;; each price tick inside the dedicated right axis gutter so zero
+                       ;; text ever collides with leftmost candles or high/low callouts.
+                       (when kline-ov-pct
+                         (let ((pcol (cond ((> kline-ov-pct 0.02) up-color)
+                                           ((< kline-ov-pct -0.02) down-color)
+                                           (t muted-col)))
+                               (pcy (cond ((= gi 0) (+ gy 11.0))
+                                          ((= gi 4) (- gy 1.5))
+                                          (t        (+ gy 5.5)))))
+                           (push (list :text :x (- w 4.0) :y pcy
+                                       :text (egaf-market-ui--fmt-pct kline-ov-pct)
+                                       :size 8.4 :font nfont :color pcol
+                                       :align 'right :valign 'middle)
+                                 cmds)))
+                       (when (and intra-p (numberp prev-close) (> prev-close 0) (>= plot-w 340.0))
+                         (let* ((pct (* 100.0 (/ (- gp prev-close) prev-close)))
+                                (pcol (cond ((> pct 0.02) up-color)
+                                            ((< pct -0.02) down-color)
+                                            (t muted-col))))
+                           (push (list :text :x 5.0 :y (if (= gi 4) (- gy 6.0) (if (= gi 0) (+ gy 5.0) gy))
+                                       :text (egaf-market-ui--fmt-pct pct)
+                                       :size 9.0 :font nfont :color pcol
+                                       :align 'left :valign 'middle)
+                                 cmds)))))
                  ;; 3. Main Series: Dual-Axis Intraday (`分时'/`5日') OR Candlesticks + Overlays
                  (if intra-p
                      (let* ((p-pts nil)
@@ -1098,59 +1179,49 @@ or missing segments."
                          (push (list :polyline :points p-pts :stroke lcol :line-width 1.65)
                                cmds))
                        ;; Multi-series intraday relative `%` overlay curves (`+对比' on `分时' / `5日')
-                       (when (and (consp eff-overlays) (> draw-n 2) (> ref-px 0.0))
+                       (when (consp prep-overlays)
                          (let ((end-labels nil)
-                               (legend-x 42.0))
-                           (dolist (ov eff-overlays)
-                             (let ((obars (plist-get ov :bars))
-                                   (oname (or (plist-get ov :label) "对比"))
-                                   (ov-col (egaf-color-legible
-                                            (or (plist-get ov :color) "#22d3ee") bg-col 3.8)))
-                               (when (consp obars)
-                                 (let ((ov-by-day (make-hash-table :test #'equal))
-                                       (base-ov nil)
-                                       (ov-pts nil)
-                                       (last-ov-pct nil))
-                                   (dolist (ob obars)
-                                     (when (plist-get ob :day)
-                                       (puthash (plist-get ob :day) (plist-get ob :close) ov-by-day)))
-                                   (dotimes (i draw-n)
-                                     (let* ((b (aref bar-vec (+ start-idx i)))
-                                            (ov-c (gethash (plist-get b :day) ov-by-day)))
-                                       (when (and (numberp ov-c) (> ov-c 0))
-                                         (unless base-ov (setq base-ov (float ov-c)))
-                                         (let* ((ov-pct (/ (- (float ov-c) base-ov) base-ov))
-                                                (mapped-px (* ref-px (+ 1.0 ov-pct)))
-                                                (slot-i (egaf-market-ui--intraday-1d-slot b intra-1d-kind i))
-                                                (cx (+ (* slot-i step) (* 0.5 step)))
-                                                (oy (min (- sep-y 4.0)
-                                                         (max (+ top-pad 4.0)
-                                                              (funcall price-to-y mapped-px)))))
-                                           (setq last-ov-pct (* 100.0 ov-pct))
-                                           (push (list cx oy) ov-pts)))))
-                                   (when (>= (length ov-pts) 2)
-                                     (let* ((last-pt (car ov-pts))
-                                            (ltxt (format "%s %s"
-                                                          oname
-                                                          (egaf-market-ui--fmt-pct last-ov-pct))))
-                                       (push (list :polyline :points (nreverse ov-pts)
-                                                   :stroke ov-col :line-width 1.45)
-                                             cmds)
-                                       (push (list (min (- plot-w 6.0) (+ (car last-pt) 4.0))
-                                                   (- (cadr last-pt) 6.0)
-                                                   ltxt ov-col)
-                                             end-labels)
-                                       (when (< (+ legend-x 90.0) (- plot-w 20.0))
-                                         (push (list :rect :x legend-x :y (+ top-pad 3.5)
-                                                     :w 7.0 :h 2.5 :radius 1.0 :fill ov-col)
-                                               cmds)
-                                         (push (list :text :x (+ legend-x 10.0) :y (+ top-pad 5.0)
-                                                     :text ltxt :size 9.2 :font nfont
-                                                     :weight 'bold :color ov-col
-                                                     :align 'left :valign 'middle)
-                                               cmds)
-                                         (setq legend-x (+ legend-x 22.0
-                                                           (* 6.2 (string-width ltxt)))))))))))
+                               (legend-x 52.0))
+                           (dolist (pov prep-overlays)
+                             (let* ((oname (plist-get pov :label))
+                                    (ov-col (plist-get pov :color))
+                                    (last-ov-pct (plist-get pov :last-pct))
+                                    (ov-pts
+                                     (mapcar
+                                      (lambda (smp)
+                                        (let* ((i (nth 0 smp))
+                                               (b (nth 1 smp))
+                                               (mpx (nth 2 smp))
+                                               (slot-i (egaf-market-ui--intraday-1d-slot b intra-1d-kind i))
+                                               (cx (+ (* slot-i step) (* 0.5 step)))
+                                               (oy (min (- sep-y 4.0)
+                                                        (max (+ top-pad 4.0)
+                                                             (funcall price-to-y mpx)))))
+                                          (list cx oy)))
+                                      (plist-get pov :samples))))
+                               (when (>= (length ov-pts) 2)
+                                 (let* ((last-pt (car (last ov-pts)))
+                                        (ltxt (format "%s %s"
+                                                      oname
+                                                      (egaf-market-ui--fmt-pct last-ov-pct))))
+                                   (push (list :polyline :points ov-pts
+                                               :stroke ov-col :line-width 1.45)
+                                         cmds)
+                                   (push (list (min (- plot-w 6.0) (+ (car last-pt) 4.0))
+                                               (- (cadr last-pt) 6.0)
+                                               ltxt ov-col)
+                                         end-labels)
+                                   (when (< (+ legend-x 90.0) (- plot-w 20.0))
+                                     (push (list :rect :x legend-x :y (+ top-pad 3.5)
+                                                 :w 7.0 :h 2.5 :radius 1.0 :fill ov-col)
+                                           cmds)
+                                     (push (list :text :x (+ legend-x 10.0) :y (+ top-pad 5.0)
+                                                 :text ltxt :size 9.2 :font nfont
+                                                 :weight 'bold :color ov-col
+                                                 :align 'left :valign 'middle)
+                                           cmds)
+                                     (setq legend-x (+ legend-x 22.0
+                                                       (* 6.2 (string-width ltxt)))))))))
                            (dolist (lb (egaf-market-ui--decollide-overlay-labels
                                         (nreverse end-labels) (+ top-pad 11.0) (- sep-y 8.0) 12.5))
                              (push (list :text :x (nth 0 lb) :y (nth 1 lb)
@@ -1305,66 +1376,92 @@ or missing segments."
                                                            (if (> eff-off 0) 0.80 0.42)))
                              cmds)))
                    ;; 3b. Multi-Series Normalized `%` Relative Performance Overlays (`+对比')
-                   (when (and (consp eff-overlays) (> vis-n 2))
-                     (let ((base-main (float (or (plist-get (aref bar-vec start-idx) :close) 0.0)))
-                           (end-labels nil)
-                           (legend-x 8.0))
-                       (when (> base-main 0.0)
-                         (dolist (ov eff-overlays)
-                           (let ((obars (plist-get ov :bars))
-                                 (oname (or (plist-get ov :label) "对比"))
-                                 (ov-col (egaf-color-legible
-                                          (or (plist-get ov :color) "#22d3ee") bg-col 3.8)))
-                             (when (consp obars)
-                               (let ((ov-by-day (make-hash-table :test #'equal))
-                                     (base-ov nil)
-                                     (ov-pts nil)
-                                     (last-ov-pct nil))
-                                 (dolist (ob obars)
-                                   (when (plist-get ob :day)
-                                     (puthash (plist-get ob :day) (plist-get ob :close) ov-by-day)))
-                                 (dotimes (i vis-n)
-                                   (let* ((b (aref bar-vec (+ start-idx i)))
-                                          (ov-c (gethash (plist-get b :day) ov-by-day)))
-                                     (when (and (numberp ov-c) (> ov-c 0))
-                                       (unless base-ov (setq base-ov (float ov-c)))
-                                       (let* ((ov-pct (/ (- (float ov-c) base-ov) base-ov))
-                                              (mapped-px (* base-main (+ 1.0 ov-pct)))
-                                              (oy (min (- sep-y 4.0)
-                                                       (max (+ top-pad 4.0)
-                                                            (funcall price-to-y mapped-px)))))
-                                         (setq last-ov-pct (* 100.0 ov-pct))
-                                         (push (list (+ (* i step) (* 0.5 step)) oy) ov-pts)))))
-                                 (when (>= (length ov-pts) 2)
-                                   (let* ((last-pt (car ov-pts))
-                                          (ltxt (format "%s %s"
-                                                        oname
-                                                        (egaf-market-ui--fmt-pct last-ov-pct))))
-                                     (push (list :polyline :points (nreverse ov-pts)
-                                                 :stroke ov-col :line-width 1.45)
-                                           cmds)
-                                     (push (list (min (- plot-w 6.0) (+ (car last-pt) 4.0))
-                                                 (- (cadr last-pt) 6.0)
-                                                 ltxt ov-col)
-                                           end-labels)
-                                     (when (< (+ legend-x 90.0) (- plot-w 20.0))
-                                       (push (list :rect :x legend-x :y (+ top-pad 5.0)
-                                                   :w 7.0 :h 2.5 :radius 1.0 :fill ov-col)
-                                             cmds)
-                                       (push (list :text :x (+ legend-x 10.0) :y (+ top-pad 6.5)
-                                                   :text ltxt :size 9.2 :font nfont
-                                                   :weight 'bold :color ov-col
-                                                   :align 'left :valign 'middle)
-                                             cmds)
-                                       (setq legend-x (+ legend-x 22.0
-                                                         (* 6.2 (string-width ltxt)))))))))))
-                         (dolist (lb (egaf-market-ui--decollide-overlay-labels
-                                      (nreverse end-labels) (+ top-pad 16.0) (- sep-y 8.0) 12.5))
-                           (push (list :text :x (nth 0 lb) :y (nth 1 lb)
-                                       :text (nth 2 lb)
-                                       :size 9.3 :font nfont :weight 'bold :color (nth 3 lb)
-                                       :align 'right)
-                                 cmds)))))
+                   (when (consp prep-overlays)
+                     (let* ((first-pov (car prep-overlays))
+                            (anc-main (plist-get first-pov :anchor-main))
+                            (anc-day (or (plist-get first-pov :anchor-day) ""))
+                            (main-win-pct (and (numberp anc-main) (> anc-main 0.0)
+                                               (* 100.0 (/ (- last-c anc-main) anc-main))))
+                            (end-labels nil)
+                            (legend-x 8.0))
+                       ;; 0.00% window baseline across plot so relative out/under-performance is crystal clear
+                       (when (and (numberp anc-main) (>= anc-main y-lo) (<= anc-main y-hi))
+                         (let ((by0 (funcall price-to-y anc-main)))
+                           (push (list :line :x1 0.0 :y1 by0 :x2 plot-w :y2 by0
+                                       :stroke (egaf-color-alpha
+                                                (egaf-style-get st :text-secondary) 0.34)
+                                       :line-width 1.0)
+                                 cmds)))
+                       ;; Show baseline anchor date & main stock's own cumulative `%` change first
+                       (when (and (numberp main-win-pct) (< (+ legend-x 160.0) (- plot-w 20.0)))
+                         (let* ((base-lbl (format "起点 %s" anc-day))
+                                (mpct-str (egaf-market-ui--fmt-pct main-win-pct))
+                                (main-lbl (format "本股 %s" mpct-str))
+                                (mcol (cond ((> main-win-pct 0.02) up-color)
+                                            ((< main-win-pct -0.02) down-color)
+                                            (t muted-col)))
+                                (bw (+ 23.0 (* 5.55 (length anc-day))))
+                                (mw (+ 24.5 (* 5.75 (length mpct-str)))))
+                           (push (list :text :x legend-x :y (+ top-pad 6.5)
+                                       :text base-lbl :size 9.0 :font nfont
+                                       :color (egaf-style-get st :text-muted)
+                                       :align 'left :valign 'middle)
+                                 cmds)
+                           (push (list :text :x (+ legend-x bw 8.0) :y (+ top-pad 6.5)
+                                       :text main-lbl :size 9.2 :font nfont
+                                       :weight 'bold :color mcol
+                                       :align 'left :valign 'middle)
+                                 cmds)
+                           (setq legend-x (+ legend-x bw 8.0 mw 14.0))))
+                       (dolist (pov prep-overlays)
+                         (let* ((oname (plist-get pov :label))
+                                (ov-col (plist-get pov :color))
+                                (last-ov-pct (plist-get pov :last-pct))
+                                (ov-pts
+                                 (mapcar
+                                  (lambda (smp)
+                                    (let* ((i (nth 0 smp))
+                                           (mpx (nth 2 smp))
+                                           (oy (min (- sep-y 4.0)
+                                                    (max (+ top-pad 4.0)
+                                                         (funcall price-to-y mpx)))))
+                                      (list (+ (* i step) (* 0.5 step)) oy)))
+                                  (plist-get pov :samples))))
+                           (when (>= (length ov-pts) 2)
+                             (let* ((first-pt (car ov-pts))
+                                    (last-pt (car (last ov-pts)))
+                                    (ltxt (format "%s %s"
+                                                  oname
+                                                  (egaf-market-ui--fmt-pct last-ov-pct))))
+                               (push (list :polyline :points ov-pts
+                                           :stroke ov-col :line-width 1.45)
+                                     cmds)
+                               ;; Crisp 0.00% anchor point marking where overlay meets main K-line
+                               (push (list :circle :cx (car first-pt) :cy (cadr first-pt)
+                                           :r 2.6 :fill ov-col)
+                                     cmds)
+                               (push (list (min (- plot-w 6.0) (+ (car last-pt) 4.0))
+                                           (- (cadr last-pt) 6.0)
+                                           ltxt ov-col)
+                                     end-labels)
+                               (when (< (+ legend-x 90.0) (- plot-w 20.0))
+                                 (push (list :rect :x legend-x :y (+ top-pad 5.0)
+                                             :w 7.0 :h 2.5 :radius 1.0 :fill ov-col)
+                                       cmds)
+                                 (push (list :text :x (+ legend-x 10.0) :y (+ top-pad 6.5)
+                                             :text ltxt :size 9.2 :font nfont
+                                             :weight 'bold :color ov-col
+                                             :align 'left :valign 'middle)
+                                       cmds)
+                                 (setq legend-x (+ legend-x 22.0
+                                                   (* 6.2 (string-width ltxt)))))))))
+                       (dolist (lb (egaf-market-ui--decollide-overlay-labels
+                                    (nreverse end-labels) (+ top-pad 16.0) (- sep-y 8.0) 12.5))
+                         (push (list :text :x (nth 0 lb) :y (nth 1 lb)
+                                     :text (nth 2 lb)
+                                     :size 9.3 :font nfont :weight 'bold :color (nth 3 lb)
+                                     :align 'right)
+                               cmds))))
                    ;; 3c. Org Research Note Timeline Anchors (`◆') + Trade/Backtest `B/S' Markers + Events
                    (when (consp note-dates)
                      (let ((nset (make-hash-table :test #'equal))
@@ -1837,11 +1934,11 @@ or missing segments."
                             (push (list :polyline :points (nreverse v5) :stroke c1 :line-width 1.15) cmds))
                           (when (>= (length v10) 2)
                             (push (list :polyline :points (nreverse v10) :stroke c2 :line-width 1.15) cmds)))))))
-                 (let ((built (nreverse cmds)))
-                   (egaf-untracked
-                     (egaf-set-value geom-ref geom)
-                     (egaf-set-value cmd-cache (cons ckey (cons geom built))))
-                   built)))))))))))
+                   (let ((built (nreverse cmds)))
+                     (egaf-untracked
+                       (egaf-set-value geom-ref geom)
+                       (egaf-set-value cmd-cache (cons ckey (cons geom built))))
+                     built))))))))))))
 
 (egaf-defcomponent egaf-market-chart-live-tip (&key bar-vec-ref geom-ref tail-bar
                                                     mode prev-close main-ind sub-ind

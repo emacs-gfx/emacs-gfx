@@ -26,17 +26,15 @@
 
 (cl-defun egaf-ui-toolbar (&key left center right (height 44.0) (padding '(0 14))
                                 (breakpoint 760.0) key id style)
-  "Create a responsive 3-slot desktop toolbar (`left', `center', `right')."
+  "Create a responsive 3-slot desktop toolbar (`left', `center', `right').
+Uses symmetric W3C CSS Grid `(:minmax auto (:fr 1))' outer tracks so `center'
+stays pinned at the exact horizontal center across views regardless of whether
+`left' or `right' is empty, while yielding track space without clipping on
+narrower split windows."
   (let* ((st (egaf-ui--st style))
          (vw (float (or (car (egaf-use-viewport)) 1280.0)))
          (bp (and breakpoint (float breakpoint)))
-         (compact (and bp (< vw bp) (or left right)))
-         ;; Use intrinsic `(auto (:fr 1) auto)' tracks on medium viewports or when
-         ;; `left' is empty so an empty/short left slot never reserves a phantom
-         ;; `1fr' track equal to a wider right utility cluster.
-         (intrinsic-cols-p (or (null left)
-                               (null right)
-                               (< vw (max 1080.0 (+ (or bp 760.0) 320.0))))))
+         (compact (and bp (< vw bp) (or left right))))
     (if compact
         (egaf-vstack
          :key (or key 'egaf-toolbar) :id (or id 'egaf-toolbar)
@@ -60,20 +58,20 @@
              (egaf-hstack :key 'tb-r :wrap t :gap 6.0 :row-gap 4.0 :align 'center :justify 'end right))))
       (egaf-grid
        :key (or key 'egaf-toolbar) :id (or id 'egaf-toolbar)
-       :cols (if intrinsic-cols-p '(auto (:fr 1) auto) '((:fr 1) auto (:fr 1)))
+       :cols '((:minmax auto (:fr 1)) auto (:minmax auto (:fr 1)))
        :gap (if (< vw 860.0) 8.0 12.0)
        :width 'fill :height height
        :padding (if (< vw 860.0) '(0 8) padding)
        :bg (egaf-ui--tok st :surface)
        :border-bottom (list 1.0 (egaf-ui--tok st :border))
-       (egaf-hstack :key 'tb-l :width (unless intrinsic-cols-p 'fill) :height height
+       (egaf-hstack :key 'tb-l :height height
                     :gap (if (< vw 860.0) 5.0 8.0)
                     :align 'center :justify 'start :overflow 'hidden
          left)
-       (egaf-hstack :key 'tb-c :width (when intrinsic-cols-p 'fill) :height height
+       (egaf-hstack :key 'tb-c :height height
                     :gap 8.0 :align 'center :justify 'center
          center)
-       (egaf-hstack :key 'tb-r :width (unless intrinsic-cols-p 'fill) :height height
+       (egaf-hstack :key 'tb-r :height height
                     :gap (if (< vw 860.0) 5.0 8.0)
                     :align 'center :justify 'end :overflow 'hidden
          right)))))

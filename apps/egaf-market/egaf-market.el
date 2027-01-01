@@ -612,6 +612,7 @@
            :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
            :grid-klines (list init-kl nil nil nil)
            :overlays nil
+           :overlays-owner init-sym
            :overlays-by-symbol nil
            :overlay-symbol nil
            :overlay-label nil
@@ -632,6 +633,7 @@
            :chart-count-float (float (or (plist-get prefs :chart-count) 90))
            :last-interact-ts 0.0
            :selected-symbol init-sym
+           :committed-symbol init-sym
            :selected-pos-id "T101"
            :benchmarks init-bms
            :watchlist init-wl
@@ -1490,7 +1492,7 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
     (when (and (egaf-live-p main) (egaf-live-p sb) (not (eq main sb)))
       (egaf-batch
         (dolist (k '(:benchmarks :watchlist :watchlist-groups :pinned-top
-                     :selected-symbol :kline :kline-bars :live-quote
+                     :selected-symbol :committed-symbol :kline :kline-bars :live-quote
                      :breadth :radar-items :hotlist-rows :real-holdings
                      :portfolio :pinned-symbols :pinned-quotes
                      :float-layout :sidebar-layout :float-filter :scroll-wrap
@@ -1508,7 +1510,7 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
         (setq st (plist-put st :client (egaf-untracked (egaf-get main :client)))
               st (plist-put st :owns-client nil))
         (dolist (k '(:benchmarks :watchlist :watchlist-groups :pinned-top
-                     :selected-symbol :kline :kline-bars :live-quote
+                     :selected-symbol :committed-symbol :kline :kline-bars :live-quote
                      :breadth :radar-items :hotlist-rows :real-holdings
                      :portfolio :pinned-symbols :pinned-quotes
                      :float-layout :sidebar-layout :float-filter :scroll-wrap

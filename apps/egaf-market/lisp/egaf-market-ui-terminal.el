@@ -527,7 +527,7 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
            (t nil))))
     (egaf-ui-toolbar
      :id 'mkt-toolbar :height 42.0
-     :breakpoint (if left-items 660.0 580.0)
+     :breakpoint 660.0
      :left left-items
      :center
      (egaf-ui-segmented
@@ -4197,17 +4197,22 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
          (clayout (or (egaf-get app :chart-layout) '1x1))
          (cfg-periods (or (egaf-get app :chart-periods)
                           egaf-market-api-default-chart-periods))
-         (ovls (egaf-get app :overlays))
+         (ov-owner (egaf-get app :overlays-owner))
+         (ov-ok (or (null ov-owner) (equal ov-owner sym)))
+         (ovls (and ov-ok (egaf-get app :overlays)))
          (ovl-cnt (length ovls))
-         (ovl-sym (or (plist-get (car ovls) :symbol)
-                      (egaf-get app :overlay-symbol)))
-         (ovl-kl (or (plist-get (car ovls) :kline)
-                     (egaf-get app :overlay-kline)))
-         (ovl-nm (or (plist-get (car ovls) :label)
-                     (egaf-get app :overlay-label)
-                     (plist-get ovl-kl :name)
-                     (plist-get (plist-get ovl-kl :quote) :name)
-                     ovl-sym))
+         (ovl-sym (and ov-ok
+                       (or (plist-get (car ovls) :symbol)
+                           (egaf-get app :overlay-symbol))))
+         (ovl-kl (and ov-ok
+                      (or (plist-get (car ovls) :kline)
+                          (egaf-get app :overlay-kline))))
+         (ovl-nm (and ov-ok
+                      (or (plist-get (car ovls) :label)
+                          (egaf-get app :overlay-label)
+                          (plist-get ovl-kl :name)
+                          (plist-get (plist-get ovl-kl :quote) :name)
+                          ovl-sym)))
          (ovl-chip-lbl
           (cond ((>= ovl-cnt 2) (format "对比(%d):%s+%d ▾" ovl-cnt ovl-nm (1- ovl-cnt)))
                 ((or (= ovl-cnt 1) ovl-sym) (format "对比:%s ▾" ovl-nm))
@@ -4577,8 +4582,10 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
         (if (not (eq clayout '1x1))
             (egaf-market-ui--render-multi-chart-grid
              app st chart-w clayout main-ind sub-ind up-col dn-col)
-          (let* ((ovls (egaf-get app :overlays))
-                 (ovl-kl (egaf-get app :overlay-kline))
+          (let* ((ov-owner (egaf-get app :overlays-owner))
+                 (ov-ok (or (null ov-owner) (equal ov-owner sym)))
+                 (ovls (and ov-ok (egaf-get app :overlays)))
+                 (ovl-kl (and ov-ok (egaf-get app :overlay-kline)))
                  (chart-overlays
                   (delq nil
                         (mapcar (lambda (o)
@@ -4591,6 +4598,8 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                                                        (plist-get (plist-get okl :quote) :name)
                                                        (plist-get o :symbol))
                                             :color (plist-get o :color)
+                                            :prev-close (or (plist-get okl :prev_close)
+                                                            (plist-get (plist-get okl :quote) :prev_close))
                                             :bars obars))))
                                 ovls))))
             (egaf-market-kline-chart
@@ -4611,11 +4620,12 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
              :note-dates (and kl-sym-ok (plist-get raw-kl :note_dates))
              :trade-markers (egaf-market-ui--collect-symbol-trade-markers app sym)
              :overlays chart-overlays
-             :overlay-bars (plist-get ovl-kl :bars)
-             :overlay-name (or (egaf-get app :overlay-label)
-                               (plist-get ovl-kl :name)
-                               (plist-get (plist-get ovl-kl :quote) :name)
-                               (egaf-get app :overlay-symbol))
+             :overlay-bars (and ov-ok (plist-get ovl-kl :bars))
+             :overlay-name (and ov-ok
+                                (or (egaf-get app :overlay-label)
+                                    (plist-get ovl-kl :name)
+                                    (plist-get (plist-get ovl-kl :quote) :name)
+                                    (egaf-get app :overlay-symbol)))
              :ruler-a (egaf-get app :ruler-a)
              :ruler-b (egaf-get app :ruler-b)
              :bars (plist-get kl :bars)

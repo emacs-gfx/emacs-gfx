@@ -6341,7 +6341,54 @@ width (never crushing left labels/descriptions into narrow vertical columns) and
                            (push (cons (plist-get pr :text) (egaf-lbox-w lb)) crushed))))
                      (dolist (c (egaf-lbox-children lb)) (walk c)))))
               (walk (egaf-app-lbox app)))
-            (should (null crushed))))
+            (should (null crushed)))
+          ;; 3. Center slot X coordinate invariance across `:left' populated vs `:left nil'
+          ;;    at both `1280dp' desktop width and `718dp' split-window width!
+          (let ((buf2 (generate-new-buffer " *egaf-test-tb-center*"))
+                (app2 nil))
+            (unwind-protect
+                (progn
+                  (setq app2
+                        (egaf-mount
+                         :name 'egaf-test-tb-center
+                         :buffer buf2 :in 'detached :backend 'mock
+                         :width 1280 :height 240
+                         :state '(:show-left t)
+                         :render
+                         (lambda (a _st _vw _vh)
+                           (egaf-ui-toolbar
+                            :id 'inv-tb :height 42.0 :breakpoint 660.0
+                            :left (when (egaf-get a :show-left)
+                                    (list (egaf-ui-button "自选" :size 'xs)
+                                          (egaf-ui-button "盘口F5" :size 'xs)))
+                            :center (egaf-hstack :id 'inv-center :gap 6.0
+                                      (egaf-ui-button "看盘" :size 'xs)
+                                      (egaf-ui-button "选股" :size 'xs)
+                                      (egaf-ui-button "F9" :size 'xs)
+                                      (egaf-ui-button "板块" :size 'xs))
+                            :right (list (egaf-ui-button "预警" :size 'xs)
+                                         (egaf-ui-button "AI" :size 'xs)
+                                         (egaf-ui-button "浮窗" :size 'xs)
+                                         (egaf-ui-button "设置" :size 'xs)
+                                         (egaf-box :width 160.0 :height 26.0))))))
+                  (dolist (vw '(1280 718))
+                    (egfx-configure (egaf-canvas-of app2) :width vw :height 240)
+                    (egaf-set app2 :show-left t)
+                    (egaf-refresh app2)
+                    (should (null (egaf-layout-audit app2)))
+                    (let* ((r-with-left (egaf-layout-rect app2 'inv-center))
+                           (_ (progn
+                                (egaf-set app2 :show-left nil)
+                                (egaf-refresh app2)))
+                           (r-no-left (egaf-layout-rect app2 'inv-center)))
+                      (should r-with-left)
+                      (should r-no-left)
+                      (should (< (abs (- (nth 0 r-with-left) (nth 0 r-no-left))) 0.5))
+                      (when (= vw 1280)
+                        (let ((mid (+ (nth 0 r-no-left) (* 0.5 (nth 2 r-no-left)))))
+                          (should (< (abs (- mid 640.0)) 1.0)))))))
+              (when (and app2 (egaf-live-p app2)) (egaf-unmount app2))
+              (when (buffer-live-p buf2) (kill-buffer buf2)))))
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 

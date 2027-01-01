@@ -5823,5 +5823,147 @@ right-dock AI panel live stock sync, and EastMoney 3-market full-universe breadt
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-36-real-click-overlay-ai-toolbar-centering-and-anchor-math ()
+  "Verify real pointer clicks on `:bind :selected-symbol' watchlist rows isolate
+`+对比' overlays and sync right `AI' dock, top workspace tabs never shift horizontally
+across tabs, and `+对比' overlay curves anchor on identical trading dates / `1d' `昨收'."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-v219-" t))
+         (egaf-market-state-directory tmp-dir)
+         (egaf-market-sync-directory tmp-dir)
+         (egfx-default-backend 'mock)
+         (buf (generate-new-buffer " *mkt-v219-test*"))
+         app)
+    (unwind-protect
+        (progn
+          (egaf-market-api-reset-all-preferences)
+          (setq app (egaf-mount :name 'egaf-market-v219-test
+                                :buffer buf :in 'detached :backend 'mock
+                                :width 1440 :height 860
+                                :state (egaf-market--initial-state)
+                                :render #'egaf-market--render))
+          (egaf-refresh app)
+          (let* ((cv (egaf-canvas-of app))
+                 (click-id
+                  (lambda (target-id)
+                    (let ((r (egaf-layout-rect app target-id)))
+                      (should r)
+                      (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                            (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                        (egfx--canvas-handle-event
+                         cv nil (list :type 'pointer-down :button 'left :x cx :y cy))
+                        (egfx--canvas-handle-event
+                         cv nil (list :type 'pointer-up :button 'left :clicks 1 :x cx :y cy))
+                        (egaf-refresh app))))))
+            ;; 1. Top workspace tabs (`mkt-tabs') X coordinate must stay 100% invariant
+            ;;    across `看盘', `选股', `F9', `板块', `期权', `复盘', `持仓', and `设置'
+            ;;    at both `1440dp' desktop width and `718dp' split-window width!
+            (dolist (vw '(1440 718))
+              (egfx-configure cv :width vw :height 860)
+              (egaf-market-ui-switch-tab app 'terminal)
+              (egaf-refresh app)
+              (let ((base-x (nth 0 (egaf-layout-rect app 'mkt-tabs)))
+                    (base-w (nth 2 (egaf-layout-rect app 'mkt-tabs))))
+                (should (numberp base-x))
+                (when (= vw 1440)
+                  (should (< (abs (- (+ base-x (* 0.5 base-w)) 720.0)) 1.0)))
+                (dolist (tb '(screener f9 boards options review paper settings terminal))
+                  (egaf-market-ui-switch-tab app tb)
+                  (egaf-refresh app)
+                  (should (null (egaf-layout-audit app)))
+                  (let ((rx (nth 0 (egaf-layout-rect app 'mkt-tabs))))
+                    (should (< (abs (- rx base-x)) 0.5))))))
+
+            ;; 2. Real pointer click on `mkt-watch-table' rows (with `:bind :selected-symbol'!)
+            ;;    MUST clear outgoing stock's `+对比' overlays AND update right `AI' dock!
+            (egfx-configure cv :width 1440 :height 860)
+            (egaf-set app :tab 'terminal)
+            (egaf-set app :watch-open t)
+            (egaf-set app :f5-dock-open t)
+            (egaf-set app :f5-sub 'ai)
+            (egaf-refresh app)
+            ;; Click row 0 in watchlist via real pointer events
+            (funcall click-id 'mkt-watch-table-row-0)
+            (let ((sym0 (egaf-get app :selected-symbol)))
+              (should (stringp sym0))
+              (should (equal (egaf-get app :committed-symbol) sym0))
+              (egaf-market-api-load-overlay app "bk1600" "医疗研发外包")
+              (egaf-set app :ai-scope "stock")
+              (egaf-set app :ai-symbols-key sym0)
+              (egaf-set app :ai-content "上一只股票的旧AI研报正文")
+              (egaf-refresh app)
+              (should (= (length (egaf-get app :overlays)) 1))
+              (should (member "对比:医疗研发外包 ▾" (plist-get (egaf-app-stats app) :texts)))
+              ;; Now dispatch REAL pointer click on row 1 in `mkt-watch-table'!
+              (funcall click-id 'mkt-watch-table-row-1)
+              (let ((sym1 (egaf-get app :selected-symbol))
+                    (txts1 (plist-get (egaf-app-stats app) :texts)))
+                (should (not (equal sym1 sym0)))
+                (should (equal (egaf-get app :committed-symbol) sym1))
+                (should (equal (egaf-get app :overlays-owner) sym1))
+                (should (null (egaf-get app :overlays)))
+                (should (null (egaf-get app :overlay-symbol)))
+                (should (member "+对比" txts1))
+                (should-not (member "对比:医疗研发外包 ▾" txts1))
+                ;; Right AI panel immediately switched to `sym1' and cleared `sym0''s body!
+                (should (equal (egaf-get app :ai-symbols-key) sym1))
+                (should (string-empty-p (or (egaf-get app :ai-content) "")))
+                (should-not (cl-some (lambda (s) (string-match-p "上一只股票的旧AI研报正文" s))
+                                     txts1)))
+              ;; Click back on row 0 -> restores `sym0''s own `医疗研发外包' overlay!
+              (funcall click-id 'mkt-watch-table-row-0)
+              (should (equal (egaf-get app :selected-symbol) sym0))
+              (should (equal (mapcar (lambda (o) (plist-get o :symbol))
+                                     (egaf-get app :overlays))
+                             '("bk1600")))
+              (should (member "对比:医疗研发外包 ▾" (plist-get (egaf-app-stats app) :texts))))
+
+            ;; 3. `+对比' date-aligned anchor math & `1d' `昨收' baseline math
+            (let* ((kbars [(:day "2026-10-01" :open 98.0  :high 102.0 :low 97.0  :close 100.0 :volume 100)
+                           (:day "2026-10-02" :open 100.0 :high 122.0 :low 99.0  :close 120.0 :volume 100)
+                           (:day "2026-10-03" :open 195.0 :high 205.0 :low 190.0 :close 200.0 :volume 100)
+                           (:day "2026-10-04" :open 200.0 :high 225.0 :low 198.0 :close 220.0 :volume 100)
+                           (:day "2026-10-05" :open 220.0 :high 245.0 :low 218.0 :close 240.0 :volume 100)
+                           (:day "2026-10-06" :open 235.0 :high 236.0 :low 178.0 :close 180.0 :volume 100)])
+                   (ov-mid (list (list :label "次新板块"
+                                       :color "#22d3ee"
+                                       :bars '((:day "2026-10-03" :close 50.0)
+                                               (:day "2026-10-04" :close 55.0)
+                                               (:day "2026-10-05" :close 60.0)
+                                               (:day "2026-10-06" :close 50.0)))))
+                   (prep (car (egaf-market-ui--prepare-visible-overlays
+                               ov-mid kbars 0 6 nil "1D" nil "#111827")))
+                   (smps (plist-get prep :samples)))
+              (should prep)
+              (should (= (plist-get prep :anchor-i) 2))
+              (should (equal (plist-get prep :anchor-day) "2026-10-03"))
+              ;; Must anchor at `2026-10-03' main close `200.0', NEVER `2026-10-01' `100.0'!
+              (should (< (abs (- (plist-get prep :anchor-main) 200.0)) 1e-6))
+              (should (< (abs (- (nth 2 (nth 0 smps)) 200.0)) 1e-6))
+              (should (< (abs (- (nth 2 (nth 2 smps)) 240.0)) 1e-6))
+              ;; On `2026-10-06', overlay is `0.0%' (`200.0') vs main `-10.0%' (`180.0') -> above main!
+              (should (> (nth 2 (nth 3 smps)) 180.0)))
+            ;; `1d' intraday `+对比' must anchor overlay to its `:prev-close' (`昨收'), not `09:30' open!
+            (let* ((ibars [(:day "09:30" :open 10.2 :high 10.2 :low 10.2 :close 10.2 :volume 100)
+                           (:day "09:31" :open 10.2 :high 10.3 :low 10.2 :close 10.3 :volume 100)
+                           (:day "09:32" :open 10.3 :high 10.4 :low 10.3 :close 10.4 :volume 100)])
+                   (iov (list (list :label "高开行业"
+                                    :color "#22d3ee"
+                                    :prev-close 100.0
+                                    :bars '((:day "09:30" :close 105.0)
+                                            (:day "09:31" :close 108.0)
+                                            (:day "09:32" :close 110.0)))))
+                   (iprep (car (egaf-market-ui--prepare-visible-overlays
+                                iov ibars 0 3 t "1d" 10.0 "#111827")))
+                   (ismps (plist-get iprep :samples)))
+              (should iprep)
+              (should (< (abs (- (plist-get iprep :base-ov) 100.0)) 1e-6))
+              (should (< (abs (- (nth 2 (nth 0 ismps)) 10.5)) 1e-6))
+              (should (< (abs (- (plist-get iprep :last-pct) 10.0)) 1e-6)))))
+      (egaf-market-api-reset-all-preferences)
+      (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here
