@@ -41,32 +41,36 @@ export function resolveTierForAmount(amountCny) {
 }
 
 export function partitionSponsors(entries = registry.sponsors) {
-  const publicEntries = (entries || []).filter((item) => item && item.public !== false);
+  const allEntries = entries || [];
+  const anonymousCount = allEntries.filter((item) => item && item.public === false).length;
+  const ascEntries = allEntries
+    .filter((item) => item && item.public !== false)
+    .slice()
+    .sort(
+      (a, b) =>
+        String(a.since || '').localeCompare(String(b.since || '')) ||
+        String(a.name || '').localeCompare(String(b.name || '')),
+    )
+    .map((item, idx) => ({
+      ...item,
+      seat_no: item.seat_no || idx + 1,
+    }));
+
+  const publicEntries = ascEntries.slice().reverse();
   const past = publicEntries.filter((item) => item.status === 'past');
+  const active = publicEntries.filter((item) => (item.status || 'active') === 'active');
 
-  const sortByContribution = (a, b) =>
-    (Number(b.amount_cny) || 0) - (Number(a.amount_cny) || 0) ||
-    String(a.since || '').localeCompare(String(b.since || '')) ||
-    String(a.name || '').localeCompare(String(b.name || ''));
-
-  const active = publicEntries
-    .filter((item) => (item.status || 'active') === 'active')
-    .sort(sortByContribution);
-
-  const featured = active
-    .filter((item) => item.featured === true || item.tier === 'patron' || item.kind === 'brand' || item.kind === 'project')
-    .sort(sortByContribution);
-
+  const featured = active.filter(
+    (item) => item.featured === true || item.tier === 'patron' || item.kind === 'brand' || item.kind === 'project',
+  );
   const featuredIds = new Set(featured.map((item) => item.id));
-  const supporters = active
-    .filter((item) => !featuredIds.has(item.id))
-    .sort(sortByContribution);
-
-  past.sort(sortByContribution);
+  const supporters = active.filter((item) => !featuredIds.has(item.id));
 
   const activeTotalCny = active.reduce((sum, item) => sum + (Number(item.amount_cny) || 0), 0);
   const goalCny = Number(registry.monthly_goal_cny) || 0;
   const coveragePct = goalCny > 0 ? Math.min(100, Math.round((activeTotalCny / goalCny) * 100)) : 0;
+
+  const dates = ascEntries.map((s) => String(s.since || '')).filter(Boolean).sort();
 
   return {
     publicCount: publicEntries.length,
@@ -74,6 +78,12 @@ export function partitionSponsors(entries = registry.sponsors) {
     featured,
     supporters,
     past,
+    wallSummary: {
+      public_count: active.length,
+      anonymous_count: anonymousCount,
+      first_since: dates[0] || '',
+      latest_since: dates[dates.length - 1] || '',
+    },
     goalStats: {
       goalCny,
       activeTotalCny,
@@ -112,7 +122,7 @@ const copy = {
       sponsor: {
         title: 'Sponsor EGFX',
         heading: 'Support EGFX',
-        lead: 'Fund ongoing development, prebuilt binaries, and hosting via WeChat Pay or Alipay (0% fee).',
+        lead: 'Support ongoing maintenance, new packages, and development costs via WeChat Pay or Alipay (0% fee).',
         leadWithCard: 'One-time via WeChat Pay or Alipay (0% fee), or monthly by card.',
         switchLabel: 'View sponsors',
       },
@@ -123,6 +133,23 @@ const copy = {
         switchLabel: 'Become a sponsor',
       },
     },
+    story: [
+      {
+        index: '01',
+        title: 'What Emacs GFX builds',
+        body: 'Native Metal, D3D11, and Vulkan GPU pipelines with a declarative framework for stock GNU Emacs—powering pure Elisp apps across productivity, media, finance, chat, and games.',
+      },
+      {
+        index: '02',
+        title: 'Where your support goes',
+        body: 'Every package is free software under GPL-3.0. Sponsorships cover AI coding subscriptions and cross-platform testing, funding ongoing package maintenance and new application development.',
+      },
+      {
+        index: '03',
+        title: 'How supporters are credited',
+        body: 'Every supporter is credited equally regardless of amount—receiving a permanent listing number, avatar, and link on the homepage, Sponsors table, and GitHub, plus a personal badge.',
+      },
+    ],
     tierCopy: {
       coffee: {
         name: 'Supporter',
@@ -151,7 +178,7 @@ const copy = {
       equalCaption: 'Every public supporter appears on the homepage, Sponsors page, and GitHub, regardless of amount.',
       optionalHint: 'Public credit (optional)',
       nameLabel: 'Name, brand, or project',
-      namePlaceholder: 'Leave blank for anonymous (add to transfer note if filled)',
+      namePlaceholder: 'Leave blank for anonymous',
       logoPickBtn: 'Add logo',
       logoPickedBtn: 'Logo added ×',
       inviteBanner: 'Confirmed ¥{amount} contribution — add your public listing details below, or leave blank to stay anonymous.',
@@ -204,7 +231,7 @@ const copy = {
       previewAnonTitle: 'Anonymous',
       previewAnonSub: 'Your name and link will not appear publicly.',
       previewDefaultTagline: 'Your one-line bio or note appears here.',
-      colophon: 'Every engine, framework, application, and game in Emacs GFX is free software under GPL-3.0. Sponsorships help cover prebuilt binary mirrors and ongoing cross-platform GPU maintenance across macOS, Linux, and Windows.',
+      colophon: 'Add a GitHub or website URL to auto-fetch your avatar, or receive a generated geometric identicon by default. Leave your name blank to stay anonymous.',
       thanksTitle: 'Thank you for supporting EGFX!',
       thanksSub: 'A few optional questions below — fill in what you like, or skip straight to the Sponsors page.',
       surveyQ1: 'Which EGFX packages do you use?',
@@ -227,9 +254,24 @@ const copy = {
       featuredHeading: 'Sponsors',
       supportersHeading: 'Sponsors',
       pastHeading: 'Past Supporters',
+      metaSupporters: 'Supporters',
+      metaAnon: 'Anonymous',
+      metaAnonUnit: '',
+      metaFirst: 'First backed',
+      metaLatest: 'Latest',
+      metaGithubSync: 'Synced on GitHub',
+      colSeat: '#',
+      colSupporter: 'Supporter',
+      colLink: 'Website / GitHub',
+      colNotes: 'Note & Ecosystem',
+      colDate: 'Sponsored',
       usingLabel: 'Uses',
+      usingMoreSuffix: ', etc.',
       builtLabel: 'Built',
       monthlyTag: 'Monthly',
+      repeatTag: '{n}× supporter',
+      fundNote: 'Every package is free software under GPL-3.0. Sponsorships help cover AI coding subscriptions and cross-platform testing, funding ongoing package maintenance and new app development.',
+      claimBadgeBtn: 'Claim GitHub badge or edit listing',
       empty: 'No public sponsors yet. Be the first to back EGFX and feature your project or website here.',
     },
     manage: {
@@ -296,6 +338,23 @@ const copy = {
         switchLabel: '支持 EGFX',
       },
     },
+    story: [
+      {
+        index: '01',
+        title: 'Emacs GFX 在做什么',
+        body: '不改 Emacs 二进制、零 OpenGL 依赖，用原生 GPU 管线与声明式框架，让纯 Elisp 可构建涵盖效率、影音、行情、社交与游戏等各类桌面应用。',
+      },
+      {
+        index: '02',
+        title: '赞助去向',
+        body: '全系均按 GPL-3.0 免费开源。赞助主要用于 AI 开发工具订阅、三端跨平台测试环境，支撑现有包的持续维护与更多新包、新应用的长期研发。',
+      },
+      {
+        index: '03',
+        title: '给赞助者的致谢',
+        body: '无论金额大小，一视同仁。确认后按时间授予永久席位编号，带头像与链接同步展示在官网首页、赞助者名录表与 GitHub 主页，并附专属徽章。',
+      },
+    ],
     tierCopy: {
       coffee: {
         name: '日常支持',
@@ -377,7 +436,7 @@ const copy = {
       previewAnonTitle: '匿名',
       previewAnonSub: '不公开显示名字与链接。',
       previewDefaultTagline: '你填写的一句话简介或留言会显示在这里。',
-      colophon: 'Emacs GFX 全系引擎、应用与游戏均按 GPL-3.0 免费开源。赞助用于分担预编译镜像、基础设施与三端 GPU 日常维护开销，确认后同步至赞助者名单与 GitHub。',
+      colophon: '填写 GitHub 或网站地址即可实时识别头像，未填则自动生成专属几何像素头像；留空称呼即匿名赞助。',
       thanksTitle: '感谢你的支持！',
       thanksSub: '顺便聊聊（完全选填，不想填可直接跳去赞助者页）：',
       surveyQ1: '你平时在用哪些 EGFX 包或应用？',
@@ -397,12 +456,27 @@ const copy = {
       copiedBadgeBtn: '已复制 Markdown',
     },
     wall: {
-      featuredHeading: '赞助者名单',
-      supportersHeading: '赞助者名单',
+      featuredHeading: '赞助者名录',
+      supportersHeading: '赞助者名录',
       pastHeading: '历史支持者',
+      metaSupporters: '公开支持者',
+      metaAnon: '匿名支持',
+      metaAnonUnit: '笔',
+      metaFirst: '首笔支持',
+      metaLatest: '最近支持',
+      metaGithubSync: '已同步至 GitHub',
+      colSeat: '#',
+      colSupporter: '赞助者',
+      colLink: '主页 / GitHub',
+      colNotes: '寄语与生态足迹',
+      colDate: '赞助时间',
       usingLabel: '在用',
-      builtLabel: '项目',
-      monthlyTag: '按月订阅',
+      usingMoreSuffix: ' 等',
+      builtLabel: '作品',
+      monthlyTag: '按月支持',
+      repeatTag: '累计 {n} 次',
+      fundNote: '全系均按 GPL-3.0 免费开源。赞助用于分担 AI 开发工具订阅与三端测试等研发成本，重点支撑现有包的持续维护与更多新包、新应用的开发。',
+      claimBadgeBtn: '认领 GitHub 徽章 / 修改展示信息',
       empty: '目前还没有公开署名的赞助者，欢迎成为第一位支持者并展示你的品牌网站或 GitHub 项目。',
     },
     manage: {
@@ -498,6 +572,9 @@ export function sponsorData(language, view = 'sponsor') {
       sponsorsHref: base.sponsorsHref,
       apiBase: EGFX_SPONSOR_API_BASE,
       siteOrigin: 'https://emacs-gfx.github.io',
+      githubOrgUrl: base.contact.github,
+      archiveHref: base.contact.archive,
+      packageSubpages: false,
       payment,
       tiers: tiers.map((t) => ({
         id: t.id,
