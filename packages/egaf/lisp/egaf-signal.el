@@ -474,6 +474,9 @@ Use outside rendering on the main Emacs event loop."
           (ignore-errors (egaf--drain)))))
     result))
 
+(defvar egaf--active-remote-session nil
+  "Active external remote session ID (e.g. `(web . CID)') during dispatch.")
+
 (defun egaf-next-tick (function)
   "Call zero-argument FUNCTION once pending reactive work is published.
 Inside a batch, an event callback or an effect, FUNCTION runs after the
@@ -484,7 +487,13 @@ nothing is pending and FUNCTION runs immediately.  Return nil."
   (unless (functionp function)
     (signal 'wrong-type-argument (list 'functionp function)))
   (if (or (> egaf--batch-depth 0) egaf--draining)
-      (push function egaf--ticks)
+      (let ((sess egaf--active-remote-session))
+        (push (if sess
+                  (lambda ()
+                    (let ((egaf--active-remote-session sess))
+                      (funcall function)))
+                function)
+              egaf--ticks))
     (funcall function))
   nil)
 

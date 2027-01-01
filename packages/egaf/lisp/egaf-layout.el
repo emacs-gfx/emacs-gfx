@@ -2093,7 +2093,7 @@ rest of the application tree.  Returns non-nil on success."
          (max-h (egaf--resolve-dim (plist-get props :max-height) avail-h ctx))
          (box-w (egaf--clamp-dim (or spec-w avail-w 400.0) min-w max-w))
          (box-h (egaf--clamp-dim (or spec-h avail-h 300.0) min-h max-h))
-         (sid (or (plist-get props :scroll-id) (egaf-node-id node) path-key))
+         (sid (or (plist-get props :scroll-id) (egaf-node-key node) (egaf-node-id node) path-key))
          (offsets (plist-get ctx :scroll-offsets))
          (raw-off (cond ((hash-table-p offsets) (gethash sid offsets))
                         ((listp offsets) (cdr (assoc sid offsets)))))
@@ -2415,7 +2415,7 @@ parents so inner `:align' / `:justify' / `fill' resolve in a single pass."
          (scroll-off
           (when (eq ntype 'scroll)
             (let* ((pr (egaf-node-props node))
-                   (sid (or (plist-get pr :scroll-id) (egaf-node-id node) path-key))
+                   (sid (or (plist-get pr :scroll-id) (egaf-node-key node) (egaf-node-id node) path-key))
                    (offs (plist-get ctx :scroll-offsets)))
               (cond ((hash-table-p offs) (gethash sid offs))
                     ((listp offs) (cdr (assoc sid offs)))))))

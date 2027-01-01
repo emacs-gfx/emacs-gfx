@@ -267,6 +267,9 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
                 out))))
     (nreverse out)))
 
+(defvar egaf--remote-text-view-runner nil
+  "Optional `(lambda (session title buffer))' projecting text views remotely.")
+
 (defun egaf--open-command-panel (panel-sym app-name banner-fn rows)
   "Open or toggle centered EGAF GPU Command & Help Palette for APP-NAME."
   (let* ((pool-name (intern (format "egaf-cmd-%s" panel-sym)))
@@ -274,6 +277,7 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
     (if (and active (eq (egaf-popup-name active) pool-name))
         (egaf-popup-close active)
       (if (and (not noninteractive)
+               (null egaf--active-remote-session)
                (not (eq egfx-default-backend 'mock))
                (not (display-graphic-p)))
           (egaf-app-execute-action app-name)
@@ -281,7 +285,8 @@ Retained for headless introspection tests; GUI sessions render via EGAF GPU."
                (src-buf (current-buffer))
                (target-app (egaf-app-find app-name))
                (scrim-app (and (egaf-live-p target-app)
-                               (not (egaf-headless-p target-app))
+                               (or (not (egaf-headless-p target-app))
+                                   egaf--active-remote-session)
                                target-app))
                (pal (or (and (egaf-live-p target-app)
                              (or (egaf-app-palette-spec target-app)
@@ -654,7 +659,11 @@ KEYMAP is composed above MODE's local map for custom interactive bindings."
         (when (derived-mode-p 'special-mode)
           (setq-local buffer-read-only t))))
     (when pop
-      (pop-to-buffer buf))
+      (if (and egaf--active-remote-session
+               (functionp egaf--remote-text-view-runner))
+          (funcall egaf--remote-text-view-runner
+                   egaf--active-remote-session buffer-name buf)
+        (pop-to-buffer buf)))
     buf))
 
 ;;;; First-Class Emacs Command Binding

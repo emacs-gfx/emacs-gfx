@@ -1671,6 +1671,10 @@
 ;; Open or reuse a pooled floating `child-frame' EGAF popup surface.
 ;;;###autoload (autoload 'egaf-popup-open "egaf" nil nil)
 ;;
+;; Function: egaf-popup-position (popup)
+;; Return current `(X . Y)' coordinates of POPUP on its host frame or viewport.
+;;;###autoload (autoload 'egaf-popup-position "egaf" nil nil)
+;;
 ;; Function: egaf-popup-move (popup x y)
 ;; Move an open `egaf-popup' to parent-frame pixel coordinates `(X . Y)' and clamp.
 ;;;###autoload (autoload 'egaf-popup-move "egaf" nil nil)
@@ -1728,6 +1732,68 @@
 ;; Function: egaf-gallery ()
 ;; Open EGAF Studio showcasing five diverse Web-class UI worlds and L0-L4 sandbox.
 ;;;###autoload (autoload 'egaf-gallery "egaf" nil t)
+;;
+;; --- Remote Host Adapter SPI (`egaf-remote') ---
+;;
+;; Function: egaf-remote-active-session ()
+;; Return active `(HOST-KEY . ID)' remote session token, or nil.
+;;;###autoload (autoload 'egaf-remote-active-session "egaf" nil nil)
+;;
+;; Function: egaf-remote-with-session (session fn &key sync-input headless-theme)
+;; Execute zero-arg FN inside remote SESSION context.
+;;;###autoload (autoload 'egaf-remote-with-session "egaf" nil nil)
+;;
+;; Function: egaf-remote-register-host (host-key &key popup-session popup-lifecycle popup-live minibuffer-runner text-view-runner)
+;; Register external remote host adapter callbacks under symbol HOST-KEY.
+;;;###autoload (autoload 'egaf-remote-register-host "egaf" nil nil)
+;;
+;; Function: egaf-remote-unregister-host (host-key)
+;; Unregister external remote host adapter HOST-KEY.
+;;;###autoload (autoload 'egaf-remote-unregister-host "egaf" nil nil)
+;;
+;; Function: egaf-remote-app-catalog (&optional allowed-apps)
+;; Return metadata plist list for registered EGAF apps (filtered by ALLOWED-APPS).
+;;;###autoload (autoload 'egaf-remote-app-catalog "egaf" nil nil)
+;;
+;; Function: egaf-remote-open-session (app-name session-id &key isolate headless-theme)
+;; Return or headlessly mount APP-NAME for remote SESSION-ID.
+;;;###autoload (autoload 'egaf-remote-open-session "egaf" nil nil)
+;;
+;; Function: egaf-remote-live-apps (&optional app-name)
+;; Return all live primary and session `egaf-app' instances (or for APP-NAME).
+;;;###autoload (autoload 'egaf-remote-live-apps "egaf" nil nil)
+;;
+;; Function: egaf-remote-attach-view (app &key id (width 1280.0) (height 800.0) scale on-scene)
+;; Attach an external `'remote' viewport onto APP, returning `(VIEW . CANVAS)'.
+;;;###autoload (autoload 'egaf-remote-attach-view "egaf" nil nil)
+;;
+;; Function: egaf-remote-detach-view (app view)
+;; Detach and destroy external remote VIEW from APP.
+;;;###autoload (autoload 'egaf-remote-detach-view "egaf" nil nil)
+;;
+;; Function: egaf-remote-view-scroll-zones (view)
+;; Collect scroll-zone descriptor plists from external VIEW's retained scene.
+;;;###autoload (autoload 'egaf-remote-view-scroll-zones "egaf" nil nil)
+;;
+;; Function: egaf-remote-app-appearance (app)
+;; Return appearance snapshot plist `(:theme :font-preset :scale :bg)' for APP.
+;;;###autoload (autoload 'egaf-remote-app-appearance "egaf" nil nil)
+;;
+;; Function: egaf-remote-apply-appearance (app &key theme font-preset scale headless-theme)
+;; Apply per-device THEME, FONT-PRESET, SCALE, or HEADLESS-THEME onto APP.
+;;;###autoload (autoload 'egaf-remote-apply-appearance "egaf" nil nil)
+;;
+;; Function: egaf-remote-app-route (app)
+;; Return `(TITLE . ALIST)' route record from APP's `:bookmark-make', or nil.
+;;;###autoload (autoload 'egaf-remote-app-route "egaf" nil nil)
+;;
+;; Function: egaf-remote-jump-route (app record)
+;; Restore APP navigation state from RECORD alist via `:bookmark-jump'.
+;;;###autoload (autoload 'egaf-remote-jump-route "egaf" nil nil)
+;;
+;; Function: egaf-remote-popup-op (op popup &rest args)
+;; Execute remote popup host operation OP on POPUP with ARGS.
+;;;###autoload (autoload 'egaf-remote-popup-op "egaf" nil nil)
 
 ;;; Code:
 
@@ -1753,7 +1819,7 @@
                 egaf-node egaf-component egaf-layout egaf-motion egaf-scene
                 egaf-runtime egaf-popup egaf-headless
                 egaf-ui-controls egaf-ui-data egaf-ui-overlays egaf-ui
-                egaf-dom egaf-emacs egaf-bench egaf-scaffold egaf-gallery)))
+                egaf-dom egaf-emacs egaf-bench egaf-scaffold egaf-gallery egaf-remote)))
     (when lisp-dir
       (add-to-list 'load-path lisp-dir))
     ;; Invalidate stale Emacs 31 `load-path-filter-cache-directory-files' caches
@@ -1821,6 +1887,7 @@
 (require 'egaf-bench)
 (require 'egaf-scaffold)
 (require 'egaf-gallery)
+(require 'egaf-remote)
 
 (provide 'egaf)
 ;;; egaf.el ends here

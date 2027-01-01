@@ -25,6 +25,14 @@
       "url": "https://github.com/emacs-gfx/egaf.git",
       "project": true
     },
+    "egaf-web": {
+      "path": "packages/egaf-web",
+      "role": "library",
+      "branch": "main",
+      "repo": "emacs-gfx/egaf-web",
+      "url": "https://github.com/emacs-gfx/egaf-web.git",
+      "project": true
+    },
     "evoke": {
       "path": "packages/evoke",
       "role": "library",

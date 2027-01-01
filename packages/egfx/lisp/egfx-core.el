@@ -64,10 +64,10 @@
 (defcustom egfx-default-backend 'auto
   "Default rendering backend for newly created `egfx' canvases.
 Supported symbols are `auto', `native-gpu', `native-container',
-`emacs-canvas', `image', `kitty', `halfblock', `ascii', and `mock'."
+`emacs-canvas', `image', `kitty', `halfblock', `ascii', `remote', and `mock'."
   :type '(choice (const auto) (const native-gpu) (const native-container)
                  (const emacs-canvas) (const image) (const kitty)
-                 (const halfblock) (const ascii) (const mock))
+                 (const halfblock) (const ascii) (const remote) (const mock))
   :group 'egfx)
 
 (defcustom egfx-occlusion-strategy 'auto
@@ -636,7 +636,7 @@ strings; decodes locale-encoded unibyte or raw eight-bit bytes safely so
 When BACKEND is nil or `auto', return non-nil if any graphical or fallback
 backend is usable.  Recognized values: `gpu' (or `native-gpu'),
 `native-container', `metal', `d3d11', `vulkan', `emacs-canvas', `image',
-`kitty', `halfblock', `ascii', and `mock'."
+`kitty', `halfblock', `ascii', `remote', and `mock'."
   (let ((f (or frame (selected-frame))))
     (pcase backend
       ((or 'nil 'auto) t)
@@ -649,7 +649,7 @@ backend is usable.  Recognized values: `gpu' (or `native-gpu'),
       ('emacs-canvas (egfx--emacs-canvas-ready-p f))
       ('image (egfx--image-ready-p f))
       ('kitty (egfx--kitty-ready-p f))
-      ((or 'halfblock 'ascii 'mock) t)
+      ((or 'halfblock 'ascii 'remote 'mock) t)
       (_ nil))))
 
 (defun egfx-capabilities (&optional frame)
@@ -671,6 +671,7 @@ backend is usable.  Recognized values: `gpu' (or `native-gpu'),
                                (and kitty-ok 'kitty)
                                'halfblock
                                'ascii
+                               'remote
                                'mock)))
          (scale (or (ignore-errors (frame-scale-factor f)) 1.0))
          (renderers (and mod-loaded (fboundp 'egfx--native-providers)

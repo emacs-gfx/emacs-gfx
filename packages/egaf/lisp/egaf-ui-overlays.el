@@ -686,7 +686,7 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
       (let ((tag (or (egaf-app-name a) "egaf"))
             (eff-bottom (float (or bottom-offset
                                    (+ 18.0 (float (or (egaf-app-bottom-inset a) 0.0)))))))
-        (if (egaf-headless-p a)
+        (if (and (egaf-headless-p a) (not (egaf--app-has-views-p a)))
             (unless noninteractive
               (message "[%s] %s" tag message))
           (when (and (not noninteractive)
@@ -892,8 +892,8 @@ optional 1-click preset CHOICES (`(\"标签\" ...)' or `((VAL . \"标签\") ...)
                        :id (intern (format "egaf-prompt-choice-%d" cidx))
                        :variant 'secondary :size 'xs :style style
                        :on-click (lambda (_e)
-                                   (egaf-set-value draft-ref (format "%s" cval))
-                                   (funcall do-submit (format "%s" cval))))))))
+                                   (egaf-set-value draft-ref cval)
+                                   (funcall do-submit cval)))))))
                (egaf-hstack :width 'fill :justify 'end :gap 8.0 :padding '(2 0 0 0)
                  (egaf-ui-button cancel-label :key 'rt-prm-cancel :id 'egaf-prompt-cancel
                                  :variant 'ghost :size 'sm :style style

@@ -8,7 +8,7 @@ SOURCES = lisp/egaf-signal.el lisp/egaf-store.el lisp/egaf-async.el lisp/egaf-no
           lisp/egaf-scene.el lisp/egaf-runtime.el lisp/egaf-popup.el lisp/egaf-headless.el \
           lisp/egaf-ui-controls.el lisp/egaf-ui-overlays.el lisp/egaf-ui-data.el lisp/egaf-ui.el \
           lisp/egaf-dom.el lisp/egaf-emacs.el lisp/egaf-bench.el \
-          lisp/egaf-scaffold.el lisp/egaf-gallery.el egaf.el
+          lisp/egaf-scaffold.el lisp/egaf-gallery.el lisp/egaf-remote.el egaf.el
 
 -include ../../mk/package.mk
 

@@ -1,0 +1,13 @@
+.git
+.jj
+.DS_Store
+**/__pycache__
+**/build
+**/target
+**/*.dylib
+**/*.dll
+**/*.so
+site/node_modules
+site/dist
+games
+apps/egfx-browser/native

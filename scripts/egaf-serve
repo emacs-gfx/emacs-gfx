@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# egaf-serve --- Headless CLI & self-hosted Web server launcher (`packages/egaf-web`).
+#
+# Runs on headless GNU Emacs 29.1+ (`-nw -Q`) + Node.js 18+/22+ with zero X11,
+# Wayland, Cocoa, `mpv`, or native GPU dynamic-module dependencies.
+# Reads optional `<config-dir>/init.el` and persists Web UI settings atomically
+# into `<config-dir>/custom.el`.
+
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+egaf-serve --- Serve EGAF declarative applications over HTTP + WebSocket
+
+Usage: egaf-serve [options]
+
+Options:
+  -p, --port <port>          Listen TCP port (default: $EGAF_PORT or 8765)
+  -H, --host <addr>          Bind address (default: $EGAF_HOST or 127.0.0.1; use 0.0.0.0 for LAN/WAN)
+  -a, --app <name[,name...]> App(s) to serve (default: all; 1 app opens at /, comma-separated opens launcher)
+      --auth-token <token>   Access verification token (default: $EGAF_AUTH_TOKEN; auto-generated off-loopback)
+  -d, --config-dir <dir>     Config & state directory (default: $EGAF_CONFIG_DIR or ~/.config/egaf)
+      --shared-session       Share one session across all browser tabs (default: per-tab isolated sessions)
+  -h, --help                 Show this help message
+USAGE
+}
+
+HOST="${EGAF_HOST:-127.0.0.1}"
+PORT="${EGAF_PORT:-8765}"
+AUTH_TOKEN="${EGAF_AUTH_TOKEN:-}"
+CONFIG_DIR="${EGAF_CONFIG_DIR:-}"
+EXPLICIT_CONFIG_DIR="0"
+if [ -n "$CONFIG_DIR" ]; then
+    EXPLICIT_CONFIG_DIR="1"
+fi
+SHARED_SESSION="0"
+APPS_SPEC=""
+EMACS_BIN="${EMACS:-emacs}"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -p|--port)        PORT="$2"; shift 2 ;;
+        -H|--host)        HOST="$2"; shift 2 ;;
+        -a|--app)         APPS_SPEC="${APPS_SPEC}${APPS_SPEC:+,}$2"; shift 2 ;;
+        --auth-token)     AUTH_TOKEN="$2"; shift 2 ;;
+        -d|--config-dir)  CONFIG_DIR="$2"; EXPLICIT_CONFIG_DIR="1"; shift 2 ;;
+        --shared-session) SHARED_SESSION="1"; shift ;;
+        -h|--help)        usage; exit 0 ;;
+        *) printf 'egaf-serve: unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+SCRIPT="$0"
+while [ -L "$SCRIPT" ]; do
+    LINKED=$(cd "$(dirname "$SCRIPT")" && pwd -P)
+    SCRIPT=$(readlink "$SCRIPT")
+    case "$SCRIPT" in
+        /*) ;;
+        *) SCRIPT="$LINKED/$SCRIPT" ;;
+    esac
+done
+ROOT=$(cd "$(dirname "$SCRIPT")/.." && pwd -P)
+
+LOAD_ARGS=(-L "$ROOT/packages/egfx" -L "$ROOT/packages/egaf" -L "$ROOT/packages/egaf-web")
+for pkg_dir in "$ROOT"/packages/egfx-* "$ROOT"/apps/egaf-*; do
+    if [ -d "$pkg_dir" ]; then
+        LOAD_ARGS+=(-L "$pkg_dir")
+    fi
+done
+
+export EGAF_CLI_ROOT="$ROOT"
+export EGAF_CLI_HOST="$HOST"
+export EGAF_CLI_PORT="$PORT"
+export EGAF_CLI_AUTH_TOKEN="$AUTH_TOKEN"
+export EGAF_CLI_CONFIG_DIR="$CONFIG_DIR"
+export EGAF_CLI_EXPLICIT_DIR="$EXPLICIT_CONFIG_DIR"
+export EGAF_CLI_SHARED_SESSION="$SHARED_SESSION"
+export EGAF_CLI_APPS="$APPS_SPEC"
+
+exec "$EMACS_BIN" -nw -Q --fg-daemon="egaf-serve-$$" \
+    --eval '(setq load-prefer-newer t)' "${LOAD_ARGS[@]}" \
+    -l egfx -l egaf -l egaf-web \
+    --eval '
+(let* ((log (lambda (fmt &rest args)
+              (princ (apply #'\''format (concat fmt "\n") args)
+                     #'\''external-debugging-output)))
+       (root (getenv "EGAF_CLI_ROOT"))
+       (host (or (getenv "EGAF_CLI_HOST") "127.0.0.1"))
+       (port (string-to-number (or (getenv "EGAF_CLI_PORT") "8765")))
+       (tok  (let ((s (getenv "EGAF_CLI_AUTH_TOKEN")))
+               (and (stringp s) (not (string-empty-p s)) s)))
+       (cdir (let ((s (getenv "EGAF_CLI_CONFIG_DIR")))
+               (and (stringp s) (not (string-empty-p s)) s)))
+       (redir (equal (getenv "EGAF_CLI_EXPLICIT_DIR") "1"))
+       (shared (equal (getenv "EGAF_CLI_SHARED_SESSION") "1"))
+       (parsed-apps (let ((s (getenv "EGAF_CLI_APPS")))
+                      (and (stringp s) (not (string-empty-p s))
+                           (delete-dups
+                            (mapcar #'\''intern
+                                    (split-string s "," t "[ \t]+"))))))
+       (single (and (= (length parsed-apps) 1) (car parsed-apps)))
+       (eff-cdir (egaf-web-load-config cdir redir))
+       (candidates
+        (or parsed-apps
+            (let ((found nil))
+              (dolist (d (file-expand-wildcards (expand-file-name "apps/egaf-*" root)))
+                (when (file-directory-p d)
+                  (let* ((slug (file-name-nondirectory d))
+                         (entry (expand-file-name (concat slug ".el") d)))
+                    (when (file-readable-p entry)
+                      (push (intern slug) found)))))
+              (nreverse found)))))
+  (dolist (sym candidates)
+    (condition-case err
+        (require sym)
+      (error
+       (funcall log "[egaf-serve] Skipped %s: %s" sym (error-message-string err)))))
+  ;; Re-apply init.el & custom.el after requiring apps so app defcustoms bind & watch cleanly
+  (egaf-web-load-config eff-cdir redir)
+  (let* ((st (egaf-web-serve :host host
+                             :port port
+                             :auth-token tok
+                             :shared-session shared
+                             :app single
+                             :apps (unless single (or parsed-apps (egaf-registered-apps)))))
+         (apps (plist-get st :apps)))
+    (unless (plist-get st :running)
+      (funcall log "[egaf-serve] ERROR: gateway failed to start")
+      (kill-emacs 1))
+    (funcall log "[egaf-serve] Listening on http://%s:%d/"
+             (plist-get st :host) (plist-get st :port))
+    (funcall log "[egaf-serve] Open URL:   %s" (plist-get st :url))
+    (funcall log "[egaf-serve] Config Dir: %s" eff-cdir)
+    (when (plist-get st :auth-required)
+      (funcall log "[egaf-serve] Auth Token: %s" (plist-get st :auth-token)))
+    (funcall log "[egaf-serve] Apps (%d):   %s"
+             (length apps)
+             (mapconcat #'\''symbol-name apps ", "))))'

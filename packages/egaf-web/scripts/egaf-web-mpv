@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# EGAF Web Virtual `mpv' wrapper — resolves Node.js (including EGAF's portable
+# runtime or Homebrew/system Node 18+) and execs `egaf-web-mpv.mjs'.
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd -P)"
+NODE_BIN="${EGAF_NODE_BIN:-}"
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+    for cand in "$(command -v node 2>/dev/null || true)" \
+                /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            NODE_BIN="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$NODE_BIN" ]; then
+    printf 'egaf-web-mpv: node executable not found\n' >&2
+    exit 127
+fi
+exec "$NODE_BIN" "$DIR/egaf-web-mpv.mjs" "$@"

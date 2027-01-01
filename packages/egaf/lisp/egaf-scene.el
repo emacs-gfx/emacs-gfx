@@ -2057,7 +2057,15 @@ FIT is `'cover' (default), `'contain', or `'fill'."
     ;; 3. Custom `:draw' procedural `<canvas>' GPU escape hatch on ANY box!
     (when-let* ((draw-fn (plist-get props :draw)))
       (when (functionp draw-fn)
-        (let ((d-ord 20))
+        (let* ((d-ord 20)
+               (pool-key (cons :draw key))
+               (vcache (egaf--scene-vec-cache scene))
+               (id-pool (or (gethash pool-key vcache)
+                            (let ((v (make-vector 32 0)))
+                              (puthash pool-key v vcache)
+                              v)))
+               (pool-cap (length id-pool))
+               (pool-idx 0))
           (funcall draw-fn
                    (list lx ly w h)
                    (lambda (a1 &optional a2 &rest rest)
@@ -2065,17 +2073,33 @@ FIT is `'cover' (default), `'contain', or `'fill'."
                                                :line :curve :bezier :triangle
                                                :arc :pie :text :image)))
                             (o d-ord)
-                            (sub (if direct o a1))
                             (head (if direct a1 a2))
                             (args (if direct (if a2 (cons a2 rest) nil) rest))
-                            (did (egaf--scene-intern-id
-                                  scene (format "%s:dr:%s" key sub))))
+                            (did
+                             (if direct
+                                 (progn
+                                   (when (>= pool-idx pool-cap)
+                                     (let* ((add (max 32 pool-cap))
+                                            (grown (make-vector (+ pool-cap add) 0)))
+                                       (dotimes (k pool-cap)
+                                         (aset grown k (aref id-pool k)))
+                                       (setq id-pool grown
+                                             pool-cap (+ pool-cap add))
+                                       (puthash pool-key grown vcache)))
+                                   (let ((pid (aref id-pool pool-idx)))
+                                     (when (zerop pid)
+                                       (setq pid (egaf--scene-next-id scene))
+                                       (setf (egaf--scene-next-id scene) (1+ pid))
+                                       (aset id-pool pool-idx pid))
+                                     (setq pool-idx (1+ pool-idx))
+                                     pid))
+                               (egaf--scene-intern-id scene (cons pool-key a1)))))
                        (setq d-ord (1+ d-ord))
                        (egaf--scene-emit-item
                         scene ops-cell visited-items
-                        (append (list head did :group eff-gid :z z1
-                                      :order o :opacity opac)
-                                args))))))))
+                        (nconc (list head did :group eff-gid :z z1
+                                     :order o :opacity opac)
+                               (copy-sequence args)))))))))
     ;; 4. Leaf rendering
     (pcase type
       ('text

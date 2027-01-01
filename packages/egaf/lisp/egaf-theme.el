@@ -22,10 +22,17 @@
   "Return non-nil when VALUE is a deferred `egaf-theme-token' form."
   (and (consp value) (eq (car value) 'egaf-theme-token)))
 
+(defvar egaf--headless-theme-mode nil
+  "Optional `dark' or `light' override on non-graphic headless hosts.")
+
 (defun egaf-theme-current-mode (&optional frame)
   "Return `dark' or `light' for FRAME's current background mode."
-  (let ((bg-mode (frame-parameter (or frame (selected-frame)) 'background-mode)))
-    (if (eq bg-mode 'light) 'light 'dark)))
+  (let ((f (or frame (selected-frame))))
+    (if (and (not (display-graphic-p f))
+             (memq egaf--headless-theme-mode '(dark light)))
+        egaf--headless-theme-mode
+      (let ((bg-mode (frame-parameter f 'background-mode)))
+        (if (eq bg-mode 'light) 'light 'dark)))))
 
 (defun egaf-appearance (&optional frame)
   "Return system/frame appearance (`dark' or `light') for FRAME."

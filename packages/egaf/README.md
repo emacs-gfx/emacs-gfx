@@ -38,6 +38,7 @@ Maintains an `O(log N)` bidirectional sub-pixel mapping between 2D GPU glyph geo
 ### 2. View-Decoupled Headless Programmability (`egaf-emacs`)
 - **Headless Service Lifecycle**: Run any app without a window (`egaf-app-ensure`), read structured state (`egaf-app-query`), trigger commands (`egaf-app-call`), and open or close the GPU view at any time with zero state loss;
 - **Unified Command & Bookmark Surfaces**: App actions and user extensions registered in `init.el` (`egaf-register-action`, `egaf-register-query`) populate `C-c C-a` (`egaf-app-execute-action`) and centered EGAF GPU `?` command & shortcut panels (`egaf-ui-define-transient`) automatically, alongside native `bookmark.el` state persistence (`C-x r m`).
+- **Remote Host Adapter SPI (`egaf-remote-*`)**: Clean, transport-agnostic remote viewport and multi-session extension protocol powering external display hosts such as the standalone `egaf-web` browser & self-hosted server package with zero Web runtime overhead inside `egaf` core.
 
 ## 3. Production Application Matrix
 

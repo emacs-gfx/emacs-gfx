@@ -146,7 +146,8 @@ Consumer publication errors are outside the loader error boundary."
 (cl-defstruct (egaf-process--job (:constructor egaf-process--job-create)
                                  (:copier nil))
   "One run-to-completion subprocess and its pending settlement."
-  name process timer deferred stdout stderr callback output settled cancel-fn)
+  name process timer deferred stdout stderr callback output settled cancel-fn
+  remote-session)
 
 (defun egaf-process--kill-streams (job)
   "Kill JOB's stream buffers."
@@ -199,7 +200,10 @@ event-loop turn so CALLBACK never inherits `egaf--render-phase-p' or
         (cancel-timer deferred)
         (setf (egaf-process--job-deferred job) nil))
       (when-let* ((callback (egaf-process--job-callback job)))
-        (funcall callback result)))))
+        (let ((egaf--active-remote-session
+               (or (egaf-process--job-remote-session job)
+                   egaf--active-remote-session)))
+          (funcall callback result))))))
 
 (defun egaf-process--settle (job process)
   "Read the result of exited PROCESS and settle JOB."
@@ -264,6 +268,7 @@ both streams.  NAME labels the process, by default after the program."
          (name (or name (file-name-nondirectory (car command))))
          (job (egaf-process--job-create
                :name name :callback callback :output output
+               :remote-session egaf--active-remote-session
                :stdout (unless remote-p
                          (generate-new-buffer (format " *%s stdout*" name) t))
                :stderr (unless remote-p
@@ -863,13 +868,18 @@ across Elisp state and NDJSON boundaries.  Returns nil for nil or empty string."
   (pending (make-hash-table :test #'eql))
   (cache (make-hash-table :test #'equal)))
 
-(defun egaf--worker-deliver (callback payload)
+(defun egaf--worker-deliver (callback payload &optional remote-session)
   "Invoke worker RPC CALLBACK with PAYLOAD safely outside render/observer pass."
   (when (functionp callback)
-    (if (or (bound-and-true-p egaf--render-phase-p)
-            (bound-and-true-p egaf--observer))
-        (run-at-time 0 nil (lambda () (funcall callback payload)))
-      (funcall callback payload))))
+    (let ((sess (or remote-session egaf--active-remote-session)))
+      (if (or (bound-and-true-p egaf--render-phase-p)
+              (bound-and-true-p egaf--observer))
+          (run-at-time 0 nil
+                       (lambda ()
+                         (let ((egaf--active-remote-session sess))
+                           (funcall callback payload))))
+        (let ((egaf--active-remote-session sess))
+          (funcall callback payload))))))
 
 (defun egaf--worker-fail-all (worker reason)
   "Reject all pending RPC requests on WORKER with error string REASON."
@@ -915,7 +925,8 @@ across Elisp state and NDJSON boundaries.  Returns nil for nil or empty string."
                    (plist-get rec :callback)
                    (if ok
                        (list :ok t :data data)
-                     (list :ok nil :error (or err "Worker request failed")))))))
+                     (list :ok nil :error (or err "Worker request failed")))
+                   (plist-get rec :remote-session)))))
              ((and ev (functionp (egaf-worker-on-event worker)))
               (egaf--worker-deliver (egaf-worker-on-event worker) msg)))))))))
 
@@ -1066,7 +1077,8 @@ unexpired cached responses immediately.  Returns a zero-arg cancel function."
                              (list :ok nil
                                    :error (format "%s `%s' timed out after %ss"
                                                   (egaf-worker-name worker)
-                                                  op-str tsec)))))))))
+                                                  op-str tsec))
+                             (plist-get rec :remote-session))))))))
             (puthash "id" req-id payload)
             (puthash "op" op-str payload)
             (puthash "params"
@@ -1078,7 +1090,8 @@ unexpired cached responses immediately.  Returns a zero-arg cancel function."
                      (list :callback callback
                            :cache-key cache-key
                            :ttl ttl
-                           :timer tm)
+                           :timer tm
+                           :remote-session egaf--active-remote-session)
                      (egaf-worker-pending worker))
             (process-send-string
              proc

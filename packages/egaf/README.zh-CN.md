@@ -38,6 +38,7 @@ EGAF 致力于在现代桌面级二维图形排版与 Emacs 纯文本缓冲区�
 ### 2. 视图解耦的无头可编程架构（`egaf-emacs`）
 - **无头后台运行与视图热接管**：任何应用均可不开启窗口先在后台运行（`egaf-app-ensure`），供脚本、定时器或 `mode-line` 通过 `egaf-app-query` 读取数据、通过 `egaf-app-call` 触发动作，随时打开窗口即可无缝接管；
 - **统一交互面衍生**：内置动作与用户在 `init.el` 中通过 `egaf-register-action` 注册的扩展命令，自动汇入 `C-c C-a` 命令面板、`?` Magit 风格 `transient` 面板与原生 `bookmark.el` 书签体系。
+- **通用远程宿主扩展协议（`egaf-remote-*`）**：在 `egaf` 核心内置无传输层耦合的极薄远程视口与多会话隔离协议，无需在 `egaf` 中引入任何 Web 代码或全局函数 advice，即可由独立包 `egaf-web` 将任意 `egaf-defapp` 应用投射为完整的 Web 应用与无头自部署服务。
 
 ## 三、生产级应用矩阵
 

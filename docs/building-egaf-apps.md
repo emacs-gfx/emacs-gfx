@@ -686,3 +686,21 @@ python3 scripts/bench-egaf.py --headless --apps egaf-notes
 | `scripts/check-api.el` fails during `make check` | Exported symbol missing from root `<pkg>.el` `;;; Commentary:` `Public API`, or test/app called a private `--` symbol | Document all public symbols in `<pkg>.el` Commentary and keep internal helpers prefixed with `<pkg>--` |
 | `wrong-type-argument` during live hot-reload in running Emacs | Loaded new `.elc` with modified `cl-defstruct` slots before unmounting existing live `egaf-app` | Always `(egaf-unmount old-app)` (or `kill-buffer`) before loading newly compiled `.elc` files |
 | UI text & controls look tiny on Windows 150%/200% DPI, Linux `Xft.dpi`, or large-font Emacs setups | Hardcoded bare-pixel `defcustom` defaults or unscaled custom child-frame geometry | Keep all `:render` geometry in pure `1x dp` so EGAF's `egaf-scale` (`'auto` default, `C-x C-+`/`C-x C--`/`C-x C-0`) scales the entire GPU scene & pointer hit-testing uniformly with crisp HiDPI glyph rasterization; use `egaf-popup` or `egaf-dp->px` + `egaf-scale-change-hook` for child-frames; default boundary `*-width`/`*-height`/`*-threshold` `defcustom`s to `'auto` and resolve via `egaf-resolve-dim` (`cols`/`lines`, ratio, `em`, `(dp . N)`, `(px . N)`) |
+
+---
+
+## 11. Web Applications & Self-Hosted Deployment (`packages/egaf-web`)
+
+`egaf` itself stays a pure, zero-Web Emacs GUI framework while exposing the transport-agnostic `egaf-remote-*` Host Adapter SPI (`egaf-remote-open-session`, `egaf-remote-attach-view`, `egaf-remote-register-host`). Installing the companion `egaf-web` package projects any `egaf-defapp` application into web browsers (`egfx-browser`, desktop Chrome/Safari/Firefox, mobile PWA) with zero changes to application code:
+
+- **Interactive Emacs Companion (`M-x egaf-web-serve`)**: Loads `egaf-web`, starts the local HTTP + binary WebSocket gateway (`127.0.0.1:8765` by default), and opens the current buffer's EGAF app in a browser tab with isolated per-tab session views, browser audio streaming, notifications, URL deep-linking, and per-device `localStorage` appearance preferences.
+- **Headless CLI & Docker Self-Hosting (`emacs-nox` + Node.js)**: Launch the standalone server from `./scripts/egaf-serve` or Docker without X11, Wayland, Cocoa, or native GPU dynamic modules:
+
+```sh
+# Bare-metal headless server (reads optional ./egaf-config/init.el & saves custom.el):
+./scripts/egaf-serve --host 0.0.0.0 --port 8765 --auth-token change-me --config-dir ./egaf-config
+
+# Docker container deployment with persistent config & app data under ./egaf-config:
+docker build -t egaf-web .
+docker run -d --name egaf-web -p 8765:8765 -e EGAF_AUTH_TOKEN=change-me -v ./egaf-config:/data egaf-web
+```

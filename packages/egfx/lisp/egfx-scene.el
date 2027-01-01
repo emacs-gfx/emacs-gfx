@@ -71,6 +71,63 @@
 (defvar egfx--mock-scenes (make-hash-table :test 'eq :weakness 'key)
   "Weak map from mock `egfx-surface' to `(:items HT :groups HT :gen N)'.")
 
+(defconst egfx--ascii-prop-widths
+  (let ((v (make-vector 128 0.55)))
+    (aset v 32 0.28)
+    (dolist (c '(?! ?' ?| ?, ?. ?: ?\; ?` ?i ?l))
+      (aset v c 0.28))
+    (dolist (c '(?\( ?\) ?\[ ?\] ?\{ ?\} ?I ?j ?f ?r ?t ?\" ?- ?/))
+      (aset v c 0.36))
+    (dolist (c '(?0 ?1 ?2 ?3 ?4 ?5 ?6 ?7 ?8 ?9 ?+ ?= ?< ?> ?~ ?^ ?$ ?% ?& ?* ?# ?@ ?? ?_))
+      (aset v c 0.56))
+    (dolist (c '(?A ?B ?C ?D ?E ?F ?G ?H ?J ?K ?L ?N ?O ?P ?Q ?R ?S ?T ?U ?V ?X ?Y ?Z))
+      (aset v c 0.66))
+    (dolist (c '(?m ?w))
+      (aset v c 0.82))
+    (dolist (c '(?M ?W))
+      (aset v c 0.88))
+    v)
+  "Proportional UI font glyph advance ratios (in `em') for ASCII `0..127'.")
+
+(defun egfx--fallback-measure-text (str qsz fam weight)
+  "Compute headless logical text metrics for UTF-8 STR without `egfx-core'."
+  (let* ((mono-p (and (stringp fam)
+                      (let ((case-fold-search t))
+                        (string-match-p
+                         "mono\\|code\\|consolas\\|menlo\\|courier\\|pragmata\\|sarasa\\|iosevka"
+                         fam))))
+         (wt-mul (pcase weight
+                   ((or 'bold 'extra-bold 'ultra-bold) (if mono-p 1.0 1.045))
+                   ((or 'semi-bold 'semibold 'demibold 'medium) (if mono-p 1.0 1.02))
+                   (_ 1.0)))
+         (len (length str))
+         (max-em 0.0)
+         (line-em 0.0)
+         (lines 1)
+         (i 0))
+    (while (< i len)
+      (let ((ch (aref str i)))
+        (cond
+         ((= ch ?\n)
+          (when (> line-em max-em) (setq max-em line-em))
+          (setq line-em 0.0
+                lines (1+ lines)))
+         ((< ch 128)
+          (setq line-em (+ line-em (if mono-p 0.60 (aref egfx--ascii-prop-widths ch)))))
+         (t
+          (let ((cw (char-width ch)))
+            (setq line-em (+ line-em (cond ((>= cw 2) 1.00)
+                                           ((= cw 0) 0.0)
+                                           (t 0.58))))))))
+      (setq i (1+ i)))
+    (when (> line-em max-em) (setq max-em line-em))
+    (let ((w (* max-em qsz wt-mul))
+          (lh (* qsz 1.25)))
+      (list :width w
+            :height (* lh (float lines))
+            :ascent (* qsz 0.95)
+            :descent (* qsz 0.30)))))
+
 (cl-defun egfx-measure-text (text &key (size 13.0) font weight italic)
   "Measure UTF-8 TEXT with the native platform font engine.
 Uses CoreText on macOS, Pango/Cairo on Linux, and DirectWrite on Windows.
@@ -105,11 +162,7 @@ Results are cached; degrades cleanly when the native module is absent."
                                     :height (float (aref raw 1))
                                     :ascent (float (aref raw 2))
                                     :descent (float (aref raw 3)))
-                            (let* ((cols (string-width str))
-                                   (w (* (float cols) qsz 0.60))
-                                   (h (* qsz 1.25)))
-                              (list :width w :height h
-                                    :ascent (* qsz 0.95) :descent (* qsz 0.30))))))
+                            (egfx--fallback-measure-text str qsz fam weight))))
                 (when (>= (hash-table-count egfx--measure-cache) 4096)
                   (setq egfx--measure-cache-prev egfx--measure-cache
                         egfx--measure-cache (make-hash-table :test 'equal :size 512)))
@@ -137,11 +190,18 @@ Linux; falls back cleanly to Emacs `find-font' when running without `egfx-core'.
 CURSOR is one of `default', `hand', `text', `ew-resize', `ns-resize', or `move'."
   (when (and (egfx-canvas-p canvas) (egfx-live-p canvas))
     (let* ((surf (egfx-canvas-surface canvas))
-           (handle (and (eq (egfx-surface-backend surf) 'native-gpu)
-                        (egfx-surface-native-handle surf))))
-      (when (and handle (fboundp 'egfx--native-surface-set-cursor))
-        (egfx--native-surface-set-cursor handle (or cursor 'default))
-        t))))
+           (be (egfx-surface-backend surf))
+           (cur (or cursor 'default)))
+      (cond
+       ((eq be 'native-gpu)
+        (let ((handle (egfx-surface-native-handle surf)))
+          (when (and handle (fboundp 'egfx--native-surface-set-cursor))
+            (egfx--native-surface-set-cursor handle cur)
+            t)))
+       ((eq be 'remote)
+        (when (functionp (egfx-canvas-on-scene canvas))
+          (funcall (egfx-canvas-on-scene canvas) :cursor cur))
+        t)))))
 
 (declare-function egfx--native-surface-present-sync "egfx-core" (handle))
 
@@ -179,17 +239,23 @@ Non-focusable overlays and docks (`no-accept-focus') do not block canvas focus."
 
 (defun egfx-grab-focus (canvas &optional release)
   "Give OS keyboard focus to live native CANVAS, or release it back to Emacs.
-Supports both `native-gpu' and `native-container' canvases.  Only takes
+Supports `native-gpu', `native-container', and `remote' canvases.  Only takes
 focus when the host Emacs frame is already the active OS window and no
 visible child-frame currently floats above it.
 When RELEASE is non-nil, return keyboard focus back to Emacs."
   (when (and (egfx-canvas-p canvas) (egfx-live-p canvas))
     (let* ((surf (egfx-canvas-surface canvas))
-           (handle (and (egfx--native-backend-p (egfx-surface-backend surf))
-                        (egfx-surface-native-handle surf))))
-      (when (and handle (fboundp 'egfx--native-surface-set-focus)
-                 (or release (not (egfx--has-visible-child-frame-p))))
-        (egfx--native-surface-set-focus handle (not release))))))
+           (be (egfx-surface-backend surf)))
+      (cond
+       ((egfx--native-backend-p be)
+        (let ((handle (egfx-surface-native-handle surf)))
+          (when (and handle (fboundp 'egfx--native-surface-set-focus)
+                     (or release (not (egfx--has-visible-child-frame-p))))
+            (egfx--native-surface-set-focus handle (not release)))))
+       ((eq be 'remote)
+        (when (functionp (egfx-canvas-on-scene canvas))
+          (funcall (egfx-canvas-on-scene canvas) :focus (not release)))
+        t)))))
 
 (defun egfx-set-ime-cursor-rect (canvas x &optional y width height)
   "Set or clear the canvas-local OS IME candidate spot on live CANVAS.
@@ -216,7 +282,12 @@ top-level parent frame coordinates and clears when hidden or unfocused."
                 (t nil))))
           (unless (equal rect (egfx-surface-ime-rect surf))
             (setf (egfx-surface-ime-rect surf) rect)
-            (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf))
+            (if (eq (egfx-surface-backend surf) 'remote)
+                (progn
+                  (setf (egfx-surface-ime-pushed-rect surf) rect)
+                  (when (functionp (egfx-canvas-on-scene canvas))
+                    (funcall (egfx-canvas-on-scene canvas) :ime-rect rect)))
+              (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf)))
             (when (fboundp 'egfx--input-update-timer)
               (egfx--input-update-timer)))
           rect)))))
@@ -449,7 +520,13 @@ Supported op forms: `:clear', `:bg', `:group', `:remove-group', `:box',
         (egfx-canvas-scene-cam-only-p canvas) nil)
   (let ((surf (egfx-canvas-surface canvas)))
     (if (not (eq (egfx-surface-backend surf) 'native-gpu))
-        (egfx--scene-apply-mock surf ops)
+        (progn
+          (egfx--scene-apply-mock surf ops)
+          (when (and (eq (egfx-surface-backend surf) 'remote)
+                     ops
+                     (functionp (egfx-canvas-on-scene canvas)))
+            (funcall (egfx-canvas-on-scene canvas) :scene ops))
+          t)
       ;; Single-pass packer: exact pre-sized buffers + O(1) cl-case plist scan.
       (let ((ocap 0)
             (fcap 0))

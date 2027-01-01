@@ -116,6 +116,7 @@
       (string-prefix-p "egaf-market" name)
       (string-prefix-p "egaf-telegram" name)
       (string-prefix-p "egaf-mesh" name)
+      (string-prefix-p "egaf-web" name)
       (string-prefix-p "egaf-notes" name)
       (string-prefix-p "egaf-sample" name)
       (string-prefix-p "egaf-verify" name)

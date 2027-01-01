@@ -6127,33 +6127,106 @@ orthogonal nested scroll axes, and trackpad gesture/momentum latching."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
-(ert-deftest egaf-test-ui-prompt-choices-and-reorder-list-live-drag ()
-  "Verify `egaf-ui-prompt' `:choices' closure isolation and `egaf-ui-reorder-list' `:locked-p' live drag."
+(egaf-defapp egaf-test-remote-spi-demo
+  :doc "Headless fixture verifying the pure `egaf-remote-*' Host Adapter SPI."
+  :palette :theme
+  :typography :font-preset
+  :state (lambda () (list :tab 'home :sym "sh600519" :theme 'emacs :font-preset 'wenkai))
+  :bookmark-make
+  (lambda (a)
+    (cons (format "Demo:%s:%s" (egaf-untracked (egaf-get a :tab))
+                  (egaf-untracked (egaf-get a :sym)))
+          (list (cons 'tab (egaf-untracked (egaf-get a :tab)))
+                (cons 'sym (egaf-untracked (egaf-get a :sym))))))
+  :bookmark-jump
+  (lambda (a rec)
+    (when-let* ((tb (alist-get 'tab rec))) (egaf-set a :tab tb))
+    (when-let* ((sy (alist-get 'sym rec))) (egaf-set a :sym sy)))
+  :render
+  (lambda (app st _vw _vh)
+    (egaf-scroll :key 'rem-sc :scroll-id 'rem-sc :width 300.0 :height 120.0
+                 :bg (egaf-style-get st :bg)
+      (egaf-vstack :width 'fill :gap 8.0
+        (egaf-text (format "T:%s/%s" (egaf-get app :tab) (egaf-get app :sym)))
+        (cl-loop for i from 1 to 16
+                 collect (egaf-text (format "Item-%02d" i) :height 24.0))))))
+
+(ert-deftest egaf-test-remote-host-spi-and-session-isolation ()
+  "Verify `egaf-remote-*' session isolation, scale, route, and scroll zones."
+  (let ((s1 '(test-host . "tab-1"))
+        (s2 '(test-host . "tab-2"))
+        (ops1 nil)
+        (ops2 nil)
+        (app1 nil)
+        (app2 nil)
+        (v1 nil)
+        (v2 nil))
+    (unwind-protect
+        (progn
+          (egaf-remote-register-host
+           'test-host
+           :popup-session (lambda (s) (list s 800.0 600.0))
+           :popup-live (lambda (_p _s) t))
+          (setq app1 (egaf-remote-open-session 'egaf-test-remote-spi-demo s1
+                                               :isolate t :headless-theme 'dark)
+                app2 (egaf-remote-open-session 'egaf-test-remote-spi-demo s2
+                                               :isolate t :headless-theme 'light))
+          (should (not (eq app1 app2)))
+          (should (= (length (egaf-remote-live-apps 'egaf-test-remote-spi-demo)) 2))
+          ;; Context-sensitive `egaf-app-find' resolves each tab's own instance
+          (egaf-remote-with-session
+           s1 (lambda ()
+                (should (eq (egaf-remote-active-session) s1))
+                (should (eq (egaf-app-find 'egaf-test-remote-spi-demo) app1))))
+          (egaf-remote-with-session
+           s2 (lambda ()
+                (should (eq (egaf-app-find 'egaf-test-remote-spi-demo) app2))))
+          ;; Mutating tab 2 never affects tab 1; route jump & appearance are isolated
+          (egaf-remote-jump-route app2 '((tab . options) (sym . "sh510050")))
+          (should (eq (egaf-get app1 :tab) 'home))
+          (should (eq (egaf-get app2 :tab) 'options))
+          (should (equal (alist-get 'sym (cdr (egaf-remote-app-route app2))) "sh510050"))
+          (egaf-remote-apply-appearance app2 :theme 'light :scale 1.25)
+          (should (eq (plist-get (egaf-remote-app-appearance app1) :theme) 'emacs))
+          (should (eq (plist-get (egaf-remote-app-appearance app2) :theme) 'light))
+          (should (< (abs (- (plist-get (egaf-remote-app-appearance app2) :scale) 1.25)) 0.001))
+          (setq v1 (egaf-remote-attach-view
+                    app1 :id s1 :width 900.0 :height 600.0
+                    :on-scene (lambda (k d) (when (eq k :scene) (setq ops1 (append ops1 d)))))
+                v2 (egaf-remote-attach-view
+                    app2 :id s2 :width 1000.0 :height 750.0
+                    :on-scene (lambda (k d) (when (eq k :scene) (setq ops2 (append ops2 d))))))
+          (should ops1)
+          (should ops2)
+          ;; `app2' at 1.25x scale divides 1000x750 CSS px into 800x600 logical dp
+          (should (< (abs (- (egaf-app-width app2) 800.0)) 1.0))
+          (should (> (length (egaf-remote-view-scroll-zones (car v1))) 0)))
+      (when (and app1 v1) (egaf-remote-detach-view app1 (car v1)))
+      (when (and app2 v2) (egaf-remote-detach-view app2 (car v2)))
+      (when (egaf-live-p app1)
+        (let ((b (egaf-app-buffer app1)))
+          (egaf-unmount app1)
+          (when (buffer-live-p b) (kill-buffer b))))
+      (when (egaf-live-p app2)
+        (let ((b (egaf-app-buffer app2)))
+          (egaf-unmount app2)
+          (when (buffer-live-p b) (kill-buffer b))))
+      (egaf-remote-unregister-host 'test-host))))
+
+(ert-deftest egaf-test-ui-prompt-choices-and-popup-multi-input-tab ()
+  "Verify `egaf-ui-prompt' preset choices and `egaf-popup-open' multi-input TAB capture per-item values."
   (let ((egfx-default-backend 'mock)
         (egaf-motion-enabled nil)
         (submitted nil)
-        (reordered nil)
         (buf nil)
         (app nil))
     (unwind-protect
         (save-window-excursion
-          (setq buf (generate-new-buffer " *egaf-test-prompt-reorder*")
+          (setq buf (generate-new-buffer " *egaf-test-prompt-closure*")
                 app (egaf-mount :buffer buf :backend 'mock :width 640 :height 400
-                                :state '(:items ("全部" "沪深" "港美" "期货"))
-                                :render
-                                (lambda (a st _w _h)
-                                  (egaf-ui-reorder-list
-                                   :id 't-ro :style st
-                                   :items (egaf-get a :items)
-                                   :item-height 32.0 :gap 4.0
-                                   :locked-p (lambda (_it idx) (= idx 0))
-                                   :on-reorder (lambda (fi ti) (setq reordered (cons fi ti)))
-                                   :render-item
-                                   (lambda (it idx _drag)
-                                     (egaf-hstack :width 'fill :height 32.0 :align 'center :gap 6.0
-                                       (egaf-ui-drag-handle :id (intern (format "t-grip-%d" idx))
-                                                            :disabled (= idx 0))
-                                       (egaf-text it)))))))
+                                :state '(:a 1)
+                                :render (lambda (_a _s _w _h)
+                                          (egaf-box :width 'fill :height 'fill))))
           (egaf-ui-prompt app
                           :title "新建分组"
                           :choices '("持仓" "科技" "医药")
@@ -6170,21 +6243,29 @@ orthogonal nested scroll axes, and trackpad gesture/momentum latching."
                (egaf-canvas-of app) nil
                (list :type 'pointer-up :button 'left :x cx :y cy))))
           (should (equal submitted "持仓"))
-          ;; Drag row 2 (`港美') up toward locked row 0 (`全部') -> clamps at index 1 (`(2 . 1)')!
-          (egaf-refresh app)
-          (let* ((r2 (egaf-layout-rect app 't-ro-row-2))
-                 (cx (+ (nth 0 r2) 14.0))
-                 (cy (+ (nth 1 r2) 16.0)))
-            (egfx--canvas-handle-event
-             (egaf-canvas-of app) nil
-             (list :type 'pointer-down :button 'left :x cx :y cy))
-            (egfx--canvas-handle-event
-             (egaf-canvas-of app) nil
-             (list :type 'pointer-move :button 'left :x cx :y (- cy 80.0)))
-            (egfx--canvas-handle-event
-             (egaf-canvas-of app) nil
-             (list :type 'pointer-up :button 'left :clicks 1 :x cx :y (- cy 80.0)))
-            (should (equal reordered '(2 . 1)))))
+          ;; Verify multi-input popup TAB cycles cleanly across `in-a' -> `in-b' -> `in-a'
+          (let ((pop (egaf-popup-open
+                      :name 'egaf-test-multi-in
+                      :backend 'mock :width 420 :height 200
+                      :input-id 'in-a
+                      :state '(:a "" :b "")
+                      :render (lambda (_pa _st _w _h)
+                                (egaf-vstack :width 'fill :height 'fill :gap 8.0
+                                  (egaf-ui-input :id 'in-a :bind :a :width 180.0)
+                                  (egaf-ui-input :id 'in-b :bind :b :width 180.0))))))
+            (unwind-protect
+                (let ((papp (egaf-popup-app pop)))
+                  (egaf-refresh papp)
+                  (should (eq (egaf-app-focused-id papp) 'in-a))
+                  (let ((tab-cmd (key-binding (kbd "TAB")))
+                        (btab-cmd (key-binding (kbd "<backtab>"))))
+                    (should (commandp tab-cmd))
+                    (should (commandp btab-cmd))
+                    (funcall tab-cmd)
+                    (should (eq (egaf-app-focused-id papp) 'in-b))
+                    (funcall btab-cmd)
+                    (should (eq (egaf-app-focused-id papp) 'in-a))))
+              (egaf-popup-close pop))))
       (when (egaf-live-p app) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 

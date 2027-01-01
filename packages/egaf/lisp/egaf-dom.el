@@ -1645,12 +1645,19 @@ falling back to C `split-string' vector line comparison in O(lines)."
 
 (defun egaf--dom-project (app)
   "Synchronize APP's concrete tree & GPU scene runs into its Spatial Buffer."
-  (when (and egaf-dom-enabled
-             (egaf-live-p app)
-             (not (egaf-app-headless app))
-             (not (egaf-app-inline app))
-             (egaf-app-lbox app)
-             (egaf-app-concrete-tree app))
+  (if (and (egaf-app-p app)
+           (egaf-app-headless app)
+           (null egaf--active-peer)
+           (egaf-app-peers app))
+      (egaf--call-with-peer-view
+       app (car (egaf-app-peers app))
+       (lambda () (egaf--dom-project app)))
+    (when (and egaf-dom-enabled
+               (egaf-live-p app)
+               (or (not (egaf-app-headless app)) (egaf--app-has-views-p app))
+               (not (egaf-app-inline app))
+               (egaf-app-lbox app)
+               (egaf-app-concrete-tree app))
     (let* ((t-dom0 (and egaf--bench-sink (not egaf--bench-in-dom) (float-time)))
            (egaf--bench-in-dom t)
            (st (egaf--dom-ensure-state app))
@@ -1930,7 +1937,7 @@ falling back to C `split-string' vector line comparison in O(lines)."
             (setf (egaf--dom-state-syncing st) nil)))))
         (when t-dom0
           (aset egaf--bench-sink 5
-                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0)))))))))
+                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0))))))))))
 
 ;;;; O(log N) Span Lookup & Virtual Auto-Scroll Reveal
 
@@ -2599,9 +2606,16 @@ top/bottom line of the locked pane instead of snapping to BOL/EOL."
 
 (defun egaf-dom--sync-visuals (app &optional force win)
   "Project `point', `region', `overlays', and edit pill onto APP's GPU view."
-  (when (and egaf-dom-enabled
-             (egaf-live-p app)
-             (not (egaf-app-headless app)))
+  (if (and (egaf-app-p app)
+           (egaf-app-headless app)
+           (null egaf--active-peer)
+           (egaf-app-peers app))
+      (egaf--call-with-peer-view
+       app (car (egaf-app-peers app))
+       (lambda () (egaf-dom--sync-visuals app force win)))
+    (when (and egaf-dom-enabled
+               (egaf-live-p app)
+               (or (not (egaf-app-headless app)) (egaf--app-has-views-p app)))
     (let* ((t-dom0 (and egaf--bench-sink (not egaf--bench-in-dom) (float-time)))
            (egaf--bench-in-dom t)
            (st (egaf-app-dom app))
@@ -2657,7 +2671,7 @@ top/bottom line of the locked pane instead of snapping to BOL/EOL."
                    (egaf-app-height app))))))))
         (when t-dom0
           (aset egaf--bench-sink 5
-                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0)))))))))
+                (+ (aref egaf--bench-sink 5) (* 1000.0 (- (float-time) t-dom0))))))))))
 
 (defun egaf-dom--sync-point-selection-to-app (app st &optional eff-pt)
   "Sync buffer `point' and `region' back to collection `:on-select'."
@@ -2861,7 +2875,7 @@ move `(window-point WIN)' without running buffer-local `post-command-hook'."
   "Notify `egaf-dom' that APP finished a layout/scene flush."
   (when (and egaf-dom-enabled
              (egaf-live-p app)
-             (not (egaf-app-headless app))
+             (or (not (egaf-app-headless app)) (egaf--app-has-views-p app))
              (not (egaf-app-inline app)))
     (let ((st (egaf--dom-ensure-state app)))
       (setf (egaf--dom-state-dirty st) t)
@@ -3165,7 +3179,8 @@ collection-level row actions on `[BOL, EOL)'."
   "Return non-nil if current `window-point' line carries an `'egaf-on-activate'."
   (when-let* ((app (and egaf-dom-enabled (egaf-buffer-app)))
               (buf (egaf-app-buffer app)))
-    (when (and (egaf-live-p app) (not (egaf-app-headless app)))
+    (when (and (egaf-live-p app)
+               (or (not (egaf-app-headless app)) (egaf--app-has-views-p app)))
       (egaf-dom-ensure-synced app)
       (with-current-buffer buf
         (not (null (egaf--dom-resolve-action-pos

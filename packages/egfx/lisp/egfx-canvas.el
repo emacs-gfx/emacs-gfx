@@ -50,6 +50,7 @@
   on-gamepad
   on-focus-change
   on-native-event
+  on-scene
   items
   (order-counter 0)
   (cam-x 0.0)
@@ -1265,6 +1266,7 @@ Returns `(ANCHOR . OWNED-OVERLAY)'."
           (on-gamepad nil)
           (on-focus-change nil)
           (on-native-event nil)
+          (on-scene nil)
           (native-renderer nil)
           (native-args nil))
   "Create, mount, and return a pure-Elisp interactive `egfx-canvas'.
@@ -1307,6 +1309,7 @@ by NATIVE-RENDERER."
               :on-gamepad on-gamepad
               :on-focus-change on-focus-change
               :on-native-event on-native-event
+              :on-scene on-scene
               :items (make-hash-table :test #'equal)))
          (pm (egfx--canvas-desired-pointer-mode cv))
          (surf (egfx--surface-create
@@ -1462,6 +1465,8 @@ by NATIVE-RENDERER."
       (setf (egfx-canvas-on-focus-change canvas) (plist-get options :on-focus-change)))
     (when (plist-member options :on-native-event)
       (setf (egfx-canvas-on-native-event canvas) (plist-get options :on-native-event)))
+    (when (plist-member options :on-scene)
+      (setf (egfx-canvas-on-scene canvas) (plist-get options :on-scene)))
     (when (plist-member options :in)
       (let* ((in-target (plist-get options :in))
              (w (or (plist-get options :width) (egfx-surface-width surf)))
@@ -1483,6 +1488,43 @@ by NATIVE-RENDERER."
                (> (hash-table-count (egfx-canvas-items canvas)) 0))
       (egfx--canvas-mark-dirty canvas)))
   canvas)
+
+(defun egfx-dispatch-event (canvas event)
+  "Dispatch normalized input or resize EVENT plist onto live CANVAS.
+Supports `:type' values `resize' (`:width', `:height', optional `:scale'),
+`pointer-move' (or `hover'), `pointer-leave', `pointer-down', `pointer-up',
+`wheel', `pinch', `key-down', `key-up', `text-input', `ime-preedit',
+`focus-in', `focus-out', and `closed'."
+  (unless (egfx-live-p canvas)
+    (user-error "Cannot dispatch event onto a closed egfx canvas"))
+  (unless (and (listp event) (plist-get event :type))
+    (user-error "Expected an event plist with :type: %S" event))
+  (let ((surf (egfx-canvas-surface canvas))
+        (ty (plist-get event :type)))
+    (pcase ty
+      ('resize
+       (let ((w (float (max 1.0 (or (plist-get event :width)
+                                    (plist-get event :w)
+                                    (egfx-surface-width surf)
+                                    1.0))))
+             (h (float (max 1.0 (or (plist-get event :height)
+                                    (plist-get event :h)
+                                    (egfx-surface-height surf)
+                                    1.0))))
+             (sc (float (max 0.25 (or (plist-get event :scale)
+                                      (egfx-surface-scale surf)
+                                      1.0)))))
+         (setf (egfx-surface-width surf) w
+               (egfx-surface-height surf) h
+               (egfx-surface-scale surf) sc)
+         (when (functionp (egfx-canvas-on-resize canvas))
+           (funcall (egfx-canvas-on-resize canvas) canvas w h))))
+      ('hover
+       (egfx--canvas-handle-event
+        canvas surf (plist-put (copy-sequence event) :type 'pointer-move)))
+      (_
+       (egfx--canvas-handle-event canvas surf event))))
+  t)
 
 (defun egfx-native-call (canvas method &rest args)
   "Invoke a custom native renderer command METHOD with ARGS on live CANVAS.
