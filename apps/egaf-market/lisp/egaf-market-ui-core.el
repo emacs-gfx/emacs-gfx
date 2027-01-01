@@ -1052,6 +1052,7 @@ automatically positioned left or right of X inside bounds W x H."
             (egaf-set app :live-f5 (plist-get snap :live-f5))
             (egaf-set app :stock-brief (plist-get snap :stock-brief))
             (egaf-set app :overlays-owner orig-sym)
+            (egaf-set app :overlay-anchor-day (plist-get snap :overlay-anchor-day))
             (egaf-set app :overlays orig-ovls)
             (egaf-set app :overlay-symbol (plist-get (car orig-ovls) :symbol))
             (egaf-set app :overlay-label (plist-get (car orig-ovls) :label))
@@ -1158,7 +1159,8 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
                                     :live-quote lq
                                     :live-f5 (egaf-untracked (egaf-get app :live-f5))
                                     :stock-brief (egaf-untracked (egaf-get app :stock-brief))
-                                    :overlays (egaf-untracked (egaf-get app :overlays)))))))
+                                    :overlays (egaf-untracked (egaf-get app :overlays))
+                                    :overlay-anchor-day (egaf-untracked (egaf-get app :overlay-anchor-day)))))))
               (if (functionp on-sel)
                   (funcall on-sel symbol)
                 (egaf-market-api-select-symbol app symbol)))))
@@ -1431,22 +1433,53 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
     (setq board-items (nreverse board-items))
     (append
      (when (consp ovls)
-       (append
-        (mapcar
-         (lambda (o)
-           (let* ((osym (plist-get o :symbol))
-                  (olbl (or (plist-get o :label)
-                            (plist-get (plist-get o :kline) :name)
-                            osym)))
-             (list (format "✓ 已叠加：%s  [点击移除]" olbl)
-                   (lambda (_e) (egaf-market-api-remove-overlay app osym)))))
-         ovls)
-        `((,(if (> (length ovls) 1)
-                (format "× 清空全部 %d 项叠加对比" (length ovls))
-              "× 清空当前叠加对比")
-           ,(lambda (_e) (egaf-market-api-load-overlay app nil))
-           :icon close :danger t)
-          separator)))
+       (let* ((per (or (egaf-untracked (egaf-get app :period)) "1D"))
+              (kline-p (not (member per '("1d" "5d"))))
+              (align (or (egaf-untracked (egaf-get app :overlay-align)) 'locked))
+              (anc-d (egaf-untracked (egaf-get app :overlay-anchor-day)))
+              (vis-d (egaf-market-api-current-visible-start-day app)))
+         (append
+          (mapcar
+           (lambda (o)
+             (let* ((osym (plist-get o :symbol))
+                    (olbl (or (plist-get o :label)
+                              (plist-get (plist-get o :kline) :name)
+                              osym)))
+               (list (format "✓ 已叠加：%s  [点击移除]" olbl)
+                     (lambda (_e) (egaf-market-api-remove-overlay app osym)))))
+           ovls)
+          (when kline-p
+            (append
+             (when (and (eq align 'locked) vis-d (not (equal vis-d anc-d)))
+               `((,(format "◎ 将锁定基准重置到当前左端 (%s)" vis-d)
+                  ,(lambda (_e)
+                     (let ((nd (egaf-market-api-reset-overlay-anchor app vis-d)))
+                       (egaf-ui-notify
+                        app (format "已将对比 0%% 基准日锁定为 %s" (or nd vis-d))
+                        :variant 'info :duration 1.8 :placement 'top-center))))))
+             `((,(format "%s基准：锁定起点日 0%%（放大缩小不跳动）%s"
+                         (if (eq align 'locked) "✓ " "  ")
+                         (if (and (eq align 'locked) anc-d) (format " [%s]" anc-d) ""))
+                ,(lambda (_e)
+                   (egaf-market-api-reset-overlay-anchor
+                    app (or (egaf-untracked (egaf-get app :overlay-anchor-day))
+                            (egaf-market-api-current-visible-start-day app)))))
+               (,(format "%s基准：最新收盘对齐（末日交汇，缩放不跳）"
+                         (if (eq align 'latest) "✓ " "  "))
+                ,(lambda (_e)
+                   (egaf-set app :overlay-align 'latest)
+                   (egaf-market-api-save-settings-async app)))
+               (,(format "%s基准：屏幕首日动态 0%%（随左端重算）"
+                         (if (eq align 'visible-start) "✓ " "  "))
+                ,(lambda (_e)
+                   (egaf-set app :overlay-align 'visible-start)
+                   (egaf-market-api-save-settings-async app))))))
+          `((,(if (> (length ovls) 1)
+                  (format "× 清空全部 %d 项叠加对比" (length ovls))
+                "× 清空当前叠加对比")
+             ,(lambda (_e) (egaf-market-api-load-overlay app nil))
+             :icon close :danger t)
+            separator))))
      (when board-items
        (append board-items
                `((,(format "%s切股时自动叠加所属行业"

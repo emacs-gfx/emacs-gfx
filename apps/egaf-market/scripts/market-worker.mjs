@@ -211,7 +211,25 @@ async function dispatchRpc(msg) {
       return getSyncDirStatus(stateDir);
     case 'sync_dir_set':
       return configureSyncDir(stateDir, p.sync_dir || '');
-    case 'bootstrap':
+    case 'bootstrap': {
+      const dash = await fetchDashboard(stateDir, { ...p, _op: msg.op });
+      // Pre-warm settled All-A cross-sectional dataset (`scr3:all_cn:::all:all:all:all')
+      // silently in background if missing or stale so clicking `选股 -> 全部A股' opens in 0ms!
+      setTimeout(() => {
+        try {
+          const curAll = getCachedDataset(stateDir, 'scr3:all_cn:::all:all:all:all');
+          const freshEnough =
+            Array.isArray(curAll?.payload?.rows) &&
+            curAll.payload.rows.length >= 1000 &&
+            (Date.now() - (Number(curAll.updated_at) || 0) < 60000 ||
+              isCnPostCloseSettled(curAll.trade_date, curAll.updated_at));
+          if (!freshEnough) {
+            fetchScreener(stateDir, { preset: 'all_cn' }).catch(() => { /* best-effort */ });
+          }
+        } catch { /* ignore */ }
+      }, 450);
+      return dash;
+    }
     case 'poll':
       return await fetchDashboard(stateDir, { ...p, _op: msg.op });
     case 'stream_subscribe':
@@ -617,7 +635,7 @@ async function dispatchRpc(msg) {
         Array.isArray(p.symbols) && p.symbols.length
           ? p.symbols
           : [...new Set([...bmList, ...loadWatchlist(stateDir), ...holdingSyms])];
-      return await syncMarketDataWarehouse(stateDir, {
+      const syncRes = await syncMarketDataWarehouse(stateDir, {
         scope: p.scope || 'watchlist',
         datasets: Array.isArray(p.datasets) && p.datasets.length ? p.datasets : null,
         span: p.span || 'incremental',
@@ -649,12 +667,17 @@ async function dispatchRpc(msg) {
               fetchReviewDispatch('ladder', stateDir),
               fetchReviewDispatch('lhb', stateDir),
               fetchMarketRadar('', { stateDir, scope: 'all', category: 'all' }),
+              fetchScreener(stateDir, { preset: 'all_cn', force_network: true }),
             ]);
             return { updated: jobs.filter((j) => j.status === 'fulfilled').length };
           },
         },
         onProgress: (prog) => emitEvent('data_sync_progress', prog),
       });
+      if ((p.scope || 'watchlist') === 'all_cn' && !syncRes?.cancelled) {
+        await fetchScreener(stateDir, { preset: 'all_cn', force_network: true }).catch(() => null);
+      }
+      return syncRes;
     }
     case 'data_sync_cancel':
       return cancelMarketDataWarehouseSync();

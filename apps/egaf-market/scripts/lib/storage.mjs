@@ -643,9 +643,21 @@ export function isLatestCnSessionSettled(tradeDate = '', updatedAtMs = 0, nowMs 
 
 export function isCnPostCloseSettled(tradeDate = '', updatedAtMs = 0) {
   const nowInfo = cnSessionInfo();
-  if (!nowInfo.isPostClose) return false;
-  if (!tradeDate) return true;
-  const td = String(tradeDate).slice(0, 10);
+  const td = tradeDate ? String(tradeDate).slice(0, 10) : '';
+  // Weekday statutory holiday detection (e.g. Jan 1 New Year, Spring Festival,
+  // National Day): if an exchange snapshot fetched TODAY after 09:25 CST still
+  // reports `td < nowInfo.ymd`, today is a closed exchange holiday and `td` is
+  // 100% settled for the entire day.
+  if (!nowInfo.isPostClose) {
+    if (td && td < nowInfo.ymd && updatedAtMs > 0) {
+      const updInfo = cnSessionInfo(updatedAtMs);
+      if (updInfo.ymd === nowInfo.ymd && updInfo.hhmm >= 925 && nowInfo.hhmm >= 925) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (!td) return true;
   if (td < nowInfo.ymd) {
     if (updatedAtMs > 0) {
       const updInfo = cnSessionInfo(updatedAtMs);

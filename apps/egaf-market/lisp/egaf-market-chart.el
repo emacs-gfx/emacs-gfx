@@ -651,15 +651,23 @@ or missing segments."
       best-rel)))
 
 (defun egaf-market-ui--prepare-visible-overlays
-    (eff-overlays bar-vec start-idx vis-n intra-p period prev-close bg-col)
+    (eff-overlays bar-vec start-idx vis-n intra-p period prev-close bg-col
+                  &optional overlay-align overlay-anchor-day)
   "Align comparison EFF-OVERLAYS onto visible `[START-IDX .. START-IDX+VIS-N)'.
-On `1d' intraday, anchors both main stock and overlay to their respective
-`prev_close' (`昨收', `0.00%').  On `5d' and multi-bar K-lines, anchors both
-`anchor-main' and `base-ov' at the EXACT SAME first matched visible bar
-`anchor-i' (`anchor-day'), eliminating vertical jumps when zooming beyond an
-overlay's listing date or across market holidays."
+- On `1d' intraday, anchors both main stock and overlay to `prev_close'.
+- On multi-bar K-lines:
+  * `locked' (default): resolves OVERLAY-ANCHOR-DAY across full BAR-VEC so
+    proportional scale `anchor-main / base-ov' stays invariant across all zoom
+    levels and pan offsets (zero vertical jumping when zooming).
+  * `latest': anchors at the latest matched bar in BAR-VEC (zoom-invariant).
+  * `visible-start' (or `5d'): anchors at the first matched visible bar."
   (when (and (consp eff-overlays) (> vis-n 2))
-    (let* ((is-1d (and intra-p (equal period "1d")))
+    (let* ((total (length bar-vec))
+           (is-1d (and intra-p (equal period "1d")))
+           (eff-align (cond (intra-p 'visible-start)
+                            ((memq overlay-align '(locked latest visible-start))
+                             overlay-align)
+                            (t 'locked)))
            (ref-1d (and is-1d
                         (if (and (numberp prev-close) (> prev-close 0))
                             (float prev-close)
@@ -671,7 +679,8 @@ overlay's listing date or across market holidays."
         (let ((obars (plist-get ov :bars)))
           (when (consp obars)
             (let ((ov-ht (make-hash-table :test #'equal))
-                  (anchor-i nil)
+                  (anchor-abs-i nil)
+                  (anchor-rel-i nil)
                   (anchor-day nil)
                   (anchor-main nil)
                   (base-ov nil)
@@ -683,15 +692,65 @@ overlay's listing date or across market holidays."
                             (oc (plist-get ob :close)))
                   (when (and (numberp oc) (> oc 0))
                     (puthash od (float oc) ov-ht))))
+              ;; 1. Resolve global zoom-invariant anchor for `locked' or `latest'
+              (cond
+               ((and (not intra-p) (eq eff-align 'latest))
+                (let ((ai (1- total)))
+                  (while (and (>= ai 0) (null base-ov))
+                    (let* ((b (aref bar-vec ai))
+                           (bd (plist-get b :day))
+                           (mc (plist-get b :close))
+                           (oc (and bd (gethash bd ov-ht))))
+                      (when (and (numberp mc) (> mc 0) (numberp oc) (> oc 0))
+                        (setq anchor-abs-i ai
+                              anchor-day bd
+                              anchor-main (float mc)
+                              base-ov (float oc))))
+                    (setq ai (1- ai)))))
+               ((and (not intra-p)
+                     (eq eff-align 'locked)
+                     (stringp overlay-anchor-day)
+                     (not (string-empty-p overlay-anchor-day)))
+                (let ((ai 0)
+                      (first-any-i nil)
+                      (first-any-d nil)
+                      (first-any-m nil)
+                      (first-any-o nil))
+                  (while (and (< ai total) (null base-ov))
+                    (let* ((b (aref bar-vec ai))
+                           (bd (plist-get b :day))
+                           (mc (plist-get b :close))
+                           (oc (and bd (gethash bd ov-ht))))
+                      (when (and (stringp bd)
+                                 (numberp mc) (> mc 0)
+                                 (numberp oc) (> oc 0))
+                        (unless first-any-i
+                          (setq first-any-i ai
+                                first-any-d bd
+                                first-any-m (float mc)
+                                first-any-o (float oc)))
+                        (unless (string< bd overlay-anchor-day)
+                          (setq anchor-abs-i ai
+                                anchor-day bd
+                                anchor-main (float mc)
+                                base-ov (float oc)))))
+                    (setq ai (1+ ai)))
+                  (when (and (null base-ov) first-any-i)
+                    (setq anchor-abs-i first-any-i
+                          anchor-day first-any-d
+                          anchor-main first-any-m
+                          base-ov first-any-o)))))
+              ;; 2. Project visible `[start-idx .. start-idx + vis-n)' using anchor
               (dotimes (i vis-n)
-                (let* ((b (aref bar-vec (+ start-idx i)))
+                (let* ((abs-i (+ start-idx i))
+                       (b (aref bar-vec abs-i))
                        (bd (plist-get b :day))
                        (mc (plist-get b :close))
                        (ov-c (and bd (gethash bd ov-ht))))
                   (when (and (numberp ov-c) (> ov-c 0)
                              (or is-1d (and (numberp mc) (> mc 0))))
                     (unless base-ov
-                      (setq anchor-i i
+                      (setq anchor-abs-i abs-i
                             anchor-day bd
                             anchor-main (if is-1d ref-1d (float mc))
                             base-ov (if (and is-1d (numberp ov-prev) (> ov-prev 0))
@@ -704,14 +763,21 @@ overlay's listing date or across market holidays."
                         (when (> mpx 0.0)
                           (setq last-ov-pct (* 100.0 ov-pct))
                           (push (list i b mpx (* 100.0 ov-pct)) pts)))))))
+              (when (integerp anchor-abs-i)
+                (let ((ri (- anchor-abs-i start-idx)))
+                  (when (and (>= ri 0) (< ri vis-n))
+                    (setq anchor-rel-i ri))))
               (when (>= (length pts) 2)
                 (push (list :label (or (plist-get ov :label) "对比")
                             :color (egaf-color-legible
                                     (or (plist-get ov :color) "#22d3ee") bg-col 3.8)
-                            :anchor-i anchor-i
+                            :align eff-align
+                            :anchor-abs-i anchor-abs-i
+                            :anchor-i anchor-rel-i
                             :anchor-day anchor-day
                             :anchor-main anchor-main
                             :base-ov base-ov
+                            :first-pct (nth 3 (car (last pts)))
                             :last-pct last-ov-pct
                             :samples (nreverse pts))
                       prepared))))))
@@ -743,7 +809,8 @@ overlay's listing date or across market holidays."
                                                 main-ind sub-ind sub-inds show-cyq
                                                 price-lines drawings draw-anchor note-dates
                                                 trade-markers
-                                                overlays overlay-bars overlay-name
+                                                overlays overlay-align overlay-anchor-day
+                                                overlay-bars overlay-name
                                                 ruler-a ruler-b
                                                 up-color down-color decimals key)
   "Memoized static candlestick and multi-row stacked indicator GPU history layer."
@@ -782,7 +849,8 @@ overlay's listing date or across market holidays."
               (split-p (and live-split-p (>= vis-n 2)))
               (draw-n (if split-p (1- vis-n) vis-n))
               (ckey (list hist-rev split-p start-idx vis-n period intra-p main-ind sub-ind sub-inds show-cyq
-                          prev-close price-lines drawings draw-anchor note-dates eff-overlays ruler-a ruler-b
+                          prev-close price-lines drawings draw-anchor note-dates
+                          eff-overlays overlay-align overlay-anchor-day ruler-a ruler-b
                           up-color down-color decimals bg-col
                           (round (* w 2.0)) (round (* h 2.0))))
               (cached (egaf-untracked (egaf-value cmd-cache))))
@@ -927,7 +995,8 @@ overlay's listing date or across market holidays."
              (let ((prep-overlays
                     (egaf-market-ui--prepare-visible-overlays
                      eff-overlays bar-vec start-idx vis-n
-                     intra-p period prev-close bg-col)))
+                     intra-p period prev-close bg-col
+                     overlay-align overlay-anchor-day)))
                (dolist (pov prep-overlays)
                  (dolist (smp (plist-get pov :samples))
                    (let ((mpx (nth 2 smp)))
@@ -1378,13 +1447,22 @@ overlay's listing date or across market holidays."
                    ;; 3b. Multi-Series Normalized `%` Relative Performance Overlays (`+对比')
                    (when (consp prep-overlays)
                      (let* ((first-pov (car prep-overlays))
+                            (eff-al (plist-get first-pov :align))
                             (anc-main (plist-get first-pov :anchor-main))
                             (anc-day (or (plist-get first-pov :anchor-day) ""))
-                            (main-win-pct (and (numberp anc-main) (> anc-main 0.0)
-                                               (* 100.0 (/ (- last-c anc-main) anc-main))))
+                            (first-vis-c (float (or (plist-get (aref bar-vec start-idx) :close)
+                                                    anc-main 0.0)))
+                            (main-win-pct
+                             (cond
+                              ((and (eq eff-al 'latest)
+                                    (> first-vis-c 0.0) (numberp anc-main) (> anc-main 0.0))
+                               (* 100.0 (/ (- last-c first-vis-c) first-vis-c)))
+                              ((and (numberp anc-main) (> anc-main 0.0))
+                               (* 100.0 (/ (- last-c anc-main) anc-main)))
+                              (t nil)))
                             (end-labels nil)
                             (legend-x 8.0))
-                       ;; 0.00% window baseline across plot so relative out/under-performance is crystal clear
+                       ;; 0.00% anchor baseline across plot
                        (when (and (numberp anc-main) (>= anc-main y-lo) (<= anc-main y-hi))
                          (let ((by0 (funcall price-to-y anc-main)))
                            (push (list :line :x1 0.0 :y1 by0 :x2 plot-w :y2 by0
@@ -1392,15 +1470,20 @@ overlay's listing date or across market holidays."
                                                 (egaf-style-get st :text-secondary) 0.34)
                                        :line-width 1.0)
                                  cmds)))
-                       ;; Show baseline anchor date & main stock's own cumulative `%` change first
-                       (when (and (numberp main-win-pct) (< (+ legend-x 160.0) (- plot-w 20.0)))
-                         (let* ((base-lbl (format "起点 %s" anc-day))
+                       ;; Show baseline anchor date & main stock's cumulative `%` change
+                       (when (and (numberp main-win-pct) (< (+ legend-x 170.0) (- plot-w 20.0)))
+                         (let* ((prefix-cn (pcase eff-al
+                                             ('locked "基准 ")
+                                             ('latest "末日对齐 ")
+                                             (_       "起点 ")))
+                                (base-lbl (concat prefix-cn anc-day))
                                 (mpct-str (egaf-market-ui--fmt-pct main-win-pct))
                                 (main-lbl (format "本股 %s" mpct-str))
                                 (mcol (cond ((> main-win-pct 0.02) up-color)
                                             ((< main-win-pct -0.02) down-color)
                                             (t muted-col)))
-                                (bw (+ 23.0 (* 5.55 (length anc-day))))
+                                (bw (+ (if (eq eff-al 'latest) 46.0 23.0)
+                                       (* 5.55 (length anc-day))))
                                 (mw (+ 24.5 (* 5.75 (length mpct-str)))))
                            (push (list :text :x legend-x :y (+ top-pad 6.5)
                                        :text base-lbl :size 9.0 :font nfont
@@ -1416,7 +1499,20 @@ overlay's listing date or across market holidays."
                        (dolist (pov prep-overlays)
                          (let* ((oname (plist-get pov :label))
                                 (ov-col (plist-get pov :color))
-                                (last-ov-pct (plist-get pov :last-pct))
+                                (anc-rel-i (plist-get pov :anchor-i))
+                                (pov-anc-main (plist-get pov :anchor-main))
+                                (disp-ov-pct
+                                 (if (eq eff-al 'latest)
+                                     ;; Under `latest', show visible-window cumulative `%` return
+                                     ;; from leftmost visible bar to rightmost bar while keeping curve
+                                     ;; anchored at latest close!
+                                     (let* ((smps (plist-get pov :samples))
+                                            (m0 (nth 2 (car smps)))
+                                            (m1 (nth 2 (car (last smps)))))
+                                       (if (and (numberp m0) (> m0 0.0) (numberp m1))
+                                           (* 100.0 (/ (- m1 m0) m0))
+                                         (plist-get pov :last-pct)))
+                                   (plist-get pov :last-pct)))
                                 (ov-pts
                                  (mapcar
                                   (lambda (smp)
@@ -1428,18 +1524,24 @@ overlay's listing date or across market holidays."
                                       (list (+ (* i step) (* 0.5 step)) oy)))
                                   (plist-get pov :samples))))
                            (when (>= (length ov-pts) 2)
-                             (let* ((first-pt (car ov-pts))
-                                    (last-pt (car (last ov-pts)))
+                             (let* ((last-pt (car (last ov-pts)))
                                     (ltxt (format "%s %s"
                                                   oname
-                                                  (egaf-market-ui--fmt-pct last-ov-pct))))
+                                                  (egaf-market-ui--fmt-pct disp-ov-pct))))
                                (push (list :polyline :points ov-pts
                                            :stroke ov-col :line-width 1.45)
                                      cmds)
-                               ;; Crisp 0.00% anchor point marking where overlay meets main K-line
-                               (push (list :circle :cx (car first-pt) :cy (cadr first-pt)
-                                           :r 2.6 :fill ov-col)
-                                     cmds)
+                               ;; Crisp 0.00% anchor dot pinned to the exact anchor candle
+                               ;; whenever that anchor date lies inside the visible viewport!
+                               (when (and (integerp anc-rel-i)
+                                          (numberp pov-anc-main)
+                                          (>= pov-anc-main y-lo)
+                                          (<= pov-anc-main y-hi))
+                                 (push (list :circle
+                                             :cx (+ (* anc-rel-i step) (* 0.5 step))
+                                             :cy (funcall price-to-y pov-anc-main)
+                                             :r 2.8 :fill ov-col)
+                                       cmds))
                                (push (list (min (- plot-w 6.0) (+ (car last-pt) 4.0))
                                            (- (cadr last-pt) 6.0)
                                            ltxt ov-col)
@@ -2762,7 +2864,8 @@ overlay's listing date or across market holidays."
                                                  main-ind sub-ind sub-inds show-cyq
                                                  price-lines drawings draw-anchor note-dates
                                                  trade-markers
-                                                 overlays overlay-bars overlay-name
+                                                 overlays overlay-align overlay-anchor-day
+                                                 overlay-bars overlay-name
                                                  ruler-a ruler-b
                                                  compact chart-w
                                                  up-color down-color decimals
@@ -2833,7 +2936,8 @@ overlay's listing date or across market holidays."
                        :size 12.0 :color (egaf-style-get st :text-muted))))
       (let* ((hist-sig (list nbars start-idx vis-n symbol period mode prev-close
                              m-ind s-ind s-inds show-cyq price-lines drawings draw-anchor
-                             note-dates trade-markers overlays overlay-bars overlay-name ruler-a ruler-b
+                             note-dates trade-markers overlays overlay-align overlay-anchor-day
+                             overlay-bars overlay-name ruler-a ruler-b
                              up-color down-color dec live-split-p))
              (hs (egaf-untracked (egaf-value hist-state-ref)))
              (g (egaf-untracked (egaf-value geom-ref)))
@@ -2869,7 +2973,9 @@ overlay's listing date or across market holidays."
            :main-ind m-ind :sub-ind s-ind :sub-inds s-inds :show-cyq show-cyq
            :price-lines price-lines :drawings drawings :draw-anchor draw-anchor
            :note-dates note-dates :trade-markers trade-markers
-           :overlays overlays :overlay-bars overlay-bars :overlay-name overlay-name
+           :overlays overlays :overlay-align overlay-align
+           :overlay-anchor-day overlay-anchor-day
+           :overlay-bars overlay-bars :overlay-name overlay-name
            :ruler-a ruler-a :ruler-b ruler-b
            :up-color up-color :down-color down-color :decimals dec)
           (when live-split-p

@@ -914,7 +914,7 @@ const _dailyReturnRefCache = new Map();
 const _priceSpeedRing = new Map();
 let _ulistCooldownUntil = 0;
 
-function deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir) {
+function deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir, { warmOnly = false } = {}) {
   if (!q || !Number.isFinite(q.last) || q.last <= 0) return;
   const now = Date.now();
   // 1. Live 5-minute rolling price ring for real-time `speed_pct` (`涨速`)
@@ -941,7 +941,7 @@ function deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir) {
   }
   if (!stateDir) return;
   // 2. Fallback intraday `1d` bar 5-minute `speed_pct` (settled or mid-session)
-  if (q.speed_pct == null) {
+  if (q.speed_pct == null && !warmOnly) {
     const intraKey = `sp1d:${sym}:${q.trade_date || ''}`;
     let intraSpeed = cacheGet(intraKey, 15000);
     if (intraSpeed === null) {
@@ -967,7 +967,9 @@ function deriveLocalPeriodReturnsAndSpeed(sym, q, stateDir) {
   //    `dd_52w_pct`, `amp_1y_pct`, and `zt_days_1y`.
   const td = q.trade_date || '';
   let refEntry = _dailyReturnRefCache.get(sym);
-  if (!refEntry || refEntry.td !== td || now - refEntry.ts > 90000) {
+  // Previous settled trading days' reference closes do not change within the same `td'
+  if (!refEntry || (td && refEntry.td && refEntry.td !== td) || now - refEntry.ts > 6 * 3600 * 1000) {
+    if (warmOnly) return;
     let ref5d = null, ref10d = null, ref20d = null, ref60d = null;
     let refMtd = null, refYtd = null, ref1y = null;
     let hi52w = null, lo52w = null, ztDays1y = null;

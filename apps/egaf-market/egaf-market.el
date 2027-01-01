@@ -81,6 +81,9 @@
 ;; Variable: egaf-market-auto-overlay
 ;; Auto-overlay benchmark when switching symbols (`nil' off or `industry' primary board).
 ;;
+;; Variable: egaf-market-overlay-align
+;; K-line comparison overlay alignment (`locked', `latest', or `visible-start').
+;;
 ;; Variable: egaf-market-show-us-prepost
 ;; Non-nil includes US `04:00-20:00 ET' pre/post sessions on `分时' (`1d').
 ;;
@@ -614,6 +617,9 @@
            :overlays nil
            :overlays-owner init-sym
            :overlays-by-symbol nil
+           :overlay-align (plist-get prefs :overlay-align)
+           :overlay-anchor-day nil
+           :overlay-anchors-by-symbol nil
            :overlay-symbol nil
            :overlay-label nil
            :overlay-kline nil

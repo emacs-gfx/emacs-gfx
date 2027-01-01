@@ -5965,5 +5965,140 @@ across tabs, and `+对比' overlay curves anchor on identical trading dates / `1
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-37-all-cn-sqlite-instant-open-and-locked-anchor-zoom-invariance ()
+  "Verify `全部A股' (`all_cn') opens instantaneously from SQLite `dataset_cache'
+with zero loading stall when settled, and `+对比' locked-anchor `0%' scaling keeps
+every bar's mapped price and candle-relative height 100% invariant across zooming
+in (anchor off-screen left), zooming out (anchor mid-screen), and panning."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-v220-" t))
+         (egaf-market-state-directory tmp-dir)
+         (egaf-market-sync-directory tmp-dir)
+         (egfx-default-backend 'mock)
+         (buf (generate-new-buffer " *mkt-v220-test*"))
+         app)
+    (unwind-protect
+        (progn
+          (egaf-market-api-reset-all-preferences)
+          ;; 1. Verify default `egaf-market-overlay-align' is `'locked'
+          (should (eq egaf-market-overlay-align 'locked))
+          (setq app (egaf-mount :name 'egaf-market-v220-test
+                                :buffer buf :in 'detached :backend 'mock
+                                :width 1440 :height 860
+                                :state (egaf-market--initial-state)
+                                :render #'egaf-market--render))
+          (egaf-refresh app)
+          (should (eq (egaf-get app :overlay-align) 'locked))
+
+          ;; 2. Mathematical zoom & pan invariance of `'locked' (and `'latest') `+对比':
+          ;;    Build a 180-bar volatile stock series (peaks at 32.0, troughs at 9.0, latest 15.0)
+          ;;    and a 180-bar smooth industry index series (1000..1180).
+          (let* ((total 180)
+                 (main-vec (make-vector total nil))
+                 (ov-bars nil))
+            (dotimes (i total)
+              (let* ((d (format "2026-%02d-%02d"
+                                (1+ (/ i 28))
+                                (1+ (mod i 28))))
+                     ;; Wildly volatile stock swings so any left-edge re-anchoring would jump +/-60%!
+                     (mc (+ 16.0 (* 9.5 (sin (* 0.17 i))) (* 4.2 (cos (* 0.41 i)))))
+                     (oc (+ 1000.0 (* 1.1 i) (* 25.0 (sin (* 0.08 i))))))
+                (aset main-vec i (list :day d :open mc :high (+ mc 0.6) :low (- mc 0.6)
+                                       :close mc :volume 1000))
+                (push (list :day d :close oc) ov-bars)))
+            (setq ov-bars (nreverse ov-bars))
+            (let* ((ov-spec (list (list :label "工业金属" :color "#22d3ee" :bars ov-bars)))
+                   ;; Lock anchor at bar 90 (initial 90-bar window `[90..180)')
+                   (locked-day (plist-get (aref main-vec 90) :day))
+                   (map-by-day
+                    (lambda (start vis align anc-day)
+                      (let ((ht (make-hash-table :test #'equal))
+                            (prep (car (egaf-market-ui--prepare-visible-overlays
+                                        ov-spec main-vec start vis nil "1D" nil "#111827"
+                                        align anc-day))))
+                        (should prep)
+                        (dolist (smp (plist-get prep :samples))
+                          (puthash (plist-get (nth 1 smp) :day) (nth 2 smp) ht))
+                        (cons prep ht))))
+                   ;; Reference 90-bar view (`[90..180)')
+                   (ref-res (funcall map-by-day 90 90 'locked locked-day))
+                   (ref-ht (cdr ref-res)))
+              (should (equal (plist-get (car ref-res) :anchor-day) locked-day))
+              (should (eql (plist-get (car ref-res) :anchor-i) 0))
+              ;; Test zooming IN (`[150..180)', anchor 90 is off-screen left -> `:anchor-i' nil!),
+              ;; mid zoom (`[120..180)'), zooming OUT (`[20..180)', anchor 90 is at rel index 70!),
+              ;; full zoom OUT (`[0..180)', anchor 90 is at rel index 90!),
+              ;; and panning left (`[50..140)', anchor 90 is at rel index 40!):
+              (dolist (win-spec '((150 30 nil)
+                                  (120 60 nil)
+                                  (20  160 70)
+                                  (0   180 90)
+                                  (50  90  40)))
+                (let* ((st-i (nth 0 win-spec))
+                       (vn (nth 1 win-spec))
+                       (exp-rel (nth 2 win-spec))
+                       (res (funcall map-by-day st-i vn 'locked locked-day))
+                       (prep (car res))
+                       (ht (cdr res)))
+                  (should (equal (plist-get prep :anchor-day) locked-day))
+                  (should (equal (plist-get prep :anchor-i) exp-rel))
+                  ;; Every overlapping date must have the EXACT same mapped price (`< 1e-9' diff)!
+                  (maphash
+                   (lambda (day mpx)
+                     (when-let* ((ref-mpx (gethash day ref-ht)))
+                       (should (< (abs (- mpx ref-mpx)) 1e-9))))
+                   ht)))
+              ;; Also verify `'latest' mode is 100% zoom-invariant across `30', `90', and `180' bars
+              (let* ((lat-90 (cdr (funcall map-by-day 90 90 'latest nil)))
+                     (lat-30 (cdr (funcall map-by-day 150 30 'latest nil)))
+                     (lat-180 (cdr (funcall map-by-day 0 180 'latest nil)))
+                     (last-day (plist-get (aref main-vec 179) :day))
+                     (last-mc (plist-get (aref main-vec 179) :close)))
+                (should (< (abs (- (gethash last-day lat-90) last-mc)) 1e-9))
+                (maphash (lambda (d v) (should (< (abs (- v (gethash d lat-180))) 1e-9))) lat-90)
+                (maphash (lambda (d v) (should (< (abs (- v (gethash d lat-90))) 1e-9))) lat-30))))
+
+          ;; 3. App-level locked anchor lifecycle: adding `+对比' locks `:overlay-anchor-day',
+          ;;    zooming `:chart-count' from 90 -> 35 -> 160 keeps `:overlay-anchor-day' locked,
+          ;;    and `egaf-market-api-reset-overlay-anchor' updates it to current visible start!
+          (egaf-market-api-select-symbol app "sh601899" "1D")
+          (egaf-set app :chart-count 60)
+          (let ((exp-start (egaf-market-api-current-visible-start-day app)))
+            (should (stringp exp-start))
+            (egaf-market-api-load-overlay app "sh000300" "沪深300")
+            (should (equal (egaf-get app :overlay-anchor-day) exp-start))
+            ;; Zoom in to 25 bars -> `:overlay-anchor-day' MUST remain locked at `exp-start'!
+            (egaf-set app :chart-count 25)
+            (egaf-refresh app)
+            (should (equal (egaf-get app :overlay-anchor-day) exp-start))
+            ;; Explicit reset updates locked anchor to the new 25-bar start date
+            (let ((new-start (egaf-market-api-current-visible-start-day app)))
+              (unless (equal new-start exp-start)
+                (egaf-market-api-reset-overlay-anchor app)
+                (should (equal (egaf-get app :overlay-anchor-day) new-start)))))
+
+          ;; 4. `全部A股' (`all_cn') settled SQLite `dataset_cache' instant open (`:scr-loading nil'):
+          (when (and (fboundp 'sqlite-available-p) (sqlite-available-p))
+            (let* ((db (egaf-market-api--open-local-db))
+                   (settled-td "2026-12-31")
+                   (now-ms (round (* (float-time) 1000.0)))
+                   (payload-json
+                    "{\"preset\":\"all_cn\",\"total\":2,\"rows\":[{\"symbol\":\"sh603993\",\"code\":\"603993\",\"name\":\"洛阳钼业\",\"market\":\"CN\",\"industry\":\"工业金属\",\"last\":13.38,\"prev_close\":12.16,\"change_pct\":10.03,\"change\":1.22,\"trade_date\":\"2026-12-31\"},{\"symbol\":\"sh603259\",\"code\":\"603259\",\"name\":\"药明康德\",\"market\":\"CN\",\"industry\":\"医疗服务\",\"last\":162.49,\"prev_close\":157.71,\"change_pct\":3.03,\"change\":4.78,\"trade_date\":\"2026-12-31\"}]}"))
+              (when db
+                (egaf-db-exec
+                 db
+                 "INSERT OR REPLACE INTO dataset_cache (cache_key, scope, trade_date, immutable, updated_at, payload_json) VALUES (?, 'screener', ?, 1, ?, ?)"
+                 (list "scr3:all_cn:::all:all:all:all" settled-td now-ms payload-json))
+                (egaf-market-ui-switch-tab app 'screener)
+                (egaf-market-api-load-screener app '(:preset "all_cn" :board_code nil :board_name nil))
+                (egaf-refresh app)
+                (should (null (egaf-get app :scr-loading)))
+                (should (= (length (plist-get (egaf-get app :scr-data) :rows)) 2))
+                (should (member "洛阳钼业" (plist-get (egaf-app-stats app) :texts)))))))
+      (egaf-market-api-reset-all-preferences)
+      (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

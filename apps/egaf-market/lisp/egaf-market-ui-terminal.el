@@ -4620,6 +4620,8 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
              :note-dates (and kl-sym-ok (plist-get raw-kl :note_dates))
              :trade-markers (egaf-market-ui--collect-symbol-trade-markers app sym)
              :overlays chart-overlays
+             :overlay-align (egaf-get app :overlay-align 'locked)
+             :overlay-anchor-day (and ov-ok (egaf-get app :overlay-anchor-day))
              :overlay-bars (and ov-ok (plist-get ovl-kl :bars))
              :overlay-name (and ov-ok
                                 (or (egaf-get app :overlay-label)

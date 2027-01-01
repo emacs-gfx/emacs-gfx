@@ -194,6 +194,17 @@
                  (const :tag "Primary Industry Board" industry))
   :group 'egaf-market)
 
+(defcustom egaf-market-overlay-align 'locked
+  "K-line `+对比' overlay alignment mode.
+`locked' (default) locks the `0%' anchor date when comparison is enabled so
+zooming and panning keep relative positions completely stable without jumping;
+`latest' anchors at the latest trading close; `visible-start' re-anchors `0%'
+dynamically to the leftmost visible candle."
+  :type '(choice (const :tag "Locked Anchor Date 0% (Zoom-Stable Default)" locked)
+                 (const :tag "Latest Close Aligned (Zoom-Stable)" latest)
+                 (const :tag "Visible First Bar Dynamic 0%" visible-start))
+  :group 'egaf-market)
+
 (defcustom egaf-market-show-us-prepost nil
   "Non-nil includes US `04:00-20:00 ET' pre/post sessions on `分时' (`1d')."
   :type 'boolean
@@ -1248,6 +1259,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-float-persist
     egaf-market-sidebar-layout
     egaf-market-auto-overlay
+    egaf-market-overlay-align
     egaf-market-show-us-prepost
     egaf-market-show-cost-line
     egaf-market-screener-preview
@@ -1475,6 +1487,10 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :float-persist (not (null egaf-market-float-persist))
           :sidebar-layout (or egaf-market-sidebar-layout 'inherit)
           :auto-overlay (when (eq egaf-market-auto-overlay 'industry) 'industry)
+          :overlay-align (if (memq egaf-market-overlay-align
+                                   '(locked latest visible-start))
+                             egaf-market-overlay-align
+                           'locked)
           :show-us-prepost (not (null egaf-market-show-us-prepost))
           :show-cost-line (not (null egaf-market-show-cost-line))
           :screener-preview (not (null egaf-market-screener-preview))
@@ -1572,6 +1588,9 @@ with zero `settings.json' file writes."
            (or (egaf-untracked (egaf-get app :sidebar-layout)) 'inherit))
       (set 'egaf-market-auto-overlay
            (when (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry) 'industry))
+      (set 'egaf-market-overlay-align
+           (let ((oa (egaf-untracked (egaf-get app :overlay-align))))
+             (if (memq oa '(locked latest visible-start)) oa 'locked)))
       (set 'egaf-market-show-us-prepost
            (not (null (egaf-untracked (egaf-get app :show-us-prepost nil)))))
       (set 'egaf-market-show-cost-line
@@ -3942,6 +3961,26 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
         (setq cur (cddr cur)))
       merged))))
 
+(defun egaf-market-api-current-visible-start-day (app &optional bars-list)
+  "Return `:day' of the leftmost currently visible bar on APP, or nil."
+  (when (egaf-live-p app)
+    (let* ((bars (or bars-list (egaf-untracked (egaf-get app :kline-bars))))
+           (total (length bars)))
+      (when (> total 0)
+        (let* ((per (or (egaf-untracked (egaf-get app :period)) "1D"))
+               (intra-p (member per '("1d" "5d")))
+               (raw-off (or (egaf-untracked (egaf-get app :chart-offset)) 0))
+               (raw-cnt (or (egaf-untracked (egaf-get app :chart-count)) 90))
+               (cnt (if intra-p
+                        total
+                      (min total (max 18 (round (float raw-cnt))))))
+               (max-off (if intra-p 0 (max 0 (- total cnt))))
+               (eff-off (if intra-p 0 (min max-off (max 0 (round (float raw-off))))))
+               (end-idx (- total eff-off))
+               (start-idx (max 0 (- end-idx cnt)))
+               (b0 (elt bars start-idx)))
+          (plist-get b0 :day))))))
+
 (defun egaf-market-api-sync-live-kline (app kl &optional bars-override)
   "Commit isolated KL copy plus `:live-quote', `:live-f5', and `:kline-bars'."
   (when (and (egaf-live-p app) (consp kl))
@@ -3958,6 +3997,14 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
       (egaf-batch
         (egaf-set app :kline kl-copy)
         (egaf-set app :kline-bars bars)
+        (when (and (consp bars)
+                   (consp (egaf-untracked (egaf-get app :overlays)))
+                   (null (egaf-untracked (egaf-get app :overlay-anchor-day)))
+                   (not (member (or (plist-get kl-copy :period)
+                                    (egaf-untracked (egaf-get app :period)))
+                                '("1d" "5d"))))
+          (when-let* ((d0 (egaf-market-api-current-visible-start-day app bars)))
+            (egaf-set app :overlay-anchor-day d0)))
         (when q (egaf-set app :live-quote q))
         (cond
          (merged-f5 (egaf-set app :live-f5 merged-f5))
@@ -5523,41 +5570,42 @@ on the very first frame without waiting for network I/O."
          (hhmm (+ (* 100 (nth 2 now-cst)) (nth 1 now-cst)))
          (today-ymd (format "%04d-%02d-%02d"
                             (nth 5 now-cst) (nth 4 now-cst) (nth 3 now-cst)))
-         (closed-p (or (= dow 0) (= dow 6) (< hhmm 915) (>= hhmm 1508))))
+         (td (and (stringp trade-date) (>= (length trade-date) 10)
+                  (substring trade-date 0 10)))
+         (upd-cst (and (numberp updated-ms) (> updated-ms 0)
+                       (decode-time (seconds-to-time (/ (float updated-ms) 1000.0))
+                                    (* 8 3600))))
+         (upd-ymd (and upd-cst
+                       (format "%04d-%02d-%02d"
+                               (nth 5 upd-cst) (nth 4 upd-cst) (nth 3 upd-cst))))
+         (upd-hhmm (and upd-cst (+ (* 100 (nth 2 upd-cst)) (nth 1 upd-cst))))
+         ;; Weekday statutory holiday: snapshot updated today after 09:25 CST
+         ;; whose exchange `trade_date' is still an earlier date (`td < today-ymd').
+         (holiday-settled-p (and td upd-ymd
+                                 (string< td today-ymd)
+                                 (equal upd-ymd today-ymd)
+                                 (>= hhmm 925)
+                                 (>= upd-hhmm 925)))
+         (closed-p (or (= dow 0) (= dow 6) (< hhmm 915) (>= hhmm 1508)
+                       holiday-settled-p)))
     (and closed-p
-         (if (and (stringp trade-date) (>= (length trade-date) 10))
-             (let ((td (substring trade-date 0 10)))
-               (cond
-                ((string< td today-ymd)
-                 (if (and (numberp updated-ms) (> updated-ms 0))
-                     (let* ((upd-cst (decode-time (seconds-to-time (/ (float updated-ms) 1000.0))
-                                                  (* 8 3600)))
-                            (upd-ymd (format "%04d-%02d-%02d"
-                                             (nth 5 upd-cst) (nth 4 upd-cst) (nth 3 upd-cst)))
-                            (upd-hhmm (+ (* 100 (nth 2 upd-cst)) (nth 1 upd-cst))))
-                       (or (string< td upd-ymd)
-                           (and (equal td upd-ymd) (>= upd-hhmm 1502))))
-                   t))
-                ((and (equal td today-ymd) (>= hhmm 1508))
-                 (if (and (numberp updated-ms) (> updated-ms 0))
-                     (let* ((upd-cst (decode-time (seconds-to-time (/ (float updated-ms) 1000.0))
-                                                  (* 8 3600)))
-                            (upd-ymd (format "%04d-%02d-%02d"
-                                             (nth 5 upd-cst) (nth 4 upd-cst) (nth 3 upd-cst)))
-                            (upd-hhmm (+ (* 100 (nth 2 upd-cst)) (nth 1 upd-cst))))
+         (if td
+             (cond
+              ((string< td today-ymd)
+               (if upd-cst
+                   (or (string< td upd-ymd)
                        (and (equal td upd-ymd) (>= upd-hhmm 1502)))
-                   t))
-                (t nil)))
-           (if (and (numberp updated-ms) (> updated-ms 0))
-               (let* ((upd-cst (decode-time (seconds-to-time (/ (float updated-ms) 1000.0))
-                                            (* 8 3600)))
-                      (upd-ymd (format "%04d-%02d-%02d"
-                                       (nth 5 upd-cst) (nth 4 upd-cst) (nth 3 upd-cst)))
-                      (upd-hhmm (+ (* 100 (nth 2 upd-cst)) (nth 1 upd-cst))))
-                 (or (and (equal upd-ymd today-ymd) (>= upd-hhmm 1502))
-                     (and (< hhmm 915) (< (- (float-time) (/ (float updated-ms) 1000.0)) 54000.0))
-                     (and (or (= dow 0) (= dow 6))
-                          (< (- (float-time) (/ (float updated-ms) 1000.0)) 259200.0))))
+                 t))
+              ((and (equal td today-ymd) (>= hhmm 1508))
+               (if upd-cst
+                   (and (equal td upd-ymd) (>= upd-hhmm 1502))
+                 t))
+              (t nil))
+           (if upd-cst
+               (or (and (equal upd-ymd today-ymd) (>= upd-hhmm 1502))
+                   (and (< hhmm 915) (< (- (float-time) (/ (float updated-ms) 1000.0)) 54000.0))
+                   (and (or (= dow 0) (= dow 6))
+                        (< (- (float-time) (/ (float updated-ms) 1000.0)) 259200.0)))
              t)))))
 
 (defun egaf-market-api--read-local-dataset (cache-key &optional fresh-spec)
@@ -6426,15 +6474,21 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                   (egaf-set app :dock-ticks-sym symbol)
                   (egaf-set app :dock-ticks nil)
                   ;; Comparison overlays belong strictly to the symbol they were
-                  ;; added on: save outgoing manual overlays under their owner
-                  ;; (`prev-sym' / `:overlays-owner') and restore `symbol''s own
-                  ;; overlays (`nil' when none were added on `symbol').
+                  ;; added on: save outgoing manual overlays + locked anchor date
+                  ;; under their owner and restore `symbol''s own overlays.
                   (let ((ov-owner (or (egaf-untracked (egaf-get app :overlays-owner))
                                       prev-sym)))
                     (when (and ov-owner (not (equal ov-owner symbol)))
                       (egaf-market-api--store-symbol-overlays
-                       app ov-owner (egaf-untracked (egaf-get app :overlays)))))
+                       app ov-owner
+                       (egaf-untracked (egaf-get app :overlays))
+                       (egaf-untracked (egaf-get app :overlay-anchor-day)))))
                   (let* ((saved-ovls (egaf-market-api--lookup-symbol-overlays app symbol))
+                         (saved-anc (and saved-ovls
+                                         (equal eff-period prev-per)
+                                         (cdr (assoc symbol
+                                                     (egaf-untracked
+                                                      (egaf-get app :overlay-anchors-by-symbol))))))
                          (restored
                           (mapcar (lambda (o)
                                     (let* ((okl (plist-get o :kline))
@@ -6445,11 +6499,14 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                   saved-ovls))
                          (first-o (car restored)))
                     (egaf-set app :overlays-owner symbol)
+                    (egaf-set app :overlay-anchor-day saved-anc)
                     (egaf-set app :overlays restored)
                     (egaf-set app :overlay-symbol (plist-get first-o :symbol))
                     (egaf-set app :overlay-label (plist-get first-o :label))
                     (egaf-set app :overlay-kline (plist-get first-o :kline))
                     (egaf-set app :overlay-auto-p (plist-get first-o :auto-p))))
+                (when (and same-sym-p (not (equal eff-period prev-per)))
+                  (egaf-set app :overlay-anchor-day nil))
                 (when view-changed
                   (egaf-set app :chart-offset 0)
                   (egaf-set app :chart-offset-float 0.0)
@@ -6781,12 +6838,27 @@ Preserves any manual benchmark/sector/stock overlays pinned by the user."
                              preset (or bcode "") (or bname "") mcap pe chg turn))
                     (t ckey)))
            (mem-hit (egaf-market-api--cache-get client ckey))
-           (sql-hit (unless (or mem-hit (not (string-empty-p (or pct-bkt ""))))
+           (sql-hit (unless mem-hit
                       (egaf-market-api--read-local-dataset ds-key 'cn-settled)))
+           (cn-preset-p (not (member preset '("hk_hot" "us_hot"))))
+           (cn-clk (and cn-preset-p (egaf-market-api--session-clock "sh000001" app)))
+           (cn-closed-p (and cn-clk (memq (plist-get cn-clk :phase) '(closed pre-open))))
            (hit (or mem-hit
                     (when sql-hit
                       (egaf-market-api--cache-put client ckey (cdr sql-hit))
-                      (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit)))))
+                      (cons (if (or (car sql-hit) cn-closed-p) (float-time) 0.0)
+                            (cdr sql-hit)))))
+           (hit-settled-p
+            (and hit
+                 (or (< (- (float-time) (car hit)) 12.0)
+                     (and sql-hit (car sql-hit))
+                     (and cn-closed-p
+                          (let* ((r0 (car (plist-get (cdr hit) :rows)))
+                                 (rtd (plist-get r0 :trade_date))
+                                 (exp-td (plist-get cn-clk :expected-date)))
+                            (or (null rtd) (string-empty-p rtd)
+                                (null exp-td)
+                                (not (string< rtd exp-td))))))))
            (old-preset (or (egaf-untracked (egaf-get app :scr-preset)) "cn_inflow"))
            (old-bcode (or (egaf-untracked (egaf-get app :scr-board-code)) ""))
            (old-bname (or (egaf-untracked (egaf-get app :scr-board-name)) ""))
@@ -6824,7 +6896,7 @@ Preserves any manual benchmark/sector/stock overlays pinned by the user."
       (when hit
         (egaf-market-api-refresh-screener-preview app))
       (ignore-errors (egaf-scroll-to app 'mkt-screener-scroll 0.0))
-      (unless (and hit (< (- (float-time) (car hit)) 10.0))
+      (unless hit-settled-p
         (egaf-market-api-call
          client "screener"
          (append (list :preset preset :mcap mcap :pe pe :chg chg :turn turn)
@@ -7241,16 +7313,38 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                   (length egaf-market-api--overlay-palette))
              egaf-market-api--overlay-palette))))
 
-(defun egaf-market-api--store-symbol-overlays (app sym overlays)
-  "Persist manual comparison OVERLAYS under SYM in `:overlays-by-symbol' on APP."
+(defun egaf-market-api--store-symbol-overlays (app sym overlays &optional anchor-day)
+  "Persist manual comparison OVERLAYS (and ANCHOR-DAY) under SYM on APP."
   (when (and (egaf-live-p app) (stringp sym) (not (string-empty-p sym)))
     (let* ((manual (cl-remove-if (lambda (o) (plist-get o :auto-p)) overlays))
            (tbl (cl-remove sym (egaf-untracked (egaf-get app :overlays-by-symbol))
-                           :test #'equal :key #'car)))
+                           :test #'equal :key #'car))
+           (atbl (cl-remove sym (egaf-untracked (egaf-get app :overlay-anchors-by-symbol))
+                            :test #'equal :key #'car))
+           (eff-anc (or anchor-day (egaf-untracked (egaf-get app :overlay-anchor-day)))))
       (egaf-set app :overlays-by-symbol
                 (if manual
                     (cons (cons sym manual) tbl)
-                  tbl)))))
+                  tbl))
+      (egaf-set app :overlay-anchors-by-symbol
+                (if (and manual (stringp eff-anc) (not (string-empty-p eff-anc)))
+                    (cons (cons sym eff-anc) atbl)
+                  atbl)))))
+
+(defun egaf-market-api-reset-overlay-anchor (app &optional day)
+  "Lock `+对比' K-line `0%' anchor date on APP to DAY (or current visible start)."
+  (when (egaf-live-p app)
+    (let* ((owner (or (egaf-untracked (egaf-get app :committed-symbol))
+                      (egaf-untracked (egaf-get app :selected-symbol))))
+           (eff-day (or day (egaf-market-api-current-visible-start-day app))))
+      (egaf-batch
+        (egaf-set app :overlay-align 'locked)
+        (egaf-set app :overlay-anchor-day eff-day)
+        (when owner
+          (egaf-market-api--store-symbol-overlays
+           app owner (egaf-untracked (egaf-get app :overlays)) eff-day)))
+      (egaf-market-api-save-settings-async app)
+      eff-day)))
 
 (defun egaf-market-api--lookup-symbol-overlays (app sym)
   "Return saved manual comparison overlays for SYM on APP, or nil."
@@ -7264,12 +7358,19 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                       (egaf-untracked (egaf-get app :selected-symbol))))
          (eff-owner (or owner-sym cur-sym))
          (active-p (or (null eff-owner) (equal eff-owner cur-sym)))
-         (first (car overlays)))
+         (first (car overlays))
+         (cur-anc (and active-p (egaf-untracked (egaf-get app :overlay-anchor-day))))
+         (next-anc (when (and active-p (consp overlays))
+                     (or cur-anc
+                         (and (not (member (egaf-untracked (egaf-get app :period))
+                                           '("1d" "5d")))
+                              (egaf-market-api-current-visible-start-day app))))))
     (egaf-batch
       (when eff-owner
-        (egaf-market-api--store-symbol-overlays app eff-owner overlays))
+        (egaf-market-api--store-symbol-overlays app eff-owner overlays next-anc))
       (when active-p
         (egaf-set app :overlays-owner eff-owner)
+        (egaf-set app :overlay-anchor-day next-anc)
         (egaf-set app :overlays overlays)
         (egaf-set app :overlay-symbol (plist-get first :symbol))
         (egaf-set app :overlay-label (plist-get first :label))

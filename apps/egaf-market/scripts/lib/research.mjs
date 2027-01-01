@@ -1190,10 +1190,70 @@ function matchesBreadthBucket(r, bucketId) {
   }
 }
 
-async function fetchFullMarketCnScreenerRows(stateDir) {
-  const ckey = 'scr:all_cn_full_v1';
-  const hit = cacheGet(ckey, 12000);
-  if (Array.isArray(hit) && hit.length >= 1000) return hit;
+function synthesizeLocalWarehouseCnRows(stateDir, dailyCached, metaMap) {
+  const rows = [];
+  for (const d of dailyCached) {
+    const sym = String(d?.symbol || '').toLowerCase();
+    if (!/^(sh6|sz0|sz3|bj[489])\d{5}$/.test(sym)) continue;
+    try {
+      const hit = queryOhlcvBars(stateDir, sym, '1D', 'qfq', { limit: 2 });
+      const bars = hit?.bars || [];
+      if (!bars.length) continue;
+      const lastBar = bars[bars.length - 1];
+      const prevBar = bars.length >= 2 ? bars[bars.length - 2] : null;
+      const last = toNum(lastBar?.close);
+      if (!last || last <= 0) continue;
+      const prev = toNum(prevBar?.close) ?? toNum(lastBar?.open) ?? last;
+      const chg = toNum(lastBar?.change_amt) ?? (prev > 0 ? roundN(last - prev, 2) : 0);
+      const pct = toNum(lastBar?.change_pct) ?? (prev > 0 ? roundN(((last - prev) / prev) * 100, 2) : 0);
+      const hi = toNum(lastBar?.high, last);
+      const lo = toNum(lastBar?.low, last);
+      const amt = toNum(lastBar?.amount);
+      const vol = toNum(lastBar?.volume);
+      const meta = metaMap.get(sym);
+      rows.push({
+        symbol: sym,
+        code: sym.slice(2),
+        name: meta?.name || sym,
+        market: 'CN',
+        industry: meta?.industry || (sym.startsWith('sh68') ? '科创板' : sym.startsWith('sz30') ? '创业板' : sym.startsWith('bj') ? '北交所' : '沪深主板'),
+        decimals: 2,
+        last,
+        prev_close: prev,
+        open: toNum(lastBar?.open, last),
+        high: hi,
+        low: lo,
+        change: chg,
+        change_pct: pct,
+        volume: vol && vol > 0 ? vol : null,
+        amount: amt && amt > 0 ? amt : null,
+        amount_yi: amt && amt > 0 ? roundN(amt / 1e8, 2) : null,
+        turnover_pct: toNum(lastBar?.turnover),
+        amplitude_pct: toNum(lastBar?.amplitude) ?? (prev > 0 && hi !== null && lo !== null ? roundN(((hi - lo) / prev) * 100, 2) : null),
+        trade_date: String(lastBar?.day || '').slice(0, 10),
+      });
+    } catch { /* skip corrupt series */ }
+  }
+  rows.sort((a, b) => (b.change_pct ?? -999) - (a.change_pct ?? -999));
+  return rows;
+}
+
+async function fetchFullMarketCnScreenerRows(stateDir, { forceNetwork = false, fullWarehouseEnrich = false } = {}) {
+  const ckey = 'scr:all_cn_full_v2';
+  const masterDsKey = 'scr:all_cn_master_v2';
+  if (!forceNetwork) {
+    const hit = cacheGet(ckey, 15000);
+    if (Array.isArray(hit) && hit.length >= 1000) return hit;
+    const sqlMaster = getCachedDataset(stateDir, masterDsKey);
+    if (Array.isArray(sqlMaster?.payload) && sqlMaster.payload.length >= 1000) {
+      const ageMs = Date.now() - (Number(sqlMaster.updated_at) || 0);
+      if (ageMs < 15000 || isCnPostCloseSettled(sqlMaster.trade_date, sqlMaster.updated_at)) {
+        cacheSet(ckey, sqlMaster.payload);
+        lastGoodSet(ckey, sqlMaster.payload);
+        return sqlMaster.payload;
+      }
+    }
+  }
 
   const dailyCached = listCachedDailySymbols(stateDir, { minCount: 1 });
   const hasDailyBarsSet = new Set();
@@ -1232,7 +1292,7 @@ async function fetchFullMarketCnScreenerRows(stateDir) {
   const flowPromise = getSinaMoneyFlowMap().catch(() => ({}));
   const rows = [];
   let cursor = 0;
-  const conc = 12;
+  const conc = 18;
   await Promise.all(
     Array.from({ length: Math.min(conc, chunks.length) }, async () => {
       while (cursor < chunks.length) {
@@ -1295,8 +1355,11 @@ async function fetchFullMarketCnScreenerRows(stateDir) {
                 ? `${String(f[30]).slice(0, 4)}-${String(f[30]).slice(4, 6)}-${String(f[30]).slice(6, 8)}`
                 : '',
             };
+            // Never execute 5,451 cold synchronous B-tree seeks across 1GB `ohlcv_bars`
+            // on an interactive UI click; use warm RAM cache here and enrich visible
+            // top rows (or full warehouse during offline `data_sync_run`) after sort!
             if (hasDailyBarsSet.has(sym)) {
-              deriveLocalPeriodReturnsAndSpeed(sym, rec, stateDir);
+              deriveLocalPeriodReturnsAndSpeed(sym, rec, stateDir, { warmOnly: !fullWarehouseEnrich });
             }
             rows.push(rec);
           }
@@ -1312,11 +1375,41 @@ async function fetchFullMarketCnScreenerRows(stateDir) {
     }
   }
   rows.sort((a, b) => (b.change_pct ?? -999) - (a.change_pct ?? -999));
+  // Enrich top 90 sorted leaders from local `ohlcv_bars` (`~14 ms` total) so visible
+  // multi-period columns (`5日%/20日%/年内%`) are populated immediately on first open
+  if (!fullWarehouseEnrich && rows.length) {
+    const capN = Math.min(90, rows.length);
+    for (let i = 0; i < capN; i++) {
+      const r = rows[i];
+      if (hasDailyBarsSet.has(r.symbol)) {
+        deriveLocalPeriodReturnsAndSpeed(r.symbol, r, stateDir, { warmOnly: false });
+      }
+    }
+  }
   if (rows.length >= 200) {
+    let dominantTd = '';
+    for (let i = 0; i < Math.min(25, rows.length); i++) {
+      if (rows[i].trade_date && rows[i].trade_date > dominantTd) {
+        dominantTd = rows[i].trade_date;
+      }
+    }
+    putCachedDataset(stateDir, masterDsKey, rows, {
+      scope: 'screener',
+      tradeDate: dominantTd || latestCnTradeDateYmd(),
+    });
     cacheSet(ckey, rows);
     lastGoodSet(ckey, rows);
+    return rows;
   }
-  return rows.length ? rows : lastGoodGet(ckey) || [];
+  const prevMaster = getCachedDataset(stateDir, masterDsKey)?.payload;
+  if (Array.isArray(prevMaster) && prevMaster.length >= 200) {
+    return prevMaster;
+  }
+  if (dailyCached.length > 0) {
+    const synth = synthesizeLocalWarehouseCnRows(stateDir, dailyCached, metaMap);
+    if (synth.length > 0) return synth;
+  }
+  return lastGoodGet(ckey) || [];
 }
 
 function mapClistItemToSymbol(it, fallbackMkt) {
@@ -2012,6 +2105,24 @@ async function finalizeScreenerRowsTongdaxin(rawRows, wlSet) {
 
 async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
   const effStateDir = stateDir || getDefaultStateDir();
+  const mcapF = String(params.mcap || 'all');
+  const peF = String(params.pe || 'all');
+  const chgF = String(params.chg || 'all');
+  const turnF = String(params.turn || 'all');
+  const patDsKey = `scr3:${presetKey}:::$(mcapF):$(peF):$(chgF):$(turnF)`
+    .replace('$(mcapF)', mcapF)
+    .replace('$(peF)', peF)
+    .replace('$(chgF)', chgF)
+    .replace('$(turnF)', turnF);
+  if (!params.force_network) {
+    const sqlPat = getCachedDataset(effStateDir, patDsKey);
+    if (Array.isArray(sqlPat?.payload?.rows) && sqlPat.payload.rows.length > 0) {
+      const ageMs = Date.now() - (Number(sqlPat.updated_at) || 0);
+      if (ageMs < 15000 || isCnPostCloseSettled(sqlPat.trade_date, sqlPat.updated_at)) {
+        return sqlPat.payload;
+      }
+    }
+  }
   const wl = loadWatchlist(effStateDir);
   const holdings = loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean);
   let cachedList = listCachedDailySymbols(effStateDir, { minCount: 40 });
@@ -2213,7 +2324,7 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
   }
 
   const enrichedRows = await finalizeScreenerRowsTongdaxin(rows, wlSet);
-  return {
+  const patOut = {
     preset: presetKey,
     pattern_mode: true,
     pattern_title: PATTERN_PRESETS[presetKey]?.label || '形态选股',
@@ -2224,6 +2335,13 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
     total: enrichedRows.length,
     rows: enrichedRows,
   };
+  if (enrichedRows.length) {
+    putCachedDataset(effStateDir, patDsKey, patOut, {
+      scope: 'screener',
+      tradeDate: maxLastDay || latestCnTradeDateYmd(),
+    });
+  }
+  return patOut;
 }
 
 async function fetchScreener(stateDir, params = {}) {
@@ -2344,7 +2462,10 @@ async function fetchScreener(stateDir, params = {}) {
     ? 'scr3:all_cn_master'
     : `scr3:${boardCode || (boardName ? `bn:${boardName}` : presetKey)}:${cfg.fid}:${pz}:${multiPage ? 2 : 1}`;
   let rawRows = isFullAllCn
-    ? await fetchFullMarketCnScreenerRows(effStateDir)
+    ? await fetchFullMarketCnScreenerRows(effStateDir, {
+        forceNetwork: Boolean(params.force_network),
+        fullWarehouseEnrich: Boolean(params.full_warehouse_enrich),
+      })
     : cacheGet(ckey, 10000);
   if (!rawRows) {
     if (isF10Board) {
@@ -2563,13 +2684,22 @@ async function fetchScreener(stateDir, params = {}) {
     total: filtered.length,
     rows,
   };
-  if (rows.length && !hasQuantFilters && !isFullAllCn) {
-    const dsKey = `scr3:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
-    putCachedDataset(effStateDir, dsKey, scrOut, { scope: 'screener' });
-    if (boardCode || boardName) {
+  if (rows.length && !hasQuantFilters) {
+    let scrTd = '';
+    for (let i = 0; i < Math.min(20, rows.length); i++) {
+      if (rows[i]?.trade_date && rows[i].trade_date > scrTd) {
+        scrTd = rows[i].trade_date;
+      }
+    }
+    if (!scrTd && cfg.market === 'CN') scrTd = latestCnTradeDateYmd();
+    const dsKey = pctBucket
+      ? `scr4:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${pctBucket}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`
+      : `scr3:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
+    putCachedDataset(effStateDir, dsKey, scrOut, { scope: 'screener', tradeDate: scrTd });
+    if ((boardCode || boardName) && !pctBucket) {
       const resolvedKey = `scr3:${presetKey}:${boardCode}:${boardName}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
       if (resolvedKey !== dsKey) {
-        putCachedDataset(effStateDir, resolvedKey, scrOut, { scope: 'screener' });
+        putCachedDataset(effStateDir, resolvedKey, scrOut, { scope: 'screener', tradeDate: scrTd });
       }
     }
   }
