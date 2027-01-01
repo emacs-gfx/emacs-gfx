@@ -277,6 +277,19 @@ SIZE is `xs', `sm', `md', or `lg'."
               :on-click on-click
       (egaf-icon icon :size (* size 0.46) :color fg))))
 
+(cl-defun egaf-ui-drag-handle (&key (size 13.0) color disabled tooltip key id style)
+  "Render a crisp 6-dot vertical drag grip handle signifying drag-to-reorder."
+  (let* ((st (egaf-ui--st style))
+         (fg (or color (egaf-ui--tok st :text-muted))))
+    (egaf-box :key key :id id
+              :width (+ size 5.0) :height (+ size 5.0) :flex-shrink 0.0
+              :align 'center :justify 'center
+              :opacity (if disabled 0.25 0.78)
+              :cursor (if disabled 'default 'hand)
+              :tooltip tooltip
+              :hover-style (unless disabled '(:opacity 1.0))
+      (egaf-icon 'grip-vertical :size size :color fg))))
+
 ;;;; Segmented Control & Tabs
 
 (defun egaf-ui-segmented (items &rest args)
@@ -2157,37 +2170,40 @@ direct mouse drag-move and left/right edge trimming on timeline bars."
          (cl-loop
           for mk in markers
           for midx from 0
-          for msec = (float (or (plist-get mk :sec) (plist-get mk :start) 0.0))
-          for mf = (funcall sec->frac msec)
-          for right-side-p = (> mf 0.70)
-          for mlbl = (or (plist-get mk :label) (format "M%d" (1+ midx)))
-          for mcol = (or (plist-get mk :color) (egaf-ui--tok st :warning) accent)
-          for mref = mk
+          for msec0 = (float (or (plist-get mk :sec) (plist-get mk :start) 0.0))
+          for mf = (funcall sec->frac msec0)
           when (and (>= mf 0.0) (<= mf 0.995))
           collect
-          (egaf-hstack :key (format "mk-%d" midx)
-                       :id (when (and (symbolp id) (plist-get mk :id))
-                             (intern (format "%s-marker-%s" id (plist-get mk :id))))
-                       :position 'absolute
-                       :left (unless right-side-p (list :ratio mf))
-                       :right (when right-side-p
-                                (list :ratio (max 0.0 (- 1.0 mf))))
-                       :top 1.0 :height (- rh 3.0)
-                       :padding '(0 5) :gap 2.0 :radius 3.0 :align 'center
-                       :cursor 'hand
-                       :bg (egaf-ui--tok st :surface-elevated)
-                       :border (list 1.0 (egaf-color-alpha mcol 0.55))
-                       :border-left (unless right-side-p (list 2.5 mcol))
-                       :border-right (when right-side-p (list 2.5 mcol))
-                       :tooltip (format "%s @ %s" mlbl (funcall fmt msec))
-                       :on-click
-                       (lambda (ev)
-                         (egaf-stop-propagation ev)
-                         (egaf-ui--bind-write eff-bind on-seek msec)
-                         (when (functionp on-marker-click)
-                           (funcall on-marker-click mref)))
-            (egaf-text mlbl :size 9.0 :weight 'bold :color (egaf-ui--tok st :text)
-                       :ellipsis t :max-width 84.0))))
+          (let* ((midx midx)
+                 (mref mk)
+                 (msec msec0)
+                 (mf mf)
+                 (right-side-p (> mf 0.70))
+                 (mlbl (or (plist-get mref :label) (format "M%d" (1+ midx))))
+                 (mcol (or (plist-get mref :color) (egaf-ui--tok st :warning) accent)))
+            (egaf-hstack :key (format "mk-%d" midx)
+                         :id (when (and (symbolp id) (plist-get mref :id))
+                               (intern (format "%s-marker-%s" id (plist-get mref :id))))
+                         :position 'absolute
+                         :left (unless right-side-p (list :ratio mf))
+                         :right (when right-side-p
+                                  (list :ratio (max 0.0 (- 1.0 mf))))
+                         :top 1.0 :height (- rh 3.0)
+                         :padding '(0 5) :gap 2.0 :radius 3.0 :align 'center
+                         :cursor 'hand
+                         :bg (egaf-ui--tok st :surface-elevated)
+                         :border (list 1.0 (egaf-color-alpha mcol 0.55))
+                         :border-left (unless right-side-p (list 2.5 mcol))
+                         :border-right (when right-side-p (list 2.5 mcol))
+                         :tooltip (format "%s @ %s" mlbl (funcall fmt msec))
+                         :on-click
+                         (lambda (ev)
+                           (egaf-stop-propagation ev)
+                           (egaf-ui--bind-write eff-bind on-seek msec)
+                           (when (functionp on-marker-click)
+                             (funcall on-marker-click mref)))
+              (egaf-text mlbl :size 9.0 :weight 'bold :color (egaf-ui--tok st :text)
+                         :ellipsis t :max-width 84.0)))))
         ;; 2. Track Lanes
         (cl-loop
          for tr in tracks
@@ -2249,13 +2265,17 @@ direct mouse drag-move and left/right edge trimming on timeline bars."
               for entry in items
               for iidx from 0
               for iid = (or (plist-get entry :id) (format "%s-%d" tid iidx))
-              for is0 = (float (or (plist-get entry :start) 0.0))
-              for ie0 = (float (or (plist-get entry :end) (+ is0 1.0)))
-              for vs = (max win-start is0)
-              for ve = (min win-end ie0)
-              when (> ve (+ vs 0.01))
+              for is0-raw = (float (or (plist-get entry :start) 0.0))
+              for ie0-raw = (float (or (plist-get entry :end) (+ is0-raw 1.0)))
+              for vs-raw = (max win-start is0-raw)
+              for ve-raw = (min win-end ie0-raw)
+              when (> ve-raw (+ vs-raw 0.01))
               collect
-              (let* ((lf (max 0.0 (funcall sec->frac vs)))
+              (let* ((is0 is0-raw)
+                     (ie0 ie0-raw)
+                     (vs vs-raw)
+                     (ve ve-raw)
+                     (lf (max 0.0 (funcall sec->frac vs)))
                      (wf (max 0.008 (min (- 1.0 lf) (/ (- ve vs) win-span))))
                      (sel-p (and selected-id (equal iid selected-id)))
                      (muted-p (plist-get entry :muted))

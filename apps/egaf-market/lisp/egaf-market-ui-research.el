@@ -554,42 +554,20 @@ unreadable skinny slivers."
     (in_watchlist  :title "自选"     :w 46.0  :align center :prio 1))
   "33-column Tongdaxin real-time tape & multi-period catalog for `选股'.")
 
-(defun egaf-market-ui--open-screener-columns-menu (app ev)
-  "Open multi-column visibility customization menu for `选股' table."
+(defun egaf-market-ui--open-screener-columns-menu (app _ev)
+  "Open drag-to-reorder & multi-select column manager for `选股' table."
   (let* ((default-cols (mapcar #'car egaf-market-ui--screener-column-catalog))
          (cur (or (egaf-untracked (egaf-get app :scr-cols)) default-cols)))
-    (egaf-ui-popup-menu
-     app ev
-     (append
-      (mapcar
-       (lambda (ent)
-         (let* ((ck (car ent))
-                (pl (cdr ent))
-                (ttl (plist-get pl :title))
-                (locked (memq ck '(name change_pct last in_watchlist)))
-                (on-p (or locked (memq ck cur))))
-           (list (format "%s %s%s"
-                         (if on-p "✓" "  ")
-                         ttl
-                         (if locked " (必选)" ""))
-                 (lambda (_e)
-                   (unless locked
-                     (let ((nxt (if (memq ck cur)
-                                    (delq ck (copy-sequence cur))
-                                  (cl-remove-if-not
-                                   (lambda (k) (or (eq k ck) (memq k cur)))
-                                   default-cols))))
-                       (egaf-set app :scr-cols nxt)
-                       (egaf-market-api-save-settings-async app)))))))
-       egaf-market-ui--screener-column-catalog)
-      `(separator
-        ("恢复默认全套通达信选股列"
-         ,(lambda (_e)
-            (egaf-set app :scr-cols (copy-sequence default-cols))
-            (egaf-market-api-save-settings-async app))))))))
+    (egaf-market-ui-open-column-manager
+     app "选股行情表字段显示与拖拽排序"
+     egaf-market-ui--screener-column-catalog cur '(name change_pct last in_watchlist)
+     (lambda (next-cols)
+       (egaf-set app :scr-cols next-cols)
+       (egaf-market-api-save-settings-async app))
+     default-cols)))
 
 (defun egaf-market-ui--build-screener-columns (app st vw &optional _rows)
-  "Build priority-budget-fitted Tongdaxin 25-column descriptors fitting VW."
+  "Build priority-budget-fitted Tongdaxin column descriptors in user drag order."
   (let* ((txt-col (egaf-style-get st :text))
          (sec-col (egaf-style-get st :text-secondary))
          (mut-col (egaf-style-get st :text-muted))
@@ -597,6 +575,16 @@ unreadable skinny slivers."
          (dn-col (egaf-market-ui--down-color app st))
          (default-cols (mapcar #'car egaf-market-ui--screener-column-catalog))
          (enabled (or (egaf-get app :scr-cols) default-cols))
+         (ordered-catalog
+          (let ((acc nil))
+            (dolist (ck enabled)
+              (when-let* ((ent (assq ck egaf-market-ui--screener-column-catalog)))
+                (push ent acc)))
+            (dolist (req '(name change_pct last in_watchlist))
+              (unless (assq req acc)
+                (when-let* ((ent (assq req egaf-market-ui--screener-column-catalog)))
+                  (push ent acc))))
+            (nreverse acc)))
          (col-min-w
           (lambda (w)
             (cond ((numberp w) (float w))
@@ -606,23 +594,22 @@ unreadable skinny slivers."
          (raw-avail (max 280.0 (- (float vw) 26.0)))
          (budget (if (>= (float vw) 1520.0) (- raw-avail 110.0) raw-avail))
          (used-w 0.0)
+         (by-prio
+          (sort (copy-sequence ordered-catalog)
+                (lambda (a b)
+                  (< (or (plist-get (cdr a) :prio) 50)
+                     (or (plist-get (cdr b) :prio) 50)))))
          (fitted-keys
-          (let ((acc nil)
-                (by-prio
-                 (sort (cl-remove-if-not
-                        (lambda (ent)
-                          (let ((ck (car ent)))
-                            (or (memq ck '(name change_pct last in_watchlist))
-                                (memq ck enabled))))
-                        (copy-sequence egaf-market-ui--screener-column-catalog))
-                       (lambda (a b)
-                         (< (or (plist-get (cdr a) :prio) 99)
-                            (or (plist-get (cdr b) :prio) 99))))))
+          (let ((acc nil))
+            (dolist (req '(name change_pct last in_watchlist))
+              (when-let* ((ent (assq req ordered-catalog)))
+                (setq used-w (+ used-w (funcall col-min-w (plist-get (cdr ent) :w))))
+                (push req acc)))
             (dolist (ent by-prio)
               (let* ((ck (car ent))
                      (mw (funcall col-min-w (plist-get (cdr ent) :w))))
-                (when (or (memq ck '(name change_pct last in_watchlist))
-                          (<= (+ used-w mw) budget))
+                (when (and (not (memq ck acc))
+                           (<= (+ used-w mw) budget))
                   (setq used-w (+ used-w mw))
                   (push ck acc))))
             acc))
@@ -843,12 +830,12 @@ unreadable skinny slivers."
                                       :on-click (lambda (ev)
                                                   (egaf-stop-propagation ev)
                                                   (egaf-market-ui-toggle-watchlist app sym))
-                              (egaf-text (if in-wl "★" "+")
-                                         :size 12.5 :weight 'bold
+                              (egaf-icon (if in-wl 'star-filled 'plus)
+                                         :size 12.0
                                          :color (if in-wl
                                                     (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
                                                   (egaf-style-get s :text-muted))))))))))))))
-      egaf-market-ui--screener-column-catalog))))
+      ordered-catalog))))
 
 (defun egaf-market-ui--build-pattern-screener-columns (app st vw)
   "Build priority-fitted pattern + Tongdaxin columns for `pat_*' fitting VW."
@@ -952,7 +939,7 @@ unreadable skinny slivers."
                                   :on-click (lambda (ev)
                                               (egaf-stop-propagation ev)
                                               (egaf-market-ui-toggle-watchlist app sym))
-                          (egaf-text (if in-wl "★" "+") :size 12.5 :weight 'bold
+                          (egaf-icon (if in-wl 'star-filled 'plus) :size 12.0
                                      :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
                                               (egaf-style-get s :text-muted))))))))))
          (budget (max 408.0 (- (float vw) 26.0)))
@@ -1179,9 +1166,9 @@ unreadable skinny slivers."
            :on-click (lambda (_e) (egaf-market-ui-open-data-download app))))
         (unless (equal preset "cbond")
           (egaf-market-ui--chip
-           "列定制 ▾" :id 'mkt-scr-cols-btn :st st :filled-idle t
+           "列管理" :id 'mkt-scr-cols-btn :st st :filled-idle t
            :height 21.0 :pad-x 7.5 :radius 4.0 :font-size 10.0
-           :tooltip "自定义选股表通达信详细字段"
+           :tooltip "勾选并拖拽调整选股表通达信详细字段左右排列顺序"
            :on-click (lambda (ev) (egaf-market-ui--open-screener-columns-menu app ev))))
         (when (>= vw 860.0)
           (egaf-market-ui--chip
@@ -1327,7 +1314,7 @@ unreadable skinny slivers."
                                :on-click (lambda (ev)
                                            (egaf-stop-propagation ev)
                                            (egaf-market-ui-toggle-watchlist app sym))
-                       (egaf-text (if in-wl "★" "+") :size 12.5 :weight 'bold
+                       (egaf-icon (if in-wl 'star-filled 'plus) :size 12.0
                                   :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
                                            (egaf-style-get s :text-muted)))))))))
             (t
@@ -2759,7 +2746,7 @@ unreadable skinny slivers."
                                 :on-click (lambda (ev)
                                             (egaf-stop-propagation ev)
                                             (egaf-market-ui-toggle-watchlist app sym))
-                        (egaf-text (if in-wl "★" "+") :size 12.5 :weight 'bold
+                        (egaf-icon (if in-wl 'star-filled 'plus) :size 12.0
                                    :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
                                             (egaf-style-get s :text-muted))))))))))))
         ('radar
@@ -2849,7 +2836,7 @@ unreadable skinny slivers."
                                 :on-click (lambda (ev)
                                             (egaf-stop-propagation ev)
                                             (egaf-market-ui-toggle-watchlist app sym))
-                        (egaf-text (if in-wl "★" "+") :size 12.5 :weight 'bold
+                        (egaf-icon (if in-wl 'star-filled 'plus) :size 12.0
                                    :color (if in-wl (if (egaf-style-get s :dark) "#fbbf24" "#d97706")
                                             (egaf-style-get s :text-muted))))))))))))
         ('limitup

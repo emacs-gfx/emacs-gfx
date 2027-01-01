@@ -179,13 +179,14 @@
      :render-item wrapped-render)))
 
 (egaf-defcomponent egaf-ui-reorder-list (&key items (item-height 48.0) (gap 2.0)
+                                              (live-preview t) locked-p
                                               render-item on-reorder
                                               dom-collection dom-title dom-id
                                               dom-format-item dom-editable
                                               dom-selected-id dom-scroll-id
                                               on-activate on-dom-commit
                                               key id style)
-  "Mouse-draggable reorderable vertical list with live drop indicator."
+  "Mouse-draggable reorderable vertical list with live slot permutation."
   (let* ((app (egaf-use-app))
          (st (egaf-ui--st style))
          (col-id (or dom-collection id key 'reorder-list))
@@ -205,7 +206,59 @@
           (if (and app (fboundp 'egaf-dom-draft-items))
               (egaf-dom-draft-items app col-id items)
             items))
-         (n (length vis-items)))
+         (n (length vis-items))
+         (item-vec (vconcat vis-items))
+         (locked-vec
+          (let ((v (make-vector n nil)))
+            (when (functionp locked-p)
+              (dotimes (k n)
+                (aset v k (not (null (funcall locked-p (aref item-vec k) k))))))
+            v))
+         (clamp-tgt
+          (lambda (orig-i raw-tgt)
+            (let ((clamped (max 0 (min (max 0 (1- n)) raw-tgt))))
+              (if (or (<= n 1) (not (aref locked-vec clamped)))
+                  clamped
+                ;; Step back toward `orig-i' until hitting an unlocked slot.
+                (let ((step (if (>= clamped orig-i) -1 1))
+                      (cur clamped))
+                  (while (and (/= cur orig-i)
+                              (>= cur 0) (< cur n)
+                              (aref locked-vec cur))
+                    (setq cur (+ cur step)))
+                  (if (and (>= cur 0) (< cur n) (not (aref locked-vec cur)))
+                      cur
+                    orig-i))))))
+         (order-vec
+          (let ((base (number-sequence 0 (max -1 (1- n)))))
+            (if (and live-preview
+                     (integerp from-idx) (integerp to-idx)
+                     (>= from-idx 0) (< from-idx n)
+                     (>= to-idx 0) (< to-idx n)
+                     (/= from-idx to-idx)
+                     (not (aref locked-vec from-idx)))
+                (let* ((unlocked-pos nil)
+                       (unlocked-vals nil)
+                       (out (vconcat base)))
+                  (dotimes (k n)
+                    (unless (aref locked-vec k)
+                      (push k unlocked-pos)
+                      (push k unlocked-vals)))
+                  (setq unlocked-pos (nreverse unlocked-pos)
+                        unlocked-vals (nreverse unlocked-vals))
+                  (let* ((u-from (cl-position from-idx unlocked-vals))
+                         (u-to (cl-position to-idx unlocked-vals)))
+                    (when (and u-from u-to (/= u-from u-to))
+                      (let* ((without (append (seq-take unlocked-vals u-from)
+                                              (nthcdr (1+ u-from) unlocked-vals)))
+                             (permuted (append (seq-take without u-to)
+                                               (list from-idx)
+                                               (nthcdr u-to without))))
+                        (cl-loop for pos in unlocked-pos
+                                 for val in permuted
+                                 do (aset out pos val)))))
+                  out)
+              (vconcat base)))))
     (egaf-vstack
      :key (or key id 'egaf-reorder-list) :id id
      :width 'fill :gap (float gap)
@@ -223,46 +276,61 @@
                 :editable dom-editable
                 :on-activate on-activate
                 :on-commit on-dom-commit)
-     (cl-loop for item in vis-items for idx from 0 collect
-              (let* ((i idx)
-                     (rid (funcall get-id item i))
-                     (is-src (and from-idx (= i from-idx)))
-                     (drop-above (and from-idx to-idx (/= from-idx to-idx)
-                                      (= i to-idx) (< to-idx from-idx)))
-                     (drop-below (and from-idx to-idx (/= from-idx to-idx)
-                                      (= i to-idx) (> to-idx from-idx))))
-                (egaf-box
-                 :key (format "ro-%d" i)
-                 :id (when (symbolp id) (intern (format "%s-row-%d" id i)))
-                 :dom-item (list :collection col-id
-                                 :item-id rid
-                                 :index i
-                                 :object item
-                                 :on-activate on-activate)
-                 :width 'fill :height row-h
-                 :opacity (if is-src 0.52 1.0)
-                 :border-top (when drop-above (list 2.0 accent))
-                 :border-bottom (when drop-below (list 2.0 accent))
-                 :cursor (if is-src 'grabbing 'hand)
-                 :on-drag
-                 (lambda (ev)
-                   (pcase (plist-get ev :phase)
-                     ('start
-                      (egaf-sig-set drag-sig (list i i)))
-                     ('move
-                      (let* ((dy (float (or (plist-get ev :dy) 0.0)))
-                             (tgt (max 0 (min (1- n) (+ i (round (/ dy step-h))))))
-                             (cur (egaf-sig-peek drag-sig)))
-                        (unless (and (consp cur) (= (nth 0 cur) i) (= (nth 1 cur) tgt))
-                          (egaf-sig-set drag-sig (list i tgt)))))
-                     ('end
-                      (let* ((dy (float (or (plist-get ev :dy) 0.0)))
-                             (tgt (max 0 (min (1- n) (+ i (round (/ dy step-h)))))))
-                        (egaf-sig-set drag-sig nil)
-                        (when (and (/= tgt i) (functionp on-reorder))
-                          (funcall on-reorder i tgt))))))
-                 (when (functionp render-item)
-                   (funcall render-item item i is-src))))))))
+     (let ((rows-acc nil))
+       (dotimes (disp-k n)
+         (let* ((disp-idx disp-k)
+                (orig-i (aref order-vec disp-idx))
+                (item (aref item-vec orig-i))
+                (is-locked (aref locked-vec orig-i))
+                (rid (funcall get-id item orig-i))
+                (is-src (and (integerp from-idx) (= orig-i from-idx)))
+                (drop-above (and (not live-preview) from-idx to-idx (/= from-idx to-idx)
+                                 (= orig-i to-idx) (< to-idx from-idx)))
+                (drop-below (and (not live-preview) from-idx to-idx (/= from-idx to-idx)
+                                 (= orig-i to-idx) (> to-idx from-idx))))
+           (push
+            (egaf-box
+             :key (format "ro-item-%s" rid)
+             :id (when (symbolp id) (intern (format "%s-row-%d" id disp-idx)))
+             :dom-item (list :collection col-id
+                             :item-id rid
+                             :index disp-idx
+                             :object item
+                             :on-activate on-activate)
+             :width 'fill :height row-h
+             :z (when (and live-preview is-src) 12)
+             :radius (when (and live-preview is-src) 5.0)
+             :opacity (cond ((and (not live-preview) is-src) 0.52)
+                            (is-src 0.97)
+                            (t 1.0))
+             :border (when (and live-preview is-src) (list 1.5 accent))
+             :border-top (when drop-above (list 2.0 accent))
+             :border-bottom (when drop-below (list 2.0 accent))
+             :cursor (cond (is-locked 'default)
+                           (is-src 'grabbing)
+                           (t 'hand))
+             :on-drag
+             (unless is-locked
+               (lambda (ev)
+                 (pcase (plist-get ev :phase)
+                   ('start
+                    (egaf-sig-set drag-sig (list orig-i orig-i)))
+                   ('move
+                    (let* ((dy (float (or (plist-get ev :dy) 0.0)))
+                           (tgt (funcall clamp-tgt orig-i (+ orig-i (round (/ dy step-h)))))
+                           (cur (egaf-sig-peek drag-sig)))
+                      (unless (and (consp cur) (= (nth 0 cur) orig-i) (= (nth 1 cur) tgt))
+                        (egaf-sig-set drag-sig (list orig-i tgt)))))
+                   ('end
+                    (let* ((dy (float (or (plist-get ev :dy) 0.0)))
+                           (tgt (funcall clamp-tgt orig-i (+ orig-i (round (/ dy step-h))))))
+                      (egaf-sig-set drag-sig nil)
+                      (when (and (/= tgt orig-i) (functionp on-reorder))
+                        (funcall on-reorder orig-i tgt)))))))
+             (when (functionp render-item)
+               (funcall render-item item disp-idx is-src)))
+            rows-acc)))
+       (nreverse rows-acc)))))
 
 (cl-defun egaf-ui-kv-list (pairs &key (row-height 24.0) (font-size 12.0)
                                  (tabular t) mono key id style)

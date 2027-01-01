@@ -209,6 +209,11 @@
   :type 'boolean
   :group 'egaf-market)
 
+(defcustom egaf-market-watch-builtin-tabs '(cn hkus fut)
+  "Built-in market filter tabs shown on watchlist bar (`cn', `hkus', `fut')."
+  :type '(repeat symbol)
+  :group 'egaf-market)
+
 (defcustom egaf-market-chart-periods
   (copy-sequence egaf-market-api-default-chart-periods)
   "Ordered chart timeframe codes rendered in the chart period ribbon."
@@ -909,22 +914,29 @@ a strictly local cache directory while routing portable JSON/Org files there."
                  egaf-market-persist-in-mock)
              (egaf-live-p app))
     (let* ((kl (egaf-untracked (egaf-get app :kline)))
-           (bars (plist-get kl :bars)))
-      (when (consp bars)
+           (bars (or (egaf-untracked (egaf-get app :kline-bars))
+                     (plist-get kl :bars)))
+           (wl (egaf-untracked (egaf-get app :watchlist))))
+      (when (or (consp bars) (consp wl))
         (condition-case nil
             (let* ((dir (egaf-market-api--state-dir))
                    (file (expand-file-name "snapshot.json" dir))
                    (tmp (format "%s.tmp.%d" file (emacs-pid)))
-                   (slim-kl (if (> (length bars) 260)
-                                (plist-put (copy-sequence kl) :bars (last bars 260))
-                              kl))
+                   (slim-kl (when (consp kl)
+                              (let ((kc (copy-sequence kl)))
+                                (plist-put kc :bars
+                                           (if (> (length bars) 260)
+                                               (last bars 260)
+                                             bars)))))
                    (payload
                     (egaf-market-api--to-jsonable
                      (list :unit_schema 5
+                           :saved_at (round (* 1000.0 (float-time)))
                            :selected_symbol (egaf-untracked (egaf-get app :selected-symbol))
                            :period (egaf-untracked (egaf-get app :period))
                            :benchmarks (egaf-untracked (egaf-get app :benchmarks))
-                           :watchlist (egaf-untracked (egaf-get app :watchlist))
+                           :watchlist wl
+                           :pinned_quotes (egaf-untracked (egaf-get app :pinned-quotes))
                            :watchlist_groups (egaf-untracked (egaf-get app :watchlist-groups))
                            :pinned_top (egaf-untracked (egaf-get app :pinned-top))
                            :alerts (egaf-untracked (egaf-get app :alerts))
@@ -940,6 +952,152 @@ a strictly local cache directory while routing portable JSON/Org files there."
                   (insert (json-serialize payload :null-object nil :false-object :false))))
               (rename-file tmp file t))
           (error nil))))))
+
+(defun egaf-market-api--read-portable-watchlist-state ()
+  "Read `(WATCH-SYMS GROUPS PINNED-TOP)' from local JSON files for `0 ms' boot."
+  (let* ((pdir (egaf-market-api-sync-dir))
+         (sdir (egaf-market-api--state-dir))
+         (read-json
+          (lambda (fn)
+            (let ((f1 (expand-file-name fn pdir))
+                  (f2 (expand-file-name fn sdir)))
+              (let ((f (cond ((file-readable-p f1) f1)
+                             ((file-readable-p f2) f2))))
+                (when f
+                  (condition-case nil
+                      (with-temp-buffer
+                        (let ((coding-system-for-read 'utf-8))
+                          (insert-file-contents f))
+                        (json-parse-buffer :object-type 'plist
+                                           :array-type 'list
+                                           :null-object nil
+                                           :false-object nil))
+                    (error nil)))))))
+         (raw-wl (funcall read-json "watchlist.json"))
+         (wl-syms (cond ((and (consp raw-wl) (stringp (car raw-wl))) raw-wl)
+                        ((consp raw-wl) (plist-get raw-wl :symbols))))
+         (raw-grp (funcall read-json "watchlist_groups.json"))
+         (groups (cond ((and (consp raw-grp) (keywordp (car raw-grp)))
+                        (plist-get raw-grp :groups))
+                       ((consp raw-grp) raw-grp)))
+         (ptop (when (and (consp raw-grp) (keywordp (car raw-grp)))
+                 (plist-get raw-grp :pinned_top))))
+    (list wl-syms groups ptop)))
+
+(defun egaf-market-api--market-tag-of (sym)
+  "Infer display market tag string for SYM."
+  (let ((s (downcase (or sym ""))))
+    (cond
+     ((string-match-p "\\`\\(sh000\\|sz399\\|bj899\\)" s) "CN-IDX")
+     ((string-match-p "\\`\\(sh\\|sz\\|bj\\)" s) "CN")
+     ((string-prefix-p "hk" s) "HK")
+     ((string-match-p "\\`\\(hf_\\|nf_\\)" s) "FUT")
+     ((string-suffix-p "=x" s) "FX")
+     ((string-prefix-p "yh_" s) "US")
+     (t "CN"))))
+
+(defun egaf-market-api--hydrate-boot-quotes (target-symbols &rest row-pools)
+  "Hydrate TARGET-SYMBOLS with `0 ms' prices from ROW-POOLS or SQLite bars.
+Eliminates blank `—' dashes across watchlist, pulse bar, and pinned strip."
+  (let* ((by-sym (make-hash-table :test #'equal))
+         (db-path (expand-file-name "market.sqlite" (egaf-market-api--state-dir)))
+         (db (and (egaf-db-available-p)
+                  (not (eq egfx-default-backend 'mock))
+                  (file-readable-p db-path)
+                  (ignore-errors (egaf-db-open db-path :readonly t)))))
+    (dolist (pool row-pools)
+      (dolist (r pool)
+        (let ((s (and (consp r) (plist-get r :symbol))))
+          (when (and (stringp s) (not (string-empty-p s)))
+            (let ((cur (gethash s by-sym)))
+              (when (or (null cur)
+                        (and (not (numberp (plist-get cur :last)))
+                             (numberp (plist-get r :last))))
+                (puthash s r by-sym)))))))
+    (let ((syms (or target-symbols
+                    (let ((acc nil))
+                      (maphash (lambda (k _v) (push k acc)) by-sym)
+                      (nreverse acc)))))
+      (delq
+       nil
+       (mapcar
+        (lambda (sym)
+          (when (and (stringp sym) (not (string-empty-p sym)))
+            (let* ((existing (gethash sym by-sym))
+                   (has-px (and (numberp (plist-get existing :last))
+                                (> (plist-get existing :last) 0))))
+              (if has-px
+                  existing
+                (let* ((meta-row (and (egaf-db-live-p db)
+                                      (car (ignore-errors
+                                             (egaf-db-query
+                                              db
+                                              "SELECT name, market, decimals FROM symbol_meta WHERE symbol = ? LIMIT 1"
+                                              (list sym))))))
+                       (bar-rows (and (egaf-db-live-p db)
+                                      (or (ignore-errors
+                                            (egaf-db-query
+                                             db
+                                             "SELECT ts, open, high, low, close, volume, amount, turnover, amplitude, change_pct, change_amt
+                                              FROM ohlcv_bars
+                                              WHERE symbol = ? AND period = '1D' AND adj = 'qfq'
+                                              ORDER BY ts DESC LIMIT 2"
+                                             (list sym)))
+                                          (ignore-errors
+                                            (egaf-db-query
+                                             db
+                                             "SELECT ts, open, high, low, close, volume, amount, turnover, amplitude, change_pct, change_amt
+                                              FROM ohlcv_bars
+                                              WHERE symbol = ? AND period = '1D' AND adj = 'raw'
+                                              ORDER BY ts DESC LIMIT 2"
+                                             (list sym))))))
+                       (b0 (car bar-rows))
+                       (b1 (cadr bar-rows))
+                       (cat-pl (cdr (assoc sym egaf-market-api-benchmark-catalog)))
+                       (nm (or (and existing (plist-get existing :name)
+                                    (not (equal (plist-get existing :name) sym))
+                                    (plist-get existing :name))
+                               (and (stringp (nth 0 meta-row))
+                                    (not (string-empty-p (nth 0 meta-row)))
+                                    (nth 0 meta-row))
+                               (plist-get cat-pl :name)
+                               (egaf-market-api-lookup-symbol-name sym)
+                               sym))
+                       (mkt (or (plist-get existing :market)
+                                (and (stringp (nth 1 meta-row))
+                                     (not (string-empty-p (nth 1 meta-row)))
+                                     (nth 1 meta-row))
+                                (plist-get cat-pl :market)
+                                (egaf-market-api--market-tag-of sym)))
+                       (dec (or (plist-get existing :decimals)
+                                (nth 2 meta-row)))
+                       (cls (and b0 (numberp (nth 4 b0)) (> (nth 4 b0) 0) (float (nth 4 b0))))
+                       (prev (or (and b1 (numberp (nth 4 b1)) (> (nth 4 b1) 0) (float (nth 4 b1)))
+                                 (and cls (numberp (nth 10 b0)) (> (- cls (nth 10 b0)) 0)
+                                      (- cls (float (nth 10 b0))))))
+                       (chg (cond ((and b0 (numberp (nth 10 b0))) (float (nth 10 b0)))
+                                  ((and cls prev (> prev 0)) (- cls prev))))
+                       (pct (cond ((and b0 (numberp (nth 9 b0))) (float (nth 9 b0)))
+                                  ((and cls prev (> prev 0)) (* (/ (- cls prev) prev) 100.0)))))
+                  (cond
+                   (cls
+                    (list :symbol sym :name nm :market mkt :decimals dec
+                          :trade_date (substring (or (nth 0 b0) "") 0 (min 10 (length (or (nth 0 b0) ""))))
+                          :last cls :prev_close prev
+                          :open (nth 1 b0) :high (nth 2 b0) :low (nth 3 b0)
+                          :volume (nth 5 b0) :amount (nth 6 b0)
+                          :turnover_pct (nth 7 b0) :amplitude_pct (nth 8 b0)
+                          :change chg :change_pct pct))
+                   (existing existing)
+                   (cat-pl
+                    (list :symbol sym :name nm :market mkt :decimals dec
+                          :last (plist-get cat-pl :last)
+                          :change (plist-get cat-pl :change)
+                          :change_pct (plist-get cat-pl :change_pct)))
+                   (t
+                    (list :symbol sym :name nm :market mkt :decimals dec
+                          :last nil :change nil :change_pct nil))))))))
+        syms)))))
 
 (defun egaf-market-api-save-snapshot-async (app)
   "Schedule debounced post-interaction atomic write of APP to `snapshot.json'."
@@ -1089,6 +1247,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-show-us-prepost
     egaf-market-show-cost-line
     egaf-market-screener-preview
+    egaf-market-watch-builtin-tabs
     egaf-market-chart-periods
     egaf-market-float-layout
     egaf-market-float-placement
@@ -1315,6 +1474,11 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :show-us-prepost (not (null egaf-market-show-us-prepost))
           :show-cost-line (not (null egaf-market-show-cost-line))
           :screener-preview (not (null egaf-market-screener-preview))
+          :watch-builtin-tabs (cl-remove-if-not
+                               (lambda (x) (memq x '(cn hkus fut)))
+                               (if (listp egaf-market-watch-builtin-tabs)
+                                   egaf-market-watch-builtin-tabs
+                                 '(cn hkus fut)))
           :chart-periods (egaf-market-api-normalize-chart-periods
                           egaf-market-chart-periods)
           :pulse-position pulse-pos
@@ -1410,6 +1574,11 @@ with zero `settings.json' file writes."
            (not (null (egaf-untracked (egaf-get app :show-cost-line t)))))
       (set 'egaf-market-screener-preview
            (not (null (egaf-untracked (egaf-get app :screener-preview nil)))))
+      (set 'egaf-market-watch-builtin-tabs
+           (cl-remove-if-not
+            (lambda (x) (memq x '(cn hkus fut)))
+            (let ((bt (egaf-untracked (egaf-get app :watch-builtin-tabs))))
+              (if (listp bt) bt '(cn hkus fut)))))
       (set 'egaf-market-chart-periods
            (egaf-market-api-normalize-chart-periods
             (or (egaf-untracked (egaf-get app :chart-periods))
@@ -2787,6 +2956,24 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
            (when (and idx tidx (>= tidx 0) (< tidx (length cur)))
              (cl-rotatef (nth idx cur) (nth tidx cur)))
            (funcall callback t (list :groups cur) nil)))
+        ("watchlist_group_set_order"
+         (let* ((capp (egaf-market-client-app client))
+                (cur (copy-sequence
+                      (or (and (egaf-live-p capp)
+                               (egaf-untracked (egaf-get capp :watchlist-groups)))
+                          (plist-get (egaf-market-api--mock-dashboard) :watchlist_groups))))
+                (ids (append (plist-get params :ids) nil))
+                (next nil))
+           (dolist (id ids)
+             (when-let* ((g (cl-find id cur :test #'equal
+                                     :key (lambda (x) (plist-get x :id)))))
+               (push g next)))
+           (setq next (nreverse next))
+           (dolist (g cur)
+             (unless (cl-find (plist-get g :id) next :test #'equal
+                              :key (lambda (x) (plist-get x :id)))
+               (setq next (append next (list g)))))
+           (funcall callback t (list :groups next) nil)))
         ("watchlist_group_set_symbols"
          (let* ((capp (egaf-market-client-app client))
                 (cur (or (and (egaf-live-p capp)
@@ -7287,12 +7474,53 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
              (run-hook-with-args 'egaf-market-data-hook app)
              (egaf-ui-notify app "已删除自选分组" :variant 'info :placement 'top-center))))))))
 
+(defun egaf-market-api-reorder-list-nth (lst from-idx to-idx)
+  "Return a new list moving element at FROM-IDX to TO-IDX in LST."
+  (let ((n (length lst)))
+    (if (or (< from-idx 0) (>= from-idx n)
+            (< to-idx 0) (>= to-idx n)
+            (= from-idx to-idx))
+        (copy-sequence lst)
+      (let* ((item (nth from-idx lst))
+             (without (append (seq-take lst from-idx)
+                              (nthcdr (1+ from-idx) lst))))
+        (append (seq-take without to-idx)
+                (list item)
+                (nthcdr to-idx without))))))
+
 (defun egaf-market-api-group-reorder (app id dir &optional on-done)
   "Move custom watchlist group ID by DIR (`-1' left/up or `1' right/down)."
   (when (and (egaf-live-p app) (stringp id))
     (let ((client (egaf-untracked (egaf-get app :client))))
       (egaf-market-api-call
        client "watchlist_group_reorder" (list :id id :dir (if (< dir 0) -1 1))
+       (lambda (ok data _err)
+         (when (and ok (egaf-live-p app))
+           (let ((grps (plist-get data :groups)))
+             (egaf-set app :watchlist-groups grps)
+             (when (functionp on-done) (funcall on-done grps))
+             (run-hook-with-args 'egaf-market-data-hook app))))))))
+
+(defun egaf-market-api-group-set-order (app ordered-ids &optional on-done)
+  "Persist full drag-reordered custom watchlist group ORDERED-IDS on APP."
+  (when (and (egaf-live-p app) (listp ordered-ids))
+    (let* ((cur (egaf-untracked (egaf-get app :watchlist-groups)))
+           (optimistic nil))
+      (dolist (gid ordered-ids)
+        (when-let* ((g (cl-find gid cur :test #'equal
+                                :key (lambda (x) (plist-get x :id)))))
+          (push g optimistic)))
+      (setq optimistic (nreverse optimistic))
+      (dolist (g cur)
+        (unless (cl-find (plist-get g :id) optimistic :test #'equal
+                         :key (lambda (x) (plist-get x :id)))
+          (setq optimistic (append optimistic (list g)))))
+      (egaf-set app :watchlist-groups optimistic)
+      (run-hook-with-args 'egaf-market-data-hook app)
+      (egaf-market-api-call
+       (egaf-untracked (egaf-get app :client))
+       "watchlist_group_set_order"
+       (list :ids (vconcat ordered-ids))
        (lambda (ok data _err)
          (when (and ok (egaf-live-p app))
            (let ((grps (plist-get data :groups)))

@@ -6127,5 +6127,66 @@ orthogonal nested scroll axes, and trackpad gesture/momentum latching."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-ui-prompt-choices-and-reorder-list-live-drag ()
+  "Verify `egaf-ui-prompt' `:choices' closure isolation and `egaf-ui-reorder-list' `:locked-p' live drag."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (submitted nil)
+        (reordered nil)
+        (buf nil)
+        (app nil))
+    (unwind-protect
+        (save-window-excursion
+          (setq buf (generate-new-buffer " *egaf-test-prompt-reorder*")
+                app (egaf-mount :buffer buf :backend 'mock :width 640 :height 400
+                                :state '(:items ("全部" "沪深" "港美" "期货"))
+                                :render
+                                (lambda (a st _w _h)
+                                  (egaf-ui-reorder-list
+                                   :id 't-ro :style st
+                                   :items (egaf-get a :items)
+                                   :item-height 32.0 :gap 4.0
+                                   :locked-p (lambda (_it idx) (= idx 0))
+                                   :on-reorder (lambda (fi ti) (setq reordered (cons fi ti)))
+                                   :render-item
+                                   (lambda (it idx _drag)
+                                     (egaf-hstack :width 'fill :height 32.0 :align 'center :gap 6.0
+                                       (egaf-ui-drag-handle :id (intern (format "t-grip-%d" idx))
+                                                            :disabled (= idx 0))
+                                       (egaf-text it)))))))
+          (egaf-ui-prompt app
+                          :title "新建分组"
+                          :choices '("持仓" "科技" "医药")
+                          :on-submit (lambda (txt) (setq submitted txt)))
+          (egaf-refresh app)
+          (let ((r0 (egaf-layout-rect app 'egaf-prompt-choice-0)))
+            (should r0)
+            (let ((cx (+ (nth 0 r0) (* 0.5 (nth 2 r0))))
+                  (cy (+ (nth 1 r0) (* 0.5 (nth 3 r0)))))
+              (egfx--canvas-handle-event
+               (egaf-canvas-of app) nil
+               (list :type 'pointer-down :button 'left :x cx :y cy))
+              (egfx--canvas-handle-event
+               (egaf-canvas-of app) nil
+               (list :type 'pointer-up :button 'left :x cx :y cy))))
+          (should (equal submitted "持仓"))
+          ;; Drag row 2 (`港美') up toward locked row 0 (`全部') -> clamps at index 1 (`(2 . 1)')!
+          (egaf-refresh app)
+          (let* ((r2 (egaf-layout-rect app 't-ro-row-2))
+                 (cx (+ (nth 0 r2) 14.0))
+                 (cy (+ (nth 1 r2) 16.0)))
+            (egfx--canvas-handle-event
+             (egaf-canvas-of app) nil
+             (list :type 'pointer-down :button 'left :x cx :y cy))
+            (egfx--canvas-handle-event
+             (egaf-canvas-of app) nil
+             (list :type 'pointer-move :button 'left :x cx :y (- cy 80.0)))
+            (egfx--canvas-handle-event
+             (egaf-canvas-of app) nil
+             (list :type 'pointer-up :button 'left :clicks 1 :x cx :y (- cy 80.0)))
+            (should (equal reordered '(2 . 1)))))
+      (when (egaf-live-p app) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

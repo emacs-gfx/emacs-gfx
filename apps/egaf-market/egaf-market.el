@@ -90,6 +90,9 @@
 ;; Variable: egaf-market-screener-preview
 ;; Non-nil opens inline linked K-line preview split pane in wide Screener.
 ;;
+;; Variable: egaf-market-watch-builtin-tabs
+;; Built-in market filter tabs shown on watchlist bar (`cn', `hkus', `fut').
+;;
 ;; Variable: egaf-market-chart-periods
 ;; Ordered list of chart period codes shown in the chart timeframe ribbon.
 ;;
@@ -393,6 +396,10 @@
          (ind-preset (plist-get prefs :indicator-preset))
          (client (egaf-market-client-create :mock-p mock-p))
          (raw-snap (unless mock-p (egaf-market-api-load-snapshot)))
+         (portable-wl (unless mock-p (egaf-market-api--read-portable-watchlist-state)))
+         (file-wl-syms (nth 0 portable-wl))
+         (file-groups (nth 1 portable-wl))
+         (file-ptop (nth 2 portable-wl))
          (snap
           (if (or mock-p (null raw-snap))
               raw-snap
@@ -403,7 +410,7 @@
                    (clk (egaf-market-api--session-clock
                          (or (plist-get raw-snap :selected_symbol) "sh000001")))
                    (phase (plist-get clk :phase))
-                   (snap-quotes-fresh-p
+                   (snap-kl-fresh-p
                     (cond
                      ((eq phase 'closed)
                       (and (> saved-ms 0)
@@ -419,26 +426,45 @@
                              (and (equal uymd (plist-get clk :exp-ymd))
                                   (>= uhm 1130)))))
                      (t (< snap-age 15.0)))))
-              (if snap-quotes-fresh-p
+              (if snap-kl-fresh-p
                   raw-snap
-                (let ((clean (copy-sequence raw-snap))
-                      (strip-row
-                       (lambda (r)
-                         (list :symbol (plist-get r :symbol)
-                               :name (or (plist-get r :name) (plist-get r :symbol))
-                               :market (plist-get r :market)
-                               :decimals (plist-get r :decimals)
-                               :last nil :change nil :change_pct nil))))
-                  (setq clean (plist-put clean :watchlist
-                                         (mapcar strip-row (plist-get raw-snap :watchlist)))
-                        clean (plist-put clean :benchmarks
-                                         (mapcar strip-row (plist-get raw-snap :benchmarks)))
-                        clean (plist-put clean :kline nil))
-                  clean)))))
+                ;; Only drop unverified snapshot `:kline' (so `init-kl' validates
+                ;; strictly via C SQLite `ohlcv_bars'); NEVER wipe watchlist/index
+                ;; prices to blank `—' dashes on startup!
+                (plist-put (copy-sequence raw-snap) :kline nil)))))
          (init-dash (if mock-p
                         (egaf-market-api--mock-dashboard "sh601899" "1D" bm-syms)
                       snap))
-         (init-sym (or (plist-get raw-snap :selected_symbol) "sh601899"))
+         (snap-wl (plist-get init-dash :watchlist))
+         (snap-bms (plist-get init-dash :benchmarks))
+         (snap-pqs (plist-get init-dash :pinned_quotes))
+         (eff-wl-syms (or file-wl-syms
+                          (mapcar (lambda (r) (plist-get r :symbol)) snap-wl)))
+         (init-wl (if mock-p
+                      snap-wl
+                    (egaf-market-api--hydrate-boot-quotes eff-wl-syms snap-wl snap-pqs)))
+         (init-bms (if mock-p
+                       snap-bms
+                     (egaf-market-api--hydrate-boot-quotes
+                      (or bm-syms egaf-market-api-default-benchmarks)
+                      snap-bms snap-wl)))
+         (pin-syms (plist-get prefs :pinned-symbols))
+         (init-pinned-quotes (if mock-p
+                                 nil
+                               (when (consp pin-syms)
+                                 (egaf-market-api--hydrate-boot-quotes
+                                  pin-syms snap-pqs init-wl init-bms))))
+         (init-groups (if mock-p
+                          (plist-get init-dash :watchlist_groups)
+                        (or file-groups (plist-get init-dash :watchlist_groups))))
+         (init-ptop (if mock-p
+                        (plist-get init-dash :pinned_top)
+                      (or file-ptop (plist-get init-dash :pinned_top))))
+         (init-sym (if mock-p
+                       "sh601899"
+                     (or (plist-get raw-snap :selected_symbol)
+                         (car eff-wl-syms)
+                         "sh601899")))
          (init-per (or (plist-get raw-snap :period) "1D"))
          (init-opt (if mock-p
                        (egaf-market-api--mock-options "510050" "2027-01")
@@ -461,8 +487,11 @@
                         (cdr (egaf-market-api--read-local-dataset "boards:industry"))))
          (snap-kl (plist-get init-dash :kline))
          (seed-q (or (and (equal (plist-get snap-kl :symbol) init-sym)
+                          (numberp (plist-get (plist-get snap-kl :quote) :last))
                           (plist-get snap-kl :quote))
-                     (cl-find init-sym (plist-get init-dash :watchlist)
+                     (cl-find init-sym init-wl
+                              :test #'equal :key (lambda (r) (plist-get r :symbol)))
+                     (cl-find init-sym init-bms
                               :test #'equal :key (lambda (r) (plist-get r :symbol)))))
          (raw-init-f5-pair (unless mock-p
                              (egaf-market-api--read-local-dataset
@@ -539,7 +568,7 @@
      (list :watch-maximized nil
            :radar-scope "all"
            :radar-category "all"
-           :pinned-quotes nil
+           :pinned-quotes init-pinned-quotes
            :f5-dock-wide nil
            :f5-drawer-open nil
            :f5-sub 'orderbook
@@ -548,8 +577,8 @@
            :stock-brief init-brief
            :radar-items nil
            :watch-filter 'all
-           :watchlist-groups (plist-get init-dash :watchlist_groups)
-           :pinned-top (plist-get init-dash :pinned_top)
+           :watchlist-groups init-groups
+           :pinned-top init-ptop
            :browse-queue nil
            :alerts (plist-get init-dash :alerts)
            :alert-history nil
@@ -598,8 +627,8 @@
            :last-interact-ts 0.0
            :selected-symbol init-sym
            :selected-pos-id "T101"
-           :benchmarks (plist-get init-dash :benchmarks)
-           :watchlist (plist-get init-dash :watchlist)
+           :benchmarks init-bms
+           :watchlist init-wl
            :kline init-kl
            :kline-bars (plist-get init-kl :bars)
            :live-quote (plist-get init-kl :quote)
@@ -694,7 +723,8 @@
                    egaf-market-api-default-benchmarks)))
       (when (egaf-market-client-p client)
         (setf (egaf-market-client-app client) app))
-      (unless (and client (egaf-market-client-mock-p client))
+      (if (and client (egaf-market-client-mock-p client))
+          (egaf-market-api-ensure-dock-ticks app)
         (if (not (plist-get (egaf-market-api-node-info force-probe) :ok))
             (progn
               (when (egaf-market-client-p client)
@@ -709,13 +739,8 @@
           (let ((boot-gen (egaf-market-client-kline-gen client))
                 (bsym (egaf-untracked (egaf-get app :selected-symbol)))
                 (bper (egaf-untracked (egaf-get app :period))))
-            ;; Fire `f5', `stock_brief', and `dock-ticks' in parallel at T=0 alongside
-            ;; `bootstrap' instead of serializing them after `bootstrap' completes!
-            (egaf-market-api-ensure-dock-ticks app bsym)
-            (egaf-market-api-load-stock-brief app bsym)
-            (unless (egaf-market-api--full-f5-p
-                     bsym (egaf-untracked (egaf-get app :live-f5)))
-              (egaf-market-api-request-f5 app bsym))
+            ;; Queue `bootstrap' FIRST on the worker pipe so watchlist/index quotes
+            ;; & primary K-line get top socket priority ahead of full-day `f1_ticks'!
             (egaf-market-api-call
              client "bootstrap"
              (list :symbol bsym
@@ -740,10 +765,20 @@
                         (or (/= boot-gen (egaf-market-client-kline-gen client))
                             (egaf-untracked (egaf-get app :live-simulating)))
                         boot-gen)
-                       (egaf-market-api-ai-refresh-status app))
+                       (egaf-market-api-ai-refresh-status app)
+                       (run-at-time
+                        0.3 nil
+                        (lambda ()
+                          (when (egaf-live-p app)
+                            (egaf-market-api-data-sync-status app)))))
                    (egaf-set app :loading nil)
                    (egaf-ui-notify app (format "行情初始化失败: %s" err)
-                                   :variant 'danger :placement 'top-center)))))))))))
+                                   :variant 'danger :placement 'top-center)))))
+            (unless (egaf-market-api--full-f5-p
+                     bsym (egaf-untracked (egaf-get app :live-f5)))
+              (egaf-market-api-request-f5 app bsym))
+            (egaf-market-api-load-stock-brief app bsym)
+            (egaf-market-api-ensure-dock-ticks app bsym)))))))
 
 (defun egaf-market--on-mount (app)
   "Apply configured palette, typography, reveal hooks, and start bootstrap."
@@ -756,7 +791,6 @@
     (egaf-set-scale app (if (or (null sc-spec) (eq sc-spec 'auto))
                             'inherit
                           sc-spec)))
-  (egaf-market-api-ensure-dock-ticks app)
   (egaf-market--bootstrap app)
   ;; Flush stashed background updates synchronously on Frame 0 when user switches
   ;; back to `*egaf-market*' AND immediately kick off a fresh quote/stream sync

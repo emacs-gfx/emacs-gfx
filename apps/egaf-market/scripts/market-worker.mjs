@@ -193,7 +193,6 @@ async function fetchDashboard(stateDir, params = {}) {
     portfolio,
     real_holdings: realHoldings,
     sync_dir: resolveSyncDir(stateDir),
-    sync_status: params._op === 'bootstrap' ? getMarketDataSyncStatus(stateDir, watchSymbols, bmList) : undefined,
     stream_mode: liveStream.modeLabel || 'poll',
     updated_at: new Date().toTimeString().slice(0, 8),
   };
@@ -299,10 +298,10 @@ async function dispatchRpc(msg) {
     case 'watchlist_group_reorder': {
       const groups = loadWatchlistGroups(stateDir);
       const gid = String(p.id || '').trim();
-      const dir = String(p.dir || 'up');
+      const isDown = p.dir === 'down' || Number(p.dir) > 0;
       const idx = groups.findIndex((g) => g.id === gid);
       if (idx >= 0) {
-        const swapIdx = dir === 'down' ? idx + 1 : idx - 1;
+        const swapIdx = isDown ? idx + 1 : idx - 1;
         if (swapIdx >= 0 && swapIdx < groups.length) {
           const tmp = groups[idx];
           groups[idx] = groups[swapIdx];
@@ -310,6 +309,20 @@ async function dispatchRpc(msg) {
         }
       }
       return { groups: saveWatchlistGroups(stateDir, groups) };
+    }
+    case 'watchlist_group_set_order': {
+      const groups = loadWatchlistGroups(stateDir);
+      const ids = Array.isArray(p.ids) ? p.ids.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      const byId = new Map(groups.map((g) => [g.id, g]));
+      const next = [];
+      for (const id of ids) {
+        if (byId.has(id)) {
+          next.push(byId.get(id));
+          byId.delete(id);
+        }
+      }
+      for (const g of byId.values()) next.push(g);
+      return { groups: saveWatchlistGroups(stateDir, next) };
     }
     case 'watchlist_group_set_symbols': {
       const groups = loadWatchlistGroups(stateDir);

@@ -580,6 +580,17 @@ const MARKET_MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 12,
+    up(db) {
+      try {
+        db.exec(`
+          CREATE INDEX IF NOT EXISTS idx_dataset_cache_scope_ts
+            ON dataset_cache(scope, updated_at);
+        `);
+      } catch { /* optional if dataset_cache omitted in partial test DB */ }
+    },
+  },
 ];
 
 export function cnSessionInfo(nowMs = Date.now()) {
@@ -1395,14 +1406,48 @@ export function getDbStats(stateDir) {
   try { sizeBytes = fs.statSync(dbPath).size; } catch { /* ignore */ }
   try { sizeBytes += fs.statSync(`${dbPath}-wal`).size; } catch { /* ignore */ }
 
-  const dailyAgg = db
-    .prepare("SELECT COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM ohlcv_bars WHERE period = '1D'")
-    .get();
-  const totalRows = db.prepare('SELECT COUNT(*) AS c FROM ohlcv_bars').get()?.c ?? 0;
-  const seriesCnt = db
-    .prepare("SELECT COUNT(*) AS c FROM _egaf_watermarks WHERE scope = 'ohlcv'")
-    .get()?.c ?? 0;
-  const distinctSyms = db.prepare('SELECT COUNT(DISTINCT symbol) AS c FROM ohlcv_bars').get()?.c ?? 0;
+  const wms = db
+    .prepare(
+      "SELECT series_key, min_cursor, max_cursor, item_count FROM _egaf_watermarks WHERE scope = 'ohlcv' AND item_count > 0"
+    )
+    .all();
+  let seriesCnt = wms.length;
+  let totalRows = 0;
+  let dailyBarsTotal = 0;
+  let minTs = '';
+  let maxTs = '';
+  const symSet = new Set();
+  if (wms.length > 0) {
+    for (const r of wms) {
+      const sk = String(r.series_key || '');
+      const c1 = sk.indexOf(':');
+      const c2 = c1 > 0 ? sk.indexOf(':', c1 + 1) : -1;
+      const sym = c1 > 0 ? sk.slice(0, c1) : sk;
+      const per = c1 > 0 ? (c2 > c1 ? sk.slice(c1 + 1, c2) : sk.slice(c1 + 1)) : '';
+      const cnt = Number(r.item_count) || 0;
+      if (!sym || cnt <= 0) continue;
+      totalRows += cnt;
+      symSet.add(sym);
+      if (per === '1D') {
+        dailyBarsTotal += cnt;
+        const mn = String(r.min_cursor || '').slice(0, 10);
+        const mx = String(r.max_cursor || '').slice(0, 10);
+        if (mn && (!minTs || mn < minTs)) minTs = mn;
+        if (mx && (!maxTs || mx > maxTs)) maxTs = mx;
+      }
+    }
+  } else {
+    const dailyAgg = db
+      .prepare("SELECT COUNT(*) AS cnt, MIN(ts) AS min_ts, MAX(ts) AS max_ts FROM ohlcv_bars WHERE period = '1D'")
+      .get();
+    totalRows = db.prepare('SELECT COUNT(*) AS c FROM ohlcv_bars').get()?.c ?? 0;
+    dailyBarsTotal = Number(dailyAgg?.cnt) || 0;
+    minTs = dailyAgg?.min_ts || '';
+    maxTs = dailyAgg?.max_ts || '';
+    const dSyms = db.prepare('SELECT COUNT(DISTINCT symbol) AS c FROM ohlcv_bars').get()?.c ?? 0;
+    for (let i = 0; i < dSyms; i++) symSet.add(i);
+  }
+  const distinctSyms = symSet.size;
 
   return {
     available: true,
@@ -1412,9 +1457,9 @@ export function getDbStats(stateDir) {
     bars_entries: seriesCnt,
     ohlcv_rows: totalRows,
     cached_symbols: distinctSyms,
-    daily_bars_total: Number(dailyAgg?.cnt) || 0,
-    coverage_from: dailyAgg?.min_ts || '',
-    coverage_to: dailyAgg?.max_ts || '',
+    daily_bars_total: dailyBarsTotal,
+    coverage_from: minTs,
+    coverage_to: maxTs,
     ticks_entries: db.prepare('SELECT COUNT(*) AS c FROM ticks_cache').get()?.c ?? 0,
     symbol_meta_entries: db.prepare('SELECT COUNT(*) AS c FROM symbol_meta').get()?.c ?? 0,
     f9_entries:
@@ -1906,10 +1951,22 @@ export function pruneBarsCache(stateDir, maxAgeDays = 30, protectedSymbols = [])
   // are permanent assets; prune only non-protected symbols older than `cutoffMs`, stale `1d`/`5d` rows,
   // old `f9_cache`, and old `ticks_cache`.
   let bDel = 0;
-  const rIntra = db
-    .prepare("DELETE FROM ohlcv_bars WHERE period IN ('1d', '5d') AND ts < ?")
-    .run(`${intraCutoffYmd} 00:00`);
-  bDel += rIntra?.changes ?? 0;
+  const intraCutoffTs = `${intraCutoffYmd} 00:00`;
+  const intraWms = db
+    .prepare(
+      "SELECT series_key FROM _egaf_watermarks WHERE scope = 'ohlcv' AND (series_key GLOB '*:1d:*' OR series_key GLOB '*:5d:*') AND min_cursor < ?"
+    )
+    .all(intraCutoffTs);
+  const delIntraStmt = db.prepare(
+    'DELETE FROM ohlcv_bars WHERE symbol = ? AND period = ? AND adj = ? AND ts < ?'
+  );
+  for (const row of intraWms) {
+    const [sym, per, adj] = String(row.series_key || '').split(':');
+    if (sym && (per === '1d' || per === '5d')) {
+      const rIntra = delIntraStmt.run(sym, per, adj || 'qfq', intraCutoffTs);
+      bDel += rIntra?.changes ?? 0;
+    }
+  }
 
   const staleWms = db
     .prepare("SELECT series_key FROM _egaf_watermarks WHERE scope = 'ohlcv' AND updated_at <= ?")

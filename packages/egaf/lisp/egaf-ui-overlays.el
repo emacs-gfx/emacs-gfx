@@ -794,16 +794,17 @@ or `egaf-ui-statusbar' when BOTTOM-OFFSET is omitted."
                                  :size 'sm :style style :on-click close-cancel)
                  (cl-loop for eidx from 0
                           for eb in extra-buttons
-                          for elbl = (nth 0 eb)
-                          for ecb = (nth 1 eb)
                           collect
-                          (egaf-ui-button
-                           elbl :key (format "rt-cfm-ex-%d" eidx)
-                           :id (intern (format "egaf-confirm-extra-%d" eidx))
-                           :size 'sm :style style
-                           :on-click (lambda (ev)
-                                       (egaf-overlay-clear a :confirm)
-                                       (egaf-ui--apply-cb ecb ev))))
+                          (let ((eidx eidx)
+                                (elbl (nth 0 eb))
+                                (ecb (nth 1 eb)))
+                            (egaf-ui-button
+                             elbl :key (format "rt-cfm-ex-%d" eidx)
+                             :id (intern (format "egaf-confirm-extra-%d" eidx))
+                             :size 'sm :style style
+                             :on-click (lambda (ev)
+                                         (egaf-overlay-clear a :confirm)
+                                         (egaf-ui--apply-cb ecb ev)))))
                  (egaf-ui-button confirm-label :key 'rt-cfm-ok :id 'egaf-confirm-ok
                                  :size 'sm :variant (if danger 'danger 'primary)
                                  :style style
@@ -882,16 +883,17 @@ optional 1-click preset CHOICES (`(\"标签\" ...)' or `((VAL . \"标签\") ...)
                  (egaf-hstack :width 'fill :gap 5.0 :row-gap 5.0 :wrap t :align 'center
                    (cl-loop
                     for ch in choices for cidx from 0
-                    for cval = (if (consp ch) (car ch) (format "%s" ch))
-                    for clbl = (if (consp ch) (cdr ch) (format "%s" ch))
                     collect
-                    (egaf-ui-button
-                     clbl :key (format "rt-prm-ch-%d" cidx)
-                     :id (intern (format "egaf-prompt-choice-%d" cidx))
-                     :variant 'secondary :size 'xs :style style
-                     :on-click (lambda (_e)
-                                 (egaf-set-value draft-ref (format "%s" cval))
-                                 (funcall do-submit (format "%s" cval)))))))
+                    (let* ((cidx cidx)
+                           (cval (format "%s" (if (consp ch) (car ch) ch)))
+                           (clbl (if (consp ch) (cdr ch) (format "%s" ch))))
+                      (egaf-ui-button
+                       clbl :key (format "rt-prm-ch-%d" cidx)
+                       :id (intern (format "egaf-prompt-choice-%d" cidx))
+                       :variant 'secondary :size 'xs :style style
+                       :on-click (lambda (_e)
+                                   (egaf-set-value draft-ref (format "%s" cval))
+                                   (funcall do-submit (format "%s" cval))))))))
                (egaf-hstack :width 'fill :justify 'end :gap 8.0 :padding '(2 0 0 0)
                  (egaf-ui-button cancel-label :key 'rt-prm-cancel :id 'egaf-prompt-cancel
                                  :variant 'ghost :size 'sm :style style

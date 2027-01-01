@@ -2217,16 +2217,32 @@ function countWeekdaysBetween(fromYmd, toYmd) {
 function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols = []) {
   const effStateDir = stateDir || getDefaultStateDir();
   const targets = [...new Set([...(benchmarkSymbols || []), ...(watchSymbols || [])].filter(Boolean))];
-  const expectedDate = latestExpectedTradeDate();
+  const rawExpectedDate = latestExpectedTradeDate();
   const lastSyncDate = getMeta(effStateDir, 'last_sync_trade_date') || '';
   const lastSyncAt = getMeta(effStateDir, 'last_sync_at') || '';
   const lastSyncScope = getMeta(effStateDir, 'last_sync_scope') || 'watchlist';
   const lastSyncSummary = getMeta(effStateDir, 'last_sync_summary') || '';
-  const watermarks = listSymbolDailyWatermarks(effStateDir, targets);
+  const watermarks = listSymbolDailyWatermarks(effStateDir, [...new Set(['sh000001', ...targets])]);
+  const syncedToday = Boolean(lastSyncDate && lastSyncDate >= rawExpectedDate);
+  const sseLastDay = watermarks.get('sh000001')?.last_day || '';
+  // When a sync already completed today on a market holiday (e.g. Jan 1 / May 1 / Oct 1),
+  // `sh000001` (`上证指数`) holds the true latest settled exchange trading date.
+  const settledFloorDate =
+    syncedToday &&
+    sseLastDay &&
+    sseLastDay <= rawExpectedDate &&
+    countWeekdaysBetween(sseLastDay, rawExpectedDate) <= 8
+      ? sseLastDay
+      : '';
+  const effectiveExpectedFor = (sym) => {
+    const raw = latestExpectedTradeDate(sym);
+    return settledFloorDate && settledFloorDate < raw ? settledFloorDate : raw;
+  };
+  const expectedDate = settledFloorDate || rawExpectedDate;
   const unsynced = [];
   for (const sym of targets) {
     const wm = watermarks.get(sym);
-    const symExpected = latestExpectedTradeDate(sym);
+    const symExpected = effectiveExpectedFor(sym);
     if (!wm || !wm.last_day || wm.last_day < symExpected || wm.count < 30) {
       unsynced.push(sym);
     }
@@ -2236,10 +2252,9 @@ function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols =
     : unsynced.length > 0
       ? 1
       : 0;
-  const syncedToday = Boolean(lastSyncDate && lastSyncDate >= expectedDate);
   const effUnsynced = syncedToday && unsynced.length <= Math.ceil(targets.length * 0.25) ? [] : unsynced;
   const stats = getDbStats(effStateDir);
-  const categories = getWarehouseCategoryStats(effStateDir, targets, latestExpectedTradeDate);
+  const categories = getWarehouseCategoryStats(effStateDir, targets, effectiveExpectedFor);
   const clk = getExchangeSessionClock('sh000001');
   return {
     expected_trade_date: expectedDate,

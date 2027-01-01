@@ -604,13 +604,28 @@ and legacy `(:dir v|h :from C1 :to C2)'."
        (funcall emit 'l :line :x1 cx :y1 (- cy (* 1.6 u)) :x2 cx :y2 (+ cy (* 1.4 u))
                 :stroke col :line-width sw))
       ((or 'star 'star-filled)
-       (let ((id (egaf--scene-intern-id scene (format "%s:ic:star" key-prefix))))
-         (egaf--scene-emit-item
-          scene ops-cell visited-items
-          (list :text id :group gid :z z :order 10
-                :x cx :y cy :align 'center :valign 'middle
-                :size (* 14.0 u) :color col :opacity opac
-                :text (if (eq name 'star-filled) "★" "☆")))))
+       (let ((pts (cl-loop
+                   for k from 0 below 10
+                   for ang = (- (* k (/ float-pi 5.0)) (/ float-pi 2.0))
+                   for rad = (* (if (= (mod k 2) 0) 5.5 2.35) u)
+                   collect (list (+ cx (* rad (cos ang)))
+                                 (+ cy (* rad (sin ang)))))))
+         (if (eq name 'star-filled)
+             (progn
+               (funcall emit 'c :circle :cx cx :cy cy :r (* 2.15 u) :fill col)
+               (dotimes (j 5)
+                 (let ((p-prev (nth (mod (1- (* 2 j)) 10) pts))
+                       (p-tip  (nth (* 2 j) pts))
+                       (p-next (nth (1+ (* 2 j)) pts)))
+                   (funcall emit (format "st%d" j) :triangle
+                            :p0 p-prev :p1 p-tip :p2 p-next :fill col))))
+           (dotimes (j 10)
+             (let ((p0 (nth j pts))
+                   (p1 (nth (mod (1+ j) 10) pts)))
+               (funcall emit (format "sl%d" j) :line
+                        :x1 (car p0) :y1 (cadr p0)
+                        :x2 (car p1) :y2 (cadr p1)
+                        :stroke col :line-width (* 0.90 sw)))))))
       ('home
        (funcall emit 'r1 :line :x1 (- cx (* 5.4 u)) :y1 (- cy (* 0.4 u))
                 :x2 cx :y2 (- cy (* 5.2 u)) :stroke col :line-width sw)
@@ -909,6 +924,73 @@ and legacy `(:dir v|h :from C1 :to C2)'."
                 :p1 (list (+ cx (* 1.8 u)) (- cy (* 4.0 u)))
                 :p2 (list (+ cx (* 1.8 u)) (+ cy (* 1.2 u)))
                 :fill col))
+      ((or 'grip 'grip-vertical)
+       (let ((dx (* 2.2 u))
+             (ys (list (- cy (* 3.8 u)) cy (+ cy (* 3.8 u))))
+             (dr (* 1.12 u)))
+         (dotimes (ri 3)
+           (let ((ry (nth ri ys)))
+             (funcall emit (format "gl%d" ri) :circle :cx (- cx dx) :cy ry :r dr :fill col)
+             (funcall emit (format "gr%d" ri) :circle :cx (+ cx dx) :cy ry :r dr :fill col)))))
+      ((or 'eye 'eye-off)
+       (funcall emit 'u1 :line :x1 (- cx (* 5.8 u)) :y1 cy
+                :x2 (- cx (* 2.4 u)) :y2 (- cy (* 3.3 u)) :stroke col :line-width sw)
+       (funcall emit 'u2 :line :x1 (- cx (* 2.4 u)) :y1 (- cy (* 3.3 u))
+                :x2 (+ cx (* 2.4 u)) :y2 (- cy (* 3.3 u)) :stroke col :line-width sw)
+       (funcall emit 'u3 :line :x1 (+ cx (* 2.4 u)) :y1 (- cy (* 3.3 u))
+                :x2 (+ cx (* 5.8 u)) :y2 cy :stroke col :line-width sw)
+       (funcall emit 'l1 :line :x1 (- cx (* 5.8 u)) :y1 cy
+                :x2 (- cx (* 2.4 u)) :y2 (+ cy (* 3.3 u)) :stroke col :line-width sw)
+       (funcall emit 'l2 :line :x1 (- cx (* 2.4 u)) :y1 (+ cy (* 3.3 u))
+                :x2 (+ cx (* 2.4 u)) :y2 (+ cy (* 3.3 u)) :stroke col :line-width sw)
+       (funcall emit 'l3 :line :x1 (+ cx (* 2.4 u)) :y1 (+ cy (* 3.3 u))
+                :x2 (+ cx (* 5.8 u)) :y2 cy :stroke col :line-width sw)
+       (if (eq name 'eye-off)
+           (funcall emit 'sl :line :x1 (- cx (* 4.8 u)) :y1 (+ cy (* 4.8 u))
+                    :x2 (+ cx (* 4.8 u)) :y2 (- cy (* 4.8 u)) :stroke col :line-width sw)
+         (funcall emit 'pu :circle :cx cx :cy cy :r (* 1.75 u) :fill col)))
+      ('pin-top
+       (funcall emit 'bar :line :x1 (- cx (* 4.4 u)) :y1 (- cy (* 4.8 u))
+                :x2 (+ cx (* 4.4 u)) :y2 (- cy (* 4.8 u)) :stroke col :line-width sw)
+       (funcall emit 'st :line :x1 cx :y1 (- cy (* 2.2 u))
+                :x2 cx :y2 (+ cy (* 5.2 u)) :stroke col :line-width sw)
+       (funcall emit 'wl :line :x1 (- cx (* 3.3 u)) :y1 (+ cy (* 1.1 u))
+                :x2 cx :y2 (- cy (* 2.3 u)) :stroke col :line-width sw)
+       (funcall emit 'wr :line :x1 cx :y1 (- cy (* 2.3 u))
+                :x2 (+ cx (* 3.3 u)) :y2 (+ cy (* 1.1 u)) :stroke col :line-width sw))
+      ('pin
+       (funcall emit 'hd :box :x (- cx (* 3.4 u)) :y (- cy (* 5.0 u))
+                :w (* 6.8 u) :h (* 4.8 u) :radius (* 1.3 u) :stroke col :line-width sw)
+       (funcall emit 'br :line :x1 (- cx (* 4.6 u)) :y1 (+ cy (* 0.2 u))
+                :x2 (+ cx (* 4.6 u)) :y2 (+ cy (* 0.2 u)) :stroke col :line-width sw)
+       (funcall emit 'nd :line :x1 cx :y1 (+ cy (* 0.4 u))
+                :x2 cx :y2 (+ cy (* 5.4 u)) :stroke col :line-width sw))
+      ('bell
+       (funcall emit 'dm :arc :cx cx :cy (- cy (* 0.6 u))
+                :r (* 4.2 u) :inner-r (* 2.9 u) :start 180.0 :sweep 180.0 :fill col)
+       (funcall emit 'sl :line :x1 (- cx (* 3.55 u)) :y1 (- cy (* 0.6 u))
+                :x2 (- cx (* 4.4 u)) :y2 (+ cy (* 2.8 u)) :stroke col :line-width sw)
+       (funcall emit 'sr :line :x1 (+ cx (* 3.55 u)) :y1 (- cy (* 0.6 u))
+                :x2 (+ cx (* 4.4 u)) :y2 (+ cy (* 2.8 u)) :stroke col :line-width sw)
+       (funcall emit 'rm :line :x1 (- cx (* 5.2 u)) :y1 (+ cy (* 2.8 u))
+                :x2 (+ cx (* 5.2 u)) :y2 (+ cy (* 2.8 u)) :stroke col :line-width sw)
+       (funcall emit 'cl :circle :cx cx :cy (+ cy (* 4.7 u)) :r (* 1.15 u) :fill col))
+      ('upload
+       (funcall emit 's :line :x1 cx :y1 (+ cy (* 2.6 u)) :x2 cx :y2 (- cy (* 4.6 u))
+                :stroke col :line-width sw)
+       (funcall emit 'l :line :x1 (- cx (* 3.0 u)) :y1 (- cy (* 1.6 u))
+                :x2 cx :y2 (- cy (* 4.6 u)) :stroke col :line-width sw)
+       (funcall emit 'r :line :x1 (+ cx (* 3.0 u)) :y1 (- cy (* 1.6 u))
+                :x2 cx :y2 (- cy (* 4.6 u)) :stroke col :line-width sw)
+       (funcall emit 'b :line :x1 (- cx (* 4.6 u)) :y1 (+ cy (* 4.8 u))
+                :x2 (+ cx (* 4.6 u)) :y2 (+ cy (* 4.8 u)) :stroke col :line-width sw))
+      ('columns
+       (funcall emit 'f :box :x (- cx (* 5.6 u)) :y (- cy (* 4.6 u))
+                :w (* 11.2 u) :h (* 9.2 u) :radius (* 1.4 u) :stroke col :line-width sw)
+       (funcall emit 'c1 :line :x1 (- cx (* 1.9 u)) :y1 (- cy (* 4.4 u))
+                :x2 (- cx (* 1.9 u)) :y2 (+ cy (* 4.4 u)) :stroke col :line-width sw)
+       (funcall emit 'c2 :line :x1 (+ cx (* 1.9 u)) :y1 (- cy (* 4.4 u))
+                :x2 (+ cx (* 1.9 u)) :y2 (+ cy (* 4.4 u)) :stroke col :line-width sw))
       (_
        (funcall emit 'dot :circle :cx cx :cy cy :r (* 4.0 u) :fill col)))))
 

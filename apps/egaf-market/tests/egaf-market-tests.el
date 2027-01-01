@@ -4156,6 +4156,7 @@ process.stdout.write(JSON.stringify({
 
   ;; 2. End-to-end UI interactions: GPU group prompt, pin jump from `screener',
   ;;    custom 3-decimal ETF in top pulse bar, and `sidebar' hero zero-duplication invariant!
+  (egaf-market-api-reset-all-preferences)
   (let* ((egfx-default-backend 'mock)
          (egaf-motion-enabled nil)
          (egaf-market-persist-in-mock t)
@@ -4199,15 +4200,22 @@ process.stdout.write(JSON.stringify({
           (egfx-configure (egaf-canvas-of app) :width 1360 :height 820)
           (egaf-refresh app)
 
-          ;; A. Watchlist `+` -> `+ 新建自定义自选分组…` opens GPU `egaf-ui-prompt' (0 minibuffer freeze)
+          ;; A. Watchlist semantic `sliders' icon (`mkt-wf-add-group') opens Group Manager modal directly in 1 click!
           (funcall click-id 'mkt-wf-add-group)
-          (should (assq :popup (egaf-app-overlays app)))
-          (funcall click-id 'egaf-popup-item-0)
-          (should (assq :prompt (egaf-app-overlays app)))
-          (egaf-editable-type app 'egaf-prompt-input "半导体")
-          (egaf-refresh app)
-          (funcall click-id 'egaf-prompt-ok)
-          (should-not (assq :prompt (egaf-app-overlays app)))
+          (let ((gpop (egaf-popup-active)))
+            (should (egaf-popup-p gpop))
+            (let ((gpapp (egaf-popup-app gpop)))
+              (egaf-refresh gpapp)
+              (egaf-set gpapp :new-group-name "半导体")
+              (let ((cr (egaf-layout-rect gpapp 'mkt-gm-create-btn)))
+                (should cr)
+                (let ((cx (+ (nth 0 cr) (* 0.5 (nth 2 cr))))
+                      (cy (+ (nth 1 cr) (* 0.5 (nth 3 cr)))))
+                  (egfx--canvas-handle-event (egaf-canvas-of gpapp) nil
+                                             (list :type 'pointer-down :button 'left :x cx :y cy))
+                  (egfx--canvas-handle-event (egaf-canvas-of gpapp) nil
+                                             (list :type 'pointer-up :button 'left :x cx :y cy)))))
+            (egaf-popup-close gpop))
           (should (cl-some (lambda (g) (equal (plist-get g :name) "半导体"))
                            (egaf-get app :watchlist-groups)))
 
@@ -4999,8 +5007,12 @@ process.stdout.write(JSON.stringify({
               (egfx--canvas-handle-event (egaf-canvas-of app) nil
                                          '(:type pointer-move :x 640.0 :y 420.0 :modifiers nil))
               (egaf-refresh app)
+              (setq egaf-market-ui--last-scroll-ts 0.0)
               (move-to app 'mkt-watch-table-row-2)
               (sleep-for 0.19)
+              (dolist (tm (copy-sequence timer-list))
+                (when (and (timerp tm) (not (time-less-p (current-time) (timer--time tm))))
+                  (timer-event-handler tm)))
               (egaf-refresh app)
               ;; Main chart remains untouched on `sym0' while `#mkt-hover-preview-card' opens for `sym2'!
               (should (equal (egaf-get app :selected-symbol) sym0))
@@ -5024,12 +5036,19 @@ process.stdout.write(JSON.stringify({
               (egfx--canvas-handle-event (egaf-canvas-of app) nil
                                          '(:type pointer-move :x 640.0 :y 420.0))
               (egaf-refresh app)
-              (setq egaf-market-hover-select-symbol t)
+              (setq egaf-market-hover-select-symbol t
+                    egaf-market-ui--last-scroll-ts 0.0)
               (move-to app 'mkt-watch-table-row-2)
               (sleep-for 0.13)
+              (dolist (tm (copy-sequence timer-list))
+                (when (and (timerp tm) (not (time-less-p (current-time) (timer--time tm))))
+                  (timer-event-handler tm)))
               (should (equal (egaf-get app :selected-symbol) sym2))
               (move-to app 'mkt-bm-sh000001)
               (sleep-for 0.13)
+              (dolist (tm (copy-sequence timer-list))
+                (when (and (timerp tm) (not (time-less-p (current-time) (timer--time tm))))
+                  (timer-event-handler tm)))
               (should (equal (egaf-get app :selected-symbol) sym2))
               (setq egaf-market-hover-select-symbol nil))
 
@@ -5189,27 +5208,169 @@ process.stdout.write(JSON.stringify({
             (egaf-refresh app)
 
             ;; 2. Group Manager Modal (`egaf-market-ui-open-group-manager') & Multi-Input Watchlist IO
+            ;; Ensure 3 distinct custom groups exist so per-row click & reorder closures are strictly tested!
+            (egaf-market-api-group-save app "持仓" "core")
+            (egaf-market-api-group-save app "科技" "tech")
             (egaf-market-ui-open-group-manager app)
             (let ((gpop (egaf-popup-active)))
               (should (egaf-popup-p gpop))
               (let ((gpapp (egaf-popup-app gpop)))
                 (egaf-refresh gpapp)
                 (should (null (egaf-layout-audit gpapp)))
-                (dolist (gid '(mkt-group-manager-modal mkt-gm-new-input mkt-gm-create-btn))
+                ;; All 4 built-in system tabs (`全部 / 沪深 / 港美 / 期货') + custom groups must be rendered!
+                (dolist (gid '(mkt-group-manager-modal mkt-gm-new-input mkt-gm-create-btn
+                               mkt-gm-sys-all mkt-gm-sys-cn mkt-gm-sys-hkus mkt-gm-sys-fut
+                               mkt-gm-vis-cn mkt-gm-vis-hkus mkt-gm-vis-fut))
                   (should (egaf-layout-rect gpapp gid)))
+                ;; Create 3rd group "核心龙头" (becomes active)
                 (egaf-set gpapp :new-group-name "核心龙头")
                 (click-on gpapp 'mkt-gm-create-btn)
                 (egaf-refresh gpapp)
-                (should (cl-find-if (lambda (g) (equal (plist-get g :name) "核心龙头"))
-                                    (egaf-get app :watchlist-groups)))
+                (let ((cg (cl-find-if (lambda (g) (equal (plist-get g :name) "核心龙头"))
+                                      (egaf-get app :watchlist-groups))))
+                  (should cg)
+                  (should (equal (egaf-get gpapp :active-gid) (plist-get cg :id))))
+                ;; Now real pointer-click row 0 ("core") while 3rd group is active: MUST switch to "core"!
+                (should (egaf-layout-rect gpapp 'mkt-gm-grp-core))
+                (click-on gpapp 'mkt-gm-grp-core)
+                (should (equal (egaf-get gpapp :active-gid) "core"))
+                ;; Real pointer DRAG on `mkt-gm-grp-reorder-row-0' moves "core" down from index 0 to index 1 (NO `↑/↓' buttons)!
+                (should-not (egaf-layout-rect gpapp 'mkt-gm-dn-0))
+                (should (egaf-layout-rect gpapp 'mkt-gm-grip-0))
+                (let* ((id0-before (plist-get (nth 0 (egaf-get app :watchlist-groups)) :id))
+                       (id1-before (plist-get (nth 1 (egaf-get app :watchlist-groups)) :id))
+                       (r0 (egaf-layout-rect gpapp 'mkt-gm-grp-reorder-row-0))
+                       (dx (+ (nth 0 r0) 14.0))
+                       (dy0 (+ (nth 1 r0) 17.0)))
+                  (should r0)
+                  (egfx--canvas-handle-event (egaf-canvas-of gpapp) nil
+                                             (list :type 'pointer-down :button 'left :x dx :y dy0))
+                  (egfx--canvas-handle-event (egaf-canvas-of gpapp) nil
+                                             (list :type 'pointer-move :button 'left :x dx :y (+ dy0 40.0)))
+                  (egfx--canvas-handle-event (egaf-canvas-of gpapp) nil
+                                             (list :type 'pointer-up :button 'left :clicks 1 :x dx :y (+ dy0 40.0)))
+                  (egaf-refresh gpapp)
+                  (should (equal (plist-get (nth 0 (egaf-get app :watchlist-groups)) :id) id1-before))
+                  (should (equal (plist-get (nth 1 (egaf-get app :watchlist-groups)) :id) id0-before)))
+                ;; Save members on active group ("core")
                 (dolist (gid '(mkt-gm-save-members mkt-gm-import-btn))
                   (should (egaf-layout-rect gpapp gid)))
                 (egaf-set gpapp :checked-syms '("sh600519" "sh601899"))
                 (click-on gpapp 'mkt-gm-save-members)
-                (let ((cg (cl-find-if (lambda (g) (equal (plist-get g :name) "核心龙头"))
-                                      (egaf-get app :watchlist-groups))))
-                  (should (equal (plist-get cg :symbols) '("sh600519" "sh601899")))))
+                (let ((cg (cl-find "core" (egaf-get app :watchlist-groups)
+                                   :test #'equal :key (lambda (g) (plist-get g :id)))))
+                  (should (equal (plist-get cg :symbols) '("sh600519" "sh601899"))))
+                ;; Click system tab `沪深' (`mkt-gm-sys-cn') -> right pane switches to system tab view!
+                (click-on gpapp 'mkt-gm-sys-cn)
+                (should (eq (egaf-get gpapp :active-gid) 'cn))
+                (should (egaf-layout-rect gpapp 'mkt-gm-apply-filter))
+                (should (null (egaf-layout-audit gpapp)))
+                ;; Toggle `期货' visibility (`mkt-gm-vis-fut') -> hides `期货' from watchlist tab bar, click again restores!
+                (should (memq 'fut (egaf-get app :watch-builtin-tabs)))
+                (click-on gpapp 'mkt-gm-vis-fut)
+                (should-not (memq 'fut (egaf-get app :watch-builtin-tabs)))
+                (egaf-refresh app)
+                (should-not (egaf-layout-rect app 'mkt-wf-fut))
+                (click-on gpapp 'mkt-gm-vis-fut)
+                (should (memq 'fut (egaf-get app :watch-builtin-tabs)))
+                (egaf-refresh app)
+                (should (egaf-layout-rect app 'mkt-wf-fut)))
               (egaf-popup-close gpop))
+
+            ;; 2b. Bottom Pinned Strip Hover Preview Card anchors directly above `mkt-sb-pin-0' (NEVER centered!)
+            (egaf-set app :pinned-symbols '("sh600519" "sh601899"))
+            (egaf-set app :pinned-quotes '((:symbol "sh600519" :name "贵州茅台" :last 1530.0 :change_pct 1.2)
+                                           (:symbol "sh601899" :name "紫金矿业" :last 18.2 :change_pct 2.1)))
+            (setq egaf-market-hover-select-symbol 'preview
+                  egaf-market-ui--last-scroll-ts 0.0)
+            (egaf-set app :hover-select-symbol 'preview)
+            (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                       '(:type pointer-move :x 640.0 :y 420.0 :modifiers nil))
+            (egaf-refresh app)
+            (let ((pin0-r (egaf-layout-rect app 'mkt-sb-pin-0)))
+              (should pin0-r)
+              (let ((px (+ (nth 0 pin0-r) 20.0))
+                    (py (+ (nth 1 pin0-r) 10.0)))
+                (egfx--canvas-handle-event (egaf-canvas-of app) nil
+                                           (list :type 'pointer-move :x px :y py))
+                (sleep-for 0.19)
+                (dolist (tm (copy-sequence timer-list))
+                  (when (and (timerp tm) (not (time-less-p (current-time) (timer--time tm))))
+                    (timer-event-handler tm)))
+                (egaf-refresh app)
+                (let ((card-r (egaf-layout-rect app 'mkt-hover-preview-card)))
+                  (should card-r)
+                  ;; Card sits right above the bottom statusbar (`y > 520'), NEVER centered (`y ≈ 330')!
+                  (should (> (nth 1 card-r) 520.0))
+                  (should (< (abs (- (+ (nth 0 card-r) (nth 2 card-r))
+                                     (+ (nth 0 pin0-r) (nth 2 pin0-r))))
+                             16.0)))
+                (egaf-market-ui-close-hover-preview-card app t)))
+            (setq egaf-market-hover-select-symbol nil)
+            (egaf-set app :hover-select-symbol nil)
+
+            ;; 2c. EastMoney-style K-Line Timeframe Manager (`mkt-tf-manage-btn') + Folded `更多 ▾' (`mkt-tf-more') + Drag Reorder!
+            (should (egaf-layout-rect app 'mkt-tf-manage-btn))
+            (click-on app 'mkt-tf-manage-btn)
+            (let ((ppop (egaf-popup-active)))
+              (should (egaf-popup-p ppop))
+              (let ((ppapp (egaf-popup-app ppop)))
+                (egaf-refresh ppapp)
+                (should (null (egaf-layout-audit ppapp)))
+                ;; Apply `东财经典 8 项' -> folds `1m / 30m / 1Q / 1Y' into `mkt-tf-more'!
+                (click-on ppapp 'mkt-pm-preset-classic)
+                (should (equal (egaf-get app :chart-periods)
+                               '("1d" "5d" "5m" "15m" "60m" "1D" "1W" "1M")))
+                ;; Drag row 0 (`分时' "1d") down 1 slot -> `"5d"' becomes first on ribbon!
+                (let* ((pr0 (egaf-layout-rect ppapp 'mkt-pm-reorder-row-0))
+                       (px (+ (nth 0 pr0) 14.0))
+                       (py0 (+ (nth 1 pr0) 16.0)))
+                  (should pr0)
+                  (egfx--canvas-handle-event (egaf-canvas-of ppapp) nil
+                                             (list :type 'pointer-down :button 'left :x px :y py0))
+                  (egfx--canvas-handle-event (egaf-canvas-of ppapp) nil
+                                             (list :type 'pointer-move :button 'left :x px :y (+ py0 38.0)))
+                  (egfx--canvas-handle-event (egaf-canvas-of ppapp) nil
+                                             (list :type 'pointer-up :button 'left :clicks 1 :x px :y (+ py0 38.0)))
+                  (egaf-refresh ppapp)
+                  (should (equal (car (egaf-get app :chart-periods)) "5d"))
+                  (should (equal (car egaf-market-chart-periods) "5d"))))
+              (egaf-popup-close ppop))
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-tf-more))
+            ;; Reset chart periods back to default 12 for subsequent assertions
+            (egaf-set app :chart-periods (copy-sequence egaf-market-api-default-chart-periods))
+            (egaf-market-api-save-settings app)
+            (egaf-refresh app)
+
+            ;; Cold-boot SQLite hydration (`egaf-market-api--hydrate-boot-quotes') populates non-nil `:last' & `:change_pct' in 0 ms!
+            (when (egaf-db-available-p)
+              (let* ((boot-dir (make-temp-file "egaf-mkt-coldboot-" t))
+                     (db-path (expand-file-name "market.sqlite" boot-dir)))
+                (unwind-protect
+                    (let ((egaf-market-state-dir boot-dir)
+                          (egaf-market-sync-directory nil)
+                          (egfx-default-backend nil))
+                      (let ((db (sqlite-open db-path)))
+                        (sqlite-execute db "CREATE TABLE ohlcv_bars (symbol TEXT, period TEXT, adj TEXT, ts TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, amount REAL, turnover REAL, amplitude REAL, change_pct REAL, change_amt REAL, PRIMARY KEY (symbol, period, adj, ts)) WITHOUT ROWID")
+                        (sqlite-execute db "CREATE TABLE symbol_meta (symbol TEXT PRIMARY KEY, name TEXT, market TEXT, decimals INTEGER)")
+                        (sqlite-execute db "INSERT INTO symbol_meta VALUES ('sh600519', '贵州茅台', 'CN', 2)")
+                        (sqlite-execute db "INSERT INTO ohlcv_bars VALUES ('sh600519', '1D', 'qfq', '2026-12-30', 1495.0, 1505.0, 1490.0, 1500.0, 12000, 18000000, 0.3, 1.0, 0.5, 7.5)")
+                        (sqlite-execute db "INSERT INTO ohlcv_bars VALUES ('sh600519', '1D', 'qfq', '2026-12-31', 1502.0, 1535.0, 1500.0, 1530.0, 15000, 23000000, 0.4, 2.3, 2.0, 30.0)")
+                        (sqlite-execute db "INSERT INTO ohlcv_bars VALUES ('sh000001', '1D', 'raw', '2026-12-30', 3570.0, 3585.0, 3565.0, 3580.0, 100000, 500000000, 0.8, 0.6, 0.2, 7.0)")
+                        (sqlite-execute db "INSERT INTO ohlcv_bars VALUES ('sh000001', '1D', 'raw', '2026-12-31', 3582.0, 3615.0, 3580.0, 3610.97, 120000, 580000000, 0.9, 1.0, 0.865, 30.97)")
+                        (sqlite-close db))
+                      (let* ((rows (egaf-market-api--hydrate-boot-quotes
+                                    '("sh600519" "sh000001")))
+                             (w0 (nth 0 rows))
+                             (b0 (nth 1 rows)))
+                        (should (equal (plist-get w0 :name) "贵州茅台"))
+                        (should (= (plist-get w0 :last) 1530.0))
+                        (should (> (plist-get w0 :change_pct) 1.9))
+                        (should (equal (plist-get b0 :name) "上证指数"))
+                        (should (> (plist-get b0 :last) 3610.0))))
+                  (egaf-db-close-all)
+                  (ignore-errors (delete-directory boot-dir t)))))
 
             (egaf-market-ui-open-watchlist-io app 'import "核心龙头")
             (let ((wpop (egaf-popup-active)))

@@ -1232,6 +1232,10 @@
 ;; Create a compact square or circular icon button displaying ICON.
 ;;;###autoload (autoload 'egaf-ui-icon-button "egaf" nil nil)
 ;;
+;; Function: egaf-ui-drag-handle (&key (size 13.0) color disabled tooltip key id style)
+;; Render a crisp 6-dot vertical drag grip handle signifying drag-to-reorder.
+;;;###autoload (autoload 'egaf-ui-drag-handle "egaf" nil nil)
+;;
 ;; Function: egaf-ui-segmented (items &rest args)
 ;; Create a zero-jump segmented tab control supporting `:bind'.
 ;;;###autoload (autoload 'egaf-ui-segmented "egaf" nil nil)
