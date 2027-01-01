@@ -879,10 +879,14 @@ a strictly local cache directory while routing portable JSON/Org files there."
                                              :array-type 'list
                                              :null-object nil
                                              :false-object nil))))
-              ;; Drop pre-v5 truncated (`<= 180` bars) `:kline' snapshot bars while keeping UI metadata.
-              (if (and (consp snap) (not (eql (plist-get snap :unit_schema) 5)))
-                  (plist-put snap :kline nil)
-                snap))
+              ;; Drop pre-v5 truncated `:kline' snapshot bars and pre-v2 non-ST `:breadth'.
+              (when (consp snap)
+                (unless (eql (plist-get snap :unit_schema) 5)
+                  (setq snap (plist-put snap :kline nil)))
+                (let ((sbr (plist-get snap :breadth)))
+                  (when (and (consp sbr) (not (eql (plist-get sbr :universe_v) 2)))
+                    (setq snap (plist-put snap :breadth nil)))))
+              snap)
           (error nil))))))
 
 (defvar egaf-market-api--snapshot-timer nil
@@ -2301,20 +2305,22 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
                                  :date_b "2026-12-18" :price_b 18.10 :ray t :label "上升趋势线"))
                     :note_dates '("2026-11-18" "2026-12-12")
                     :bars (egaf-market-api--mock-bars base intra-p nil pcode)))
-     :breadth '(:up 3384 :down 1612 :flat 148 :turnover_yi 15480
-                :turnover_delta_yi 826 :turnover_delta_text "+826亿"
-                :preview_turnover_text "1.62万亿" :preview_delta_text "+940亿"
-                :limit_up 68 :limit_down 9 :broken_count 14 :seal_rate_text "82.9%"
-                :market_degree 74 :avg_rise_pct 0.94 :profit_ratio "78%"
-                :buckets ((:id "zt"   :label "涨停"     :short "涨停"   :count 68   :dir "up"   :extreme t)
-                          (:id "u5p"  :label "涨停~5%"  :short ">5%"    :count 244  :dir "up")
-                          (:id "u1_5" :label "5%~1%"    :short "5~1%"   :count 1382 :dir "up")
-                          (:id "u0_1" :label "1%~0%"    :short "1~0%"   :count 1690 :dir "up")
-                          (:id "fl"   :label "平盘"     :short "平盘"   :count 148  :dir "flat")
-                          (:id "d0_1" :label "0%~-1%"   :short "0~-1%"  :count 1012 :dir "down")
-                          (:id "d1_5" :label "-1%~-5%"  :short "-1~-5%" :count 523  :dir "down")
-                          (:id "d5p"  :label "-5%~跌停" :short "<-5%"   :count 68   :dir "down")
-                          (:id "dt"   :label "跌停"     :short "跌停"   :count 9    :dir "down" :extreme t)))
+     :breadth '(:universe_v 2 :up 4759 :down 711 :flat 110 :turnover_yi 13186
+                :turnover_delta_yi 608 :turnover_delta_pct 4.83 :turnover_delta_text "+608亿"
+                :predicted_turnover_yi 13186 :preview_turnover_text "13186亿" :preview_delta_text "+608亿"
+                :avg_60d_turnover_yi 15773 :avg_60d_delta_pct -16.40
+                :limit_up 80 :limit_down 28 :broken_count 19 :seal_rate_text "80.0%"
+                :market_degree 79 :emotion_score 68 :emotion_label "升温"
+                :avg_rise_pct 1.42 :profit_ratio "68%"
+                :buckets ((:id "zt"   :label "涨停"    :short "涨停"    :count 80   :dir "up"   :extreme t)
+                          (:id "u5p"  :label "涨停-5%" :short "涨停-5%" :count 450  :dir "up")
+                          (:id "u1_5" :label "5-1%"    :short "5-1%"    :count 3216 :dir "up")
+                          (:id "u0_1" :label "1-0%"    :short "1-0%"    :count 1013 :dir "up")
+                          (:id "fl"   :label "平盘"    :short "平盘"    :count 110  :dir "flat")
+                          (:id "d0_1" :label "0-1%"    :short "0-1%"    :count 355  :dir "down")
+                          (:id "d1_5" :label "1-5%"    :short "1-5%"    :count 280  :dir "down")
+                          (:id "d5p"  :label "5%-跌停" :short "5%-跌停" :count 48   :dir "down")
+                          (:id "dt"   :label "跌停"    :short "跌停"    :count 28   :dir "down" :extreme t)))
      :sectors
      (list '(:code "s1" :name "半导体" :change_pct 3.64 :amount_yi 1420.5 :count 158 :leader "中芯国际 (+6.8%)" :leader_symbol "sh688981")
            '(:code "s2" :name "有色金属" :change_pct 2.85 :amount_yi 968.2 :count 82 :leader "紫金矿业 (+3.1%)" :leader_symbol "sh601899")
@@ -6408,7 +6414,28 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                   (egaf-set app :ticket-price "")
                   (egaf-set app :f5-tick-offset 0)
                   (egaf-set app :dock-ticks-sym symbol)
-                  (egaf-set app :dock-ticks nil))
+                  (egaf-set app :dock-ticks nil)
+                  ;; Comparison overlays belong strictly to the symbol they were
+                  ;; added on: save outgoing manual overlays under `prev-sym' and
+                  ;; restore `symbol''s own overlays (`nil' when none were added).
+                  (when prev-sym
+                    (egaf-market-api--store-symbol-overlays
+                     app prev-sym (egaf-untracked (egaf-get app :overlays))))
+                  (let* ((saved-ovls (egaf-market-api--lookup-symbol-overlays app symbol))
+                         (restored
+                          (mapcar (lambda (o)
+                                    (let* ((okl (plist-get o :kline))
+                                           (kper (plist-get okl :period)))
+                                      (if (and okl (equal kper eff-period))
+                                          o
+                                        (plist-put (copy-sequence o) :kline nil))))
+                                  saved-ovls))
+                         (first-o (car restored)))
+                    (egaf-set app :overlays restored)
+                    (egaf-set app :overlay-symbol (plist-get first-o :symbol))
+                    (egaf-set app :overlay-label (plist-get first-o :label))
+                    (egaf-set app :overlay-kline (plist-get first-o :kline))
+                    (egaf-set app :overlay-auto-p (plist-get first-o :auto-p))))
                 (when view-changed
                   (egaf-set app :chart-offset 0)
                   (egaf-set app :chart-offset-float 0.0)
@@ -6484,9 +6511,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                     (egaf-market-api--schedule-period-prefetch
                      app symbol eff-period eff-adj ind-preset ind-cfg))
                 (run-hook-with-args 'egaf-market-data-hook app))
-              (when (and (not (equal eff-period prev-per))
-                         (or (consp (egaf-untracked (egaf-get app :overlays)))
-                             (egaf-untracked (egaf-get app :overlay-symbol))))
+              (when (and (or (not same-sym-p)
+                             (not (equal eff-period prev-per)))
+                         (consp (egaf-untracked (egaf-get app :overlays))))
                 (egaf-market-api-reload-overlays app))
               (when (memq layout '(1x2 2x2))
                 (let ((gs (copy-sequence (or (egaf-untracked (egaf-get app :grid-symbols))
@@ -6832,7 +6859,8 @@ Preserves any manual benchmark/sector/stock overlays pinned by the user."
           (when-let* ((sec (plist-get (cdr hit) :sectors)))
             (egaf-set app :sectors sec))
           (when-let* ((br (plist-get (cdr hit) :breadth)))
-            (egaf-set app :breadth br))))
+            (when (eql (plist-get br :universe_v) 2)
+              (egaf-set app :breadth br)))))
       (unless (and hit (< (- (float-time) (car hit)) 8.0))
         (egaf-market-api-call
          client "boards" (list :kind eff-kind)
@@ -7196,20 +7224,44 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                   (length egaf-market-api--overlay-palette))
              egaf-market-api--overlay-palette))))
 
-(defun egaf-market-api--commit-overlays (app overlays)
-  "Commit OVERLAYS list on APP while keeping legacy `:overlay-*' keys in sync."
-  (let ((first (car overlays)))
-    (egaf-batch
-      (egaf-set app :overlays overlays)
-      (egaf-set app :overlay-symbol (plist-get first :symbol))
-      (egaf-set app :overlay-label (plist-get first :label))
-      (egaf-set app :overlay-kline (plist-get first :kline))
-      (egaf-set app :overlay-auto-p (plist-get first :auto-p)))))
+(defun egaf-market-api--store-symbol-overlays (app sym overlays)
+  "Persist manual comparison OVERLAYS under SYM in `:overlays-by-symbol' on APP."
+  (when (and (egaf-live-p app) (stringp sym) (not (string-empty-p sym)))
+    (let* ((manual (cl-remove-if (lambda (o) (plist-get o :auto-p)) overlays))
+           (tbl (cl-remove sym (egaf-untracked (egaf-get app :overlays-by-symbol))
+                           :test #'equal :key #'car)))
+      (egaf-set app :overlays-by-symbol
+                (if manual
+                    (cons (cons sym manual) tbl)
+                  tbl)))))
 
-(defun egaf-market-api--fetch-overlay-entry (app overlay-sym per)
-  "Fetch K-line/intraday series for OVERLAY-SYM at PER and patch `:overlays'."
+(defun egaf-market-api--lookup-symbol-overlays (app sym)
+  "Return saved manual comparison overlays for SYM on APP, or nil."
+  (when (and (egaf-live-p app) (stringp sym) (not (string-empty-p sym)))
+    (copy-sequence
+     (cdr (assoc sym (egaf-untracked (egaf-get app :overlays-by-symbol)))))))
+
+(defun egaf-market-api--commit-overlays (app overlays &optional owner-sym)
+  "Commit OVERLAYS for OWNER-SYM on APP and sync legacy `:overlay-*' keys."
+  (let* ((cur-sym (egaf-untracked (egaf-get app :selected-symbol)))
+         (eff-owner (or owner-sym cur-sym))
+         (active-p (or (null eff-owner) (equal eff-owner cur-sym)))
+         (first (car overlays)))
+    (egaf-batch
+      (when eff-owner
+        (egaf-market-api--store-symbol-overlays app eff-owner overlays))
+      (when active-p
+        (egaf-set app :overlays overlays)
+        (egaf-set app :overlay-symbol (plist-get first :symbol))
+        (egaf-set app :overlay-label (plist-get first :label))
+        (egaf-set app :overlay-kline (plist-get first :kline))
+        (egaf-set app :overlay-auto-p (plist-get first :auto-p))))))
+
+(defun egaf-market-api--fetch-overlay-entry (app overlay-sym per &optional owner-sym)
+  "Fetch K-line/intraday series for OVERLAY-SYM at PER scoped to OWNER-SYM."
   (when (and (egaf-live-p app) (stringp overlay-sym) (not (string-empty-p overlay-sym)))
     (let* ((client (egaf-untracked (egaf-get app :client)))
+           (target-sym (or owner-sym (egaf-untracked (egaf-get app :selected-symbol))))
            (ind-cfg (egaf-market-api-indicator-cfg app))
            (ckey (egaf-market-api--kline-cache-key app overlay-sym per "qfq"))
            (mem-hit (egaf-market-api--cache-get client ckey))
@@ -7218,52 +7270,43 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
            (hit (or mem-hit
                     (when sql-hit
                       (egaf-market-api--cache-put client ckey (cdr sql-hit))
-                      (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit))))))
+                      (cons (if (car sql-hit) (float-time) 0.0) (cdr sql-hit)))))
+           (patch-for-owner
+            (lambda (kl-pl)
+              (let* ((live-p (equal target-sym (egaf-untracked (egaf-get app :selected-symbol))))
+                     (cur (if live-p
+                              (egaf-untracked (egaf-get app :overlays))
+                            (egaf-market-api--lookup-symbol-overlays app target-sym)))
+                     (still-on (cl-find overlay-sym cur :test #'equal
+                                        :key (lambda (o) (plist-get o :symbol)))))
+                (when still-on
+                  (let ((patched
+                         (mapcar (lambda (o)
+                                   (if (equal (plist-get o :symbol) overlay-sym)
+                                       (let ((nm (or (plist-get o :label)
+                                                     (plist-get kl-pl :name)
+                                                     (plist-get (plist-get kl-pl :quote) :name)
+                                                     overlay-sym)))
+                                         (list :symbol overlay-sym
+                                               :label nm
+                                               :color (plist-get o :color)
+                                               :auto-p (plist-get o :auto-p)
+                                               :kline kl-pl))
+                                     o))
+                                 cur)))
+                    (egaf-market-api--commit-overlays app patched target-sym)))))))
       (when hit
-        (let* ((cur (egaf-untracked (egaf-get app :overlays)))
-               (patched
-                (mapcar (lambda (o)
-                          (if (equal (plist-get o :symbol) overlay-sym)
-                              (let* ((kl (cdr hit))
-                                     (nm (or (plist-get o :label)
-                                             (plist-get kl :name)
-                                             (plist-get (plist-get kl :quote) :name)
-                                             overlay-sym)))
-                                (list :symbol overlay-sym
-                                      :label nm
-                                      :color (plist-get o :color)
-                                      :auto-p (plist-get o :auto-p)
-                                      :kline kl))
-                            o))
-                        cur)))
-          (egaf-market-api--commit-overlays app patched)))
+        (funcall patch-for-owner (cdr hit)))
       (unless (and hit (< (- (float-time) (car hit)) (egaf-market-api--period-cache-ttl per)))
         (egaf-market-api-call
          client "kline"
          (list :symbol overlay-sym :period per :adj "qfq" :days 750 :include_f5 :false)
          (lambda (ok data _err)
            (when (and ok (egaf-live-p app)
-                      (equal per (or (egaf-untracked (egaf-get app :period)) "1D")))
+                      (or (not (equal target-sym (egaf-untracked (egaf-get app :selected-symbol))))
+                          (equal per (or (egaf-untracked (egaf-get app :period)) "1D"))))
              (egaf-market-api--cache-put client ckey data)
-             (let* ((cur (egaf-untracked (egaf-get app :overlays)))
-                    (still-on (cl-find overlay-sym cur :test #'equal
-                                       :key (lambda (o) (plist-get o :symbol)))))
-               (when still-on
-                 (let ((patched
-                        (mapcar (lambda (o)
-                                  (if (equal (plist-get o :symbol) overlay-sym)
-                                      (let ((nm (or (plist-get o :label)
-                                                    (plist-get data :name)
-                                                    (plist-get (plist-get data :quote) :name)
-                                                    overlay-sym)))
-                                        (list :symbol overlay-sym
-                                              :label nm
-                                              :color (plist-get o :color)
-                                              :auto-p (plist-get o :auto-p)
-                                              :kline data))
-                                    o))
-                                cur)))
-                   (egaf-market-api--commit-overlays app patched)))))))))))
+             (funcall patch-for-owner data))))))))
 
 (defun egaf-market-api-remove-overlay (app &optional overlay-sym)
   "Remove OVERLAY-SYM from APP's active `:overlays' (or clear all when nil)."
@@ -7278,7 +7321,8 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
 (defun egaf-market-api-reload-overlays (app)
   "Reload all active comparison `:overlays' on APP for the current `:period'."
   (when (egaf-live-p app)
-    (let* ((per (or (egaf-untracked (egaf-get app :period)) "1D"))
+    (let* ((owner-sym (egaf-untracked (egaf-get app :selected-symbol)))
+           (per (or (egaf-untracked (egaf-get app :period)) "1D"))
            (cur (egaf-untracked (egaf-get app :overlays)))
            (legacy-sym (egaf-untracked (egaf-get app :overlay-symbol)))
            (seed (or cur
@@ -7290,7 +7334,8 @@ pages from network otherwise; pans left by STEP-ON-LOAD when positive."
                                    :kline nil))))))
       (when seed
         (dolist (o seed)
-          (egaf-market-api--fetch-overlay-entry app (plist-get o :symbol) per))))))
+          (egaf-market-api--fetch-overlay-entry
+           app (plist-get o :symbol) per owner-sym))))))
 
 (defun egaf-market-api-load-overlay (app &optional overlay-sym overlay-label auto-p)
   "Add or update OVERLAY-SYM in APP's `:overlays' (or clear all when nil).
@@ -7337,7 +7382,9 @@ removing user-selected benchmark, sector, or peer-stock overlays."
                (t
                 (append base (list entry))))))
         (egaf-market-api--commit-overlays app next-list)
-        (egaf-market-api--fetch-overlay-entry app overlay-sym per)))))
+        (egaf-market-api--fetch-overlay-entry
+         app overlay-sym per
+         (egaf-untracked (egaf-get app :selected-symbol)))))))
 
 (defun egaf-market-api-toggle-overlay (app overlay-sym &optional overlay-label)
   "Toggle OVERLAY-SYM inside APP's multi-series comparison `:overlays'."
@@ -8510,19 +8557,25 @@ Invokes CALLBACK with `(OK DATA ERR)'."
 
 (defun egaf-market-api-ai-on-symbol-switch (app symbol)
   "Sync AI single-stock context on APP when user selects SYMBOL.
-Cancels any stale single-stock stream and recalls `stock:SYMBOL' from SQLite
-in `< 0.5 ms' without spending network tokens."
+Always updates the right AI dock/drawer to SYMBOL on `terminal' (or whenever
+AI is in single-stock context), cancelling any stale stream, resetting scroll,
+and recalling `stock:SYMBOL' from SQLite in `< 0.5 ms' without spending tokens."
   (when (and (egaf-live-p app) (stringp symbol) (not (string-empty-p symbol)))
     (let ((cur-scope (or (egaf-untracked (egaf-get app :ai-scope)) "stock"))
           (cur-tab (or (egaf-untracked (egaf-get app :tab)) 'terminal))
+          (drawer-p (egaf-untracked (egaf-get app :ai-drawer-open)))
           (streaming-p (egaf-untracked (egaf-get app :ai-streaming))))
-      (when (or (equal cur-scope "stock")
-                (and (eq cur-tab 'terminal)
-                     (not streaming-p)
+      (when (or (eq cur-tab 'terminal)
+                (equal cur-scope "stock")
+                (and drawer-p
                      (member cur-scope '("screener" "alert" "announcement"))))
         (when streaming-p
           (egaf-market-api-ai-cancel app t))
-        (if-let* ((cached (egaf-market-api--read-local-ai (format "stock:%s" symbol))))
+        (when-let* ((soffs (egaf-app-scroll-offsets app)))
+          (remhash 'mkt-ai-scroll soffs)
+          (remhash 'mkt-ai-dscroll soffs))
+        (if-let* ((cached (or (egaf-market-api--read-local-ai (format "stock:%s" symbol))
+                              (egaf-market-api--read-local-ai (format "devil:stock:%s" symbol)))))
             (egaf-market-api--apply-cached-ai app cached)
           (egaf-batch
             (egaf-set app :ai-req-id nil)
@@ -8530,12 +8583,14 @@ in `< 0.5 ms' without spending network tokens."
             (egaf-set app :ai-followup-active nil)
             (egaf-set app :ai-error nil)
             (egaf-set app :ai-scope "stock")
+            (egaf-set app :ai-mode "standard")
             (egaf-set app :ai-cache-key (format "stock:%s" symbol))
             (egaf-set app :ai-symbols-key symbol)
             (egaf-set app :ai-title "")
             (egaf-set app :ai-summary-line "")
             (egaf-set app :ai-reasoning "")
             (egaf-set app :ai-content "")
+            (egaf-set app :ai-ref-price nil)
             (egaf-set app :ai-actions nil)
             (egaf-set app :ai-from-cache nil)
             (egaf-set app :ai-turns nil)))))))

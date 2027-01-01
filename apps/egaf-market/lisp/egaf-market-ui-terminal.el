@@ -469,7 +469,7 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
                          :color d-col :ellipsis nil)))))))))
 
 (defun egaf-market-ui--render-toolbar (app st vw)
-  "Render clean research-first toolbar with centered 6-workspace tabs and alerts."
+  "Render responsive toolbar keeping a clean single row across split windows."
   (let* ((tab (egaf-get app :tab 'terminal))
          (in-settings (eq tab 'settings))
          (watch-open (egaf-get app :watch-open t))
@@ -478,51 +478,57 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
          (act-alerts (cl-count-if (lambda (a) (and (plist-get a :enabled)
                                                    (not (plist-get a :triggered))))
                                   alerts))
-         (trig-alerts (cl-count-if (lambda (a) (plist-get a :triggered)) alerts)))
+         (trig-alerts (cl-count-if (lambda (a) (plist-get a :triggered)) alerts))
+         (tight-p (< vw 860.0))
+         (left-items
+          (cond
+           (in-settings
+            (list
+             (egaf-market-ui--chip
+              (if (< vw 760.0) "← 返回" "← 返回看盘")
+              :id 'mkt-btn-settings-back :st st
+              :filled-idle t :height 26.0 :pad-x (if tight-p 8.0 10.0)
+              :radius 5.0 :font-size 11.0
+              :tooltip "返回先前工作区 (ESC / S)"
+              :on-click (lambda (_e)
+                          (egaf-market-ui-switch-tab
+                           app (or (egaf-untracked (egaf-get app :prev-tab)) 'terminal))))))
+           ((eq tab 'terminal)
+            (list
+             (egaf-market-ui--chip
+              "自选" :id 'mkt-btn-watch :st st
+              :active watch-open :dot t
+              :height 26.0 :pad-x (if tight-p 7.0 8.5) :radius 5.0 :font-size 11.0
+              :tooltip "左键折叠/展开自选列表 (z) · 右键切换停靠位置（靠左 / K线下方 / 全屏多列）"
+              :on-click (lambda (_e)
+                          (let ((nxt (not (egaf-untracked (egaf-get app :watch-open t)))))
+                            (egaf-batch
+                              (egaf-set app :watch-open nxt)
+                              (when (and nxt (< vw 740.0))
+                                (egaf-set app :narrow-bottom-tab 'watch))))
+                          (egaf-market-api-save-settings app))
+              :on-context-menu
+              (lambda (ev)
+                (egaf-stop-propagation ev)
+                (egaf-market-ui--open-watch-dock-menu app ev)))
+             (egaf-market-ui--chip
+              (if (< vw 780.0) "盘口" "盘口F5")
+              :id 'mkt-btn-f5dock :st st
+              :active f5-open :dot t
+              :height 26.0 :pad-x (if tight-p 7.0 8.5) :radius 5.0 :font-size 11.0
+              :tooltip "折叠或展开五档盘口与实时盯盘栏（窄屏直接显示于 K 线下方 · p）"
+              :on-click (lambda (_e)
+                          (let ((nxt (not (egaf-untracked (egaf-get app :f5-dock-open t)))))
+                            (egaf-batch
+                              (egaf-set app :f5-dock-open nxt)
+                              (when (and nxt (< vw 740.0))
+                                (egaf-set app :narrow-bottom-tab 'f5))))
+                          (egaf-market-api-save-settings app)))))
+           (t nil))))
     (egaf-ui-toolbar
-     :id 'mkt-toolbar :height 42.0 :breakpoint 1060.0
-     :left
-     (cond
-      (in-settings
-       (list
-        (egaf-market-ui--chip
-         "← 返回看盘" :id 'mkt-btn-settings-back :st st
-         :filled-idle t :height 26.0 :pad-x 10.0 :radius 5.0 :font-size 11.0
-         :tooltip "返回先前工作区 (ESC / S)"
-         :on-click (lambda (_e)
-                     (egaf-market-ui-switch-tab
-                      app (or (egaf-untracked (egaf-get app :prev-tab)) 'terminal))))))
-      ((eq tab 'terminal)
-       (list
-        (egaf-market-ui--chip
-         "自选" :id 'mkt-btn-watch :st st
-         :active watch-open :dot t
-         :height 26.0 :pad-x 8.5 :radius 5.0 :font-size 11.0
-         :tooltip "左键折叠/展开自选列表 (z) · 右键切换停靠位置（靠左 / K线下方 / 全屏多列）"
-         :on-click (lambda (_e)
-                     (let ((nxt (not (egaf-untracked (egaf-get app :watch-open t)))))
-                       (egaf-batch
-                         (egaf-set app :watch-open nxt)
-                         (when (and nxt (< vw 740.0))
-                           (egaf-set app :narrow-bottom-tab 'watch))))
-                     (egaf-market-api-save-settings app))
-         :on-context-menu
-         (lambda (ev)
-           (egaf-stop-propagation ev)
-           (egaf-market-ui--open-watch-dock-menu app ev)))
-        (egaf-market-ui--chip
-         "盘口F5" :id 'mkt-btn-f5dock :st st
-         :active f5-open :dot t
-         :height 26.0 :pad-x 8.5 :radius 5.0 :font-size 11.0
-         :tooltip "折叠或展开五档盘口与实时盯盘栏（窄屏直接显示于 K 线下方 · p）"
-         :on-click (lambda (_e)
-                     (let ((nxt (not (egaf-untracked (egaf-get app :f5-dock-open t)))))
-                       (egaf-batch
-                         (egaf-set app :f5-dock-open nxt)
-                         (when (and nxt (< vw 740.0))
-                           (egaf-set app :narrow-bottom-tab 'f5))))
-                     (egaf-market-api-save-settings app)))))
-      (t nil))
+     :id 'mkt-toolbar :height 42.0
+     :breakpoint (if left-items 660.0 580.0)
+     :left left-items
      :center
      (egaf-ui-segmented
       '((terminal "看盘")
@@ -536,8 +542,8 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
       :on-change (lambda (next) (egaf-market-ui-switch-tab app next))
       :id 'mkt-tabs :height 26.0
       :item-width (cond ((< vw 520.0) nil)
-                        ((< vw 740.0) 48.0)
-                        ((< vw 1180.0) 52.0)
+                        ((< vw 820.0) 43.0)
+                        ((< vw 1180.0) 50.0)
                         (t 56.0)))
      :right
      (list
@@ -550,7 +556,7 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
        :dot (> act-alerts 0) :dot-color (if (> trig-alerts 0)
                                             (egaf-style-get st :warning)
                                           (egaf-style-get st :accent))
-       :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
+       :height 26.0 :pad-x (if tight-p 6.5 8.0) :radius 5.0 :font-size 11.0
        :tooltip "到价与异动预警 (a)"
        :on-click (lambda (_e) (egaf-market-ui-open-alerts app)))
       (let ((ai-on (egaf-market-ui-ai-visible-p app vw))
@@ -560,10 +566,10 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
          :id 'mkt-btn-ai :st st
          :active ai-on
          :dot ai-run :dot-color (egaf-style-get st :accent)
-         :height 26.0 :pad-x 7.5 :radius 5.0 :font-size 11.0
+         :height 26.0 :pad-x (if tight-p 6.5 7.5) :radius 5.0 :font-size 11.0
          :tooltip "AI 投研副驾 (A)"
          :on-click (lambda (_e) (egaf-market-ui-toggle-ai app))))
-      (when (>= vw 620.0)
+      (when (>= vw 640.0)
         (let ((flt-on (and (egaf-get app :float-open nil)
                            (egaf-market-ui-float-active-p))))
           (egaf-market-ui--chip
@@ -571,24 +577,36 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
            :id 'mkt-btn-float :st st
            :active flt-on
            :dot flt-on :dot-color (egaf-style-get st :accent)
-           :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
+           :height 26.0 :pad-x (if tight-p 6.5 8.0) :radius 5.0 :font-size 11.0
            :tooltip "桌面盯盘小浮窗"
            :on-click (lambda (_e) (egaf-market-ui-toggle-float app)))))
       (egaf-market-ui--chip
        "设置"
        :id 'mkt-btn-settings :st st
        :active in-settings
-       :height 26.0 :pad-x 8.0 :radius 5.0 :font-size 11.0
+       :height 26.0 :pad-x (if tight-p 6.5 8.0) :radius 5.0 :font-size 11.0
        :tooltip "系统设置与数据仓 (S)"
        :on-click (lambda (_e) (egaf-market-ui-toggle-settings app)))
-      (egaf-ui-search-bar
-       :id 'mkt-btn-search :radius 5.0 :height 26.0 :keycap "/"
-       :placeholder "搜全市场代码/拼音/名称"
-       :width (cond ((< vw 460.0) 98.0)
-                    ((< vw 1140.0) 118.0)
-                    ((< vw 1360.0) 160.0)
-                    (t 198.0))
-       :on-search (lambda (_ev) (egaf-market-ui-open-search app)))))))
+      (if (< vw 820.0)
+          (egaf-hstack
+           :id 'mkt-btn-search :height 26.0 :padding '(0 8) :gap 4.0 :radius 5.0
+           :align 'center :justify 'center :cursor 'hand :flex-shrink 0.0
+           :bg (egaf-style-get st :bg-subtle)
+           :border (list 1.0 (egaf-style-get st :border))
+           :hover (list :bg (egaf-style-get st :surface-hover))
+           :tooltip "搜索全市场股票 / ETF / 指数 / 期货 (快捷键 /)"
+           :on-click (lambda (_ev) (egaf-market-ui-open-search app))
+           (egaf-icon 'search :size 12.0 :color (egaf-style-get st :text-muted))
+           (egaf-text "/" :size 10.0 :font (egaf-market-ui--num-font st)
+                      :color (egaf-style-get st :text-subtle) :ellipsis nil))
+        (egaf-ui-search-bar
+         :id 'mkt-btn-search :radius 5.0 :height 26.0 :keycap "/"
+         :placeholder (if (< vw 1140.0) "搜代码/名称" "搜全市场代码/拼音/名称")
+         :width (cond ((< vw 1020.0) 108.0)
+                      ((< vw 1240.0) 136.0)
+                      ((< vw 1380.0) 164.0)
+                      (t 198.0))
+         :on-search (lambda (_ev) (egaf-market-ui-open-search app))))))))
 
 ;;;; Workspace 1 (`terminal'): Adaptive Watchlist + Multi-Period Chart + F5 Dock
 
@@ -1581,9 +1599,12 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                             (egaf-set app :f5-sub k)
                             (when (eq k 'brief)
                               (egaf-market-api-load-stock-brief app sym))
-                            (when (and (eq k 'ai)
-                                       (null (egaf-untracked (egaf-get app :ai-status))))
-                              (egaf-market-api-ai-refresh-status app))))))
+                            (when (eq k 'ai)
+                              (when (or (not (equal (egaf-untracked (egaf-get app :ai-scope)) "stock"))
+                                        (not (equal (egaf-untracked (egaf-get app :ai-symbols-key)) sym)))
+                                (egaf-market-api-ai-on-symbol-switch app sym))
+                              (when (null (egaf-untracked (egaf-get app :ai-status)))
+                                (egaf-market-api-ai-refresh-status app)))))))
            '((orderbook "五档")
              (brief     "盘口")
              (ai        "AI"))))
@@ -1628,7 +1649,7 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
      (cond
       ((eq sub 'ai)
        (egaf-market-ai-panel :key (if in-bottom 'f5-ai-bpanel 'f5-ai-panel)
-                             :in-drawer nil))
+                             :symbol sym :in-drawer nil))
       ((eq sub 'orderbook)
        (let* ((wb (plist-get f5 :weibi))
               (wc (plist-get f5 :weicha))
@@ -3815,9 +3836,9 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
            (funcall kv-pair "成交量" (egaf-market-ui--fmt-compact (plist-get q :volume)) 34.0)
            (funcall kv-pair "振幅" (if (plist-get f5 :amplitude_pct) (format "%.2f%%" (plist-get f5 :amplitude_pct)) "—") 34.0)
            (funcall kv-pair "市盈TTM" (if (plist-get f5 :pe_ttm) (format "%.2f" (plist-get f5 :pe_ttm)) "—") 44.0)))
-        ((>= cw 660.0)
+        ((>= cw 700.0)
          (egaf-grid :cols '((:fr 0.88) (:fr 0.88) (:fr 1.02) (:fr 1.26))
-                    :gap 20.0 :row-gap 4.0 :flex 1.0 :width 'fill
+                    :gap 18.0 :row-gap 4.0 :flex 1.0 :width 'fill
            (funcall kv-pair "今开" (egaf-market-ui--fmt-price (plist-get q :open) dec) 24.0)
            (funcall kv-pair "最高" (egaf-market-ui--fmt-price (plist-get q :high) dec) 24.0 up-col)
            (funcall kv-pair "成交额" (egaf-market-ui--fmt-compact (plist-get q :amount)) 34.0)
@@ -3826,20 +3847,20 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
            (funcall kv-pair "最低" (egaf-market-ui--fmt-price (plist-get q :low) dec) 24.0 dn-col)
            (funcall kv-pair "换手率" (if (plist-get f5 :turnover_pct) (format "%.2f%%" (plist-get f5 :turnover_pct)) "—") 34.0)
            (funcall kv-pair "市盈TTM" (if (plist-get f5 :pe_ttm) (format "%.2f" (plist-get f5 :pe_ttm)) "—") 44.0)))
-        ((>= cw 480.0)
+        ((>= cw 540.0)
          (egaf-grid :cols '((:fr 0.90) (:fr 0.90) (:fr 1.20))
-                    :gap 18.0 :row-gap 4.0 :flex 1.0 :width 'fill
+                    :gap 14.0 :row-gap 4.0 :flex 1.0 :width 'fill
            (funcall kv-pair "最高" (egaf-market-ui--fmt-price (plist-get q :high) dec) 24.0 up-col)
            (funcall kv-pair "今开" (egaf-market-ui--fmt-price (plist-get q :open) dec) 24.0)
-           (funcall kv-pair "成交额" (egaf-market-ui--fmt-compact (plist-get q :amount)) 38.0)
+           (funcall kv-pair "成交额" (egaf-market-ui--fmt-compact (plist-get q :amount)) 36.0)
            (funcall kv-pair "最低" (egaf-market-ui--fmt-price (plist-get q :low) dec) 24.0 dn-col)
            (funcall kv-pair "昨收" (egaf-market-ui--fmt-price (plist-get q :prev_close) dec) 24.0 sec-col)
            (funcall kv-pair "换手PE"
                     (format "%s/%s"
                             (if (plist-get f5 :turnover_pct) (format "%.1f%%" (plist-get f5 :turnover_pct)) "—")
                             (if (plist-get f5 :pe_ttm) (format "%.1f" (plist-get f5 :pe_ttm)) "—"))
-                    38.0)))
-        ((>= cw 360.0)
+                    36.0)))
+        ((>= cw 390.0)
          (egaf-grid :cols '((:fr 1) (:fr 1)) :gap 16.0 :row-gap 4.0 :flex 1.0 :width 'fill
            (funcall kv-pair "最高" (egaf-market-ui--fmt-price (plist-get q :high) dec) 24.0 up-col)
            (funcall kv-pair "今开" (egaf-market-ui--fmt-price (plist-get q :open) dec) 24.0)
@@ -4366,16 +4387,17 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
                 (egaf-market-api-load-overlay app nil)))
             :on-click
             (lambda (ev)
-              (egaf-ui-popup-menu
-               app ev
-               (append
-                (egaf-market-ui-build-overlay-menu-items app sym)
-                `(separator
-                  ("⊞ 打开 2~4 只多股同屏深度 PK…"
-                   ,(lambda (_e)
-                      (egaf-set app :f9-mode 'pk)
-                      (egaf-market-ui-switch-tab app 'f9)
-                      (egaf-market-api-load-pk app)))))))))
+              (let ((live-sym (or (egaf-untracked (egaf-get app :selected-symbol)) sym)))
+                (egaf-ui-popup-menu
+                 app ev
+                 (append
+                  (egaf-market-ui-build-overlay-menu-items app live-sym)
+                  `(separator
+                    ("⊞ 打开 2~4 只多股同屏深度 PK…"
+                     ,(lambda (_e)
+                        (egaf-set app :f9-mode 'pk)
+                        (egaf-market-ui-switch-tab app 'f9)
+                        (egaf-market-api-load-pk app))))))))))
          (when (and (eq clayout '1x1) (not intra-p))
            (egaf-market-ui--chip
             (cond ((eq dtool 'trend) "趋势线…")

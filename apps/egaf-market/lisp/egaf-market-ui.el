@@ -103,7 +103,10 @@
          :title "AI 投研副驾 · 实时数据驱动"
          :on-close (lambda () (egaf-set app :ai-drawer-open nil))
          :body (when ai-drawer
-                 (egaf-market-ai-panel :key 'ai-drawer-comp :in-drawer t))))
+                 (egaf-market-ai-panel
+                  :key 'ai-drawer-comp
+                  :symbol (egaf-get app :selected-symbol)
+                  :in-drawer t))))
       (when (and (eq tab 'paper) (< vw 920.0))
         (egaf-ui-drawer
          ticket-drawer

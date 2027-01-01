@@ -1719,24 +1719,120 @@ disclosure toggle (`EXPAND-FORMAT' / `COLLAPSE-LABEL')."
 
 ;;;; Declarative Settings Sections & Rows
 
+(defun egaf-ui--control-layout-metrics (node)
+  "Return `(MULTI-ROW-P . EST-MIN-WIDTH)' for preference control NODE."
+  (cond
+   ((null node) '(nil . 0.0))
+   ((not (egaf-node-p node)) '(nil . 0.0))
+   (t
+    (let* ((ntype (egaf-node-type node))
+           (props (egaf-node-props node))
+           (dir (plist-get props :direction))
+           (kids (delq nil (egaf-node-children node)))
+           (cprops (plist-get props :comp-props))
+           (ew (or (plist-get props :width)
+                   (and (consp cprops) (plist-get cprops :width))))
+           (pad (plist-get props :padding))
+           (pad-x (cond ((numberp pad) (* 2.0 (float pad)))
+                        ((and (consp pad) (= (length pad) 2))
+                         (* 2.0 (float (or (nth 1 pad) 0.0))))
+                        ((and (consp pad) (>= (length pad) 4))
+                         (+ (float (or (nth 1 pad) 0.0))
+                            (float (or (nth 3 pad) 0.0))))
+                        (t 0.0))))
+      (cond
+       ((eq ntype 'text)
+        (let* ((s (or (plist-get props :text) ""))
+               (fsz (float (or (plist-get props :size) 11.5))))
+          (cons nil (+ pad-x (* (string-width s) fsz 0.62)))))
+       ((memq ntype '(icon shape image))
+        (let ((sz (or (and (numberp ew) ew)
+                      (plist-get props :size)
+                      16.0)))
+          (cons nil (+ pad-x (float sz)))))
+       ((numberp ew)
+        (cons nil (float ew)))
+       ((eq ntype 'component)
+        (cons nil (+ pad-x 180.0)))
+       ((and (eq ntype 'box) (memq dir '(column column-reverse)))
+        (let ((max-w 0.0)
+              (sub-multi (> (length kids) 1)))
+          (dolist (k kids)
+            (let ((m (egaf-ui--control-layout-metrics k)))
+              (when (car m) (setq sub-multi t))
+              (setq max-w (max max-w (cdr m)))))
+          (cons sub-multi (+ pad-x max-w))))
+       ((consp kids)
+        (let ((gap (float (or (plist-get props :gap)
+                              (plist-get props :col-gap)
+                              0.0)))
+              (sum-w 0.0)
+              (sub-multi nil))
+          (dolist (k kids)
+            (let ((m (egaf-ui--control-layout-metrics k)))
+              (when (car m) (setq sub-multi t))
+              (setq sum-w (+ sum-w (cdr m)))))
+          (cons sub-multi
+                (+ pad-x sum-w (* gap (max 0 (1- (length kids))))))))
+       (t
+        (cons nil (max 40.0 pad-x))))))))
+
+(defun egaf-ui--normalize-stacked-control (node)
+  "Normalize right-aligned control NODE to flush-left when stacked vertically."
+  (if (not (and (egaf-node-p node)
+                (eq (egaf-node-type node) 'box)))
+      node
+    (let* ((props (copy-sequence (egaf-node-props node)))
+           (dir (plist-get props :direction))
+           (col-p (memq dir '(column column-reverse)))
+           (had-max-w (numberp (plist-get props :max-width)))
+           (kids (egaf-node-children node)))
+      (when had-max-w
+        (setq props (plist-put props :max-width nil))
+        (when (null (plist-get props :width))
+          (setq props (plist-put props :width 'fill))))
+      (when (and col-p (eq (plist-get props :align) 'end))
+        (setq props (plist-put props :align 'start)))
+      (when (and (not col-p) (eq (plist-get props :justify) 'end))
+        (setq props (plist-put props :justify 'start)))
+      (egaf--node-make
+       :type (egaf-node-type node)
+       :key (egaf-node-key node)
+       :id (egaf-node-id node)
+       :props props
+       :children (if col-p
+                     (mapcar #'egaf-ui--normalize-stacked-control kids)
+                   kids)))))
+
 (defun egaf-ui-settings-section (title &rest args)
   "Create a grouped preferences card titled TITLE with setting rows in ARGS."
   (let* ((split (egaf--split-props-and-children args))
          (props (car split))
          (rows (egaf--flatten-children (cdr split)))
          (st (egaf-ui--st (plist-get props :style)))
+         (vw (float (or (car (egaf-use-viewport)) 1280.0)))
          (sub (plist-get props :subtitle))
          (right (plist-get props :right))
+         (right-w (if right (cdr (egaf-ui--control-layout-metrics right)) 0.0))
+         (card-w (min 880.0 (max 260.0 (- vw 32.0))))
+         (stack-hdr-p (and right (or (< vw 640.0) (> right-w (* 0.48 card-w)))))
          (rad (min 8.0 (float (or (egaf-ui--tok st :radius-card) 8.0)))))
     (egaf-vstack
      :key (plist-get props :key) :id (plist-get props :id)
      :width 'fill :gap 6.0
-     (egaf-hstack :width 'fill :padding '(0 2) :justify 'between :align 'end :gap 10.0
-       (egaf-vstack :gap 2.0 :flex 1.0
-         (egaf-text title :size 13.0 :weight 'bold :color (egaf-ui--tok st :text))
-         (when sub
-           (egaf-text sub :size 11.0 :color (egaf-ui--tok st :text-muted) :wrap t)))
-       right)
+     (if stack-hdr-p
+         (egaf-vstack :width 'fill :padding '(0 2) :gap 6.0
+           (egaf-vstack :width 'fill :gap 2.0
+             (egaf-text title :size 13.0 :weight 'bold :color (egaf-ui--tok st :text))
+             (when sub
+               (egaf-text sub :size 11.0 :color (egaf-ui--tok st :text-muted) :wrap t)))
+           (egaf-ui--normalize-stacked-control right))
+       (egaf-hstack :width 'fill :padding '(0 2) :justify 'between :align 'end :gap 10.0
+         (egaf-vstack :gap 2.0 :flex 1.0 :min-width 180.0
+           (egaf-text title :size 13.0 :weight 'bold :color (egaf-ui--tok st :text))
+           (when sub
+             (egaf-text sub :size 11.0 :color (egaf-ui--tok st :text-muted) :wrap t)))
+         right))
      (egaf-vstack
       :width 'fill :radius rad :overflow 'hidden
       :bg (egaf-ui--tok st :surface)
@@ -1748,23 +1844,32 @@ disclosure toggle (`EXPAND-FORMAT' / `COLLAPSE-LABEL')."
                         (list r)))))))
 
 (cl-defun egaf-ui-settings-row (label control &key description badge key id style)
-  "Create an adaptive horizontal/stacked preference row with LABEL and CONTROL."
+  "Create an adaptive horizontal/stacked preference row with LABEL and CONTROL.
+Automatically stacks CONTROL below LABEL + DESCRIPTION whenever CONTROL is a
+multi-row group or its natural width would leave less than `280dp' for text,
+preventing narrow vertical text columns at any split-window width."
   (let* ((st (egaf-ui--st style))
-         (vw (car (egaf-use-viewport)))
-         (stack-p (< vw 560.0)))
+         (vw (float (or (car (egaf-use-viewport)) 1280.0)))
+         (row-inner-w (min 848.0 (max 240.0 (- vw 48.0))))
+         (m (egaf-ui--control-layout-metrics control))
+         (multi-row-p (car m))
+         (ctrl-w (cdr m))
+         (stack-p (or (< vw 560.0)
+                      multi-row-p
+                      (> ctrl-w (max 150.0 (- row-inner-w 280.0))))))
     (if stack-p
-        (egaf-vstack :key key :id id :width 'fill :padding '(11 14) :gap 8.0
-          (egaf-vstack :width 'fill :gap 2.0
-            (egaf-hstack :gap 6.0 :align 'center
+        (egaf-vstack :key key :id id :width 'fill :padding '(11 16) :gap 8.5
+          (egaf-vstack :width 'fill :gap 2.5
+            (egaf-hstack :gap 7.0 :align 'center :wrap t
               (egaf-text label :size 12.5 :weight 'medium :color (egaf-ui--tok st :text))
               (when badge (egaf-ui-badge badge :size 'xs :style st)))
             (when description
               (egaf-text description :size 11.0 :color (egaf-ui--tok st :text-muted) :wrap t)))
-          control)
+          (egaf-ui--normalize-stacked-control control))
       (egaf-hstack :key key :id id :width 'fill :padding '(11 16) :gap 16.0
                    :align 'center :justify 'between
-        (egaf-vstack :flex 1.0 :gap 2.5
-          (egaf-hstack :gap 7.0 :align 'center
+        (egaf-vstack :flex 1.0 :min-width 200.0 :gap 2.5
+          (egaf-hstack :gap 7.0 :align 'center :wrap t
             (egaf-text label :size 12.5 :weight 'medium :color (egaf-ui--tok st :text))
             (when badge (egaf-ui-badge badge :size 'xs :style st)))
           (when description

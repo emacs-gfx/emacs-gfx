@@ -6269,5 +6269,81 @@ orthogonal nested scroll axes, and trackpad gesture/momentum latching."
       (when (egaf-live-p app) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-settings-row-adaptive-split-stacking-and-toolbar ()
+  "Verify `egaf-ui-settings-row' stacks wide pill groups cleanly at `718dp' split
+width (never crushing left labels/descriptions into narrow vertical columns) and
+`egaf-ui-toolbar' stays on a single `42dp' row across split windows."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-test-split-settings*"))
+         (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-mount
+                 :name 'egaf-test-split-settings
+                 :buffer buf :in 'detached :backend 'mock
+                 :width 718 :height 760
+                 :state '(:font wenkai :theme emacs :flag t)
+                 :render
+                 (lambda (_a st _vw _vh)
+                   (egaf-vstack :width 'fill :height 'fill
+                     (egaf-ui-toolbar
+                      :id 'split-tb :height 42.0 :breakpoint 640.0
+                      :center (egaf-hstack :gap 6.0
+                                (egaf-ui-button "看盘" :size 'xs)
+                                (egaf-ui-button "选股" :size 'xs)
+                                (egaf-ui-button "设置" :size 'xs))
+                      :right (egaf-hstack :gap 6.0
+                               (egaf-ui-button "AI" :size 'xs)
+                               (egaf-ui-button "浮窗" :size 'xs)))
+                     (egaf-ui-settings-section
+                      "外观与金融排版" :style st
+                      (egaf-ui-settings-row
+                       "金融数字与中文字体"
+                       (egaf-hstack :id 'wide-pills :gap 6.0 :wrap t
+                         (dolist (nm '("思源黑体" "霞鹜文楷" "思源宋体" "更纱黑体"
+                                       "Pragmata+黑体" "跟随 Emacs" "系统原生"))
+                           (ignore nm))
+                         (mapcar (lambda (nm) (egaf-ui-button nm :size 'xs))
+                                 '("思源黑体" "霞鹜文楷" "思源宋体" "更纱黑体"
+                                   "Pragmata+黑体" "跟随 Emacs" "系统原生")))
+                       :id 'row-fonts
+                       :description "报价、盘口与财务表格全程启用等宽对齐数字，消除实时跳价时的水平抖动"
+                       :style st)
+                      (egaf-ui-settings-row
+                       "显示三市广度"
+                       (egaf-ui-toggle :id 'short-tog :bind :flag :style st)
+                       :id 'row-tog
+                       :description "在行情条最右侧显示沪深京上涨与下跌家数比例条"
+                       :style st))))))
+          (egaf-refresh app)
+          (should (null (egaf-layout-audit app)))
+          ;; 1. Toolbar stays a single 42dp row at 718dp split width
+          (let ((tbr (egaf-layout-rect app 'split-tb)))
+            (should tbr)
+            (should (<= (nth 3 tbr) 44.0)))
+          ;; 2. Wide 7-pill control (`wide-pills') stacked flush-left BELOW description (`w >= 500dp'),
+          ;;    while compact toggle (`short-tog') stayed side-by-side (`w < 80dp', not stretched to fill)!
+          (let ((crushed nil)
+                (tog-r (egaf-layout-rect app 'short-tog)))
+            (should tog-r)
+            (should (< (nth 2 tog-r) 90.0))
+            (cl-labels
+                ((walk (lb)
+                   (when lb
+                     (let* ((nd (egaf-lbox-node lb))
+                            (pr (and nd (egaf-node-props nd))))
+                       (when (and nd (eq (egaf-node-type nd) 'text)
+                                  (plist-get pr :wrap)
+                                  (> (string-width (or (plist-get pr :text) "")) 20))
+                         (when (< (egaf-lbox-w lb) 240.0)
+                           (push (cons (plist-get pr :text) (egaf-lbox-w lb)) crushed))))
+                     (dolist (c (egaf-lbox-children lb)) (walk c)))))
+              (walk (egaf-app-lbox app)))
+            (should (null crushed))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

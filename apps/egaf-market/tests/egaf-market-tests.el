@@ -3930,8 +3930,8 @@ closeAllDbs();\n"
                          (bks (plist-get br :buckets)))
                     (should (= (length bks) 9))
                     (should (equal (mapcar (lambda (b) (plist-get b :label)) bks)
-                                   '("涨停" "涨停~5%" "5%~1%" "1%~0%" "平盘"
-                                     "0%~-1%" "-1%~-5%" "-5%~跌停" "跌停")))
+                                   '("涨停" "涨停-5%" "5-1%" "1-0%" "平盘"
+                                     "0-1%" "1-5%" "5%-跌停" "跌停")))
                     (egaf-market-ui-open-float app)
                     (should (egaf-market-ui-float-active-p))
                     (let ((fapp (egaf-popup-app egaf-market-ui--float-popup)))
@@ -5657,6 +5657,166 @@ EastMoney 3-market breadth ratio bar, and zero-stuck hover thumbnail watchdog."
           (should (egaf-get app :hover-preview-sym))
           (egaf-market-ui-check-pointer-modifiers app '(:type pointer-move :x 1180.0 :y 520.0))
           (should-not (egaf-get app :hover-preview-sym)))
+      (egaf-market-api-reset-all-preferences)
+      (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
+      (when (buffer-live-p buf) (kill-buffer buf))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-35-responsive-split-overlay-scoping-ai-sync-and-breadth ()
+  "Verify arbitrary-width responsive layout (including 718dp split window),
+per-symbol overlay isolation on stock switches, Screener 1d/5d continuous curves,
+right-dock AI panel live stock sync, and EastMoney 3-market full-universe breadth."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-v218-" t))
+         (egaf-market-state-directory tmp-dir)
+         (egaf-market-sync-directory tmp-dir)
+         (egfx-default-backend 'mock)
+         (buf (generate-new-buffer " *mkt-v218-test*"))
+         app)
+    (unwind-protect
+        (progn
+          (egaf-market-api-reset-all-preferences)
+          (setq app (egaf-mount :name 'egaf-market-v218-test
+                                :buffer buf :in 'detached :backend 'mock
+                                :width 1280 :height 820
+                                :state (egaf-market--initial-state)
+                                :render #'egaf-market--render))
+          (egaf-refresh app)
+
+          ;; 1. Per-symbol comparison overlay scoping (`+对比'):
+          ;;    Adding overlays on Stock A (`sh601899') must NEVER carry over to Stock B (`sh600519')!
+          (egaf-market-api-select-symbol app "sh601899" "1D")
+          (egaf-market-api-load-overlay app "bk0478" "有色金属")
+          (egaf-market-api-load-overlay app "sh000300" "沪深300")
+          (should (equal (mapcar (lambda (o) (plist-get o :symbol))
+                                 (egaf-get app :overlays))
+                         '("bk0478" "sh000300")))
+          ;; Switch to `sh600519' -> `:overlays' immediately becomes nil (clean `+对比'!)
+          (egaf-market-api-select-symbol app "sh600519" "1D")
+          (should (null (egaf-get app :overlays)))
+          (should (null (egaf-get app :overlay-symbol)))
+          ;; Stale `:stock-brief' belonging to `sh601899' must NEVER leak into `sh600519''s `+对比' menu
+          (egaf-set app :stock-brief
+                    '(:symbol "sh601899"
+                      :industry_boards ((:code "BK0727" :name "医疗服务" :level_label "二级行业"))))
+          (let ((menu-txts (mapcar #'car-safe
+                                   (cl-remove-if-not #'consp
+                                                     (egaf-market-ui-build-overlay-menu-items
+                                                      app "sh600519")))))
+            (should-not (cl-some (lambda (s) (and (stringp s) (string-match-p "医疗服务" s)))
+                                 menu-txts)))
+          ;; Switch back to `sh601899' -> restores `sh601899''s own 2 overlays!
+          (egaf-market-api-select-symbol app "sh601899" "1D")
+          (should (equal (mapcar (lambda (o) (plist-get o :symbol))
+                                 (egaf-get app :overlays))
+                         '("bk0478" "sh000300")))
+          (egaf-market-api-load-overlay app nil)
+          (should (null (egaf-get app :overlays)))
+
+          ;; 2. Right-dock `AI' panel synchronous update on stock switch (`看盘' + `:f5-sub = 'ai'):
+          ;;    Even if `:ai-scope' was previously `"pk"' or `"review"', switching stocks on `terminal'
+          ;;    immediately switches AI to `"stock"' and updates `mkt-ai-sym-name' to the new stock!
+          (egaf-set app :tab 'terminal)
+          (egaf-set app :f5-dock-open t)
+          (egaf-set app :f5-sub 'ai)
+          (egaf-set app :ai-scope "review")
+          (egaf-set app :ai-content "旧的全市场复盘内容")
+          (egaf-market-api-select-symbol app "sh600519" "1D")
+          (egaf-refresh app)
+          (should (equal (egaf-get app :ai-scope) "stock"))
+          (should (equal (egaf-get app :ai-symbols-key) "sh600519"))
+          (should (string-empty-p (or (egaf-get app :ai-content) "")))
+          (should (egaf-layout-rect app 'mkt-ai-sym-strip))
+          (should (member "贵州茅台" (plist-get (egaf-app-stats app) :texts)))
+          ;; Now switch to `hk00700' -> right AI panel immediately updates to `腾讯控股'!
+          (egaf-market-api-select-symbol app "hk00700" "1D")
+          (egaf-refresh app)
+          (should (equal (egaf-get app :ai-symbols-key) "hk00700"))
+          (should (member "腾讯控股" (plist-get (egaf-app-stats app) :texts)))
+
+          ;; 3. EastMoney 3-Market Full-Universe Breadth Modal (`4759:110:711`, `13186亿`, `放量 608亿 4.83%`, `15773亿`)
+          (let ((bpop (egaf-market-ui-open-breadth-popover app)))
+            (should (egaf-popup-p bpop))
+            (unwind-protect
+                (let* ((bpapp (egaf-popup-app bpop))
+                       (_ (egaf-refresh bpapp))
+                       (btxts (plist-get (egaf-app-stats bpapp) :texts)))
+                  (should (egaf-layout-rect bpapp 'mkt-breadth-ud-ratio))
+                  (should (egaf-layout-rect bpapp 'mkt-breadth-ratio-bar))
+                  (should (member "4759" btxts))
+                  (should (member "110" btxts))
+                  (should (member "711" btxts))
+                  (should (member "13186亿" btxts))
+                  (should (member "15773亿" btxts))
+                  (should (null (egaf-layout-audit bpapp))))
+              (egaf-popup-close bpop)))
+
+          ;; 4. Screener (`选股') linked preview chart (`1d' 分时 & `5d' 5日):
+          ;;    Must render continuous `:polyline' curves (NOT floating candle dots),
+          ;;    and adapt cleanly across both 1280dp (right dock) and 718dp (bottom dock)!
+          (setq egaf-market-screener-preview t)
+          (egaf-set app :screener-preview t)
+          (egaf-market-ui-switch-tab app 'screener)
+          (dolist (pcode '("1d" "5d"))
+            (egaf-market-api-refresh-screener-preview app "sh600519" pcode)
+            (egaf-refresh app)
+            (should (egaf-layout-rect app 'mkt-scr-preview-pane))
+            (should (egaf-layout-rect app 'mkt-scr-preview-chart))
+            (let* ((pkline (egaf-get app :scr-preview-kline))
+                   (pbars (plist-get pkline :bars)))
+              (should (consp pbars))
+              ;; Verify actual vector commands emitted inside `mkt-scr-preview-chart' contain `:polyline'!
+              (let ((has-polyline nil))
+                (cl-labels
+                    ((walk (lb)
+                       (when lb
+                         (let* ((nd (egaf-lbox-node lb))
+                                (pr (and nd (egaf-node-props nd))))
+                           (when (and nd (eq (egaf-node-type nd) 'vector))
+                             (let* ((rfn (plist-get pr :render))
+                                    (cmds (and (functionp rfn) (funcall rfn 320.0 160.0))))
+                               (when (cl-some (lambda (c) (eq (car-safe c) :polyline)) cmds)
+                                 (setq has-polyline t)))))
+                         (dolist (c (egaf-lbox-children lb)) (walk c)))))
+                  (walk (egaf-app-lbox app)))
+                (should has-polyline))))
+          ;; Resize Screener to 718dp (Emacs `C-x 3' half-screen split): preview docks cleanly below!
+          (egfx-configure (egaf-canvas-of app) :width 718 :height 820)
+          (egaf-refresh app)
+          (should (egaf-layout-rect app 'mkt-scr-preview-pane))
+          (should (null (egaf-layout-audit app)))
+
+          ;; 5. Multi-width responsive layout audit across Settings (`设置') & Terminal (`看盘')
+          ;;    at 380dp, 480dp, 560dp, 718dp (`C-x 3' split), 860dp, and 1280dp:
+          ;;    ZERO narrow crushed text columns (< 160dp) on setting descriptions!
+          (egaf-market-ui-switch-tab app 'settings)
+          (dolist (vw '(380 480 560 718 860 1280))
+            (egfx-configure (egaf-canvas-of app) :width vw :height 860)
+            (egaf-refresh app)
+            (should (null (egaf-layout-audit app)))
+            ;; At >= 680dp (`718dp' `C-x 3' split), top toolbar fits on 1 crisp 42dp row!
+            (when (>= vw 680)
+              (let ((tb-r (egaf-layout-rect app 'mkt-toolbar)))
+                (should tb-r)
+                (should (<= (nth 3 tb-r) 44.0))))
+            ;; Verify long setting descriptions NEVER get crushed into narrow vertical noodles
+            (let ((crushed nil))
+              (cl-labels
+                  ((check-lb (lb)
+                     (when lb
+                       (let* ((nd (egaf-lbox-node lb))
+                              (pr (and nd (egaf-node-props nd))))
+                         (when (and nd (eq (egaf-node-type nd) 'text)
+                                    (plist-get pr :wrap))
+                           (let ((txt (or (plist-get pr :text) ""))
+                                 (bw (egaf-lbox-w lb)))
+                             (when (and (> (string-width txt) 24)
+                                        (numberp bw)
+                                        (< bw 160.0))
+                               (push (cons txt bw) crushed)))))
+                       (dolist (c (egaf-lbox-children lb)) (check-lb c)))))
+                (check-lb (egaf-app-lbox app)))
+              (should (null crushed)))))
       (egaf-market-api-reset-all-preferences)
       (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
       (when (buffer-live-p buf) (kill-buffer buf))

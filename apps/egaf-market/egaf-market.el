@@ -612,6 +612,7 @@
            :grid-symbols (list init-sym "hk00700" "yh_NVDA" "sh000300")
            :grid-klines (list init-kl nil nil nil)
            :overlays nil
+           :overlays-by-symbol nil
            :overlay-symbol nil
            :overlay-label nil
            :overlay-kline nil

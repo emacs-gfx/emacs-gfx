@@ -293,6 +293,12 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
         (egaf-set app :sub-ind (if on-p (car nxt) ind)))
       (egaf-market-api-save-settings-async app))))
 
+(defsubst egaf-market-ui--intraday-mode-p (mode &optional period)
+  "Return non-nil when MODE or PERIOD (`1d'/`5d') renders intraday curve."
+  (or (member mode '("intraday" "line"))
+      (memq mode '(intraday line))
+      (member period '("1d" "5d"))))
+
 (egaf-defcomponent egaf-market-chart-telemetry (&key app bar-vec hover-idx-ref
                                                      mode prev-close main-ind
                                                      up-color down-color decimals key)
@@ -300,7 +306,7 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
          (total (length bar-vec))
-         (intra-p (equal mode "intraday"))
+         (intra-p (egaf-market-ui--intraday-mode-p mode))
          (raw-off (if app (egaf-get app :chart-offset 0) 0))
          (raw-cnt (if app (egaf-get app :chart-count 90) 90))
          (win (egaf-market-ui--chart-window total intra-p raw-off raw-cnt))
@@ -676,7 +682,7 @@ or missing segments."
   "Memoized static candlestick and multi-row stacked indicator GPU history layer."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
-         (intra-p (equal mode "intraday"))
+         (intra-p (egaf-market-ui--intraday-mode-p mode period))
          (raw-off (if app (egaf-get app :chart-offset 0) 0))
          (raw-cnt (if app (egaf-get app :chart-count 90) 90))
          (cmd-cache (egaf-use-ref :base-cmd-cache nil))
@@ -885,7 +891,8 @@ or missing segments."
                    (setq p-max (+ prev-close (* dev 1.08))
                          p-min (max 0.0 (- prev-close (* dev 1.08))))))
                (let* ((span (max 1e-4 (- p-max p-min)))
-                      (y-hi (if intra-p p-max (+ p-max (* span 0.06))))
+                      (top-hr (if (consp eff-overlays) 0.14 0.06))
+                      (y-hi (if intra-p p-max (+ p-max (* span top-hr))))
                       (y-lo (if intra-p p-min (max 0.0 (- p-min (* span 0.06)))))
                       (y-span (max 1e-4 (- y-hi y-lo)))
                       (price-to-y (lambda (p)
@@ -1842,7 +1849,7 @@ or missing segments."
   "Lightweight GPU live-tip layer updated per tick without touching history."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
-         (intra-p (equal mode "intraday"))
+         (intra-p (egaf-market-ui--intraday-mode-p mode))
          (bg-col (egaf-style-get st :bg))
          (muted-col (egaf-style-get st :text-muted))
          (c1 (egaf-color-legible "#eab308" bg-col 3.6))
@@ -2076,7 +2083,7 @@ or missing segments."
   "O(1) compositor crosshair overlay, multi-pane readout, drag-pan & wheel-zoom."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
-         (intra-p (equal mode "intraday"))
+         (intra-p (egaf-market-ui--intraday-mode-p mode))
          (drag-anchor (egaf-use-ref :drag-anchor nil))
          (last-hover (egaf-use-ref :last-hover nil))
          (get-bars (lambda ()
@@ -2675,7 +2682,7 @@ or missing segments."
          (hist-state-ref (egaf-use-ref :hist-state nil))
          (bar-vec (egaf-use-memo :bar-vec (list eff-bars) (lambda () (vconcat eff-bars))))
          (nbars (length bar-vec))
-         (intra-p (equal mode "intraday"))
+         (intra-p (egaf-market-ui--intraday-mode-p mode period))
          (m-ind (or main-ind 'ma))
          (s-inds (if intra-p
                      '(vol)

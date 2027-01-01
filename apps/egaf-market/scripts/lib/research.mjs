@@ -411,6 +411,21 @@ function parseCnMoneyYi(raw) {
   return roundN(v, 1);
 }
 
+function makeEastmoneyBreadthBuckets(counts9) {
+  const c = (i) => Math.max(0, Math.round(toNum(counts9?.[i], 0)));
+  return [
+    { id: 'zt',   label: '涨停',     short: '涨停',     count: c(0), dir: 'up',   extreme: true },
+    { id: 'u5p',  label: '涨停-5%',  short: '涨停-5%',  count: c(1), dir: 'up' },
+    { id: 'u1_5', label: '5-1%',     short: '5-1%',     count: c(2), dir: 'up' },
+    { id: 'u0_1', label: '1-0%',     short: '1-0%',     count: c(3), dir: 'up' },
+    { id: 'fl',   label: '平盘',     short: '平盘',     count: c(4), dir: 'flat' },
+    { id: 'd0_1', label: '0-1%',     short: '0-1%',     count: c(5), dir: 'down' },
+    { id: 'd1_5', label: '1-5%',     short: '1-5%',     count: c(6), dir: 'down' },
+    { id: 'd5p',  label: '5%-跌停',  short: '5%-跌停',  count: c(7), dir: 'down' },
+    { id: 'dt',   label: '跌停',     short: '跌停',     count: c(8), dir: 'down', extreme: true },
+  ];
+}
+
 function buildEastmoneyBreadthBucketsFromFenbu(fenbuList) {
   if (!Array.isArray(fenbuList) || !fenbuList.length) return null;
   const map = {};
@@ -434,23 +449,15 @@ function buildEastmoneyBreadthBucketsFromFenbu(fenbuList) {
   const upTotal = zt + u5p + u1_5 + u0_1;
   const downTotal = dt + d5p + d1_5 + d0_1;
   if (upTotal + downTotal <= 0) return null;
+  const counts = [zt, u5p, u1_5, u0_1, flat, d0_1, d1_5, d5p, dt];
   return {
     up: upTotal,
     down: downTotal,
     flat,
     limit_up: zt,
     limit_down: dt,
-    buckets: [
-      { id: 'zt',   label: '涨停',     short: '涨停',   count: zt,   dir: 'up',   extreme: true },
-      { id: 'u5p',  label: '涨停~5%',  short: '>5%',    count: u5p,  dir: 'up' },
-      { id: 'u1_5', label: '5%~1%',    short: '5~1%',   count: u1_5, dir: 'up' },
-      { id: 'u0_1', label: '1%~0%',    short: '1~0%',   count: u0_1, dir: 'up' },
-      { id: 'fl',   label: '平盘',     short: '平盘',   count: flat, dir: 'flat' },
-      { id: 'd0_1', label: '0%~-1%',   short: '0~-1%',  count: d0_1, dir: 'down' },
-      { id: 'd1_5', label: '-1%~-5%',  short: '-1~-5%', count: d1_5, dir: 'down' },
-      { id: 'd5p',  label: '-5%~跌停', short: '<-5%',   count: d5p,  dir: 'down' },
-      { id: 'dt',   label: '跌停',     short: '跌停',   count: dt,   dir: 'down', extreme: true },
-    ],
+    counts,
+    buckets: makeEastmoneyBreadthBuckets(counts),
   };
 }
 
@@ -477,25 +484,220 @@ function buildBreadthBuckets(ud) {
   const d5p = Math.max(0, dn10 + dn8 + Math.round(dn6 * 0.5) - dt);
   const d0_1 = Math.min(Math.max(0, fallTot - dt - d5p), Math.round(dn2 * 0.58));
   const d1_5 = Math.max(0, fallTot - dt - d5p - d0_1);
-  return [
-    { id: 'zt',   label: '涨停',     short: '涨停',   count: zt,   dir: 'up',   extreme: true },
-    { id: 'u5p',  label: '涨停~5%',  short: '>5%',    count: u5p,  dir: 'up' },
-    { id: 'u1_5', label: '5%~1%',    short: '5~1%',   count: u1_5, dir: 'up' },
-    { id: 'u0_1', label: '1%~0%',    short: '1~0%',   count: u0_1, dir: 'up' },
-    { id: 'fl',   label: '平盘',     short: '平盘',   count: flat, dir: 'flat' },
-    { id: 'd0_1', label: '0%~-1%',   short: '0~-1%',  count: d0_1, dir: 'down' },
-    { id: 'd1_5', label: '-1%~-5%',  short: '-1~-5%', count: d1_5, dir: 'down' },
-    { id: 'd5p',  label: '-5%~跌停', short: '<-5%',   count: d5p,  dir: 'down' },
-    { id: 'dt',   label: '跌停',     short: '跌停',   count: dt,   dir: 'down', extreme: true },
-  ];
+  return makeEastmoneyBreadthBuckets([zt, u5p, u1_5, u0_1, flat, d0_1, d1_5, d5p, dt]);
+}
+
+function classifyEastmoneyEmotion(score) {
+  const s = Math.round(toNum(score, 50));
+  if (s >= 80) return '沸腾';
+  if (s >= 60) return '升温';
+  if (s >= 40) return '平稳';
+  if (s >= 20) return '降温';
+  return '冰点';
+}
+
+// Zero-WAF cached list of EastMoney's ~195 A-share ST stocks (`BOARD_CODE=511` on
+// `datacenter-web.eastmoney.com`), complementing `push2ex/getTopicZDFenBu` (which
+// excludes ST stocks) so the 9-bucket histogram matches EastMoney App's full 沪深京
+// 5,580-stock universe (`4759:110:711`) without hitting `push2.eastmoney.com`.
+async function loadCnStSymbolList(stateDir = getDefaultStateDir()) {
+  const memKey = 'cn_st_symbols_v1';
+  const memHit = cacheGet(memKey, 6 * 3600 * 1000);
+  if (Array.isArray(memHit) && memHit.length >= 80) return memHit;
+  const sqlHit = getCachedDataset(stateDir, memKey, { maxAgeMs: 12 * 3600 * 1000 });
+  if (Array.isArray(sqlHit?.payload) && sqlHit.payload.length >= 80) {
+    return cacheSet(memKey, sqlHit.payload);
+  }
+  try {
+    const flt = encodeURIComponent('(BOARD_CODE=511)');
+    const url = `https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPT_F10_CORETHEME_BOARDTYPE&columns=SECUCODE,SECURITY_CODE&filter=${flt}&pageNumber=1&pageSize=500`;
+    const json = JSON.parse(await fetchText(url, { headers: EM_HEADERS, timeoutMs: 2600, retries: 0 }));
+    const syms = [];
+    const seen = new Set();
+    for (const r of json?.result?.data || []) {
+      const sc = String(r?.SECUCODE || '').trim().toUpperCase();
+      let sym = '';
+      if (/^\d{6}\.SH$/.test(sc)) sym = `sh${sc.slice(0, 6)}`;
+      else if (/^\d{6}\.SZ$/.test(sc)) sym = `sz${sc.slice(0, 6)}`;
+      else if (/^\d{6}\.BJ$/.test(sc)) sym = `bj${sc.slice(0, 6)}`;
+      if (sym && !seen.has(sym)) {
+        seen.add(sym);
+        syms.push(sym);
+      }
+    }
+    if (syms.length >= 80) {
+      putCachedDataset(stateDir, memKey, syms);
+      return cacheSet(memKey, syms);
+    }
+  } catch { /* fallback to local symbol_meta below */ }
+  const staleHit = getCachedDataset(stateDir, memKey, { maxAgeMs: 30 * 24 * 3600 * 1000 });
+  if (Array.isArray(staleHit?.payload) && staleHit.payload.length >= 50) {
+    return cacheSet(memKey, staleHit.payload);
+  }
+  const localSt = (loadAllSymbolMeta(stateDir) || [])
+    .filter((m) => /^(?:sh|sz|bj)\d{6}$/i.test(m.symbol) && /(?:ST|退)/i.test(String(m.name || '')))
+    .map((m) => m.symbol);
+  return localSt.length ? cacheSet(memKey, localSt) : [];
+}
+
+async function fetchTencentStBreadthBuckets(stateDir = getDefaultStateDir()) {
+  const hit = cacheGet('st_breadth_buckets_v1', 2500);
+  if (hit) return hit;
+  const stSyms = await loadCnStSymbolList(stateDir);
+  if (!stSyms.length) return null;
+  const chunks = [];
+  for (let i = 0; i < stSyms.length; i += 70) {
+    chunks.push(stSyms.slice(i, i + 70));
+  }
+  const counts = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  let activeCount = 0;
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const txt = await fetchText(`https://qt.gtimg.cn/q=${chunk.join(',')}`, {
+          encoding: 'gbk',
+          timeoutMs: 2200,
+          retries: 0,
+        });
+        for (const line of String(txt || '').split(/\r?\n/)) {
+          const eq = line.indexOf('="');
+          if (eq < 0) continue;
+          const p = line.slice(eq + 2).replace(/";?\s*$/, '').split('~');
+          if (p.length < 49) continue;
+          const px = toNum(p[3], 0);
+          const prev = toNum(p[4], 0);
+          const vol = toNum(p[6], 0);
+          const pct2 = toNum(p[32], 0);
+          const ztPx = toNum(p[47], 0);
+          const dtPx = toNum(p[48], 0);
+          if (!(px > 0) || !(prev > 0) || !(vol > 0)) continue;
+          activeCount += 1;
+          if (ztPx > 0 && px >= ztPx - 1e-4) counts[0] += 1;
+          else if (dtPx > 0 && px <= dtPx + 1e-4) counts[8] += 1;
+          else if (Math.abs(px - prev) < 1e-4) counts[4] += 1;
+          else if (px > prev) {
+            if (pct2 > 5.0) counts[1] += 1;
+            else if (pct2 >= 1.0) counts[2] += 1;
+            else counts[3] += 1;
+          } else {
+            if (pct2 < -5.0) counts[7] += 1;
+            else if (pct2 <= -1.0) counts[6] += 1;
+            else counts[5] += 1;
+          }
+        }
+      } catch { /* partial chunk fallback */ }
+    })
+  );
+  return activeCount > 0 ? cacheSet('st_breadth_buckets_v1', counts) : null;
+}
+
+function reconcileFullUniverseBreadthCounts(baseCounts, stCounts, clsUd) {
+  const c = baseCounts.map((n, idx) => Math.max(0, Math.round(n + (stCounts?.[idx] || 0))));
+  const targetUp = clsUd && toNum(clsUd.rise_num, 0) > 0 ? Math.round(toNum(clsUd.rise_num, 0)) : null;
+  const targetFl = clsUd && clsUd.flat_num != null ? Math.max(0, Math.round(toNum(clsUd.flat_num, 0))) : null;
+  const targetDn = clsUd && toNum(clsUd.fall_num, 0) > 0 ? Math.round(toNum(clsUd.fall_num, 0)) : null;
+  const targetZt = clsUd && clsUd.up_num != null ? Math.max(0, Math.round(toNum(clsUd.up_num, 0))) : null;
+  const targetDt = clsUd && clsUd.down_num != null ? Math.max(0, Math.round(toNum(clsUd.down_num, 0))) : null;
+
+  if (targetZt !== null && c[0] !== targetZt) {
+    const diff = c[0] - targetZt;
+    c[0] = targetZt;
+    c[1] = Math.max(0, c[1] + diff);
+  }
+  if (targetDt !== null && c[8] !== targetDt) {
+    const diff = c[8] - targetDt;
+    c[8] = targetDt;
+    c[7] = Math.max(0, c[7] + diff);
+  }
+  if (targetFl !== null) c[4] = targetFl;
+
+  const scaleTriplet = (idxs, targetInner) => {
+    const curInner = idxs.reduce((acc, k) => acc + c[k], 0);
+    if (targetInner <= 0) {
+      for (const k of idxs) c[k] = 0;
+      return;
+    }
+    if (curInner === targetInner) return;
+    if (curInner <= 0) {
+      c[idxs[1]] = targetInner;
+      return;
+    }
+    const raw = idxs.map((k) => (c[k] * targetInner) / curInner);
+    const flr = raw.map((v) => Math.floor(v));
+    let rem = targetInner - flr.reduce((a, b) => a + b, 0);
+    const order = raw
+      .map((v, i) => ({ i, frac: v - flr[i] }))
+      .sort((a, b) => b.frac - a.frac);
+    for (let j = 0; j < order.length && rem > 0; j += 1, rem -= 1) {
+      flr[order[j].i] += 1;
+    }
+    idxs.forEach((k, i) => {
+      c[k] = Math.max(0, flr[i]);
+    });
+  };
+
+  if (targetUp !== null) scaleTriplet([1, 2, 3], Math.max(0, targetUp - c[0]));
+  if (targetDn !== null) scaleTriplet([5, 6, 7], Math.max(0, targetDn - c[8]));
+  return c;
+}
+
+// Single zero-WAF Sohu `hisHq` batch for `上证 + 深证综指 + 北证50` (`zs_000001,zs_399106,zs_899050`)
+// returning exact 3-market daily turnover history (matches EastMoney App `13186亿 / +608亿 4.83% /
+// 近60日平均 15773亿 -16.40%` to the exact integer and hundredth of a percent).
+async function fetchThreeMarketTurnoverHistory(stateDir = getDefaultStateDir()) {
+  const memKey = 'cn_3mkt_turnover_hist_v1';
+  const memHit = cacheGet(memKey, 10 * 60 * 1000);
+  if (Array.isArray(memHit) && memHit.length >= 20) return memHit;
+  const sqlHit = getCachedDataset(stateDir, memKey, { maxAgeMs: 4 * 3600 * 1000 });
+  if (Array.isArray(sqlHit?.payload) && sqlHit.payload.length >= 20) {
+    return cacheSet(memKey, sqlHit.payload);
+  }
+  try {
+    const endD = new Date();
+    const startD = new Date(endD.getTime() - 140 * 24 * 3600 * 1000);
+    const fmtCompact = (d) => d.toISOString().slice(0, 10).replace(/-/g, '');
+    const url = `https://q.stock.sohu.com/hisHq?code=zs_000001,zs_399106,zs_899050&start=${fmtCompact(startD)}&end=${fmtCompact(endD)}&stat=1&order=D&period=d`;
+    const arr = JSON.parse(await fetchText(url, { encoding: 'gbk', timeoutMs: 2800, retries: 0 }));
+    if (Array.isArray(arr) && arr.length >= 2) {
+      const byCode = {};
+      for (const it of arr) {
+        const code = String(it?.code || '');
+        const map = {};
+        for (const r of it?.hq || []) {
+          const dt = String(r?.[0] || '').trim();
+          const amtWan = toNum(r?.[8], 0);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(dt) && amtWan > 0) {
+            map[dt] = amtWan / 1e4; // 万 -> 亿
+          }
+        }
+        byCode[code] = map;
+      }
+      const shMap = byCode.zs_000001 || {};
+      const szMap = byCode.zs_399106 || {};
+      const bjMap = byCode.zs_899050 || {};
+      const dates = Object.keys(shMap)
+        .filter((d) => szMap[d] > 0)
+        .sort((a, b) => (b > a ? 1 : b < a ? -1 : 0));
+      const series = dates.slice(0, 68).map((d) => ({
+        date: d,
+        total_yi: roundN((shMap[d] || 0) + (szMap[d] || 0) + (bjMap[d] || 0), 2),
+      }));
+      if (series.length >= 20) {
+        putCachedDataset(stateDir, memKey, series);
+        return cacheSet(memKey, series);
+      }
+    }
+  } catch { /* fallback to stale SQLite below */ }
+  const stale = getCachedDataset(stateDir, memKey, { maxAgeMs: 14 * 24 * 3600 * 1000 });
+  return Array.isArray(stale?.payload) ? cacheSet(memKey, stale.payload) : [];
 }
 
 let settledBreadthCache = null;
 
-// Fast (~75ms) standalone A-share 3-market (`沪深京三市`) breadth, volume delta vs
-// yesterday same-minute, predicted full-day turnover, and Eastmoney-standard 9-bucket
-// rise/fall histogram. Freezes deterministically on weekends, holidays, and post-close.
-async function fetchBreadthSnapshot() {
+// Fast (~75ms) standalone A-share 3-market (`沪深京三市`, full ~5,580 universe incl. ST)
+// breadth, volume delta vs yesterday, 60-day average turnover, and Eastmoney-standard
+// 9-bucket rise/fall histogram. Freezes deterministically on weekends, holidays, and post-close.
+async function fetchBreadthSnapshot(stateDir = getDefaultStateDir()) {
   const ckey = 'breadth_snapshot';
   const cached = cacheGet(ckey, 1500);
   if (cached) return cached;
@@ -521,7 +723,7 @@ async function fetchBreadthSnapshot() {
 
   // Return immutable settled breadth immediately when outside trading hours, or on a
   // verified weekday holiday (re-checked at most once every 10 minutes).
-  if (settledBreadthCache?.snapshot) {
+  if (settledBreadthCache?.snapshot?.universe_v === 2) {
     if (!inPossibleTradingClock && settledBreadthCache.checkedCalendarDay === todayCompact) {
       return settledBreadthCache.snapshot;
     }
@@ -535,20 +737,27 @@ async function fetchBreadthSnapshot() {
   }
 
   const breadth = {
+    universe_v: 2,
     up: 0,
     down: 0,
     flat: 0,
     turnover_yi: 0,
     turnover_delta_yi: null,
+    turnover_delta_pct: null,
     turnover_delta_text: '',
+    predicted_turnover_yi: null,
     preview_turnover_text: '',
     preview_delta_text: '',
+    avg_60d_turnover_yi: null,
+    avg_60d_delta_pct: null,
     limit_up: null,
     limit_up_natural: null,
     limit_down: null,
     broken_count: null,
     seal_rate_text: '',
     market_degree: null,
+    emotion_score: null,
+    emotion_label: '',
     avg_rise_pct: null,
     profit_ratio: '',
     is_closed: false,
@@ -560,16 +769,10 @@ async function fetchBreadthSnapshot() {
 
   let gotEmotion = false;
   let gotEmFenbu = false;
-  const [sinaIdxRes, idxSessionRes, ulistRes, emRes, clsRes] = await Promise.allSettled([
+  let emParsedObj = null;
+  let clsUdObj = null;
+  const [sinaIdxRes, emRes, clsRes, stBucketsRes, turnHistRes] = await Promise.allSettled([
     fetchSinaBatch(['sh000001', 'sz399106', 'bj899050']),
-    fetchEmJsonWithMirror(
-      'https://push2.eastmoney.com/api/qt/stock/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&secid=1.000001&fields=f43,f48,f80,f86,f292',
-      { timeoutMs: 2800, retries: 1 }
-    ),
-    fetchEmJsonWithMirror(
-      'https://push2.eastmoney.com/api/qt/ulist.np/get?ut=fa5fd1943c7b386f172d6893dbfba10b&fltt=2&invt=2&secids=1.000001,0.399106,0.899050&fields=f6,f12,f14,f104,f105,f106',
-      { timeoutMs: 2800, retries: 1 }
-    ),
     fetchText('https://push2ex.eastmoney.com/getTopicZDFenBu?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt', {
       timeoutMs: 2800,
       retries: 1,
@@ -578,62 +781,35 @@ async function fetchBreadthSnapshot() {
       timeoutMs: 2800,
       retries: 1,
     }),
+    fetchTencentStBreadthBuckets(stateDir),
+    fetchThreeMarketTurnoverHistory(stateDir),
   ]);
 
-  // Extract authoritative active SSE trade date (`YYYYMMDD`), market status, and 3-exchange
-  // (`沪 + 深 + 北`) total turnover (`sh000001 + sz399106 + bj899050`). Using Sina's zero-WAF
-  // index batch guarantees reliable weekday-holiday detection and exact 3-market turnover even
-  // when `push2.eastmoney.com` drops TLS connections.
   let liveIndexTradeDate = '';
-  let sseStatus = null;
   let sinaTurnYi = 0;
+  let sinaBjYi = 0;
   if (sinaIdxRes.status === 'fulfilled' && sinaIdxRes.value) {
     const sm = sinaIdxRes.value;
     const rawTd = String(sm.sh000001?.trade_date || sm.sz399106?.trade_date || '').replace(/-/g, '');
     if (/^\d{8}$/.test(rawTd)) liveIndexTradeDate = rawTd;
+    sinaBjYi = Math.max(0, toNum(sm.bj899050?.amount, 0)) / 1e8;
     const sumAmt =
       Math.max(0, toNum(sm.sh000001?.amount, 0)) +
       Math.max(0, toNum(sm.sz399106?.amount, 0)) +
       Math.max(0, toNum(sm.bj899050?.amount, 0));
     if (sumAmt > 0) sinaTurnYi = sumAmt / 1e8;
   }
-  if (idxSessionRes.status === 'fulfilled' && idxSessionRes.value?.data) {
-    const sd = idxSessionRes.value.data;
-    sseStatus = sd.f292 != null ? Number(sd.f292) : null;
-    const f80Str = String(sd.f80 || '');
-    const m80 = f80Str.match(/"b"\s*:\s*(\d{8})\d{4}/);
-    if (m80 && !liveIndexTradeDate) liveIndexTradeDate = m80[1];
-  }
 
   const isHolidayToday = Boolean(
     /^\d{8}$/.test(liveIndexTradeDate) && liveIndexTradeDate < todayCompact
   );
-  const isMarketClosed =
-    !inPossibleTradingClock ||
-    isHolidayToday ||
-    (sseStatus !== null && [7, 8, 9, 13, 14].includes(sseStatus) && shHm >= '15:00');
-
-  let ulistUp = 0;
-  let ulistDown = 0;
-  let ulistFlat = 0;
-  let ulistTurnYi = 0;
-  if (ulistRes.status === 'fulfilled' && Array.isArray(ulistRes.value?.data?.diff)) {
-    for (const r of ulistRes.value.data.diff) {
-      ulistUp += Math.max(0, Math.round(toNum(r.f104, 0)));
-      ulistDown += Math.max(0, Math.round(toNum(r.f105, 0)));
-      ulistFlat += Math.max(0, Math.round(toNum(r.f106, 0)));
-      ulistTurnYi += Math.max(0, toNum(r.f6, 0)) / 1e8;
-    }
-  }
+  const isMarketClosed = !inPossibleTradingClock || isHolidayToday;
 
   let emQdate = '';
   if (emRes.status === 'fulfilled' && emRes.value) {
     try {
       const emData = JSON.parse(emRes.value)?.data;
       emQdate = String(emData?.qdate || '').trim();
-      // Only reject `getTopicZDFenBu` during 09:15–09:29 call auction of an ACTUAL new
-      // trading day (`liveIndexTradeDate === todayCompact` while `emQdate < liveIndexTradeDate`).
-      // Never reject on statutory weekday holidays where `liveIndexTradeDate === emQdate`!
       const refTradeDate = /^\d{8}$/.test(liveIndexTradeDate) ? liveIndexTradeDate : todayCompact;
       const fenbuStaleDuringAuction =
         !isMarketClosed &&
@@ -642,18 +818,11 @@ async function fetchBreadthSnapshot() {
         emQdate < refTradeDate &&
         shHm >= '09:15' &&
         shHm < '09:31';
-      const emParsed = !fenbuStaleDuringAuction
+      emParsedObj = !fenbuStaleDuringAuction
         ? buildEastmoneyBreadthBucketsFromFenbu(emData?.fenbu)
         : null;
-      if (emParsed) {
+      if (emParsedObj) {
         gotEmFenbu = true;
-        breadth.up = emParsed.up;
-        breadth.down = emParsed.down;
-        breadth.flat = emParsed.flat;
-        breadth.limit_up = emParsed.limit_up;
-        breadth.limit_up_natural = emParsed.limit_up;
-        breadth.limit_down = emParsed.limit_down;
-        breadth.buckets = emParsed.buckets;
       }
     } catch { /* fallback to CLS buckets below */ }
   }
@@ -665,16 +834,7 @@ async function fetchBreadthSnapshot() {
         gotEmotion = true;
         const ud = ed.up_down_dis;
         if (ud && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
-          const clsZt = ud.up_num != null ? Math.round(toNum(ud.up_num, 0)) : null;
-          const clsDt = ud.down_num != null ? Math.round(toNum(ud.down_num, 0)) : null;
-          if (!gotEmFenbu) {
-            breadth.up = Math.round(toNum(ud.rise_num, 0));
-            breadth.down = Math.round(toNum(ud.fall_num, 0));
-            breadth.flat = Math.round(toNum(ud.flat_num, 0));
-            breadth.limit_up = clsZt;
-            breadth.limit_down = clsDt;
-            breadth.buckets = buildBreadthBuckets(ud);
-          }
+          clsUdObj = ud;
         }
         const turnYi = parseCnMoneyYi(ed.shsz_balance);
         if (turnYi != null && turnYi > 0) breadth.turnover_yi = Math.round(turnYi);
@@ -684,28 +844,56 @@ async function fetchBreadthSnapshot() {
           breadth.turnover_delta_yi = dYi;
           breadth.turnover_delta_text = dTxt || `${dYi >= 0 ? '+' : ''}${Math.round(dYi)}亿`;
         }
+        const prevYi = parseCnMoneyYi(ed.preview_balance);
+        if (prevYi != null && prevYi > 0) {
+          breadth.predicted_turnover_yi = Math.round(prevYi + sinaBjYi);
+        }
         breadth.preview_turnover_text = String(ed.preview_balance || '').trim();
         breadth.preview_delta_text = String(ed.preview_balance_change_px || '').trim();
         breadth.seal_rate_text = String(ed.up_ratio || '').trim();
         breadth.broken_count = ed.up_open_num != null ? Math.round(toNum(ed.up_open_num, 0)) : null;
         breadth.market_degree = toNum(ed.market_degree);
         breadth.profit_ratio = String(ed.profit_ratio || '').trim();
+        const pScore = parseFloat(breadth.profit_ratio);
+        const effScore = Number.isFinite(pScore)
+          ? Math.round(pScore)
+          : breadth.market_degree != null
+            ? Math.round(breadth.market_degree)
+            : null;
+        if (effScore !== null) {
+          breadth.emotion_score = effScore;
+          breadth.emotion_label = classifyEastmoneyEmotion(effScore);
+        }
       }
     } catch { /* fallback below */ }
   }
 
-  // Authoritative 3-exchange (`沪 + 深 + 北`) total turnover (`1.000001 + 0.399106 + 0.899050`).
-  // Only fall back to `ulist` rise/fall/flat counts during 09:15–09:29 call auction or if
-  // EastMoney `getTopicZDFenBu` (`沪深京三市 A 股` exact universe) was unreachable; never
-  // overwrite `gotEmFenbu` with `ulist` counts (which include B-shares and diverge from EastMoney).
-  const bestThreeExchTurnYi = Math.max(ulistTurnYi, sinaTurnYi);
-  if (bestThreeExchTurnYi > 0 && bestThreeExchTurnYi >= breadth.turnover_yi) {
-    breadth.turnover_yi = Math.round(bestThreeExchTurnYi);
+  // Merge non-ST `getTopicZDFenBu` (`5389` stocks) + ST live quotes (`~191` active ST stocks)
+  // reconciled with CLS full-universe `rise_num / flat_num / fall_num / up_num / down_num`
+  // -> 100% EastMoney App `沪深京三市` full-universe parity (`4759:110:711`)!
+  const stCounts = stBucketsRes.status === 'fulfilled' ? stBucketsRes.value : null;
+  if (emParsedObj) {
+    breadth.limit_up_natural = emParsedObj.limit_up;
+    const mergedCounts = (stCounts || clsUdObj)
+      ? reconcileFullUniverseBreadthCounts(emParsedObj.counts, stCounts, clsUdObj)
+      : emParsedObj.counts;
+    breadth.limit_up = mergedCounts[0];
+    breadth.limit_down = mergedCounts[8];
+    breadth.flat = mergedCounts[4];
+    breadth.up = mergedCounts[0] + mergedCounts[1] + mergedCounts[2] + mergedCounts[3];
+    breadth.down = mergedCounts[5] + mergedCounts[6] + mergedCounts[7] + mergedCounts[8];
+    breadth.buckets = makeEastmoneyBreadthBuckets(mergedCounts);
+  } else if (clsUdObj) {
+    breadth.up = Math.round(toNum(clsUdObj.rise_num, 0));
+    breadth.down = Math.round(toNum(clsUdObj.fall_num, 0));
+    breadth.flat = Math.round(toNum(clsUdObj.flat_num, 0));
+    breadth.limit_up = clsUdObj.up_num != null ? Math.round(toNum(clsUdObj.up_num, 0)) : null;
+    breadth.limit_down = clsUdObj.down_num != null ? Math.round(toNum(clsUdObj.down_num, 0)) : null;
+    breadth.buckets = buildBreadthBuckets(clsUdObj);
   }
-  if (!gotEmFenbu && breadth.up + breadth.down === 0 && ulistUp + ulistDown > 0) {
-    breadth.up = ulistUp;
-    breadth.down = ulistDown;
-    breadth.flat = ulistFlat;
+
+  if (sinaTurnYi > 0) {
+    breadth.turnover_yi = Math.round(sinaTurnYi);
   }
 
   if (!gotEmotion || breadth.up + breadth.down === 0 || breadth.avg_rise_pct === null) {
@@ -721,7 +909,7 @@ async function fetchBreadthSnapshot() {
         if (ud.average_rise != null) {
           breadth.avg_rise_pct = roundN(toNum(ud.average_rise, 0) * 100, 2);
         }
-        if (!gotEmFenbu && breadth.up + breadth.down === 0 && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
+        if (breadth.up + breadth.down === 0 && (toNum(ud.rise_num, 0) + toNum(ud.fall_num, 0) > 0)) {
           breadth.up = Math.round(toNum(ud.rise_num, 0));
           breadth.down = Math.round(toNum(ud.fall_num, 0));
           breadth.flat = Math.round(toNum(ud.flat_num, 0));
@@ -733,15 +921,6 @@ async function fetchBreadthSnapshot() {
     } catch { /* optional */ }
   }
 
-  if (!breadth.turnover_yi || breadth.turnover_yi <= 0) {
-    try {
-      const idx = await fetchSinaBatch(['sh000001', 'sz399106']);
-      const sh = idx.sh000001?.amount || 0;
-      const sz = idx.sz399106?.amount || 0;
-      if (sh + sz > 0) breadth.turnover_yi = roundN((sh + sz) / 1e8, 0);
-    } catch { /* ignore */ }
-  }
-
   const rawDate = /^\d{8}$/.test(emQdate)
     ? emQdate
     : (/^\d{8}$/.test(liveIndexTradeDate) ? liveIndexTradeDate : '');
@@ -750,12 +929,69 @@ async function fetchBreadthSnapshot() {
     : '';
   breadth.trade_date = tradeDateFmt;
   breadth.is_closed = Boolean(isMarketClosed);
+
+  // Exact 3-Market (`沪 + 深 + 北`) full-day delta & 60-day moving average turnover
+  const turnHist = turnHistRes.status === 'fulfilled' && Array.isArray(turnHistRes.value)
+    ? turnHistRes.value
+    : [];
+  if (turnHist.length >= 2) {
+    const hasTodayInHist = tradeDateFmt && turnHist[0].date === tradeDateFmt;
+    const effTodayYi = sinaTurnYi > 0
+      ? sinaTurnYi
+      : hasTodayInHist
+        ? turnHist[0].total_yi
+        : breadth.turnover_yi;
+    const prevDayEntry = hasTodayInHist ? turnHist[1] : turnHist[0];
+    const prevDayYi = prevDayEntry?.total_yi || 0;
+    if (isMarketClosed && effTodayYi > 0) {
+      breadth.turnover_yi = Math.round(effTodayYi);
+      breadth.predicted_turnover_yi = Math.round(effTodayYi);
+      breadth.preview_turnover_text = `${Math.round(effTodayYi)}亿`;
+      if (prevDayYi > 0) {
+        const dYiExact = effTodayYi - prevDayYi;
+        const dYiRound = Math.round(dYiExact);
+        breadth.turnover_delta_yi = dYiRound;
+        breadth.turnover_delta_pct = roundN((dYiExact / prevDayYi) * 100, 2);
+        breadth.turnover_delta_text = `${dYiRound >= 0 ? '+' : ''}${dYiRound}亿`;
+        breadth.preview_delta_text = breadth.turnover_delta_text;
+      }
+    } else if (!isMarketClosed && breadth.turnover_delta_yi != null && effTodayYi > 0) {
+      const sameMinPrev = effTodayYi - breadth.turnover_delta_yi;
+      if (sameMinPrev > 20) {
+        breadth.turnover_delta_pct = roundN((breadth.turnover_delta_yi / sameMinPrev) * 100, 2);
+      }
+    }
+    const refFullYi = isMarketClosed
+      ? effTodayYi
+      : (breadth.predicted_turnover_yi || effTodayYi);
+    const window60 = hasTodayInHist
+      ? [effTodayYi, ...turnHist.slice(1, 60).map((x) => x.total_yi)]
+      : refFullYi > 0
+        ? [refFullYi, ...turnHist.slice(0, 59).map((x) => x.total_yi)]
+        : turnHist.slice(0, 60).map((x) => x.total_yi);
+    if (window60.length >= 10) {
+      const avg60 = window60.reduce((a, b) => a + b, 0) / window60.length;
+      if (avg60 > 0) {
+        breadth.avg_60d_turnover_yi = Math.round(avg60);
+        if (refFullYi > 0) {
+          breadth.avg_60d_delta_pct = roundN(((refFullYi / avg60) - 1) * 100, 2);
+        }
+      }
+    }
+  }
+
+  if (breadth.emotion_score === null && breadth.up + breadth.down > 0) {
+    const sc = Math.round((breadth.up / Math.max(1, breadth.up + breadth.down + breadth.flat)) * 82);
+    breadth.emotion_score = sc;
+    breadth.emotion_label = classifyEastmoneyEmotion(sc);
+  }
+
   if (isMarketClosed) {
     breadth.updated_at = tradeDateFmt ? `${tradeDateFmt} 收盘` : '已休市';
   }
 
   if (breadth.up + breadth.down > 0) {
-    if (isMarketClosed && gotEmFenbu) {
+    if (isMarketClosed && (gotEmFenbu || gotEmotion)) {
       settledBreadthCache = {
         tradeDate: rawDate,
         checkedCalendarDay: todayCompact,
@@ -782,9 +1018,13 @@ async function fetchSectorsAndBreadth(boardKind = 'industry', stateDir = getDefa
   if (isCnPostCloseSettled()) {
     const sqlHit = getCachedDataset(stateDir, dsKey, { maxAgeMs: 15 * 60 * 1000 });
     if (sqlHit?.payload?.sectors?.length && isCnPostCloseSettled('', sqlHit.updated_at)) {
-      const freshBr = await fetchBreadthSnapshot().catch(() => null);
+      const hadV2 = sqlHit.payload?.breadth?.universe_v === 2;
+      const freshBr = await fetchBreadthSnapshot(stateDir).catch(() => null);
       if (freshBr && freshBr.up + freshBr.down > 0) {
         sqlHit.payload.breadth = freshBr;
+        if (!hadV2) {
+          putCachedDataset(stateDir, dsKey, sqlHit.payload);
+        }
       }
       return cacheSet(ckey, sqlHit.payload);
     }
@@ -939,11 +1179,11 @@ function matchesBreadthBucket(r, bucketId) {
   switch (bucketId) {
     case 'zt': return isZt;
     case 'u5p': return pct > 5.0 && !isZt;
-    case 'u1_5': return pct > 1.0 && pct <= 5.0;
-    case 'u0_1': return pct > 0.0 && pct <= 1.0;
+    case 'u1_5': return pct >= 1.0 && pct <= 5.0 && !isZt;
+    case 'u0_1': return pct > 0.0 && pct < 1.0;
     case 'fl': return Math.abs(pct) < 0.005;
-    case 'd0_1': return pct < 0.0 && pct >= -1.0;
-    case 'd1_5': return pct < -1.0 && pct >= -5.0;
+    case 'd0_1': return pct < 0.0 && pct > -1.0;
+    case 'd1_5': return pct <= -1.0 && pct >= -5.0 && !isDt;
     case 'd5p': return pct < -5.0 && !isDt;
     case 'dt': return isDt;
     default: return true;

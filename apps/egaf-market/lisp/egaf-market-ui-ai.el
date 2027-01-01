@@ -343,17 +343,47 @@
 
 ;;;; Companion AI Research Panel (`egaf-defcomponent' Isolated from 60Hz Chart)
 
-(egaf-defcomponent egaf-market-ai-panel (&key in-drawer)
+(egaf-defcomponent egaf-market-ai-panel (&key in-drawer symbol)
   "Data-grounded streaming AI Research Copilot panel."
   (let* ((app (egaf-use-app))
          (st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
-         (sym (or (egaf-get app :selected-symbol) "sh601899"))
-         (q (or (egaf-get app :live-quote)
-                (plist-get (egaf-untracked (egaf-get app :kline)) :quote)))
-         (sym-name (or (and (equal (plist-get q :symbol) sym) (plist-get q :name))
+         (sym (or symbol (egaf-get app :selected-symbol) "sh601899"))
+         (lq (egaf-get app :live-quote))
+         (kl (egaf-get app :kline))
+         (kl-q (and (equal (plist-get kl :symbol) sym) (plist-get kl :quote)))
+         (wl-q (cl-find sym
+                        (append (egaf-get app :watchlist)
+                                (egaf-get app :benchmarks)
+                                (egaf-get app :pinned-quotes))
+                        :test #'equal
+                        :key (lambda (r) (plist-get r :symbol))))
+         (q (or (and (equal (plist-get lq :symbol) sym) lq)
+                kl-q
+                wl-q))
+         (br-raw (egaf-get app :stock-brief))
+         (br (and (equal (plist-get br-raw :symbol) sym) br-raw))
+         (sym-name (or (plist-get q :name)
+                       (and (equal (plist-get kl :symbol) sym) (plist-get kl :name))
+                       (plist-get br :name)
+                       (egaf-market-api-lookup-symbol-name sym)
                        sym))
-         (cur-px (and (equal (plist-get q :symbol) sym) (plist-get q :last)))
+         (cur-px (plist-get q :last))
+         (cur-pct (plist-get q :change_pct))
+         (cur-dec (plist-get q :decimals))
+         (cur-ind (let ((raw-ind (or (plist-get (car (plist-get br :industry_boards)) :name)
+                                     (plist-get q :industry)
+                                     "")))
+                    (and (stringp raw-ind)
+                         (not (string-empty-p raw-ind))
+                         (not (member raw-ind '("—" "-" "CN" "HK" "US" "ETF")))
+                         raw-ind)))
+         (cur-turn (or (plist-get q :turnover_pct) (plist-get br :turnover_pct)))
+         (cur-pe (or (plist-get q :pe_dyn) (plist-get q :pe_ttm) (plist-get q :pe)))
+         (cur-mcap (or (plist-get q :mcap_yi)
+                       (and (numberp (plist-get q :total_cap))
+                            (> (plist-get q :total_cap) 0)
+                            (/ (float (plist-get q :total_cap)) 1e8))))
          (scope (or (egaf-get app :ai-scope) "stock"))
          (ai-mode (or (egaf-get app :ai-mode) "standard"))
          (streaming (egaf-get app :ai-streaming nil))
@@ -456,9 +486,48 @@
                             (egaf-update app :ai-wide #'not)
                             (egaf-market-api-save-settings-async app))))))))
 
+      ;; 1b. Live Target Stock Telemetry Strip (updates in 0ms on every stock switch!)
+      (when (equal scope "stock")
+        (let ((dcol (egaf-market-ui--delta-color app st cur-pct)))
+          (egaf-vstack :id (if in-drawer 'mkt-ai-dsym-strip 'mkt-ai-sym-strip)
+                       :width 'fill :padding '(6 10) :gap 2.5
+                       :bg (egaf-style-get st :surface)
+                       :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
+            (egaf-hstack :width 'fill :justify 'between :align 'baseline :gap 6.0
+              (egaf-hstack :gap 5.0 :align 'baseline :flex 1.0 :overflow 'hidden
+                (egaf-text sym-name
+                           :id (if in-drawer 'mkt-ai-dsym-name 'mkt-ai-sym-name)
+                           :size 12.2 :weight 'bold
+                           :color (egaf-style-get st :text) :ellipsis t)
+                (egaf-text (egaf-market-ui--short-code sym)
+                           :size 10.0 :font nfont
+                           :color (egaf-style-get st :text-muted) :flex-shrink 0.0))
+              (when (numberp cur-px)
+                (egaf-hstack :gap 5.0 :align 'baseline :flex-shrink 0.0
+                  (egaf-text (egaf-market-ui--fmt-price cur-px cur-dec)
+                             :size 12.0 :font nfont :weight 'bold :color dcol)
+                  (when (numberp cur-pct)
+                    (egaf-text (egaf-market-ui--fmt-pct cur-pct)
+                               :size 10.8 :font nfont :weight 'bold :color dcol)))))
+            (let ((meta-parts
+                   (delq nil
+                         (list cur-ind
+                               (when (and (numberp cur-turn) (> cur-turn 0))
+                                 (format "换手 %.2f%%" cur-turn))
+                               (when (and (numberp cur-pe) (> cur-pe 0))
+                                 (format "PE %.1f" cur-pe))
+                               (when (and (numberp cur-mcap) (> cur-mcap 0))
+                                 (if (>= cur-mcap 10000.0)
+                                     (format "市值 %.2f万亿" (/ cur-mcap 10000.0))
+                                   (format "市值 %d亿" (round cur-mcap))))))))
+              (when meta-parts
+                (egaf-text (mapconcat #'identity meta-parts " · ")
+                           :size 9.8 :font nfont
+                           :color (egaf-style-get st :text-muted) :ellipsis t))))))
+
       ;; 2. Scrollable Research Report Body
       (egaf-scroll
-       :key (if in-drawer 'ai-dscroll 'ai-scroll)
+       :key (format "%s-%s-%s" (if in-drawer "ai-dscroll" "ai-scroll") scope sym)
        :id (if in-drawer 'mkt-ai-dscroll 'mkt-ai-scroll)
        :scroll-id (if in-drawer 'mkt-ai-dscroll 'mkt-ai-scroll)
        :width 'fill :flex 1.0 :padding '(8 10) :show-scrollbar t
@@ -470,7 +539,10 @@
                             :bg (egaf-style-get st :bg-subtle)
                             :border (list 1.0 (egaf-style-get st :border))
                  (egaf-text "尚未检测到当前渠道的 API Key"
-                            :size 11.0 :weight 'bold :color (egaf-style-get st :warning))
+                            :size 11.0 :weight 'bold
+                            :color (egaf-color-legible (egaf-style-get st :warning)
+                                                       (egaf-style-get st :bg-subtle)
+                                                       4.5))
                  (egaf-text "支持一键填入 0600 权限本地密钥、读取环境变量，或在设置页切换为本地 DGX / Ollama 免密直连。"
                             :size 10.5 :color (egaf-style-get st :text-muted) :wrap t)
                  (egaf-hstack :gap 6.0 :align 'center
@@ -860,10 +932,11 @@
 (defun egaf-market-ui-render-ai-settings-section (app st &optional vw)
   "Render `AI 投研引擎与模型配置' inside `设置' Preferences tab."
   (let* ((eff-vw (float (or vw (car (egaf-use-viewport)) 1280.0)))
-         (ctrl-max-w (if (< eff-vw 560.0)
-                         (max 220.0 (- eff-vw 60.0))
+         (stack-ai-p (< eff-vw 860.0))
+         (ctrl-max-w (if stack-ai-p
+                         (max 220.0 (- eff-vw 64.0))
                        (min 480.0 (max 250.0 (* eff-vw 0.52)))))
-         (in-wide-w (min 310.0 (- ctrl-max-w 8.0)))
+         (in-wide-w (min 340.0 (- ctrl-max-w 8.0)))
          (in-pair-w (min 156.0 (max 112.0 (* 0.36 ctrl-max-w))))
          (nfont (egaf-market-ui--num-font st))
          (cur-prov (or (egaf-get app :ai-provider) "deepseek"))
@@ -898,7 +971,7 @@
      (egaf-ui-settings-row
       "模型服务商预设"
       (egaf-hstack :max-width ctrl-max-w :gap 6.0 :row-gap 5.0
-                   :justify (if (< eff-vw 560.0) 'start 'end)
+                   :justify (if stack-ai-p 'start 'end)
                    :align 'center :wrap t
         (mapcar
          (lambda (ent)
@@ -920,9 +993,9 @@
      (egaf-ui-settings-row
       "API 密钥与连通自检"
       (egaf-vstack :max-width ctrl-max-w :gap 6.0
-                   :align (if (< eff-vw 560.0) 'start 'end)
+                   :align (if stack-ai-p 'start 'end)
         (egaf-hstack :max-width ctrl-max-w :gap 6.0 :row-gap 5.0
-                     :justify (if (< eff-vw 560.0) 'start 'end)
+                     :justify (if stack-ai-p 'start 'end)
                      :align 'center :wrap t
           (egaf-text status-txt :size 10.5 :font nfont :weight 'medium :color status-col)
           (egaf-ui-button
@@ -965,7 +1038,7 @@
      (egaf-ui-settings-row
       "快筛与深研模型分工"
       (egaf-hstack :max-width ctrl-max-w :gap 8.0 :row-gap 5.0
-                   :justify (if (< eff-vw 560.0) 'start 'end)
+                   :justify (if stack-ai-p 'start 'end)
                    :align 'center :wrap t
         (egaf-hstack :gap 5.0 :align 'center
           (egaf-text "快筛/选股" :size 10.0 :color (egaf-style-get st :text-subtle))
@@ -988,9 +1061,9 @@
      (egaf-ui-settings-row
       "默认投研分析视角"
       (egaf-vstack :max-width ctrl-max-w :gap 6.0
-                   :align (if (< eff-vw 560.0) 'start 'end)
+                   :align (if stack-ai-p 'start 'end)
         (egaf-hstack :max-width ctrl-max-w :gap 6.0 :row-gap 5.0
-                     :justify (if (< eff-vw 560.0) 'start 'end)
+                     :justify (if stack-ai-p 'start 'end)
                      :align 'center :wrap t
           (mapcar
            (lambda (pair)
@@ -1017,9 +1090,9 @@
      (egaf-ui-settings-row
       "单笔风控预算与本地隐私边界"
       (egaf-vstack :max-width ctrl-max-w :gap 6.0
-                   :align (if (< eff-vw 560.0) 'start 'end)
+                   :align (if stack-ai-p 'start 'end)
         (egaf-hstack :max-width ctrl-max-w :gap 5.0 :row-gap 5.0
-                     :justify (if (< eff-vw 560.0) 'start 'end)
+                     :justify (if stack-ai-p 'start 'end)
                      :align 'center :wrap t
           (egaf-text "单笔止损预算" :size 10.0 :color (egaf-style-get st :text-subtle))
           (mapcar
@@ -1038,7 +1111,7 @@
              (1.0 . "1.0% 标准")
              (2.0 . "2.0% 进取"))))
         (egaf-hstack :max-width ctrl-max-w :gap 6.0 :row-gap 5.0
-                     :justify (if (< eff-vw 560.0) 'start 'end)
+                     :justify (if stack-ai-p 'start 'end)
                      :align 'center :wrap t
           (egaf-market-ui--chip
            "附带盘面随手记"
