@@ -432,22 +432,60 @@ egfx_macos_point_over_active_clip (NSView *emacs_view, NSPoint loc_in_win)
 }
 
 /* Dismiss any active or pending native AppKit tooltip timer/panel without
-   mutating `_toolTipsByView' or any view's `trackingAreas'.
-   INVARIANT: L0 container hosts must NEVER call `removeTrackingArea:' or
-   `addTrackingArea:' on foreign child views — AppKit `NSToolTipManager' stores
-   unretained `NSToolTip *' pointers (`options & 0x1000') inside its private
-   `NSTrackingArea's, and `WKWebView' tracks a single `m_primaryTrackingArea'. */
-static void
-egfx_macos_abort_native_tooltips (void)
+   mutating `_toolTipsByView' or any view's live `trackingAreas'.
+   INVARIANT: L0 container hosts must NEVER detach and re-add foreign child
+   views' `trackingAreas' — AppKit `NSToolTipManager' stores unretained
+   `NSToolTip *' pointers (`options & 0x1000') inside its private
+   `NSTrackingArea's, and `WKWebView' tracks a single `m_primaryTrackingArea'.
+   Only purge `NSToolTipManager'-owned `NSTrackingArea's when `NSToolTipManager'
+   itself reports `-[NSToolTipManager viewHasToolTips:] == NO'. */
+static id
+egfx_macos_shared_tooltip_manager (void)
 {
 	Class mgr_cls = NSClassFromString(@"NSToolTipManager");
 	SEL shared_sel = NSSelectorFromString(@"sharedToolTipManager");
 	if (!mgr_cls || ![mgr_cls respondsToSelector:shared_sel])
-		return;
-	id mgr = ((id (*)(id, SEL)) objc_msgSend)(mgr_cls, shared_sel);
+		return nil;
+	return ((id (*)(id, SEL)) objc_msgSend)(mgr_cls, shared_sel);
+}
+
+static void
+egfx_macos_abort_native_tooltips (void)
+{
+	id mgr = egfx_macos_shared_tooltip_manager();
 	SEL abort_sel = NSSelectorFromString(@"abortToolTip");
 	if (mgr && [mgr respondsToSelector:abort_sel])
 		((void (*)(id, SEL)) objc_msgSend)(mgr, abort_sel);
+}
+
+static void
+egfx_macos_purge_orphaned_tooltip_areas (NSView *view)
+{
+	if (!view || view.trackingAreas.count == 0)
+		return;
+	id mgr = egfx_macos_shared_tooltip_manager();
+	SEL has_sel = NSSelectorFromString(@"viewHasToolTips:");
+	if (!mgr || ![mgr respondsToSelector:has_sel])
+		return;
+	BOOL has_tips = ((BOOL (*)(id, SEL, NSView *)) objc_msgSend)(
+		mgr, has_sel, view);
+	if (has_tips)
+		return;
+	for (NSTrackingArea *ta in [view.trackingAreas copy]) {
+		if (ta.owner == mgr)
+			[view removeTrackingArea:ta];
+	}
+}
+
+static void
+egfx_macos_clear_subtree_tooltips (NSView *root)
+{
+	if (!root)
+		return;
+	[root removeAllToolTips];
+	egfx_macos_purge_orphaned_tooltip_areas(root);
+	for (NSView *sv in [root.subviews copy])
+		egfx_macos_clear_subtree_tooltips(sv);
 }
 
 static void
@@ -462,7 +500,9 @@ egfx_macos_apply_subtree_hover_suspended (NSView *root, BOOL suspend)
 		if ([root respondsToSelector:ign_sel])
 			((void (*)(id, SEL, BOOL)) objc_msgSend)(root, ign_sel, suspend);
 	}
-	for (NSView *sv in root.subviews)
+	if (suspend)
+		egfx_macos_purge_orphaned_tooltip_areas(root);
+	for (NSView *sv in [root.subviews copy])
 		egfx_macos_apply_subtree_hover_suspended(sv, suspend);
 }
 
@@ -528,8 +568,8 @@ egfx_macos_reconcile_window_tracking (NSWindow *win)
 		if (!clip.host || !clip.host->native_container)
 			continue;
 		if (!egfx_macos_clip_is_active_overlay(clip)) {
-			if (clip.trackingSuspended)
-				egfx_macos_set_clip_tracking_suspended(clip, NO);
+			if (!clip.trackingSuspended)
+				egfx_macos_set_clip_tracking_suspended(clip, YES);
 			continue;
 		}
 		BOOL occluded = egfx_macos_clip_fully_occluded_in_cv(cv, i, clip);
@@ -561,8 +601,8 @@ egfx_macos_reconcile_pointer_tracking (NSWindow *win, NSEvent *ev)
 		if (!clip.host || !clip.host->native_container)
 			continue;
 		if (!egfx_macos_clip_is_active_overlay(clip)) {
-			if (clip.trackingSuspended)
-				egfx_macos_set_clip_tracking_suspended(clip, NO);
+			if (!clip.trackingSuspended)
+				egfx_macos_set_clip_tracking_suspended(clip, YES);
 			continue;
 		}
 		if (clip == top_clip) {
@@ -2209,6 +2249,7 @@ egfx_macos_init_clip_view (EgfxClipView *clip_view, egfx_host_t *h,
 			@"sublayers": [NSNull null],
 		};
 	}
+	clip_view.trackingSuspended = h->native_container ? YES : NO;
 	clip_view.hidden = YES;
 }
 
@@ -2459,6 +2500,8 @@ egfx_host_configure (egfx_host_t *h,
 			egfx_macos_restore_emacs_focus(clip_view);
 			NSWindow *prev_win = clip_view.window;
 			bool was_shown = prev_vis || !clip_view.isHidden;
+			if (h->native_container)
+				egfx_macos_set_clip_tracking_suspended(clip_view, YES);
 			if (!clip_view.isHidden) {
 				if (h->native_container)
 					egfx_macos_abort_native_tooltips();
@@ -2482,7 +2525,11 @@ egfx_host_configure (egfx_host_t *h,
 			if (!h->native_container)
 				egfx_macos_update_timer(h, false, cfg->pacing, cfg->max_fps);
 			atomic_store_explicit(&h->visible, 0, memory_order_release);
+			if (h->native_container)
+				egfx_macos_set_clip_tracking_suspended(clip_view, YES);
 			if (!clip_view.isHidden) {
+				if (h->native_container)
+					egfx_macos_abort_native_tooltips();
 				[CATransaction begin];
 				[CATransaction setDisableActions:YES];
 				clip_view.hidden = YES;
@@ -2531,8 +2578,11 @@ egfx_host_configure (egfx_host_t *h,
 			NSWindow *prev_attached = (win_changed && clip_view.window && clip_view.window != win)
 				? clip_view.window : nil;
 			if (win_changed) {
-				if (clip_view.superview)
+				if (clip_view.superview) {
+					if (h->native_container)
+						egfx_macos_set_clip_tracking_suspended(clip_view, YES);
 					[clip_view removeFromSuperview];
+				}
 				[cv addSubview:clip_view positioned:NSWindowAbove relativeTo:nil];
 				h->attached_win = (__bridge CFTypeRef) win;
 			}
@@ -2639,7 +2689,7 @@ egfx_host_configure (egfx_host_t *h,
 				}
 			}
 
-			if (win_changed || pos_changed || size_changed || holes_changed || hit_inset_changed || vis_changed || ptr_changed) {
+			if (win_changed || z_changed || pos_changed || size_changed || holes_changed || hit_inset_changed || vis_changed || ptr_changed) {
 				if (prev_attached)
 					egfx_macos_invalidate_emacs_cursor_rects(prev_attached);
 				egfx_macos_invalidate_emacs_cursor_rects(win);
@@ -2880,8 +2930,11 @@ egfx_host_destroy (egfx_host_t *h)
 		if (clip_view)
 			egfx_macos_restore_emacs_focus(clip_view);
 		NSWindow *old_win = clip_view ? clip_view.window : nil;
-		if (h->native_container)
+		if (h->native_container) {
 			egfx_macos_abort_native_tooltips();
+			if (clip_view)
+				egfx_macos_clear_subtree_tooltips(clip_view);
+		}
 		if (clip_view || view) {
 			[CATransaction begin];
 			[CATransaction setDisableActions:YES];
@@ -2898,6 +2951,8 @@ egfx_host_destroy (egfx_host_t *h)
 			}
 			egfx_core_destroy_blitter(h->surf);
 		}
+		if (h->native_container && clip_view)
+			egfx_macos_clear_subtree_tooltips(clip_view);
 
 		if (view)
 			view.host = NULL;

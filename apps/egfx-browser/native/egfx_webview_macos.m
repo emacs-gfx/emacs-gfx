@@ -45,8 +45,16 @@ static void *kEgfxWvDlKVOContext = &kEgfxWvDlKVOContext;
 @class EgfxWKDelegate;
 @class EgfxInspectorSplitterView;
 
-@interface EgfxAuxWKWebView : WKWebView
+@interface WKWebView (EgfxWebKitTrackingRectsInternal)
+- (void)_removeTrackingRects:(NSTrackingRectTag *)tags count:(int)count;
 @end
+
+@interface EgfxAuxWKWebView : WKWebView
+@property (nonatomic, assign) BOOL egfxHoverSuspended;
+- (void)egfxSetHoverSuspended:(BOOL)suspended;
+@end
+
+static void egfx_macos_clear_view_subtree_tooltips (NSView *root);
 
 /* -------------------------------------------------------------------------
    Pending async request wrappers (every completionHandler called exactly once)
@@ -260,12 +268,13 @@ static NSMutableDictionary<NSString *, id> *g_macos_rule_cache = nil;
 	if (pv) {
 		pv.UIDelegate = nil;
 		[pv stopLoading];
-		[pv removeAllToolTips];
+		egfx_macos_clear_view_subtree_tooltips(pv);
 		[pv removeFromSuperview];
 	}
 	NSPanel *p = self.panel;
 	self.panel = nil;
 	if (p) {
+		egfx_macos_clear_view_subtree_tooltips(p.contentView);
 		p.delegate = nil;
 		[p orderOut:nil];
 		[p close];
@@ -401,12 +410,13 @@ egfx_macos_open_linked_popup (egfx_wv_t *wv,
 		pv.UIDelegate = nil;
 		pv.navigationDelegate = nil;
 		[pv stopLoading];
-		[pv removeAllToolTips];
+		egfx_macos_clear_view_subtree_tooltips(pv);
 		[pv removeFromSuperview];
 	}
 	NSWindow *w = self.window;
 	self.window = nil;
 	if (w) {
+		egfx_macos_clear_view_subtree_tooltips(w.contentView);
 		w.delegate = nil;
 		[w orderOut:nil];
 		[w close];
@@ -1143,6 +1153,8 @@ egfx_macos_close_inspector (egfx_wv_t *wv)
 	BOOL attached = (iv && wv->parent_view && iv.superview == wv->parent_view);
 	if (attached && egfx_macos_view_has_focus(iv))
 		egfx_macos_restore_emacs_focus(wv->parent_view);
+	if (iv)
+		egfx_macos_clear_view_subtree_tooltips(iv);
 	if (wv->inspector_splitter) {
 		[wv->inspector_splitter egfxTeardown];
 		wv->inspector_splitter = nil;
@@ -1408,29 +1420,96 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	}
 }
 
-/* Work around Apple WebKit bug in WebKit::WebViewImpl::removeTrackingRect:
-   `-[WKWebView removeTrackingRect:tag]' silently skips forwarding to `NSView'
-   whenever `tag' differs from `WebViewImpl''s single cached `m_toolTipTag'
-   (for example, after an async `WebPageProxy::toolTipChanged' IPC arrives
-   while the view's `_interactiveBounds' is empty so `addToolTipRect:' returns
-   0 and AppKit's `recomputeToolTipsForView:remove:add:' later assigns a fresh
-   `NSTrackingArea *' tag behind `WebViewImpl''s back, or when multiple tooltip
-   tags / `NSView.toolTip' coexist).  AppKit's tooltip `NSTrackingArea' uses
-   private option bit `0x1000' (unretained `_userInfo = NSToolTip *'), so
-   stranding it in `view.trackingAreas' after `NSToolTipManager' frees the
-   `NSToolTip' triggers a use-after-free in `trackingRectOfToolTip' on the
-   next tracking-area update pass. */
+/* Work around Apple WebKit tooltip tracking-rect bugs on macOS:
+   1. `WebKit::WebViewImpl::removeTrackingRect' silently skips forwarding to
+      `NSView' whenever `tag' differs from `WebViewImpl''s single cached
+      `m_toolTipTag' (e.g. when `addToolTipRect:' or `NSView.toolTip' is used
+      outside `toolTipChanged', or when multiple tags coexist).
+   2. `-[WKWebView(WKImplementationMac) _removeTrackingRects:count:]' (invoked
+      by AppKit `-[NSToolTipManager _removeTrackingRectsForView:stopTimerIfNecessary:]')
+      clears `m_trackingRectOwner' and NEVER forwards to `NSView'.
+   Because AppKit's tooltip `NSTrackingArea' uses private option bit `0x1000'
+   (unretained `_userInfo = NSToolTip *'), stranding any tooltip tracking area
+   in `view.trackingAreas' after `NSToolTipManager' frees the `NSToolTip'
+   triggers a use-after-free in `trackingRectOfToolTip' on the next
+   `recomputeToolTipsForView:remove:add:' pass. */
+static id
+egfx_macos_wv_tooltip_manager (void)
+{
+	Class mgr_cls = NSClassFromString(@"NSToolTipManager");
+	SEL shared_sel = NSSelectorFromString(@"sharedToolTipManager");
+	if (!mgr_cls || ![mgr_cls respondsToSelector:shared_sel])
+		return nil;
+	return ((id (*)(id, SEL)) objc_msgSend)(mgr_cls, shared_sel);
+}
+
+static void
+egfx_macos_purge_orphaned_tooltip_tracking_areas (NSView *view)
+{
+	if (!view || view.trackingAreas.count == 0)
+		return;
+	id mgr = egfx_macos_wv_tooltip_manager();
+	SEL has_sel = NSSelectorFromString(@"viewHasToolTips:");
+	if (!mgr || ![mgr respondsToSelector:has_sel])
+		return;
+	BOOL has_tips = ((BOOL (*)(id, SEL, NSView *)) objc_msgSend)(
+		mgr, has_sel, view);
+	if (has_tips)
+		return;
+	for (NSTrackingArea *ta in [view.trackingAreas copy]) {
+		if (ta.owner == mgr)
+			[view removeTrackingArea:ta];
+	}
+}
+
 static void
 egfx_macos_purge_stranded_tracking_tag (NSView *view, NSTrackingRectTag tag)
 {
-	if (!view || tag == 0 || tag == (NSTrackingRectTag) 0x0badface)
+	if (!view)
 		return;
-	for (NSTrackingArea *ta in [view.trackingAreas copy]) {
-		if ((NSTrackingRectTag) (__bridge void *) ta == tag) {
-			[view removeTrackingArea:ta];
-			break;
+	if (tag != 0 && tag != (NSTrackingRectTag) 0x0badface
+	    && view.trackingAreas.count > 0) {
+		for (NSTrackingArea *ta in [view.trackingAreas copy]) {
+			if ((NSTrackingRectTag) (__bridge void *) ta == tag) {
+				[view removeTrackingArea:ta];
+				break;
+			}
 		}
 	}
+	egfx_macos_purge_orphaned_tooltip_tracking_areas(view);
+}
+
+static void
+egfx_macos_purge_stranded_tracking_rects (NSView *view,
+                                          const NSTrackingRectTag *tags,
+                                          int count)
+{
+	if (!view)
+		return;
+	if (tags && count > 0 && view.trackingAreas.count > 0) {
+		for (NSTrackingArea *ta in [view.trackingAreas copy]) {
+			NSTrackingRectTag ta_tag = (NSTrackingRectTag) (__bridge void *) ta;
+			for (int i = 0; i < count; i++) {
+				NSTrackingRectTag t = tags[i];
+				if (t != 0 && t != (NSTrackingRectTag) 0x0badface && t == ta_tag) {
+					[view removeTrackingArea:ta];
+					break;
+				}
+			}
+		}
+	}
+	egfx_macos_purge_orphaned_tooltip_tracking_areas(view);
+}
+
+static void
+egfx_macos_clear_view_subtree_tooltips (NSView *root)
+{
+	if (!root)
+		return;
+	[root removeAllToolTips];
+	egfx_macos_purge_orphaned_tooltip_tracking_areas(root);
+	for (NSView *sv in [root.subviews copy])
+		egfx_macos_clear_view_subtree_tooltips(sv);
 }
 
 static Class g_macos_wkinspector_super = Nil;
@@ -1448,6 +1527,63 @@ egfx_macos_wkinspector_remove_tracking_rect (id self, SEL _cmd, NSTrackingRectTa
 }
 
 static void
+egfx_macos_wkinspector_remove_tracking_rects (id self, SEL _cmd,
+                                              NSTrackingRectTag *tags, int count)
+{
+	if (g_macos_wkinspector_super) {
+		struct objc_super sup = { self, g_macos_wkinspector_super };
+		((void (*)(struct objc_super *, SEL, NSTrackingRectTag *, int))
+		 objc_msgSendSuper)(&sup, _cmd, tags, count);
+	}
+	if ([self isKindOfClass:[NSView class]])
+		egfx_macos_purge_stranded_tracking_rects((NSView *) self, tags, count);
+}
+
+static void
+egfx_macos_wkinspector_remove_all_tooltips (id self, SEL _cmd)
+{
+	if (g_macos_wkinspector_super) {
+		struct objc_super sup = { self, g_macos_wkinspector_super };
+		((void (*)(struct objc_super *, SEL)) objc_msgSendSuper)(&sup, _cmd);
+	}
+	if ([self isKindOfClass:[NSView class]])
+		egfx_macos_purge_orphaned_tooltip_tracking_areas((NSView *) self);
+}
+
+static NSToolTipTag
+egfx_macos_wkinspector_add_tooltip_rect (id self, SEL _cmd, NSRect rect,
+                                         id owner, void *data)
+{
+	if ([self isKindOfClass:[NSView class]]) {
+		NSView *v = (NSView *) self;
+		BOOL suspended = NO;
+		SEL ign_get = NSSelectorFromString(@"_ignoresMouseMoveEvents");
+		if ([v respondsToSelector:ign_get])
+			suspended = ((BOOL (*)(id, SEL)) objc_msgSend)(v, ign_get);
+		if (suspended || v.isHiddenOrHasHiddenAncestor)
+			return 0;
+	}
+	if (g_macos_wkinspector_super) {
+		struct objc_super sup = { self, g_macos_wkinspector_super };
+		return ((NSToolTipTag (*)(struct objc_super *, SEL, NSRect, id, void *))
+		        objc_msgSendSuper)(&sup, _cmd, rect, owner, data);
+	}
+	return 0;
+}
+
+static void
+egfx_macos_wkinspector_set_hover_suspended (id self, SEL _cmd, BOOL suspended)
+{
+	(void) _cmd;
+	BOOL want = suspended ? YES : NO;
+	SEL ign_sel = NSSelectorFromString(@"_setIgnoresMouseMoveEvents:");
+	if ([self respondsToSelector:ign_sel])
+		((void (*)(id, SEL, BOOL)) objc_msgSend)(self, ign_sel, want);
+	if (want && [self isKindOfClass:[NSView class]])
+		egfx_macos_clear_view_subtree_tooltips((NSView *) self);
+}
+
+static void
 egfx_macos_install_wkinspector_tracking_fix (void)
 {
 	static dispatch_once_t once;
@@ -1456,24 +1592,89 @@ egfx_macos_install_wkinspector_tracking_fix (void)
 		Class wk_cls = [WKWebView class];
 		if (!insp_cls || !wk_cls || ![insp_cls isSubclassOfClass:wk_cls])
 			return;
-		SEL sel = @selector(removeTrackingRect:);
-		Method wk_m = class_getInstanceMethod(wk_cls, sel);
-		Method insp_m = class_getInstanceMethod(insp_cls, sel);
-		if (wk_m && insp_m == wk_m) {
-			g_macos_wkinspector_super = class_getSuperclass(insp_cls);
-			class_addMethod(insp_cls, sel,
+		g_macos_wkinspector_super = class_getSuperclass(insp_cls);
+
+		SEL rm_sel = @selector(removeTrackingRect:);
+		Method wk_rm = class_getInstanceMethod(wk_cls, rm_sel);
+		if (wk_rm && class_getInstanceMethod(insp_cls, rm_sel) == wk_rm) {
+			class_addMethod(insp_cls, rm_sel,
 			                (IMP) egfx_macos_wkinspector_remove_tracking_rect,
-			                method_getTypeEncoding(wk_m));
+			                method_getTypeEncoding(wk_rm));
+		}
+
+		SEL rmm_sel = NSSelectorFromString(@"_removeTrackingRects:count:");
+		Method wk_rmm = class_getInstanceMethod(wk_cls, rmm_sel);
+		if (wk_rmm && class_getInstanceMethod(insp_cls, rmm_sel) == wk_rmm) {
+			class_addMethod(insp_cls, rmm_sel,
+			                (IMP) egfx_macos_wkinspector_remove_tracking_rects,
+			                method_getTypeEncoding(wk_rmm));
+		}
+
+		SEL rma_sel = @selector(removeAllToolTips);
+		Method wk_rma = class_getInstanceMethod(wk_cls, rma_sel);
+		if (wk_rma && class_getInstanceMethod(insp_cls, rma_sel) == wk_rma) {
+			class_addMethod(insp_cls, rma_sel,
+			                (IMP) egfx_macos_wkinspector_remove_all_tooltips,
+			                method_getTypeEncoding(wk_rma));
+		}
+
+		SEL add_sel = @selector(addToolTipRect:owner:userData:);
+		Method wk_add = class_getInstanceMethod(wk_cls, add_sel);
+		if (wk_add && class_getInstanceMethod(insp_cls, add_sel) == wk_add) {
+			class_addMethod(insp_cls, add_sel,
+			                (IMP) egfx_macos_wkinspector_add_tooltip_rect,
+			                method_getTypeEncoding(wk_add));
+		}
+
+		SEL susp_sel = @selector(egfxSetHoverSuspended:);
+		if (!class_getInstanceMethod(insp_cls, susp_sel)) {
+			class_addMethod(insp_cls, susp_sel,
+			                (IMP) egfx_macos_wkinspector_set_hover_suspended,
+			                "v@:B");
 		}
 	});
 }
 
 @implementation EgfxAuxWKWebView
 
+- (void)egfxSetHoverSuspended:(BOOL)suspended
+{
+	BOOL want = suspended ? YES : NO;
+	if (self.egfxHoverSuspended == want)
+		return;
+	self.egfxHoverSuspended = want;
+	SEL ign_sel = NSSelectorFromString(@"_setIgnoresMouseMoveEvents:");
+	if ([self respondsToSelector:ign_sel])
+		((void (*)(id, SEL, BOOL)) objc_msgSend)(self, ign_sel, want);
+	if (want)
+		egfx_macos_clear_view_subtree_tooltips(self);
+}
+
+- (NSToolTipTag)addToolTipRect:(NSRect)rect
+                         owner:(id)owner
+                      userData:(void *)data
+{
+	if (self.egfxHoverSuspended || self.isHiddenOrHasHiddenAncestor)
+		return 0;
+	return [super addToolTipRect:rect owner:owner userData:data];
+}
+
 - (void)removeTrackingRect:(NSTrackingRectTag)tag
 {
 	[super removeTrackingRect:tag];
 	egfx_macos_purge_stranded_tracking_tag(self, tag);
+}
+
+- (void)_removeTrackingRects:(NSTrackingRectTag *)tags count:(int)count
+{
+	[super _removeTrackingRects:tags count:count];
+	egfx_macos_purge_stranded_tracking_rects(self, tags, count);
+}
+
+- (void)removeAllToolTips
+{
+	[super removeAllToolTips];
+	egfx_macos_purge_orphaned_tooltip_tracking_areas(self);
 }
 
 @end
@@ -1565,7 +1766,7 @@ egfx_macos_install_wkinspector_tracking_fix (void)
 	if ([self respondsToSelector:ign_sel])
 		((void (*)(id, SEL, BOOL)) objc_msgSend)(self, ign_sel, want);
 	if (want)
-		[self removeAllToolTips];
+		egfx_macos_clear_view_subtree_tooltips(self);
 }
 
 - (NSToolTipTag)addToolTipRect:(NSRect)rect
@@ -1581,6 +1782,18 @@ egfx_macos_install_wkinspector_tracking_fix (void)
 {
 	[super removeTrackingRect:tag];
 	egfx_macos_purge_stranded_tracking_tag(self, tag);
+}
+
+- (void)_removeTrackingRects:(NSTrackingRectTag *)tags count:(int)count
+{
+	[super _removeTrackingRects:tags count:count];
+	egfx_macos_purge_stranded_tracking_rects(self, tags, count);
+}
+
+- (void)removeAllToolTips
+{
+	[super removeAllToolTips];
+	egfx_macos_purge_orphaned_tooltip_tracking_areas(self);
 }
 
 - (NSString *)view:(NSView *)view
@@ -3188,7 +3401,7 @@ egfx_wv_destroy (egfx_wv_t *wv)
 					[view closeAllMediaPresentationsWithCompletionHandler:nil];
 			}
 			[view stopLoading];
-			[view removeAllToolTips];
+			egfx_macos_clear_view_subtree_tooltips(view);
 			view.navigationDelegate = nil;
 			view.UIDelegate = nil;
 			view.owner = NULL;
