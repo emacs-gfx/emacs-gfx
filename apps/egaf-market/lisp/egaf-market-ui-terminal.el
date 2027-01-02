@@ -193,7 +193,10 @@ flickers and smooth travel from `+N' into `mkt-ovf-card' stays open."
                  (lambda (hev)
                    (egaf-market-ui-handle-item-hover
                     app sym (eq (plist-get hev :type) 'hover-enter) hev
-                    (list :allow-unshifted nil
+                    (list :allow-unshifted 'preview-only
+                          :anchor-id (intern (format "mkt-ovf-row-%d" idx))
+                          :placement 'bottom-end
+                          :row r
                           :on-select-fn (lambda (s) (egaf-market-ui-jump-to-symbol app s)))))
                  :on-click (lambda (_e)
                              (egaf-market-ui-commit-shift-preview app)
@@ -1308,13 +1311,32 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                                     (if dark-p 0.052 0.036)))))))
     (egaf-vstack :key 'watch-pane :width 'fill :height 'fill :flex 1.0
                  :bg (egaf-style-get st :surface)
-      (egaf-hstack :id 'mkt-watch-filter-bar
-                   :width 'fill :height 30.0 :padding '(0 3)
-                   :gap 1.0 :align 'center :overflow 'hidden
-                   :bg (egaf-style-get st :surface)
-                   :border-bottom (unless extra-tab-rows
-                                    (list 1.0 (egaf-style-get st :border-subtle)))
-                   :on-wheel cycle-watch-tab
+      (apply
+       #'egaf-hstack
+       (append
+        (list :id 'mkt-watch-filter-bar
+              :width 'fill :height 30.0 :padding '(0 3)
+              :gap 1.0 :align 'center :overflow 'hidden
+              :bg (egaf-style-get st :surface)
+              :border-bottom (unless extra-tab-rows
+                               (list 1.0 (egaf-style-get st :border-subtle)))
+              :on-wheel cycle-watch-tab)
+        (unless full-p
+          (let ((dprops (copy-sequence
+                         (egaf-ui-dock-drag-props
+                          app 'watch
+                          :current-slot (if (eq eff-mode 'bottom) 'bottom 'left)
+                          :slots '(left bottom)
+                          :host-id 'mkt-term-split
+                          :on-drop
+                          (lambda (slot)
+                            (when (memq slot '(left bottom))
+                              (egaf-batch
+                                (egaf-set app :watch-maximized nil)
+                                (egaf-set app :watch-open t)
+                                (egaf-set app :watch-dock slot))
+                              (egaf-market-api-save-settings-async app)))))))
+            (plist-put dprops :cursor nil)))
         (append
          (mapcar render-tab-chip vis-tabs)
          (when (and ovf-tabs (null extra-tab-rows))
@@ -1334,7 +1356,7 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
             (egaf-icon 'sliders :size 11.0
                        :color (egaf-style-get st :text-secondary)))
           (egaf-spacer)
-          (egaf-market-ui--render-watch-layout-icons app st eff-mode wide-grid-p))))
+          (egaf-market-ui--render-watch-layout-icons app st eff-mode wide-grid-p)))))
       (when extra-tab-rows
         (egaf-vstack :id 'mkt-watch-filter-extra-rows
                      :width 'fill :padding '(0 3 3 3) :gap 1.5
@@ -4804,16 +4826,23 @@ readable minimum chart stage height across all window heights and HiDPI scales."
          (f5-open (egaf-get app :f5-dock-open t))
          (f5-side-p (and f5-open (>= vw 1020.0)))
          (f5-bottom-p (and f5-open (< vw 1020.0)))
-         (f5-w (if (and (eq (egaf-get app :f5-sub) 'ai)
-                        (egaf-get app :ai-wide nil))
-                   352.0
-                 264.0))
+         (custom-f5-w (egaf-get app :f5-custom-w nil))
+         (f5-w (if (and (numberp custom-f5-w) (> custom-f5-w 0))
+                   (min 460.0 (max 228.0 (float custom-f5-w)))
+                 (if (and (eq (egaf-get app :f5-sub) 'ai)
+                          (egaf-get app :ai-wide nil))
+                     352.0
+                   264.0)))
          (rem-w (- vw (if f5-side-p f5-w 0.0)))
          (horiz-watch-p (and watch-open (not watch-max) (not watch-bottom-p) (>= vw 740.0)))
+         (custom-watch-w (egaf-get app :watch-custom-w nil))
+         (watch-max-w (min 440.0 (max 260.0 (* rem-w 0.44))))
          (watch-w (if horiz-watch-p
-                      (if (>= vw 1020.0)
-                          (min 270.0 (max 258.0 (round (* rem-w 0.244))))
-                        244.0)
+                      (if (and (numberp custom-watch-w) (> custom-watch-w 0))
+                          (min watch-max-w (max 200.0 (float custom-watch-w)))
+                        (if (>= vw 1020.0)
+                            (min 270.0 (max 258.0 (round (* rem-w 0.244))))
+                          244.0))
                     rem-w))
          (chart-w (if horiz-watch-p (- rem-w watch-w) rem-w))
          (chrome-h (if (< vw 1060.0) 128.0 88.0))
@@ -4875,13 +4904,26 @@ readable minimum chart stage height across all window heights and HiDPI scales."
          :panels
          (list (list :id 'watch :slot w-slot
                      :width (unless watch-bottom-p watch-w)
-                     :resizable watch-bottom-p
+                     :min-width 200.0
+                     :max-width watch-max-w
+                     :resizable (or watch-bottom-p horiz-watch-p)
+                     :on-width-change
+                     (unless watch-bottom-p
+                       (lambda (nw)
+                         (egaf-set app :watch-custom-w (round nw))))
                      :node (egaf-market-watchlist-pane
                             :key (if watch-bottom-p 'watch-bot-comp 'watch-comp)
                             :watch-w (if watch-bottom-p rem-w watch-w)
                             :mode (if watch-bottom-p 'bottom 'sidebar)))
                (list :id 'f5 :slot f5-slot
-                     :width f5-w :resizable nil
+                     :width f5-w
+                     :min-width 228.0
+                     :max-width 460.0
+                     :resizable f5-side-p
+                     :on-width-change
+                     (when f5-side-p
+                       (lambda (nw)
+                         (egaf-set app :f5-custom-w (round nw))))
                      :node (egaf-market-f5-pane :key 'f5-dock-comp :dock-w f5-w))))))
      ;; 2. Medium-Narrow (`740dp <= vw < 1020dp'):
      ;;    Supports either Left Watchlist (`236dp') or Bottom Watchlist (`上图下表')!

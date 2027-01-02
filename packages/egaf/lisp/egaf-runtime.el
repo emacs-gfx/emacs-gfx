@@ -313,6 +313,9 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
 (defvar-local egaf--emulation-maps nil
   "Buffer-local `emulation-mode-map-alists' table for editable & scoped keymaps.")
 
+(defvar egaf-key-event-hook nil
+  "Abnormal hook run with `(APP EVENT)' on native `key-down' and `key-up' events.")
+
 (defvar egaf--pending-apps nil
   "List of live `egaf-app' instances awaiting a reactive commit flush.")
 
@@ -1533,18 +1536,37 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
         ('blur
          (egaf-focus app nil))))))
 
+(defun egaf--active-editable-app (&optional buffer)
+  "Return the live `egaf-app' owning a focused `egaf-editable' in BUFFER."
+  (with-current-buffer (or buffer (current-buffer))
+    (or (and (egaf-app-p egaf--buffer-app)
+             (egaf-live-p egaf--buffer-app)
+             (egaf--focused-editable-entry egaf--buffer-app)
+             egaf--buffer-app)
+        (cl-find-if (lambda (a)
+                      (and (egaf-app-p a)
+                           (egaf-live-p a)
+                           (egaf--focused-editable-entry a)))
+                    egaf--inline-apps)
+        egaf--buffer-app)))
+
 (defvar egaf--editable-keymap
-  (let ((km (make-sparse-keymap))
-        (ins-cmd (lambda ()
-                   (interactive)
-                   (when (and egaf--buffer-app (characterp last-command-event))
-                     (egaf--editable-handle-action
-                      egaf--buffer-app 'insert (char-to-string last-command-event))))))
-    ;; Explicitly bind all printable ASCII characters (SPC..'~') so local
-    ;; `:shortcuts', `special-mode' (`digit-argument', `describe-mode'), and
-    ;; modal minor modes cannot hijack typing inside a focused `egaf-editable'.
-    (cl-loop for ch from 32 to 126 do
-             (define-key km (vector ch) ins-cmd))
+  (let* ((km (make-keymap))
+         (ins-cmd (lambda ()
+                    (interactive)
+                    (when-let* ((app (egaf--active-editable-app)))
+                      (when (and (characterp last-command-event)
+                                 (>= last-command-event 32)
+                                 (/= last-command-event 127))
+                        (egaf--editable-handle-action
+                         app 'insert (char-to-string last-command-event)))))))
+    ;; Directly bind all printable ASCII (32..126) and multibyte Unicode / CJK
+    ;; characters (160..max-char) in O(1) char-table ranges so app `:shortcuts',
+    ;; `special-mode-map' (`[remap self-insert-command] -> undefined'), and
+    ;; minor modes (`electric-pair', `auto-modal', `general', etc.) can never
+    ;; hijack English typing or OS IME Chinese/punctuation commits.
+    (define-key km (vector (cons 32 126)) ins-cmd)
+    (define-key km (vector (cons 160 (max-char))) ins-cmd)
     ;; Bind numpad printable keys explicitly (Windows/GUI Emacs often emits
     ;; symbol events like `kp-0' whose `characterp' is nil inside emulation maps).
     (dolist (kp '((<kp-0> . "0") (<kp-1> . "1") (<kp-2> . "2") (<kp-3> . "3")
@@ -1557,16 +1579,18 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
         (define-key km (kbd (symbol-name (car kp)))
                     (lambda ()
                       (interactive)
-                      (when egaf--buffer-app
-                        (egaf--editable-handle-action egaf--buffer-app 'insert txt))))))
-    ;; Also remap `self-insert-command' for multibyte Unicode / OS IME input.
+                      (when-let* ((app (egaf--active-editable-app)))
+                        (egaf--editable-handle-action app 'insert txt))))))
+    ;; Also remap `self-insert-command' for any translated key events.
     (define-key km [remap self-insert-command] ins-cmd)
     (define-key km (kbd "TAB")
                 (lambda () (interactive)
-                  (when egaf--buffer-app (egaf-focus-next egaf--buffer-app nil))))
+                  (when-let* ((app (egaf--active-editable-app)))
+                    (egaf-focus-next app nil))))
     (define-key km (kbd "<backtab>")
                 (lambda () (interactive)
-                  (when egaf--buffer-app (egaf-focus-next egaf--buffer-app t))))
+                  (when-let* ((app (egaf--active-editable-app)))
+                    (egaf-focus-next app t))))
     (dolist (pair '(("DEL"           backspace)
                     ("<backspace>"   backspace)
                     ("C-d"           delete-forward)
@@ -1613,10 +1637,12 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                     ("C-c C-c"       submit)
                     ("M-w"           copy)
                     ("s-c"           copy)
+                    ("C-S-c"         copy)
                     ("C-w"           cut)
                     ("s-x"           cut)
                     ("C-y"           yank)
                     ("s-v"           yank)
+                    ("C-S-v"         yank)
                     ("RET"           newline-or-submit)
                     ("<return>"      newline-or-submit)
                     ("<kp-enter>"    newline-or-submit)
@@ -1626,13 +1652,104 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
         (define-key km (kbd (car pair))
                     (if (consp act)
                         (lambda () (interactive)
-                          (when egaf--buffer-app
-                            (egaf--editable-handle-action egaf--buffer-app (car act) (cdr act))))
+                          (when-let* ((app (egaf--active-editable-app)))
+                            (egaf--editable-handle-action app (car act) (cdr act))))
                       (lambda () (interactive)
-                        (when egaf--buffer-app
-                          (egaf--editable-handle-action egaf--buffer-app act)))))))
+                        (when-let* ((app (egaf--active-editable-app)))
+                          (egaf--editable-handle-action app act)))))))
     km)
   "Emulation keymap active exclusively while an `egaf-editable' holds focus.")
+
+(defun egaf--order-emulation-list (lst)
+  "Return LST with `egaf--emulation-maps' positioned ahead of modal overrides.
+Preserves `egaf--popup-emulation-alist' at index 0 whenever active."
+  (let* ((has-pop (and (bound-and-true-p egaf--popup-active-p)
+                       (memq 'egaf--popup-emulation-alist lst)))
+         (clean (delq 'egaf--emulation-maps
+                      (delq 'egaf--popup-emulation-alist (copy-sequence lst)))))
+    (if has-pop
+        (cons 'egaf--popup-emulation-alist
+              (cons 'egaf--emulation-maps clean))
+      (cons 'egaf--emulation-maps clean))))
+
+(defun egaf--emulation-list-ordered-p (lst)
+  "Return non-nil when `egaf--emulation-maps' already leads LST."
+  (or (eq (car-safe lst) 'egaf--emulation-maps)
+      (and (eq (car-safe lst) 'egaf--popup-emulation-alist)
+           (eq (cadr lst) 'egaf--emulation-maps))))
+
+(defun egaf--ensure-emulation-registered ()
+  "Ensure `egaf--emulation-maps' stays registered in `emulation-mode-map-alists'.
+Because `emulation-mode-map-alists' is global by default in GNU Emacs while
+`egaf--emulation-maps' is `defvar-local' (nil in all buffers without active
+EGAF emulation maps), keeping the symbol `egaf--emulation-maps' registered
+globally has zero effect on other buffers and prevents background flushes or
+popup closes in sibling buffers from ever unlinking a focused `egaf-editable'."
+  (let ((gval (default-value 'emulation-mode-map-alists)))
+    (unless (egaf--emulation-list-ordered-p gval)
+      (setq-default emulation-mode-map-alists (egaf--order-emulation-list gval))))
+  (when (and (local-variable-p 'emulation-mode-map-alists)
+             (not (egaf-buffer-editor-p)))
+    (unless (egaf--emulation-list-ordered-p emulation-mode-map-alists)
+      (setq-local emulation-mode-map-alists
+                  (egaf--order-emulation-list emulation-mode-map-alists)))))
+
+(defun egaf--pre-command-ensure-keymap ()
+  "Self-heal `emulation-mode-map-alists' priority in live EGAF buffers."
+  (when egaf--emulation-maps
+    (egaf--ensure-emulation-registered)))
+
+(defun egaf--ime-preedit-target-app ()
+  "Return `egaf-app' whose focused `egaf-editable' receives IME preedit."
+  (cond
+   ((and (fboundp 'egaf-popup-active)
+         (let ((pop (egaf-popup-active)))
+           (and pop
+                (fboundp 'egaf-popup-app)
+                (fboundp 'egaf--popup-resolve-active-input)
+                (let ((papp (egaf-popup-app pop))
+                      (tid (egaf--popup-resolve-active-input pop)))
+                  (when (and (egaf-live-p papp) tid)
+                    (unless (equal (egaf-app-focused-id papp) tid)
+                      (egaf-focus papp tid))
+                    papp))))))
+   (t
+    (let ((app (egaf--active-editable-app)))
+      (and (egaf-live-p app)
+           (egaf--focused-editable-entry app)
+           app)))))
+
+(defun egaf--ns-put-working-text-advice (orig-fn &rest args)
+  "Route macOS Cocoa IME preedit directly into focused `egaf-editable' widgets."
+  (if (and (not (and (fboundp 'ns-in-echo-area) (ns-in-echo-area)))
+           (not (minibufferp)))
+      (if-let* ((app (egaf--ime-preedit-target-app)))
+          (let ((wtxt (or (bound-and-true-p ns-working-text) "")))
+            (egaf--handle-ime-preedit
+             app (list :type 'ime-preedit
+                       :code (if (string-empty-p wtxt) 0 1)
+                       :clicks (length wtxt)
+                       :text wtxt))
+            (egaf--sync-ime-cursor-spot app))
+        (apply orig-fn args))
+    (apply orig-fn args)))
+
+(defun egaf--ns-unput-working-text-advice (orig-fn &rest args)
+  "Clear macOS Cocoa IME preedit on focused `egaf-editable' widgets."
+  (if (and (not (and (fboundp 'ns-in-echo-area) (ns-in-echo-area)))
+           (not (minibufferp)))
+      (if-let* ((app (egaf--ime-preedit-target-app)))
+          (progn
+            (egaf--handle-ime-preedit
+             app '(:type ime-preedit :code 0 :text ""))
+            (egaf--sync-ime-cursor-spot app))
+        (apply orig-fn args))
+    (apply orig-fn args)))
+
+(when (fboundp 'ns-put-working-text)
+  (advice-add 'ns-put-working-text :around #'egaf--ns-put-working-text-advice))
+(when (fboundp 'ns-unput-working-text)
+  (advice-add 'ns-unput-working-text :around #'egaf--ns-unput-working-text-advice))
 
 (defun egaf--find-first-keymap (lbox)
   "Return the first `:keymap' found in LBOX depth-first, or nil."
@@ -1670,10 +1787,9 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
       (if (and (bound-and-true-p egaf-edit-mode)
                (boundp 'egaf-edit-mode-map)
                (keymapp egaf-edit-mode-map))
-          (let ((rest (delq 'egaf--emulation-maps emulation-mode-map-alists)))
-            (setq egaf--emulation-maps (list (cons t egaf-edit-mode-map))
-                  emulation-mode-map-alists
-                  (cons 'egaf--emulation-maps rest)))
+          (progn
+            (setq egaf--emulation-maps (list (cons t egaf-edit-mode-map)))
+            (egaf--ensure-emulation-registered))
         (let* ((ed-entry (egaf--focused-editable-entry app))
                (fid (egaf-app-focused-id app))
                (chain (and fid (egaf--lbox-ancestor-chain (egaf-app-lbox app) fid)))
@@ -1738,20 +1854,8 @@ Each element of PATCHES is `(NODE-ID :PROP VAL ...)'."
                               (make-composed-keymap override-maps)))
                     entries)))
           (setq egaf--emulation-maps entries)
-          (if entries
-              ;; Keep `egaf--emulation-maps' ahead of modal/override maps, while
-              ;; preserving any active floating `egaf-popup' at index 0.
-              (let ((rest (delq 'egaf--emulation-maps emulation-mode-map-alists)))
-                (if (and (bound-and-true-p egaf--popup-active-p)
-                         (memq 'egaf--popup-emulation-alist rest))
-                    (setq emulation-mode-map-alists
-                          (cons 'egaf--popup-emulation-alist
-                                (cons 'egaf--emulation-maps
-                                      (delq 'egaf--popup-emulation-alist rest))))
-                  (setq emulation-mode-map-alists
-                        (cons 'egaf--emulation-maps rest))))
-            (setq emulation-mode-map-alists
-                  (delq 'egaf--emulation-maps emulation-mode-map-alists))))))))
+          (when entries
+            (egaf--ensure-emulation-registered)))))))
 
 (defun egaf-dispatch-key (app key-str)
   "Dispatch KEY-STR (e.g. `\"j\"', `\"C-a\"', `\"BACKSPACE\"') to APP's active focus."
@@ -4748,8 +4852,6 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
           (when (and buf (buffer-live-p buf))
             (with-current-buffer buf
               (setq egaf--emulation-maps nil
-                    emulation-mode-map-alists
-                    (delq 'egaf--emulation-maps emulation-mode-map-alists)
                     egaf--inline-apps (delq app egaf--inline-apps))
               (when (eq egaf--buffer-app app)
                 (setq egaf--buffer-app nil))))
@@ -4931,6 +5033,8 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
 (defun egaf--sync-current-buffer-chrome (&optional _win)
   "Sync zero-fringe/margin/scrollbar chrome and ensure GUI mount when visible."
   (when (derived-mode-p 'egaf-mode)
+    (when egaf--emulation-maps
+      (egaf--ensure-emulation-registered))
     (let ((buf (current-buffer)))
       (egaf--sync-window-chrome buf)
       (when (and (not noninteractive)
@@ -5034,6 +5138,8 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
               header-line-format nil
               tab-line-format nil
               bookmark-make-record-function #'egaf--bookmark-make-record)
+  (egaf--ensure-emulation-registered)
+  (add-hook 'pre-command-hook #'egaf--pre-command-ensure-keymap nil t)
   (add-hook 'after-change-major-mode-hook #'egaf--disable-modal 95 t)
   (add-hook 'window-configuration-change-hook #'egaf--sync-current-buffer-chrome nil t)
   (add-hook 'window-buffer-change-functions #'egaf--sync-current-buffer-chrome nil t)
@@ -5502,6 +5608,7 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
                   (egaf--call-with-canvas-view
                    app (car cv-cell)
                    (lambda ()
+                     (run-hook-with-args 'egaf-key-event-hook app ev)
                      (if (functionp (egaf-app-on-key app))
                          (funcall (egaf-app-on-key app) ev)
                        (egaf--handle-remote-key-event app (car cv-cell) ev))))))

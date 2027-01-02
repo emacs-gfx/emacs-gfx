@@ -1201,11 +1201,26 @@ function matchesBreadthBucket(r, bucketId) {
     case 'u5p': return pct > 5.0 && !isZt;
     case 'u1_5': return pct >= 1.0 && pct <= 5.0 && !isZt;
     case 'u0_1': return pct > 0.0 && pct < 1.0;
-    case 'fl': return Math.abs(pct) < 0.005;
+    case 'fl':
+    case 'flat': return Math.abs(pct) < 0.005;
     case 'd0_1': return pct < 0.0 && pct > -1.0;
     case 'd1_5': return pct <= -1.0 && pct >= -5.0 && !isDt;
     case 'd5p': return pct < -5.0 && !isDt;
     case 'dt': return isDt;
+    case 'gt7': return pct >= 7.0 && !isZt;
+    case '5_7':
+    case '5to7': return pct >= 5.0 && pct < 7.0 && !isZt;
+    case '3_5':
+    case '2to5': return pct >= 3.0 && pct < 5.0;
+    case '0_3':
+    case '0to2': return pct > 0.0 && pct < 3.0;
+    case 'n0_3':
+    case 'n0to2': return pct < 0.0 && pct > -3.0;
+    case 'n3_5':
+    case 'n2to5': return pct <= -3.0 && pct > -5.0;
+    case 'n5_7':
+    case 'n5to7': return pct <= -5.0 && pct > -7.0 && !isDt;
+    case 'lt7': return pct <= -7.0 && !isDt;
     default: return true;
   }
 }
@@ -2614,6 +2629,7 @@ async function fetchScreener(stateDir, params = {}) {
       const sqlView = queryScreenerView(effStateDir, {
         preset: presetKey,
         market: cfg.market,
+        pct_bucket: pctBucket,
         min_pe: minPe,
         max_pe: maxPe,
         min_pb: minPb,
@@ -2626,7 +2642,7 @@ async function fetchScreener(stateDir, params = {}) {
         min_turnover: minTurn,
         min_inflow_wan: minInflowWan,
         sort_by: vSort,
-        limit: Math.max(pz, 260),
+        limit: isFullAllCn ? 6000 : Math.max(pz, 260),
       });
       const minUni = cfg.market === 'CN' && presetKey !== 'etf_core' ? 3000 : 15;
       if (
@@ -5604,9 +5620,29 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
   const subMkt = ['cn', 'hk', 'us'].includes(String(opts.market || '').toLowerCase())
     ? String(opts.market).toLowerCase()
     : 'cn';
-  const ckey = `review:hotlist:${subMkt}`;
-  const hit = cacheGet(ckey, 15000);
+  const rankType = String(opts.rank_type || 'hot').toLowerCase() === 'soar' ? 'soar' : 'hot';
+  const ckey = `review:hotlist:${subMkt}:${rankType}`;
+  const hit = !opts.force ? cacheGet(ckey, 15000) : null;
   if (hit) return hit;
+
+  const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
+  if (!opts.force && subMkt === 'cn' && isCnPostCloseSettled()) {
+    const snap = getMarketDailySnapshot(stateDir, settledTd, ckey, 4 * 3600 * 1000);
+    if (snap && Array.isArray(snap.rows) && snap.rows.length > 0) {
+      const snapOut = {
+        kind: 'hotlist',
+        market: subMkt,
+        rank_type: rankType,
+        date: snap.trade_date || settledTd,
+        updated_at: new Date(snap.updated_at || Date.now()).toTimeString().slice(0, 8),
+        ...(snap.summary || {}),
+        count: snap.rows.length,
+        from_local_snapshot: true,
+        rows: snap.rows,
+      };
+      return cacheSet(ckey, snapOut);
+    }
+  }
 
   const wlSet = new Set(loadWatchlist(stateDir));
   let rows = [];
@@ -5614,23 +5650,32 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
   if (subMkt === 'cn') {
     let rankItems = [];
     try {
-      const txt = await fetchText('https://emappdata.eastmoney.com/stockrank/getAllCurrentList', {
-        method: 'POST',
-        headers: { ...EM_HEADERS, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          appId: 'appId01',
-          globalId: '786e4c21-70dc-435a-93bb-38',
-          marketType: '',
-          pageNo: 1,
-          pageSize: 50,
-        }),
-        timeoutMs: 3800,
-      });
-      rankItems = JSON.parse(txt)?.data || [];
+      const fetchRankPage = (pageNo) =>
+        fetchText('https://emappdata.eastmoney.com/stockrank/getAllCurrentList', {
+          method: 'POST',
+          headers: { ...EM_HEADERS, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            appId: 'appId01',
+            globalId: '786e4c21-70dc-435a-93bb-38',
+            marketType: '',
+            pageNo,
+            pageSize: rankType === 'soar' ? 100 : 60,
+          }),
+          timeoutMs: 3800,
+        }).then((t) => JSON.parse(t)?.data || []);
+      if (rankType === 'soar') {
+        const [p1, p2] = await Promise.all([
+          fetchRankPage(1).catch(() => []),
+          fetchRankPage(2).catch(() => []),
+        ]);
+        rankItems = [...p1, ...p2];
+      } else {
+        rankItems = await fetchRankPage(1);
+      }
     } catch { /* fallback below */ }
 
     if (Array.isArray(rankItems) && rankItems.length) {
-      const parsed = rankItems
+      let parsed = rankItems
         .map((it, idx) => {
           const raw = String(it.sc || '').trim().toUpperCase();
           const m = raw.match(/^(SH|SZ|BJ)(\d{6})$/);
@@ -5639,11 +5684,18 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
           return {
             symbol: sym,
             code: m ? m[2] : sym.replace(/^[a-z]+/i, ''),
+            hot_rank: Number(it.rk) || idx + 1,
             rank: Number(it.rk) || idx + 1,
             rank_change: toNum(it.hisRc, 0) || 0,
           };
         })
         .filter(Boolean);
+      if (rankType === 'soar') {
+        parsed.sort((a, b) => (b.rank_change - a.rank_change) || (a.hot_rank - b.hot_rank));
+        parsed = parsed.slice(0, 60).map((it, idx) => ({ ...it, rank: idx + 1 }));
+      } else {
+        parsed = parsed.slice(0, 60);
+      }
       const syms = parsed.map((x) => x.symbol);
       const [qmap, radar] = await Promise.all([
         fetchQuotesMap(syms).catch(() => ({})),
@@ -5660,16 +5712,19 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
           const q = qmap[p.symbol] || {};
           const pct = toNum(q.change_pct, 0) || 0;
           const turn = toNum(q.turnover_pct);
+          const amtRaw = toNum(q.amount);
+          const amtYi = amtRaw ? roundN(amtRaw / 1e8, 2) : null;
           const flowWan = q.main_inflow != null ? roundN(toNum(q.main_inflow, 0) / 1e4, 0) : null;
           const cat =
             radarBySym.get(p.symbol) ||
             (pct >= 9.7 ? '封死涨停 · 全场人气焦点' :
-             p.rank_change >= 20 ? `人气飙升 ↑${p.rank_change} 名` :
+             p.rank_change >= 20 ? `热度飙升 ↑${p.rank_change} 名 (总榜#${p.hot_rank})` :
              flowWan && flowWan >= 10000 ? `主力净买 +${roundN(flowWan / 1e4, 2)}亿` :
-             turn && turn >= 15 ? `高换手博弈 (${turn}%)` :
+             turn && turn >= 15 ? `高换手活跃 (${turn}%)` :
              q.industry ? `${q.industry}人气前排` : '高关注活跃股');
           return {
             rank: p.rank,
+            hot_rank: p.hot_rank,
             rank_change: p.rank_change,
             symbol: p.symbol,
             code: p.code,
@@ -5678,9 +5733,11 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
             industry: q.industry || '—',
             last: toNum(q.last),
             change_pct: pct,
-            amount_yi: q.amount ? roundN(toNum(q.amount, 0) / 1e8, 2) : null,
+            amount: amtRaw,
+            amount_yi: amtYi,
             turnover_pct: turn,
             mcap_yi: q.mcap_yi ?? (q.total_cap ? roundN(q.total_cap / 1e8, 1) : null),
+            tag: cat,
             catalyst: cat,
             in_watchlist: wlSet.has(p.symbol),
           };
@@ -5688,45 +5745,60 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
         .filter((r) => r.last !== null);
     }
     if (!rows.length) {
-      const fb = await fetchSinaScreenerFallback('cn_active');
-      rows = fb.slice(0, 50).map((r, idx) => ({
-        rank: idx + 1,
-        rank_change: 0,
-        symbol: r.symbol,
-        code: r.code,
-        name: r.name,
-        market: 'CN',
-        industry: r.industry || '沪深活跃',
-        last: r.last,
-        change_pct: r.change_pct,
-        amount_yi: r.amount_yi,
-        turnover_pct: r.turnover_pct,
-        mcap_yi: r.mcap_yi,
-        catalyst: r.amount_yi ? `成交额 ${r.amount_yi} 亿 · 资金活跃` : '市场活跃标的',
-        in_watchlist: wlSet.has(r.symbol),
-      }));
+      const fb = await fetchSinaScreenerFallback(rankType === 'soar' ? 'cn_gainers' : 'cn_active');
+      rows = fb.slice(0, 50).map((r, idx) => {
+        const cat = r.amount_yi ? `成交额 ${r.amount_yi} 亿 · 资金活跃` : '市场活跃标的';
+        return {
+          rank: idx + 1,
+          hot_rank: idx + 1,
+          rank_change: rankType === 'soar' ? Math.max(8, 65 - idx) : 0,
+          symbol: r.symbol,
+          code: r.code,
+          name: r.name,
+          market: 'CN',
+          industry: r.industry || '沪深活跃',
+          last: r.last,
+          change_pct: r.change_pct,
+          amount: r.amount ?? (r.amount_yi ? Math.round(r.amount_yi * 1e8) : null),
+          amount_yi: r.amount_yi,
+          turnover_pct: r.turnover_pct,
+          mcap_yi: r.mcap_yi,
+          tag: cat,
+          catalyst: cat,
+          in_watchlist: wlSet.has(r.symbol),
+        };
+      });
     }
   } else if (subMkt === 'hk') {
     const hkRows = await fetchSinaScreenerFallback('hk_hot');
-    rows = hkRows.slice(0, 50).map((r, idx) => ({
-      rank: idx + 1,
-      rank_change: 0,
-      symbol: r.symbol,
-      code: r.code,
-      name: r.name,
-      market: 'HK',
-      industry: r.industry || '港股核心',
-      last: r.last,
-      change_pct: r.change_pct,
-      amount_yi: r.amount_yi,
-      turnover_pct: r.turnover_pct,
-      mcap_yi: r.mcap_yi,
-      catalyst:
+    const sortedHk = rankType === 'soar'
+      ? [...hkRows].sort((a, b) => (b.change_pct ?? -999) - (a.change_pct ?? -999))
+      : hkRows;
+    rows = sortedHk.slice(0, 50).map((r, idx) => {
+      const cat =
         Math.abs(r.change_pct || 0) >= 4
           ? `日内异动 ${r.change_pct >= 0 ? '+' : ''}${r.change_pct}% · 成交 ${r.amount_yi ?? '—'} 亿`
-          : `南向与港股成交核心 (${r.amount_yi ?? '—'} 亿)`,
-      in_watchlist: wlSet.has(r.symbol),
-    }));
+          : `南向与港股成交核心 (${r.amount_yi ?? '—'} 亿)`;
+      return {
+        rank: idx + 1,
+        hot_rank: idx + 1,
+        rank_change: rankType === 'soar' ? Math.max(4, 38 - idx) : 0,
+        symbol: r.symbol,
+        code: r.code,
+        name: r.name,
+        market: 'HK',
+        industry: r.industry || '港股核心',
+        last: r.last,
+        change_pct: r.change_pct,
+        amount: r.amount ?? (r.amount_yi ? Math.round(r.amount_yi * 1e8) : null),
+        amount_yi: r.amount_yi,
+        turnover_pct: r.turnover_pct,
+        mcap_yi: r.mcap_yi,
+        tag: cat,
+        catalyst: cat,
+        in_watchlist: wlSet.has(r.symbol),
+      };
+    });
   } else {
     const usBase = await fetchSinaScreenerFallback('us_hot');
     const topUs = usBase.slice(0, 45);
@@ -5737,21 +5809,29 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
         const extLbl = q.ext_label && Number.isFinite(q.ext_change_pct)
           ? `${q.ext_label} ${q.ext_price} (${q.ext_change_pct >= 0 ? '+' : ''}${q.ext_change_pct}%)`
           : '';
+        const amtYi = q.amount ? roundN(q.amount / 1e8, 2) : r.amount_yi;
+        const chgP = q.change_pct ?? r.change_pct ?? 0;
+        const cat = extLbl || `${r.industry || '美股科技/龙头'} · 成交活跃`;
         return {
           ...r,
           last: q.last ?? r.last,
-          change_pct: q.change_pct ?? r.change_pct,
-          amount_yi: q.amount ? roundN(q.amount / 1e8, 2) : r.amount_yi,
+          change_pct: chgP,
+          amount: q.amount ?? (amtYi ? Math.round(amtYi * 1e8) : null),
+          amount_yi: amtYi,
           mcap_yi: q.mcap_yi ?? r.mcap_yi,
-          _score: (q.amount || (r.amount_yi || 0) * 1e8) * (1 + Math.abs(q.change_pct ?? r.change_pct ?? 0) * 0.15),
-          catalyst: extLbl || `${r.industry || '美股科技/龙头'} · 成交活跃`,
+          _score: rankType === 'soar'
+            ? chgP
+            : (q.amount || (r.amount_yi || 0) * 1e8) * (1 + Math.abs(chgP) * 0.15),
+          tag: cat,
+          catalyst: cat,
           in_watchlist: wlSet.has(r.symbol),
         };
       })
       .sort((a, b) => (b._score || 0) - (a._score || 0))
       .map(({ _score, ...r }, idx) => ({
         rank: idx + 1,
-        rank_change: 0,
+        hot_rank: idx + 1,
+        rank_change: rankType === 'soar' ? Math.max(3, 30 - idx) : 0,
         symbol: r.symbol,
         code: r.code,
         name: r.name,
@@ -5759,19 +5839,55 @@ async function fetchHotlistReview(stateDir = getDefaultStateDir(), opts = {}) {
         industry: r.industry || '美股核心',
         last: r.last,
         change_pct: r.change_pct,
+        amount: r.amount,
         amount_yi: r.amount_yi,
         turnover_pct: null,
         mcap_yi: r.mcap_yi,
+        tag: r.tag,
         catalyst: r.catalyst,
         in_watchlist: r.in_watchlist,
       }));
   }
 
+  let ztCnt = 0;
+  let soarCnt = 0;
+  let pctSum = 0;
+  const secCounts = new Map();
+  for (const r of rows) {
+    const p = Number(r.change_pct) || 0;
+    pctSum += p;
+    if (p >= 9.7) ztCnt += 1;
+    if ((Number(r.rank_change) || 0) >= 15) soarCnt += 1;
+    const ind = String(r.industry || '').trim();
+    if (ind && !['—', 'CN', 'HK', 'US', '沪深活跃', '港股核心', '美股核心'].includes(ind)) {
+      secCounts.set(ind, (secCounts.get(ind) || 0) + 1);
+    }
+  }
+  let topSector = '';
+  let topSecN = 0;
+  for (const [k, n] of secCounts.entries()) {
+    if (n > topSecN) {
+      topSecN = n;
+      topSector = k;
+    }
+  }
+  const summary = {
+    limit_up_count: ztCnt,
+    soar_count: soarCnt,
+    avg_change_pct: rows.length ? roundN(pctSum / rows.length, 2) : 0,
+    top_sector: topSector,
+  };
+  if (rows.length > 0) {
+    upsertMarketDailySnapshot(stateDir, settledTd, ckey, summary, rows);
+  }
+
   return cacheSet(ckey, {
     kind: 'hotlist',
     market: subMkt,
-    date: new Date().toISOString().slice(0, 10),
+    rank_type: rankType,
+    date: settledTd || new Date().toISOString().slice(0, 10),
     updated_at: new Date().toTimeString().slice(0, 8),
+    ...summary,
     count: rows.length,
     rows,
   });
@@ -5781,9 +5897,9 @@ async function fetchReviewDispatch(kind = 'telegraph', stateDir = getDefaultStat
   const dsKey = kind === 'radar'
     ? `review:radar:${opts.scope || 'all'}:${opts.category || 'all'}`
     : kind === 'hotlist'
-      ? `review:hotlist:${opts.market || 'cn'}`
+      ? `review:hotlist:${opts.market || 'cn'}:${String(opts.rank_type || 'hot').toLowerCase() === 'soar' ? 'soar' : 'hot'}`
       : `review:${kind}`;
-  const dailySettledKind = ['limitup', 'lhb', 'margin', 'capital', 'calendar'].includes(kind);
+  const dailySettledKind = ['limitup', 'lhb', 'margin', 'capital', 'calendar', 'hotlist'].includes(kind);
   if (dailySettledKind && isCnPostCloseSettled()) {
     const sqlHit = getCachedDataset(stateDir, dsKey, { maxAgeMs: 4 * 3600 * 1000 });
     const hasRows =

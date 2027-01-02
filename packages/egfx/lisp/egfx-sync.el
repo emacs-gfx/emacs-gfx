@@ -72,12 +72,11 @@
                    (fboundp 'egfx--native-sync-batch-end))))
          (egfx--sync-batch-opened (if outermost nil egfx--sync-batch-opened)))
     (unwind-protect
-        (prog1
-            (funcall fn)
-          (when (and outermost egfx--sync-dirty)
-            (setq egfx--sync-dirty nil)
-            (let ((egfx--sync-inhibit-depth 0))
-              (egfx--sync))))
+        (funcall fn)
+      (when (and outermost egfx--sync-dirty)
+        (setq egfx--sync-dirty nil)
+        (let ((egfx--sync-inhibit-depth 0))
+          (egfx--sync)))
       (when (and outermost egfx--sync-batch-opened)
         (setq egfx--sync-batch-opened nil)
         (egfx--native-sync-batch-end)))))

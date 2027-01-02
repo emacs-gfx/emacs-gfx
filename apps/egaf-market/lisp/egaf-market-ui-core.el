@@ -921,8 +921,52 @@ automatically positioned left or right of X inside bounds W x H."
          (list (plist-get (egaf-untracked (egaf-get app :portfolio)) :positions) :id :selected-pos-id 'mkt-positions-scroll 32.0)))
       (_ nil))))
 
-(defvar egaf-market-ui-hover-select-delay 0.09
-  "Dwell debounce seconds before `egaf-market-hover-select-symbol' switches.")
+(defvar egaf-market-ui-hover-select-delay 0.15
+  "Fallback dwell debounce seconds when `egaf-market-hover-delay' is unset.")
+
+(defun egaf-market-ui--effective-hover-delay (&optional app direct-p)
+  "Return clamped hover dwell delay (`0.05..2.0' seconds) for APP."
+  (let ((raw (min 2.0
+                  (max 0.05
+                       (float (or (and (egaf-live-p app)
+                                       (numberp (egaf-untracked (egaf-get app :hover-delay)))
+                                       (egaf-untracked (egaf-get app :hover-delay)))
+                                  (and (boundp 'egaf-market-hover-delay)
+                                       (numberp egaf-market-hover-delay)
+                                       egaf-market-hover-delay)
+                                  egaf-market-ui-hover-select-delay
+                                  0.15))))))
+    (if (and direct-p (< (abs (- raw 0.15)) 0.005))
+        0.09
+      raw)))
+
+(defun egaf-market-ui--pointer-in-trailing-action-p (app ev row-ctx)
+  "Return non-nil when pointer EV is over trailing action cell of ROW-CTX."
+  (let ((guard-w (plist-get row-ctx :trailing-guard-w))
+        (anc-id (plist-get row-ctx :anchor-id))
+        (px (or (plist-get ev :x) (and (egaf-live-p app) (egaf-app-last-pointer-x app))))
+        (lx (plist-get ev :local-x)))
+    (and (numberp guard-w) (> guard-w 0)
+         (or (let ((ar (and anc-id (egaf-live-p app) (egaf-layout-rect app anc-id))))
+               (and (consp ar) (numberp px)
+                    (>= (float px) (- (+ (float (nth 0 ar)) (float (nth 2 ar))) (float guard-w)))))
+             (let ((er (plist-get ev :rect)))
+               (and (consp er) (numberp lx)
+                    (>= (float lx) (- (float (nth 2 er)) (float guard-w)))))))))
+
+(defun egaf-market-ui-on-key-event (app ev)
+  "Revert temporary `Shift' hover preview immediately when `Shift' is released."
+  (when (and (egaf-live-p app)
+             (egaf-untracked (egaf-get app :shift-origin-symbol)))
+    (let ((etype (plist-get ev :type))
+          (ksym (plist-get ev :key-sym))
+          (mods (plist-get ev :modifiers)))
+      (when (or (and (eq etype 'key-up) (memq ksym '(lshift rshift)))
+                (and (memq etype '(key-down key-up))
+                     (not (memq 'shift mods))))
+        (egaf-market-ui-revert-shift-preview app)))))
+
+(add-hook 'egaf-key-event-hook #'egaf-market-ui-on-key-event)
 
 (declare-function egaf-market-ui-open-hover-preview-card "egaf-market-ui-modals"
                   (app symbol &optional anchor-id placement row))
@@ -947,11 +991,9 @@ automatically positioned left or right of X inside bounds W x H."
   "Timestamp of latest table scroll event, suppressing accidental hover popups.")
 
 (defun egaf-market-ui--popup-menu-open-p (app)
-  "Return non-nil when a context menu (not the hover preview card) owns `:popup'."
+  "Return non-nil when a context menu (not overflow/preview card) owns popup."
   (and (egaf-live-p app)
        (or (assq :menu (egaf-app-overlays app))
-           (and (assq :popup (egaf-app-overlays app))
-                (null (egaf-untracked (egaf-get app :hover-preview-sym))))
            (and (assq :popup (egaf-app-overlays app))
                 (egaf-layout-rect app 'egaf-rt-popup)))))
 
@@ -1128,7 +1170,8 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
       (when (and (egaf-live-p app)
                  (stringp symbol)
                  (not (string-empty-p symbol))
-                 (not (assq :modal (egaf-app-overlays app))))
+                 (not (assq :modal (egaf-app-overlays app)))
+                 (not (egaf-market-ui--pointer-in-trailing-action-p app ev row-ctx)))
         (cond
          ;; Track 1: `Shift + Hover' explicit zero-click main-chart switch
          ((and shift-p (egaf-untracked (egaf-get app :shift-hover-select t)))
@@ -1182,7 +1225,7 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
                     (setq egaf-market-ui--hover-select-target (cons app symbol)
                           egaf-market-ui--hover-select-timer
                           (run-at-time
-                           0.15 nil
+                           (egaf-market-ui--effective-hover-delay app) nil
                            (lambda ()
                              (setq egaf-market-ui--hover-select-timer nil
                                    egaf-market-ui--hover-select-target nil)
@@ -1213,7 +1256,7 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
                 (setq egaf-market-ui--hover-select-target (cons app symbol)
                       egaf-market-ui--hover-select-timer
                       (run-at-time
-                       (max 0.0 (float (or egaf-market-ui-hover-select-delay 0.09))) nil
+                       (egaf-market-ui--effective-hover-delay app t) nil
                        (lambda ()
                          (setq egaf-market-ui--hover-select-timer nil
                                egaf-market-ui--hover-select-target nil)

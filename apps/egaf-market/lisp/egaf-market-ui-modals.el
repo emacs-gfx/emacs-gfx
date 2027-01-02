@@ -326,7 +326,75 @@ Never treats a background `:headless t' data engine as `'mock' UI."
                                   :on-click (lambda (_e) (funcall add-custom "price_above")))
                      (egaf-ui-button "+ 设跌破预警 (≤)" :id 'mkt-al-add-below
                                   :variant 'secondary :size 'xs
-                                  :on-click (lambda (_e) (funcall add-custom "price_below")))))
+                                  :on-click (lambda (_e) (funcall add-custom "price_below"))))
+                   (let* ((sec-rule (cl-find-if (lambda (a)
+                                                  (equal (plist-get a :kind) "sector_surge"))
+                                                als))
+                          (sec-on (and sec-rule (plist-get sec-rule :enabled)))
+                          (sec-th (float (or (and sec-rule (plist-get sec-rule :threshold)) 1.8)))
+                          (sec-bcode (and sec-rule (plist-get sec-rule :last_board_code)))
+                          (sec-bname (and sec-rule (plist-get sec-rule :last_board_name)))
+                          (auto-brk (egaf-get app :auto-breakout-push nil)))
+                     (egaf-hstack :id 'mkt-al-global-monitors
+                                  :width 'fill :padding '(6 9) :gap 10.0 :radius 5.0
+                                  :wrap t :align 'center :justify 'between
+                                  :bg (egaf-style-get st :surface)
+                                  :border (list 1.0 (egaf-style-get st :border-subtle))
+                       (egaf-hstack :gap 6.0 :wrap t :align 'center
+                         (egaf-market-ui--chip
+                          (if sec-on "✓ 热门板块急拉监控" "热门板块急拉监控")
+                          :id 'mkt-al-sec-surge-toggle
+                          :st st :active (not (null sec-on)) :filled-idle t :dot t
+                          :height 22.0 :pad-x 8.0 :font-size 10.2
+                          :tooltip "实时监测全市场行业板块 5 分钟快速拉升且主力净流入共振（客观数据提醒）"
+                          :on-click
+                          (lambda (_e)
+                            (if sec-rule
+                                (egaf-market-api-alert-toggle
+                                 app (plist-get sec-rule :id) sync-fn)
+                              (egaf-market-api-alert-add
+                               app "MARKET" "sector_surge" 1.8
+                               "热门板块异动" "主力净流入共振" sync-fn 20))))
+                         (cl-loop
+                          for thv in '(1.5 1.8 2.5)
+                          collect
+                          (let ((tv thv))
+                            (egaf-market-ui--chip
+                             (format "+%.1f%%" tv)
+                             :id (intern (format "mkt-al-sec-th-%d" (round (* tv 10))))
+                             :st st
+                             :active (and sec-on (< (abs (- sec-th tv)) 0.05))
+                             :height 20.0 :pad-x 5.5 :font-size 9.6
+                             :on-click
+                             (lambda (_e)
+                               (when sec-rule
+                                 (egaf-market-api-alert-delete
+                                  app (plist-get sec-rule :id) nil))
+                               (egaf-market-api-alert-add
+                                app "MARKET" "sector_surge" tv
+                                "热门板块异动" "主力净流入共振" sync-fn 20)))))
+                         (when (and (stringp sec-bname) (not (string-empty-p sec-bname)))
+                           (egaf-market-ui--chip
+                            (format "↗ %s" sec-bname)
+                            :id 'mkt-al-sec-jump
+                            :st st :filled-idle t :height 20.0 :pad-x 6.5 :font-size 9.6
+                            :on-click
+                            (lambda (_e)
+                              (when-let* ((p (egaf-popup-active)))
+                                (egaf-popup-close p))
+                              (egaf-set app :tab 'screener)
+                              (egaf-market-api-load-screener
+                               app (list :board_code sec-bcode :board_name sec-bname))))))
+                       (egaf-market-ui--chip
+                        (if auto-brk "✓ 底部突破 AI 自动复核推送" "底部突破 AI 自动复核推送")
+                        :id 'mkt-al-auto-breakout-toggle
+                        :st st :active (not (null auto-brk)) :filled-idle t :dot t
+                        :height 22.0 :pad-x 8.5 :font-size 10.2
+                        :tooltip "定时扫描本地形态库评分 ≥ 85 的底部放量突破标的，经客观量价与基本面复核后自动推送（每日同股去重）"
+                        :on-click
+                        (lambda (_e)
+                          (egaf-update app :auto-breakout-push #'not)
+                          (egaf-market-api-save-settings app))))))
                  ;; Active & Triggered Alerts List
                  (egaf-scroll :key 'mkt-alerts-scroll :id 'mkt-alerts-scroll :scroll-id 'mkt-alerts-scroll
                               :width 'fill :flex 1.0 :padding '(8 12)
@@ -362,10 +430,19 @@ Never treats a background `:headless t' data engine as `'mock' UI."
                                          :on-click (lambda (_e)
                                                      (when-let* ((p (egaf-popup-active)))
                                                        (egaf-popup-close p))
-                                                     (if (equal asym "MARKET")
-                                                         (egaf-market-ui-switch-tab app 'boards)
+                                                     (cond
+                                                      ((and (equal asym "MARKET")
+                                                            (or (plist-get al :last_board_code)
+                                                                (plist-get al :last_board_name)))
+                                                       (egaf-set app :tab 'screener)
+                                                       (egaf-market-api-load-screener
+                                                        app (list :board_code (plist-get al :last_board_code)
+                                                                  :board_name (plist-get al :last_board_name))))
+                                                      ((equal asym "MARKET")
+                                                       (egaf-market-ui-switch-tab app 'boards))
+                                                      (t
                                                        (egaf-set app :tab 'terminal)
-                                                       (egaf-market-api-select-symbol app asym)))
+                                                       (egaf-market-api-select-symbol app asym))))
                               (egaf-text anm :size 11.5 :weight 'bold
                                          :color (egaf-style-get st :text) :ellipsis t)
                               (egaf-text (egaf-market-ui--short-code asym) :size 9.5 :font nfont
@@ -1982,6 +2059,29 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                             (egaf-market-api-save-settings app))))
              :description "开启缩略图卡片后，在自选/选股行停稳即在右侧浮出分时/日K/周K走势卡与快捷操作菜单，不干扰主图"
              :style st))
+          (let ((hdelay (float (or (egaf-get app :hover-delay)
+                                   egaf-market-hover-delay
+                                   0.15))))
+            (egaf-ui-settings-row
+             "悬停响应延迟防抖"
+             (egaf-hstack :gap 6.0 :align 'center :wrap t
+               (cl-loop
+                for pair in '((0.10 . "0.10s 灵敏")
+                              (0.15 . "0.15s 标准")
+                              (0.28 . "0.28s 防误触")
+                              (0.45 . "0.45s 稳健"))
+                collect
+                (let ((sec (car pair))
+                      (lbl (cdr pair)))
+                  (egaf-market-ui--chip
+                   lbl :id (intern (format "mkt-set-hdelay-%d" (round (* sec 100))))
+                   :st st :active (< (abs (- hdelay sec)) 0.03) :filled-idle t
+                   :height 25.0 :pad-x 9.0 :radius 5.0 :font-size 10.8
+                   :on-click (lambda (_e)
+                               (egaf-set app :hover-delay sec)
+                               (egaf-market-api-save-settings app))))))
+             :description "控制鼠标移过列表行时触发缩略图预览或自动切股的停顿时间，防止滑向右侧按钮时误触（对应 egaf-market-hover-delay）"
+             :style st))
           (let ((swrap (egaf-get app :scroll-wrap nil)))
             (egaf-ui-settings-row
              "数据表格首尾回绕与循环滚动"
@@ -2740,6 +2840,14 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
               :height 26.0 :pad-x 9.0 :radius 5.0 :font-size 11.0
               :on-click (lambda (_e)
                           (egaf-update app :alert-telegram #'not)
+                          (egaf-market-api-save-settings app)))
+             (egaf-market-ui--chip
+              "底部突破 AI 自动推送" :id 'mkt-set-auto-breakout :st st
+              :active (egaf-get app :auto-breakout-push nil) :filled-idle t :dot t
+              :height 26.0 :pad-x 9.0 :radius 5.0 :font-size 11.0
+              :tooltip "定时扫描本地形态库评分 ≥ 85 的底部放量突破标的，经客观量价与基本面复核后推送（每日同股去重）"
+              :on-click (lambda (_e)
+                          (egaf-update app :auto-breakout-push #'not)
                           (egaf-market-api-save-settings app))))
            :description "默认开启应用内弹窗与 macOS 系统通知；按需开启 Telegram 手机端外推 (依赖本地 pi-skill telegram)"
            :style st)
@@ -6344,11 +6452,20 @@ pre-fills the target group name."
 
 (defun egaf-market-ui--float-synth-buckets (fbr)
   "Return 9/11-bucket rise-fall list from FBR (synthesizing fallback if empty)."
-  (let ((raw (plist-get fbr :buckets)))
+  (let ((raw (plist-get fbr :buckets))
+        (canon-ids #("zt" 0 2 nil))
+        (ids9 ["zt" "u5p" "u1_5" "u0_1" "fl" "d0_1" "d1_5" "d5p" "dt"]))
+    (ignore canon-ids)
     (if (consp raw)
-        (if (equal (plist-get (car raw) :dir) "down")
-            (reverse raw)
-          raw)
+        (let ((ord (if (equal (plist-get (car raw) :dir) "down")
+                       (reverse raw)
+                     raw)))
+          (if (= (length ord) 9)
+              (cl-loop for b in ord for i from 0
+                       collect (if (plist-get b :id)
+                                   b
+                                 (append (list :id (aref ids9 i)) b)))
+            ord))
       (let* ((up-n (max 0 (or (plist-get fbr :up) 1860)))
              (fl-n (max 0 (or (plist-get fbr :flat) 110)))
              (dn-n (max 0 (or (plist-get fbr :down) 2940)))
@@ -6356,15 +6473,15 @@ pre-fills the target group name."
              (ld (max 0 (or (plist-get fbr :limit_down) (round (* dn-n 0.02)))))
              (u-rem (max 0 (- up-n lu)))
              (d-rem (max 0 (- dn-n ld))))
-        (list (list :short "涨停" :count lu :dir "up" :extreme t)
-              (list :short ">5%"  :count (round (* u-rem 0.11)) :dir "up")
-              (list :short "2-5"  :count (round (* u-rem 0.29)) :dir "up")
-              (list :short "0-2"  :count (- u-rem (round (* u-rem 0.11)) (round (* u-rem 0.29))) :dir "up")
-              (list :short "平"   :count fl-n :dir "flat")
-              (list :short "0-2"  :count (- d-rem (round (* d-rem 0.12)) (round (* d-rem 0.31))) :dir "down")
-              (list :short "2-5"  :count (round (* d-rem 0.31)) :dir "down")
-              (list :short ">5%"  :count (round (* d-rem 0.12)) :dir "down")
-              (list :short "跌停" :count ld :dir "down" :extreme t))))))
+        (list (list :id "zt"   :short "涨停" :count lu :dir "up" :extreme t)
+              (list :id "u5p"  :short ">5%"  :count (round (* u-rem 0.11)) :dir "up")
+              (list :id "u1_5" :short "1-5"  :count (round (* u-rem 0.29)) :dir "up")
+              (list :id "u0_1" :short "0-1"  :count (- u-rem (round (* u-rem 0.11)) (round (* u-rem 0.29))) :dir "up")
+              (list :id "fl"   :short "平"   :count fl-n :dir "flat")
+              (list :id "d0_1" :short "0-1"  :count (- d-rem (round (* d-rem 0.12)) (round (* d-rem 0.31))) :dir "down")
+              (list :id "d1_5" :short "1-5"  :count (round (* d-rem 0.31)) :dir "down")
+              (list :id "d5p"  :short ">5%"  :count (round (* d-rem 0.12)) :dir "down")
+              (list :id "dt"   :short "跌停" :count ld :dir "down" :extreme t))))))
 
 (defun egaf-market-ui--float-naturally-flex-p (node)
   "Return non-nil when float tree NODE contains at least one natural flex module."
@@ -6531,6 +6648,38 @@ pre-fills the target group name."
            (egaf-vector
             :key 'fmod-breadth-vec :id 'mkt-float-breadth-vec
             :width 'fill :flex 1.0 :view-box 'pixel
+            :cursor 'hand
+            :tooltip "点击任意涨跌幅柱体直达选股查看该区间全部 A 股"
+            :on-click
+            (lambda (ev)
+              (let* ((n (max 1 (length buckets)))
+                     (rect (plist-get ev :rect))
+                     (w (float (or (nth 2 rect) col-vw 280.0)))
+                     (lx (float (or (plist-get ev :local-x) 0.0)))
+                     (pad-x 8.0)
+                     (pw (max 48.0 (- w (* 2.0 pad-x))))
+                     (step (/ pw (float n)))
+                     (bi (min (1- n) (max 0 (floor (/ (- lx pad-x) step)))))
+                     (b (nth bi buckets))
+                     (bid (plist-get b :id))
+                     (in-sb (plist-get ctx :in-sidebar)))
+                (when (and (stringp bid) (not (string-empty-p bid)))
+                  (unless in-sb
+                    (egaf-market-ui-set-view-mode 'workstation app))
+                  (let ((main-app (or (egaf-app-find 'egaf-market) app)))
+                    (when (not (egaf-live-p main-app))
+                      (when (fboundp 'egaf-market)
+                        (egaf-market)
+                        (setq main-app (egaf-app-find 'egaf-market))))
+                    (when (egaf-live-p main-app)
+                      (egaf-set main-app :tab 'screener)
+                      (egaf-market-api-load-screener
+                       main-app (list :preset "all_cn"
+                                      :pct_bucket bid
+                                      :board_code nil
+                                      :board_name nil
+                                      :mcap "all" :pe "all"
+                                      :chg "all" :turn "all")))))))
             :render
             (lambda (w h)
               (let* ((n (max 1 (length buckets)))
@@ -6727,11 +6876,21 @@ pre-fills the target group name."
                            (when (eq app fapp)
                              (egaf-market-api-select-symbol fapp rsym))))
             :on-row-hover
-            (lambda (row _id _idx entered-p &optional ev)
-              (let ((rsym (plist-get row :symbol)))
+            (lambda (row _id ridx entered-p &optional ev)
+              (let ((rsym (plist-get row :symbol))
+                    (host-app (if (and in-sb (egaf-live-p fapp)) fapp app)))
                 (egaf-market-ui-handle-item-hover
-                 app rsym entered-p ev
-                 (list :allow-unshifted (eq (egaf-untracked (egaf-get app :hover-select-symbol nil)) t)
+                 host-app rsym entered-p ev
+                 (list :allow-unshifted (if (eq (egaf-untracked
+                                                 (egaf-get app :hover-select-symbol nil))
+                                                t)
+                                            t
+                                          'preview-only)
+                       :anchor-id (intern (format "%s-row-%d"
+                                                  (if in-sb "mkt-sb-table" "mkt-float-table")
+                                                  ridx))
+                       :placement 'left-start
+                       :row row
                        :on-select-fn
                        (lambda (s)
                          (egaf-set fapp :selected-symbol s)
@@ -7846,15 +8005,11 @@ never coexist and never race with window/buffer hooks."
   (let ((eff-app (or app (egaf-app-find 'egaf-market))))
     (when (and (egaf-live-p eff-app)
                (egaf-untracked (egaf-get eff-app :hover-preview-sym)))
-      (let ((card-owns-popup (or (egaf-layout-rect eff-app 'mkt-hover-preview-card)
-                                 (not (egaf-market-ui--popup-menu-open-p eff-app)))))
-        (egaf-batch
-          (egaf-set eff-app :hover-preview-sym nil)
-          (egaf-set eff-app :hover-preview-anchor nil)
-          (egaf-set eff-app :hover-preview-kline nil))
-        (when (and card-owns-popup
-                   (not (egaf-untracked (egaf-get eff-app :ovf-open-anchor))))
-          (egaf-overlay-clear eff-app :popup))))))
+      (egaf-batch
+        (egaf-set eff-app :hover-preview-sym nil)
+        (egaf-set eff-app :hover-preview-anchor nil)
+        (egaf-set eff-app :hover-preview-kline nil))
+      (egaf-overlay-clear eff-app :hover-preview))))
 
 (defun egaf-market-ui-schedule-hover-preview-close (app &optional _symbol delay)
   "Schedule dismissal of hover preview card after DELAY seconds.
@@ -8049,10 +8204,10 @@ row under the dwell threshold cannot leave a previous card stranded."
            (nreverse cmds)))))))
 
 (defun egaf-market-ui--refresh-hover-preview-overlay (app)
-  "Recommit active hover preview `:popup' overlay slot without root re-render."
-  (when-let* ((ov (and (egaf-live-p app) (assq :popup (egaf-app-overlays app))))
+  "Recommit active `:hover-preview' overlay slot without root re-render."
+  (when-let* ((ov (and (egaf-live-p app) (assq :hover-preview (egaf-app-overlays app))))
               (fn (plist-get (cdr ov) :node)))
-    (egaf-overlay-set app :popup fn)))
+    (egaf-overlay-set app :hover-preview fn)))
 
 (defun egaf-market-ui--request-hover-preview-data (app symbol period)
   "Load mini-chart series for SYMBOL & PERIOD into `:hover-preview-kline'."
@@ -8079,7 +8234,7 @@ row under the dwell threshold cannot leave a previous card stranded."
         (egaf-set app :hover-preview-period per)
         (egaf-set app :hover-preview-kline nil))
       (egaf-overlay-set
-       app :popup
+       app :hover-preview
        (lambda (&rest _)
          (when-let* ((hsym (egaf-untracked (egaf-get app :hover-preview-sym))))
            (let* ((st (egaf-app-style app))

@@ -1020,17 +1020,24 @@ unreadable skinny slivers."
                        :color (egaf-style-get st :accent) :ellipsis nil)))
         (when (and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
           (let ((blbl (or (cdr (assoc pct-bkt
-                                      '(("zt" . "涨停")
-                                        ("gt7" . ">+7%")
-                                        ("5_7" . "+5~+7%")
-                                        ("3_5" . "+3~+5%")
-                                        ("0_3" . "0~+3%")
+                                      '(("zt"   . "涨停")
+                                        ("u5p"  . "涨停~+5%")
+                                        ("u1_5" . "+5%~+1%")
+                                        ("u0_1" . "+1%~0%")
+                                        ("fl"   . "平盘")
+                                        ("d0_1" . "0%~-1%")
+                                        ("d1_5" . "-1%~-5%")
+                                        ("d5p"  . "-5%~跌停")
+                                        ("dt"   . "跌停")
+                                        ("gt7"  . ">+7%")
+                                        ("5_7"  . "+5~+7%")
+                                        ("3_5"  . "+3~+5%")
+                                        ("0_3"  . "0~+3%")
                                         ("flat" . "平盘")
                                         ("n0_3" . "-3~0%")
                                         ("n3_5" . "-5~-3%")
                                         ("n5_7" . "-7~-5%")
-                                        ("lt7" . "<-7%")
-                                        ("dt" . "跌停"))))
+                                        ("lt7"  . "<-7%"))))
                           pct-bkt)))
             (egaf-box :id 'mkt-scr-bucket-chip :height 22.0 :padding '(0 9) :radius 4.0
                       :align 'center :justify 'center :cursor 'hand :flex-shrink 0.0
@@ -1195,7 +1202,19 @@ unreadable skinny slivers."
              (q-title (cond ((and (stringp bname) (not (string-empty-p bname)))
                              (format "板块:%s" bname))
                             ((and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
-                             (format "区间:%s" pct-bkt))
+                             (format "区间:%s"
+                                     (or (cdr (assoc pct-bkt
+                                                     '(("zt"   . "涨停")
+                                                       ("u5p"  . "涨停~+5%")
+                                                       ("u1_5" . "+5%~+1%")
+                                                       ("u0_1" . "+1%~0%")
+                                                       ("fl"   . "平盘")
+                                                       ("d0_1" . "0%~-1%")
+                                                       ("d1_5" . "-1%~-5%")
+                                                       ("d5p"  . "-5%~跌停")
+                                                       ("dt"   . "跌停")
+                                                       ("flat" . "平盘"))))
+                                         pct-bkt)))
                             ((equal preset "all_cn") "全部A股")
                             (t (format "选股:%s" preset))))
              (render-preview-pane
@@ -1349,6 +1368,7 @@ unreadable skinny slivers."
                (egaf-market-ui-handle-item-hover
                 app (plist-get row :symbol) entered-p ev
                 (list :allow-unshifted t
+                      :trailing-guard-w 50.0
                       :anchor-id (intern (format "mkt-screener-table-row-%d" ridx))
                       :placement 'top-start
                       :row row
@@ -2482,6 +2502,21 @@ unreadable skinny slivers."
         :rows sectors
         :empty-title "正在同步行业与概念板块数据…"
         :empty-subtitle "点击任意板块色块或列表行可穿透查看成分股"
+        :on-scroll (lambda (&rest _)
+                     (egaf-market-ui-note-table-scroll app))
+        :on-row-hover
+        (lambda (row _id ridx entered-p &optional ev)
+          (let ((lsym (plist-get row :leader_symbol)))
+            (when (and (stringp lsym) (not (string-empty-p lsym)))
+              (egaf-market-ui-handle-item-hover
+               app lsym entered-p ev
+               (list :allow-unshifted 'preview-only
+                     :anchor-id (intern (format "mkt-sectors-table-row-%d" ridx))
+                     :placement 'left-start
+                     :row (list :symbol lsym
+                                :name (or (plist-get row :leader) lsym)
+                                :industry (plist-get row :name)
+                                :change_pct (plist-get row :leader_change_pct)))))))
         :on-activate (lambda (row _id _idx) (funcall drill-fn row))
         :columns
         `((:key :name :title "板块名称 (回车看成分股)" :width (:minmax 96.0 (:fr 1.25)) :weight medium)
@@ -2653,7 +2688,9 @@ unreadable skinny slivers."
                       (egaf-market-api-load-review
                        app (symbol-name nxt)
                        (and (eq nxt 'hotlist)
-                            (egaf-untracked (egaf-get app :hotlist-market "cn")))))
+                            (egaf-untracked (egaf-get app :hotlist-market "cn")))
+                       (and (eq nxt 'hotlist)
+                            (egaf-untracked (egaf-get app :hotlist-rank-type "hot")))))
          :id 'mkt-review-tabs :height 26.0 :item-width (if (< vw 740.0) nil 50.0))
         (egaf-hstack :gap 6.0 :row-gap 4.0 :wrap t :align 'center
           (when (eq sub 'telegraph)
@@ -2697,46 +2734,98 @@ unreadable skinny slivers."
                        (egaf-market-api-load-review
                         app (symbol-name sub)
                         (and (eq sub 'hotlist)
-                             (egaf-untracked (egaf-get app :hotlist-market "cn"))))))))
+                             (egaf-untracked (egaf-get app :hotlist-market "cn")))
+                        (and (eq sub 'hotlist)
+                             (egaf-untracked (egaf-get app :hotlist-rank-type "hot")))
+                        t)))))
       ;; Body per Sub-View
       (pcase sub
         ('hotlist
          (let* ((hmkt (or (egaf-get app :hotlist-market) "cn"))
+                (hrank (or (egaf-get app :hotlist-rank-type) "hot"))
                 (hrows (or (plist-get data :rows) (egaf-get app :hotlist-rows)))
-                (mkt-lbl (or (cdr (assoc hmkt '(("cn" . "A股") ("hk" . "港股") ("us" . "美股")))) "A股")))
+                (zt-n (or (plist-get data :limit_up_count) 0))
+                (soar-n (or (plist-get data :soar_count) 0))
+                (top-sec (or (plist-get data :top_sector) ""))
+                (mkt-lbl (or (cdr (assoc hmkt '(("cn" . "A股") ("hk" . "港股") ("us" . "美股")))) "A股"))
+                (rank-lbl (if (equal hrank "soar") "飙升榜" "人气总榜")))
            (egaf-vstack :key 'rev-hotlist :width 'fill :height 'fill :flex 1.0
              (egaf-hstack :width 'fill :min-height 34.0 :padding '(5 12)
                           :gap 10.0 :row-gap 5.0 :wrap t :align 'center :justify 'between
                           :bg (egaf-style-get st :bg-subtle)
                           :border-bottom (list 1.0 (egaf-style-get st :border-subtle))
-               (egaf-market-ui--control-group
-                "人气市场"
-                (cl-loop
-                 for pair in '(("cn" . "A股热榜")
-                               ("hk" . "港股热榜")
-                               ("us" . "美股热榜"))
-                 collect
-                 (let ((mk (car pair))
-                       (mlbl (cdr pair)))
-                   (egaf-market-ui--chip
-                    mlbl :id (intern (format "mkt-hotlist-mkt-%s" mk))
-                    :st st :active (equal hmkt mk)
-                    :height 22.0 :pad-x 8.5 :radius 4.0 :font-size 10.5
-                    :on-click (lambda (_e)
-                                (egaf-set app :hotlist-market mk)
-                                (egaf-market-api-load-review app "hotlist" mk)))))
-                :st st :label-size 10.0 :label-gap 8.0 :item-gap 3.0)
-               (egaf-text (format "东方财富 %s实时资金关注热度排行 · 回车看K线并用 [ / ] 顺序翻阅" mkt-lbl)
-                          :size 10.5 :color (egaf-style-get st :text-muted)))
+               (egaf-hstack :gap 10.0 :row-gap 4.0 :wrap t :align 'center
+                 (egaf-market-ui--control-group
+                  "人气市场"
+                  (cl-loop
+                   for pair in '(("cn" . "A股热榜")
+                                 ("hk" . "港股热榜")
+                                 ("us" . "美股热榜"))
+                   collect
+                   (let ((mk (car pair))
+                         (mlbl (cdr pair)))
+                     (egaf-market-ui--chip
+                      mlbl :id (intern (format "mkt-hotlist-mkt-%s" mk))
+                      :st st :active (equal hmkt mk)
+                      :height 22.0 :pad-x 8.5 :radius 4.0 :font-size 10.5
+                      :on-click (lambda (_e)
+                                  (egaf-set app :hotlist-market mk)
+                                  (egaf-market-api-load-review app "hotlist" mk hrank)))))
+                  :st st :label-size 10.0 :label-gap 8.0 :item-gap 3.0)
+                 (egaf-market-ui--meta-sep st 11.0)
+                 (egaf-market-ui--control-group
+                  "榜单维度"
+                  (cl-loop
+                   for pair in '(("hot"  . "人气总榜")
+                                 ("soar" . "飙升榜"))
+                   collect
+                   (let ((rk (car pair))
+                         (rlbl (cdr pair)))
+                     (egaf-market-ui--chip
+                      rlbl :id (intern (format "mkt-hotlist-rank-%s" rk))
+                      :st st :active (equal hrank rk)
+                      :height 22.0 :pad-x 8.5 :radius 4.0 :font-size 10.5
+                      :on-click (lambda (_e)
+                                  (egaf-set app :hotlist-rank-type rk)
+                                  (egaf-market-api-load-review app "hotlist" hmkt rk)))))
+                  :st st :label-size 10.0 :label-gap 8.0 :item-gap 3.0))
+               (egaf-hstack :gap 8.0 :align 'center :wrap t
+                 (when (> zt-n 0)
+                   (egaf-text (format "涨停 %d 家" zt-n)
+                              :size 10.3 :font nfont :weight 'bold :color up-col))
+                 (when (> soar-n 0)
+                   (egaf-text (format "飙升 %d 家" soar-n)
+                              :size 10.3 :font nfont :color (egaf-style-get st :accent)))
+                 (when (not (string-empty-p top-sec))
+                   (egaf-text (format "主线 %s" top-sec)
+                              :size 10.3 :weight 'medium
+                              :color (egaf-style-get st :text-secondary)))
+                 (egaf-text (format "东财%s%s · 本地归档快照" mkt-lbl rank-lbl)
+                            :size 10.2 :color (egaf-style-get st :text-muted))))
              (egaf-ui-data-table
-              :key (format "hotlist-dt-%s" hmkt)
+              :key (format "hotlist-dt-%s-%s" hmkt hrank)
               :id 'mkt-hotlist-table :scroll-id 'mkt-hotlist-scroll
               :flex 1.0 :row-height 31.0 :row-id :symbol :rows hrows
               :empty-title (if loading "正在同步实时人气热榜…" "暂无人气热榜数据")
               :empty-subtitle "汇总全市场资金关注度、排名晋升与实时盘口强度"
+              :on-scroll (lambda (&rest _)
+                           (egaf-market-ui-note-table-scroll app))
+              :on-row-hover
+              (lambda (row _id ridx entered-p &optional ev)
+                (egaf-market-ui-handle-item-hover
+                 app (plist-get row :symbol) entered-p ev
+                 (list :allow-unshifted 'preview-only
+                       :trailing-guard-w 54.0
+                       :anchor-id (intern (format "mkt-hotlist-table-row-%d" ridx))
+                       :placement 'top-start
+                       :row row
+                       :on-select-fn
+                       (lambda (s)
+                         (funcall jump-sym s hrows
+                                  (format "%s:%s" rank-lbl mkt-lbl))))))
               :on-activate (lambda (row _id _idx)
                              (funcall jump-sym (plist-get row :symbol) hrows
-                                      (format "人气榜:%s" mkt-lbl)))
+                                      (format "%s:%s" rank-lbl mkt-lbl)))
               :columns
               `((:key :rank :sort-key rank :title "热度" :width 52.0 :align center :mono t :weight bold
                  :format ,(lambda (v _r) (if (numberp v) (format "#%d" (round v)) "—"))
@@ -2958,6 +3047,18 @@ unreadable skinny slivers."
               :flex 1.0 :row-height 30.0 :row-id :symbol :rows rows
               :empty-title (if loading "正在同步涨停与连板数据…" "当前交易日暂无涨停池数据")
               :empty-subtitle (if loading "正在拉取涨停封单与连板晋级梯队" "盘中及收盘后自动更新当日涨停明细")
+              :on-scroll (lambda (&rest _)
+                           (egaf-market-ui-note-table-scroll app))
+              :on-row-hover
+              (lambda (row _id ridx entered-p &optional ev)
+                (egaf-market-ui-handle-item-hover
+                 app (plist-get row :symbol) entered-p ev
+                 (list :allow-unshifted 'preview-only
+                       :anchor-id (intern (format "mkt-limitup-table-row-%d" ridx))
+                       :placement 'top-start
+                       :row row
+                       :on-select-fn
+                       (lambda (s) (funcall jump-sym s rows "涨停连板池")))))
               :on-activate (lambda (row _id _idx)
                              (funcall jump-sym (plist-get row :symbol) rows "涨停连板池"))
               :columns
@@ -2988,6 +3089,18 @@ unreadable skinny slivers."
             :flex 1.0 :row-height 31.0 :row-id :symbol :rows rows
             :empty-title (if loading "正在同步龙虎榜数据…" "当前交易日暂无龙虎榜数据")
             :empty-subtitle (if loading "正在拉取机构与营业部净买明细" "通常于交易日收盘后 16:30 起披露")
+            :on-scroll (lambda (&rest _)
+                         (egaf-market-ui-note-table-scroll app))
+            :on-row-hover
+            (lambda (row _id ridx entered-p &optional ev)
+              (egaf-market-ui-handle-item-hover
+               app (plist-get row :symbol) entered-p ev
+               (list :allow-unshifted 'preview-only
+                     :anchor-id (intern (format "mkt-lhb-table-row-%d" ridx))
+                     :placement 'top-start
+                     :row row
+                     :on-select-fn
+                     (lambda (s) (funcall jump-sym s rows "龙虎榜")))))
             :on-activate (lambda (row _id _idx)
                            (funcall jump-sym (plist-get row :symbol) rows "龙虎榜"))
             :columns

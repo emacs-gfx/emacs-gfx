@@ -154,7 +154,9 @@ async function fetchDashboard(stateDir, params = {}) {
     buildRealHoldingsSnapshot(stateDir),
   ]);
 
-  const alertEval = await evaluateAllAlerts(stateDir, quotesMap);
+  const alertEval = await evaluateAllAlerts(stateDir, quotesMap, {
+    autoBreakoutPush: Boolean(params.auto_breakout_push),
+  });
   const benchmarks = bmList
     .map((s) => quotesMap[s] || quotesMap[normalizeSync(s)])
     .filter(Boolean);

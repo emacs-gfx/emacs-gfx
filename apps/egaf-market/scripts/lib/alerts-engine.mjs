@@ -2,12 +2,16 @@
 // Supports per-rule cooldowns and writes every trigger event into SQLite `alert_history'.
 
 import { toNum, roundN, nowStamp } from './http.mjs';
-import { appendAlertHistory, getCachedBars } from './storage.mjs';
+import {
+  appendAlertHistory, getCachedBars, getMeta, setMeta,
+  resolveSettledTradeDate, queryPatternScreenerView,
+} from './storage.mjs';
 import { enrichTechnicalIndicators } from './indicators.mjs';
 import { loadAlerts, saveAlerts } from './state-files.mjs';
 import { fetchQuotesMap } from './quotes.mjs';
 import { fetchKline } from './kline.mjs';
 import { fetchSectorsAndBreadth } from './research.mjs';
+import { getAiStatus, completeAiJson } from './ai-engine.mjs';
 
 export const ALERT_KINDS = [
   'price_above',
@@ -21,6 +25,7 @@ export const ALERT_KINDS = [
   'vol_breakout',
   'limit_open',
   'sector_surge',
+  'breakout_push',
 ];
 
 export const TECH_ALERT_KINDS = new Set([
@@ -33,6 +38,7 @@ export const TECH_ALERT_KINDS = new Set([
 
 const lastTechEvalByDir = new Map();
 const lastSectorEvalByDir = new Map();
+const lastBreakoutEvalByDir = new Map();
 const _sectorPctRing = new Map(); // boardCode -> [{ ts, pct }]
 
 export function defaultCooldownMin(kind) {
@@ -55,6 +61,7 @@ export function formatAlertRuleLabel(a) {
     case 'vol_breakout': return `放量 ≥ ${th ?? 2}×VMA5 突破`;
     case 'limit_open': return '涨停炸板开板';
     case 'sector_surge': return `热门板块急拉 ≥ +${th || 1.8}% & 主力净流入`;
+    case 'breakout_push': return '底部放量突破 AI 复核';
     default: return String(a?.kind || '预警');
   }
 }
@@ -199,9 +206,120 @@ export function evaluateTechnicalRuleOnBars(rule, rawBars, liveQuote = null) {
   return null;
 }
 
-export async function evaluateAllAlerts(stateDir, quotesMap = null, { force = false } = {}) {
+export async function evaluateAutoBreakoutPush(stateDir, { force = false, useAi = true } = {}) {
+  const nowMs = Date.now();
+  const lastAt = lastBreakoutEvalByDir.get(stateDir) || 0;
+  if (!force && nowMs - lastAt < 45000) return [];
+  lastBreakoutEvalByDir.set(stateDir, nowMs);
+
+  const patRes = queryPatternScreenerView(stateDir, 'pat_bottom_breakout', { limit: 35 });
+  if (!patRes || !Array.isArray(patRes.rows) || !patRes.rows.length) return [];
+
+  const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
+  const metaKey = `pushed_breakouts:${settledTd}`;
+  const rawMeta = getMeta(stateDir, metaKey);
+  const pushedSet = new Set(
+    rawMeta
+      ? String(rawMeta)
+          .split(/[\s,\[\]"]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+  );
+
+  const candidates = patRes.rows
+    .filter(
+      (r) =>
+        r?.symbol &&
+        r.pattern_matched &&
+        (Number(r.score) || 0) >= 85 &&
+        (!r.trade_date || String(r.trade_date) >= settledTd) &&
+        !pushedSet.has(r.symbol)
+    )
+    .slice(0, 3);
+  if (!candidates.length) return [];
+
+  for (const c of candidates) pushedSet.add(c.symbol);
+  setMeta(stateDir, metaKey, [...pushedSet].join(','));
+
+  let aiReviews = new Map();
+  try {
+    if (useAi && process.env.EGAF_TEST_OFFLINE !== '1' && getAiStatus(stateDir)?.configured) {
+      const briefItems = candidates.map((c) => ({
+        symbol: c.symbol,
+        name: c.name,
+        score: c.score,
+        last: c.last,
+        change_pct: c.change_pct,
+        vol_mult: c.vol_mult,
+        breakout_level: c.breakout_level,
+        stop_level: c.stop_level,
+        pe_ttm: c.pe_ttm,
+        pb: c.pb,
+        roe: c.roe,
+        inflow_wan: c.inflow_wan ?? (c.main_inflow != null ? roundN(c.main_inflow / 1e4, 0) : null),
+        industry: c.industry_name || c.industry || '',
+      }));
+      const aiJson = await completeAiJson(stateDir, {
+        system:
+          '你是客观严谨的量化形态与基本面复核模块。针对候选底部放量突破标的，仅客观核查估值(PE/PB/ROE)、主力资金与放量结构匹配度；仅当存在明确基本面退市/ST风险或严重亏损且主力大幅净流出时才将 pass 设为 false（字段缺失不判 false），严禁出现“建议买入/抄底/推荐”等投资建议措辞。返回 JSON: {"items":[{"symbol":"...","pass":true,"review":"不超过34字客观量价与基本面复核摘要"}]}',
+        user: JSON.stringify({ trade_date: settledTd, candidates: briefItems }),
+        timeoutMs: 8500,
+      });
+      for (const it of Array.isArray(aiJson?.items) ? aiJson.items : []) {
+        if (it?.symbol) aiReviews.set(String(it.symbol), it);
+      }
+    }
+  } catch { /* fallback to deterministic factual fundamental summary */ }
+
+  const stamp = nowStamp();
+  const hhmmss = stamp.slice(11, 19);
+  const out = [];
+  for (const r of candidates) {
+    const aiIt = aiReviews.get(r.symbol);
+    if (aiIt && aiIt.pass === false) continue;
+    const inflowWan = r.inflow_wan ?? (r.main_inflow != null ? roundN(r.main_inflow / 1e4, 0) : null);
+    const fbReview = [
+      r.pe_ttm > 0 ? `PE ${roundN(r.pe_ttm, 1)}` : r.pe_ttm < 0 ? 'PE亏损' : null,
+      r.roe != null ? `ROE ${roundN(r.roe, 1)}%` : null,
+      inflowWan != null ? `主力${inflowWan >= 0 ? '+' : ''}${roundN(inflowWan / 1e4, 2)}亿` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const revTxt = String(aiIt?.review || fbReview || r.summary || '').trim();
+    const ruleLbl = `底部放量突破 ${r.score}分`;
+    const msg = `${r.name || r.symbol}(${r.code || r.symbol}) ${ruleLbl} · 现价 ${r.last} (${r.change_pct >= 0 ? '+' : ''}${r.change_pct}%) · 颈线 ${r.breakout_level} / 防守 ${r.stop_level}${revTxt ? ` · ${revTxt}` : ''}`;
+    appendAlertHistory(stateDir, {
+      triggered_at: stamp,
+      alert_id: 'AUTO_BRK',
+      symbol: r.symbol,
+      name: r.name || r.symbol,
+      kind: 'breakout_push',
+      rule_label: ruleLbl,
+      trigger_price: Number.isFinite(Number(r.last)) ? Number(r.last) : null,
+      message: msg,
+    });
+    out.push({
+      id: `AUTO_BRK_${r.symbol}`,
+      symbol: r.symbol,
+      name: r.name || r.symbol,
+      kind: 'breakout_push',
+      triggered: true,
+      triggered_at: hhmmss,
+      triggered_val: r.last,
+      rule_label: ruleLbl,
+      message: msg,
+    });
+  }
+  return out;
+}
+
+export async function evaluateAllAlerts(stateDir, quotesMap = null, { force = false, autoBreakoutPush = false } = {}) {
   const alerts0 = loadAlerts(stateDir);
-  if (!alerts0.length) return { alerts: alerts0, newly_triggered: [] };
+  const autoTriggered = autoBreakoutPush
+    ? await evaluateAutoBreakoutPush(stateDir, { force }).catch(() => [])
+    : [];
+  if (!alerts0.length) return { alerts: alerts0, newly_triggered: autoTriggered };
 
   let qm = quotesMap;
   if (!qm) {
@@ -211,7 +329,7 @@ export async function evaluateAllAlerts(stateDir, quotesMap = null, { force = fa
 
   const priceRes = evaluatePriceAlerts(stateDir, qm);
   const alerts = priceRes.alerts;
-  const newly = [...priceRes.newly_triggered];
+  const newly = [...autoTriggered, ...priceRes.newly_triggered];
 
   const nowMs = Date.now();
   let dirty = false;
@@ -260,15 +378,23 @@ export async function evaluateAllAlerts(stateDir, quotesMap = null, { force = fa
                (c.delta5m === null && force && c.change_pct >= Math.max(2.5, roundN(th * 1.4, 2))))
           );
           if (hitSec) {
-            if (hitSec.leader_symbol) a.symbol = hitSec.leader_symbol;
-            a.name = `${hitSec.name}板块`;
+            a.last_board_code = hitSec.code || '';
+            a.last_board_name = hitSec.name || '';
+            a.last_leader_symbol = hitSec.leader_symbol || '';
+            a.last_leader_name = hitSec.leader || '';
             const inflowPart = hitSec.inflow_yi != null ? `，主力净流入 +${hitSec.inflow_yi}亿` : '';
             const leaderPart = hitSec.leader ? ` · 领涨：${hitSec.leader}` : '';
             const msg =
               hitSec.delta5m !== null
                 ? `${hitSec.name}板块 5分钟急拉 +${hitSec.delta5m}% (当日 +${hitSec.change_pct}%)${inflowPart}${leaderPart}`
-                : `${hitSec.name}板块强势拉升 +${hitSec.change_pct}%${inflowPart}${leaderPart}`;
-            newly.push(recordTrigger(stateDir, a, hitSec.change_pct, msg, nowMs, hhmmss, stamp));
+                : `${hitSec.name}板块快速拉升 +${hitSec.change_pct}%${inflowPart}${leaderPart}`;
+            const trigRec = recordTrigger(stateDir, a, hitSec.change_pct, msg, nowMs, hhmmss, stamp);
+            newly.push({
+              ...trigRec,
+              board_code: hitSec.code || '',
+              board_name: hitSec.name || '',
+              leader_symbol: hitSec.leader_symbol || '',
+            });
             dirty = true;
           }
         }

@@ -165,6 +165,11 @@
                  (const :tag "Switch Main Chart Immediately" t))
   :group 'egaf-market)
 
+(defcustom egaf-market-hover-delay 0.15
+  "Dwell debounce delay in seconds before row hover preview or selection fires."
+  :type 'number
+  :group 'egaf-market)
+
 (defcustom egaf-market-hover-open-overflow nil
   "When non-nil, hovering over `+N' overflow pills opens the quote popover."
   :type 'boolean
@@ -363,6 +368,11 @@ plus any custom module registered via `egaf-market-register-float-module'."
 
 (defcustom egaf-market-alert-telegram nil
   "Non-nil invokes `egaf-market-alert-push-command' when an alert triggers."
+  :type 'boolean
+  :group 'egaf-market)
+
+(defcustom egaf-market-auto-breakout-push nil
+  "Non-nil enables automatic post-close/periodic bottom-breakout scan & push."
   :type 'boolean
   :group 'egaf-market)
 
@@ -1365,6 +1375,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-shift-hover-select
     egaf-market-shift-hover-revert
     egaf-market-hover-select-symbol
+    egaf-market-hover-delay
     egaf-market-hover-open-overflow
     egaf-market-scroll-wrap
     egaf-market-float-persist
@@ -1400,6 +1411,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
     egaf-market-alert-sound
     egaf-market-alert-os-notify
     egaf-market-alert-telegram
+    egaf-market-auto-breakout-push
     egaf-market-ai-provider
     egaf-market-ai-base-url
     egaf-market-ai-fast-model
@@ -1592,6 +1604,11 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :shift-hover-revert (not (null egaf-market-shift-hover-revert))
           :hover-select-symbol (egaf-market-api--normalize-hover-mode
                                 egaf-market-hover-select-symbol)
+          :hover-delay (min 2.0
+                            (max 0.05
+                                 (float (or (and (numberp egaf-market-hover-delay)
+                                                 egaf-market-hover-delay)
+                                            0.15))))
           :hover-open-overflow (not (null egaf-market-hover-open-overflow))
           :scroll-wrap (egaf-market-api--normalize-scroll-wrap
                         egaf-market-scroll-wrap)
@@ -1639,6 +1656,7 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
           :alert-sound (not (null egaf-market-alert-sound))
           :alert-os-notify (not (null egaf-market-alert-os-notify))
           :alert-telegram (not (null egaf-market-alert-telegram))
+          :auto-breakout-push (not (null egaf-market-auto-breakout-push))
           :ai-provider ai-prov
           :ai-base-url ai-url
           :ai-fast-model ai-fast
@@ -1688,6 +1706,12 @@ with zero `settings.json' file writes."
       (set 'egaf-market-hover-select-symbol
            (egaf-market-api--normalize-hover-mode
             (egaf-untracked (egaf-get app :hover-select-symbol nil))))
+      (set 'egaf-market-hover-delay
+           (min 2.0
+                (max 0.05
+                     (float (or (egaf-untracked (egaf-get app :hover-delay))
+                                egaf-market-hover-delay
+                                0.15)))))
       (set 'egaf-market-hover-open-overflow
            (not (null (egaf-untracked (egaf-get app :hover-open-overflow nil)))))
       (set 'egaf-market-scroll-wrap
@@ -1760,6 +1784,8 @@ with zero `settings.json' file writes."
            (not (null (egaf-untracked (egaf-get app :alert-os-notify t)))))
       (set 'egaf-market-alert-telegram
            (not (null (egaf-untracked (egaf-get app :alert-telegram nil)))))
+      (set 'egaf-market-auto-breakout-push
+           (not (null (egaf-untracked (egaf-get app :auto-breakout-push nil)))))
       (set 'egaf-market-ai-provider prov)
       (set 'egaf-market-ai-base-url
            (if (equal burl (plist-get pdef :base-url)) "" burl))
@@ -2961,22 +2987,29 @@ Preserves full bar rollovers, replace-bars resets, and triggered alerts."
         ("review"
          (pcase (or (plist-get params :kind) "telegraph")
            ("hotlist"
-            (let ((mkt (or (plist-get params :market) "cn")))
+            (let ((mkt (or (plist-get params :market) "cn"))
+                  (rt (or (plist-get params :rank_type) "hot")))
               (funcall callback t
-                       (list :kind "hotlist" :market mkt :date "2026-12-30" :count 3
+                       (list :kind "hotlist" :market mkt :rank_type rt
+                             :date "2026-12-30" :count 3
+                             :limit_up_count 1 :soar_count 2 :top_sector "有色金属"
                              :rows (pcase mkt
                                      ("hk"
-                                      (list '(:rank 1 :rank_delta 2 :symbol "hk00700" :code "00700" :name "腾讯控股" :market "HK" :last 426.80 :change_pct 1.81 :turnover_pct 0.36 :amount_yi 78.6 :industry "互联网" :tag "港股热榜 #1")
-                                            '(:rank 2 :rank_delta 0 :symbol "hk01810" :code "01810" :name "小米集团-W" :market "HK" :last 32.65 :change_pct 2.67 :turnover_pct 0.68 :amount_yi 29.8 :industry "消费电子" :tag "港股热榜 #2")
-                                            '(:rank 3 :rank_delta -1 :symbol "hk09992" :code "09992" :name "泡泡玛特" :market "HK" :last 141.30 :change_pct -0.21 :turnover_pct 0.52 :amount_yi 12.9 :industry "潮玩消费" :tag "港股热榜 #3")))
+                                      (list '(:rank 1 :rank_change 2 :symbol "hk00700" :code "00700" :name "腾讯控股" :market "HK" :last 426.80 :change_pct 1.81 :turnover_pct 0.36 :amount 7860000000 :amount_yi 78.6 :industry "互联网" :tag "港股热榜 #1")
+                                            '(:rank 2 :rank_change 0 :symbol "hk01810" :code "01810" :name "小米集团-W" :market "HK" :last 32.65 :change_pct 2.67 :turnover_pct 0.68 :amount 2980000000 :amount_yi 29.8 :industry "消费电子" :tag "港股热榜 #2")
+                                            '(:rank 3 :rank_change -1 :symbol "hk09992" :code "09992" :name "泡泡玛特" :market "HK" :last 141.30 :change_pct -0.21 :turnover_pct 0.52 :amount 1290000000 :amount_yi 12.9 :industry "潮玩消费" :tag "港股热榜 #3")))
                                      ("us"
-                                      (list '(:rank 1 :rank_delta 1 :symbol "yh_NVDA" :code "NVDA" :name "英伟达" :market "US" :last 141.83 :change_pct 0.72 :turnover_pct 1.42 :amount_yi 166.2 :industry "半导体" :tag "美股热榜 #1")
-                                            '(:rank 2 :rank_delta 0 :symbol "yh_AAPL" :code "AAPL" :name "苹果" :market "US" :last 258.40 :change_pct 1.29 :turnover_pct 0.48 :amount_yi 106.4 :industry "消费电子" :tag "美股热榜 #2")
-                                            '(:rank 3 :rank_delta 3 :symbol "yh_PDD" :code "PDD" :name "拼多多" :market "US" :last 90.13 :change_pct 0.28 :turnover_pct 0.86 :amount_yi 6.86 :industry "跨境电商" :tag "美股热榜 #3")))
+                                      (list '(:rank 1 :rank_change 1 :symbol "yh_NVDA" :code "NVDA" :name "英伟达" :market "US" :last 141.83 :change_pct 0.72 :turnover_pct 1.42 :amount 16620000000 :amount_yi 166.2 :industry "半导体" :tag "美股热榜 #1")
+                                            '(:rank 2 :rank_change 0 :symbol "yh_AAPL" :code "AAPL" :name "苹果" :market "US" :last 258.40 :change_pct 1.29 :turnover_pct 0.48 :amount 10640000000 :amount_yi 106.4 :industry "消费电子" :tag "美股热榜 #2")
+                                            '(:rank 3 :rank_change 3 :symbol "yh_PDD" :code "PDD" :name "拼多多" :market "US" :last 90.13 :change_pct 0.28 :turnover_pct 0.86 :amount 686000000 :amount_yi 6.86 :industry "跨境电商" :tag "美股热榜 #3")))
                                      (_
-                                      (list '(:rank 1 :rank_delta 0 :symbol "sh601899" :code "601899" :name "紫金矿业" :market "CN" :last 17.86 :change_pct 3.12 :turnover_pct 2.16 :amount_yi 34.8 :industry "有色金属" :tag "人气急升 · 主力净流入")
-                                            '(:rank 2 :rank_delta 3 :symbol "sz002594" :code "002594" :name "比亚迪" :market "CN" :last 286.20 :change_pct 1.92 :turnover_pct 1.62 :amount_yi 52.6 :industry "汽车整车" :tag "人气飙升 +3")
-                                            '(:rank 3 :rank_delta -1 :symbol "sh600030" :code "600030" :name "中信证券" :market "CN" :last 29.45 :change_pct 1.90 :turnover_pct 1.84 :amount_yi 41.8 :industry "证券" :tag "券商龙头")))))
+                                      (if (equal rt "soar")
+                                          (list '(:rank 1 :hot_rank 18 :rank_change 46 :symbol "sz002594" :code "002594" :name "比亚迪" :market "CN" :last 286.20 :change_pct 4.82 :turnover_pct 2.62 :amount 8260000000 :amount_yi 82.6 :industry "汽车整车" :tag "热度飙升 ↑46 名 (总榜#18)")
+                                                '(:rank 2 :hot_rank 25 :rank_change 32 :symbol "sh601899" :code "601899" :name "紫金矿业" :market "CN" :last 17.86 :change_pct 3.12 :turnover_pct 2.16 :amount 3480000000 :amount_yi 34.8 :industry "有色金属" :tag "热度飙升 ↑32 名 (总榜#25)")
+                                                '(:rank 3 :hot_rank 41 :rank_change 19 :symbol "sh600030" :code "600030" :name "中信证券" :market "CN" :last 29.45 :change_pct 1.90 :turnover_pct 1.84 :amount 4180000000 :amount_yi 41.8 :industry "证券" :tag "热度飙升 ↑19 名"))
+                                        (list '(:rank 1 :hot_rank 1 :rank_change 0 :symbol "sh601899" :code "601899" :name "紫金矿业" :market "CN" :last 17.86 :change_pct 3.12 :turnover_pct 2.16 :amount 3480000000 :amount_yi 34.8 :industry "有色金属" :tag "人气前排 · 主力净流入")
+                                              '(:rank 2 :hot_rank 2 :rank_change 3 :symbol "sz002594" :code "002594" :name "比亚迪" :market "CN" :last 286.20 :change_pct 1.92 :turnover_pct 1.62 :amount 5260000000 :amount_yi 52.6 :industry "汽车整车" :tag "人气飙升 ↑3")
+                                              '(:rank 3 :hot_rank 3 :rank_change -1 :symbol "sh600030" :code "600030" :name "中信证券" :market "CN" :last 29.45 :change_pct 1.90 :turnover_pct 1.84 :amount 4180000000 :amount_yi 41.8 :industry "证券" :tag "券商前排"))))))
                        nil)))
            ("limitup"
             (funcall callback t
@@ -4137,6 +4170,7 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
       ("vol_breakout"   (format "放量 ≥ %g×VMA5" (if (> th 0) th 2.0)))
       ("limit_open"     "涨停炸板开板")
       ("sector_surge"   (format "热门板块急拉 ≥ +%g%%" (if (> th 0) th 1.8)))
+      ("breakout_push"  "底部放量突破 AI 复核")
       (_                (format "现价 ≥ %g" th)))))
 
 (defun egaf-market-api--notify-triggered-alerts (app triggered-list)
@@ -6612,7 +6646,9 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                                         v.ma5_prev, v.ma20_prev8, v.macd_hist,
                                         v.high_22d_prev, v.low_22d_prev,
                                         v.high_35d_prev, v.low_35d_prev,
-                                        v.high_64d_prev, v.low_64d_prev
+                                        v.high_64d_prev, v.low_64d_prev,
+                                        v.open, v.high, v.low, v.speed_pct,
+                                        v.chg_10d, v.chg_mtd, v.chg_1y, v.amp_1y_pct
                                  FROM v_security_overview v
                                  WHERE %s
                                  LIMIT 450"
@@ -6642,6 +6678,7 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                                                 :vol_ratio (or (nth 13 r) (plist-get ev :vol_mult))
                                                 :pe (nth 14 r)
                                                 :pe_ttm (nth 14 r)
+                                                :pe_dyn (nth 14 r)
                                                 :pb (nth 15 r)
                                                 :roe (nth 16 r)
                                                 :roe_pct (nth 16 r)
@@ -6659,7 +6696,18 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                                                 :chg_60d (nth 26 r)
                                                 :ytd_pct (nth 27 r)
                                                 :chg_ytd (nth 27 r)
-                                                :dd_52w_pct (nth 30 r))
+                                                :dd_52w_pct (nth 30 r)
+                                                :zt_count_1y (nth 31 r)
+                                                :zt_days_1y (nth 31 r)
+                                                :prev_close (nth 34 r)
+                                                :open (nth 49 r)
+                                                :high (nth 50 r)
+                                                :low (nth 51 r)
+                                                :speed_pct (nth 52 r)
+                                                :chg_10d (nth 53 r)
+                                                :chg_mtd (nth 54 r)
+                                                :chg_1y (nth 55 r)
+                                                :amp_1y_pct (nth 56 r))
                                           ev)))
                               (if (plist-get ev :pattern_matched)
                                   (push base strict)
@@ -6755,18 +6803,27 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                       ("mid2"               (push "v.turnover_pct >= 2 AND v.turnover_pct < 5" wheres))
                       ("calm"               (push "v.turnover_pct > 0 AND v.turnover_pct < 2" wheres)))
                     (when (and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
-                      (pcase pct-bkt
-                        ("zt"    (push "v.change_pct >= 9.8" wheres))
-                        ("dt"    (push "v.change_pct <= -9.8" wheres))
-                        ("gt7"   (push "v.change_pct >= 7 AND v.change_pct < 9.8" wheres))
-                        ((or "5to7" "5_7")   (push "v.change_pct >= 5 AND v.change_pct < 7" wheres))
-                        ((or "3_5" "2to5")   (push "v.change_pct >= 3 AND v.change_pct < 5" wheres))
-                        ((or "0_3" "0to2")   (push "v.change_pct > 0 AND v.change_pct < 3" wheres))
-                        ("flat"              (push "ABS(v.change_pct) < 0.001" wheres))
-                        ((or "n0_3" "n0to2") (push "v.change_pct < 0 AND v.change_pct > -3" wheres))
-                        ((or "n3_5" "n2to5") (push "v.change_pct <= -3 AND v.change_pct > -5" wheres))
-                        ((or "n5_7" "n5to7") (push "v.change_pct <= -5 AND v.change_pct > -7" wheres))
-                        ("lt7"               (push "v.change_pct <= -7 AND v.change_pct > -9.8" wheres))))
+                      (let* ((lim-expr "COALESCE(NULLIF(v.limit_pct, 0), CASE WHEN v.name LIKE '%ST%' THEN 5.0 WHEN v.symbol GLOB 'bj*' THEN 30.0 WHEN (v.symbol GLOB 'sh68*' OR v.symbol GLOB 'sz30*') THEN 20.0 ELSE 10.0 END)")
+                             (zt-sql (format "(v.change_pct >= (%s - 0.25))" lim-expr))
+                             (dt-sql (format "(v.change_pct <= -(%s - 0.25))" lim-expr)))
+                        (pcase pct-bkt
+                          ("zt"    (push zt-sql wheres))
+                          ("u5p"   (push (format "(v.change_pct > 5.0 AND NOT %s)" zt-sql) wheres))
+                          ("u1_5"  (push (format "(v.change_pct >= 1.0 AND v.change_pct <= 5.0 AND NOT %s)" zt-sql) wheres))
+                          ("u0_1"  (push "(v.change_pct > 0.0 AND v.change_pct < 1.0)" wheres))
+                          ((or "fl" "flat") (push "ABS(v.change_pct) < 0.005" wheres))
+                          ("d0_1"  (push "(v.change_pct < 0.0 AND v.change_pct > -1.0)" wheres))
+                          ("d1_5"  (push (format "(v.change_pct <= -1.0 AND v.change_pct >= -5.0 AND NOT %s)" dt-sql) wheres))
+                          ("d5p"   (push (format "(v.change_pct < -5.0 AND NOT %s)" dt-sql) wheres))
+                          ("dt"    (push dt-sql wheres))
+                          ("gt7"   (push (format "(v.change_pct >= 7.0 AND NOT %s)" zt-sql) wheres))
+                          ((or "5to7" "5_7")   (push (format "(v.change_pct >= 5.0 AND v.change_pct < 7.0 AND NOT %s)" zt-sql) wheres))
+                          ((or "3_5" "2to5")   (push "v.change_pct >= 3.0 AND v.change_pct < 5.0" wheres))
+                          ((or "0_3" "0to2")   (push "v.change_pct > 0.0 AND v.change_pct < 3.0" wheres))
+                          ((or "n0_3" "n0to2") (push "v.change_pct < 0.0 AND v.change_pct > -3.0" wheres))
+                          ((or "n3_5" "n2to5") (push "v.change_pct <= -3.0 AND v.change_pct > -5.0" wheres))
+                          ((or "n5_7" "n5to7") (push (format "(v.change_pct <= -5.0 AND v.change_pct > -7.0 AND NOT %s)" dt-sql) wheres))
+                          ("lt7"               (push (format "(v.change_pct <= -7.0 AND NOT %s)" dt-sql) wheres)))))
                     (pcase preset
                       ("cn_kcb"
                        (push "v.symbol GLOB 'sh68*'" wheres)
@@ -6807,6 +6864,11 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                       (_ (setq order-sql "v.change_pct DESC")))
                     (setq params (nreverse params))
                     (let* ((where-sql (mapconcat #'identity (nreverse wheres) " AND "))
+                           (row-lim (if (or (equal preset "all_cn")
+                                            (and (stringp pct-bkt)
+                                                 (not (string-empty-p pct-bkt))))
+                                        6000
+                                      260))
                            (rows (egaf-db-query
                                   db
                                   (format
@@ -6818,12 +6880,14 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                                            v.main_inflow, v.main_net_pct, v.chg_5d, v.chg_20d,
                                            v.chg_60d, v.chg_ytd, v.high_52w, v.low_52w, v.dd_52w_pct,
                                            v.zt_count_1y, v.max_streak_1y, v.cur_streak,
-                                           COUNT(*) OVER()
+                                           COUNT(*) OVER(),
+                                           v.open, v.high, v.low, v.prev_close, v.speed_pct,
+                                           v.chg_10d, v.chg_mtd, v.chg_1y, v.amp_1y_pct
                                     FROM v_security_overview v %s
                                     WHERE %s
                                     ORDER BY %s
-                                    LIMIT 260"
-                                   join-sql where-sql order-sql)
+                                    LIMIT %d"
+                                   join-sql where-sql order-sql row-lim)
                                   params))
                            (tot (or (and (consp rows) (nth 34 (car rows))) 0))
                            (exp-td (egaf-market-api--latest-cn-trade-date))
@@ -6864,6 +6928,7 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                                        :vol_ratio (nth 13 r)
                                        :pe (nth 14 r)
                                        :pe_ttm (nth 14 r)
+                                       :pe_dyn (nth 14 r)
                                        :pb (nth 15 r)
                                        :roe (nth 16 r)
                                        :roe_pct (nth 16 r)
@@ -6876,16 +6941,26 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                                        :inflow_wan (and (numberp flow) (round (/ flow 1e4)))
                                        :main_net_pct (nth 23 r)
                                        :chg_5d (nth 24 r)
+                                       :chg_10d (nth 40 r)
                                        :chg_20d (nth 25 r)
                                        :chg_60d (nth 26 r)
+                                       :chg_mtd (nth 41 r)
                                        :ytd_pct (nth 27 r)
                                        :chg_ytd (nth 27 r)
+                                       :chg_1y (nth 42 r)
+                                       :amp_1y_pct (nth 43 r)
                                        :high_52w (nth 28 r)
                                        :low_52w (nth 29 r)
                                        :dd_52w_pct (nth 30 r)
                                        :zt_count_1y (nth 31 r)
+                                       :zt_days_1y (nth 31 r)
                                        :max_streak_1y (nth 32 r)
-                                       :cur_streak (nth 33 r))))
+                                       :cur_streak (nth 33 r)
+                                       :open (nth 35 r)
+                                       :high (nth 36 r)
+                                       :low (nth 37 r)
+                                       :prev_close (nth 38 r)
+                                       :speed_pct (nth 39 r))))
                              rows)))
                       (when (consp mapped)
                         (cons settled-p
@@ -9304,24 +9379,29 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
            (egaf-set app :hotlist-rows (plist-get data :rows))
            (run-hook-with-args 'egaf-market-data-hook app)))))))
 
-(defun egaf-market-api-load-review (app &optional kind market)
+(defun egaf-market-api-load-review (app &optional kind market rank-type force-refresh)
   "Fetch `复盘/快讯' workspace data for KIND (`\"telegraph\"', `\"hotlist\"', etc.)."
   (when (egaf-live-p app)
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (eff-k (or kind
                       (symbol-name (or (egaf-untracked (egaf-get app :review-sub)) 'telegraph))))
            (hmkt (or market (egaf-untracked (egaf-get app :hotlist-market)) "cn"))
+           (hrank (if (equal (or rank-type (egaf-untracked (egaf-get app :hotlist-rank-type)) "hot")
+                             "soar")
+                      "soar"
+                    "hot"))
            (rscope (or (egaf-untracked (egaf-get app :radar-scope)) "all"))
            (rcat (or (egaf-untracked (egaf-get app :radar-category)) "all"))
            (ckey (cond
                   ((equal eff-k "radar")
                    (format "review:radar:%s:%s" rscope rcat))
                   ((equal eff-k "hotlist")
-                   (format "review:hotlist:%s" hmkt))
+                   (format "review:hotlist:%s:%s" hmkt hrank))
                   (t (format "review:%s" eff-k))))
-           (mem-hit (egaf-market-api--cache-get client ckey))
-           (settled-kind-p (member eff-k '("limitup" "lhb" "margin" "capital" "calendar")))
-           (sql-hit (unless mem-hit
+           (mem-hit (unless force-refresh
+                      (egaf-market-api--cache-get client ckey)))
+           (settled-kind-p (member eff-k '("limitup" "lhb" "margin" "capital" "calendar" "hotlist")))
+           (sql-hit (unless (or force-refresh mem-hit)
                       (egaf-market-api--read-local-dataset
                        ckey (if settled-kind-p 'cn-settled 15.0))))
            (hit (or mem-hit
@@ -9334,6 +9414,8 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
         (egaf-set app :last-interact-ts (float-time))
         (when (and (equal eff-k "hotlist") market)
           (egaf-set app :hotlist-market hmkt))
+        (when (and (equal eff-k "hotlist") rank-type)
+          (egaf-set app :hotlist-rank-type hrank))
         (if hit
             (progn
               (egaf-set app :review-data (plist-put (copy-sequence (cdr hit)) :kind eff-k))
@@ -9342,7 +9424,8 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
               (egaf-set app :review-loading nil))
           (unless (and (equal (plist-get cur-rev :kind) eff-k)
                        (or (not (equal eff-k "hotlist"))
-                           (equal (plist-get cur-rev :market) hmkt)))
+                           (and (equal (plist-get cur-rev :market) hmkt)
+                                (equal (or (plist-get cur-rev :rank_type) "hot") hrank))))
             (egaf-set app :review-data nil))
           (egaf-set app :review-loading t)))
       (unless (and hit (< (- (float-time) (car hit)) (if (equal eff-k "radar") 5.0 12.0)))
@@ -9353,7 +9436,8 @@ Never mutates APP's active `:selected-symbol' or main `:kline'."
            (list :kind eff-k :scope rscope :category rcat
                  :symbol (or (egaf-untracked (egaf-get app :selected-symbol)) "")))
           ((equal eff-k "hotlist")
-           (list :kind eff-k :market hmkt))
+           (list :kind eff-k :market hmkt :rank_type hrank
+                 :force (if force-refresh t :false)))
           (t (list :kind eff-k)))
          (lambda (ok data err)
            (when (and (egaf-live-p app)

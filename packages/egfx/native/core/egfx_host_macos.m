@@ -692,6 +692,38 @@ egfx_emacs_app_send_event (id self, SEL _cmd, NSEvent *ev)
 				}
 			}
 		}
+		if (et == NSEventTypeFlagsChanged && win
+		    && s_egfx_emacs_win_cls && [win isKindOfClass:s_egfx_emacs_win_cls]) {
+			NSPoint loc = [win mouseLocationOutsideOfEventStream];
+			EgfxClipView *top_clip = egfx_macos_top_active_clip(win, loc);
+			egfx_host_t *mh = top_clip ? top_clip.host : NULL;
+			if (mh && mh->surf
+			    && !atomic_load_explicit(&mh->destroyed, memory_order_acquire)
+			    && mh->last_keyboard_mode != EGFX_KEYBOARD_RAW) {
+				uint32_t mkey = egfx_key_from_macos(ev.keyCode);
+				NSEventModifierFlags mflags = ev.modifierFlags;
+				bool has_mod = true;
+				bool mdown = false;
+				if (mkey == EGFX_KEY_LSHIFT || mkey == EGFX_KEY_RSHIFT)
+					mdown = (mflags & NSEventModifierFlagShift) != 0;
+				else if (mkey == EGFX_KEY_LCTRL || mkey == EGFX_KEY_RCTRL)
+					mdown = (mflags & NSEventModifierFlagControl) != 0;
+				else if (mkey == EGFX_KEY_LALT || mkey == EGFX_KEY_RALT)
+					mdown = (mflags & NSEventModifierFlagOption) != 0;
+				else if (mkey == EGFX_KEY_LSUPER || mkey == EGFX_KEY_RSUPER)
+					mdown = (mflags & NSEventModifierFlagCommand) != 0;
+				else
+					has_mod = false;
+				if (has_mod) {
+					egfx_input_event_t mie;
+					memset(&mie, 0, sizeof mie);
+					mie.type = mdown ? EGFX_EV_KEY_DOWN : EGFX_EV_KEY_UP;
+					mie.code = mkey;
+					mie.modifiers = egfx_macos_modifiers(mflags);
+					egfx_surface_push_event(mh->surf, &mie);
+				}
+			}
+		}
 		if (et == NSEventTypeMouseMoved && s_egfx_super_app_send_event
 		    && win && (!s_egfx_emacs_win_cls || ![win isKindOfClass:s_egfx_emacs_win_cls])) {
 			s_egfx_super_app_send_event(self, _cmd, ev);

@@ -6453,5 +6453,159 @@ background `lbox' subtree identity preserved)."
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-editable-focus-immune-to-sibling-app-flush-and-cjk-ime ()
+  "Regression: sibling app flushes/unmounts and popups must never unlink focused input."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (buf-a (generate-new-buffer " *egaf-test-input-a*"))
+        (buf-b (generate-new-buffer " *egaf-test-input-b*"))
+        (buf-c (generate-new-buffer " *egaf-test-input-c*"))
+        (shortcut-hits 0)
+        (app-a nil)
+        (app-b nil)
+        (app-c nil))
+    (unwind-protect
+        (progn
+          (with-current-buffer buf-a
+            (egaf-mode)
+            (let ((km (make-sparse-keymap)))
+              (set-keymap-parent km egaf-mode-map)
+              (dolist (ch '("a" "s" "d" "f" "j" "k" "p" "q" "t" "SPC"))
+                (define-key km (kbd ch)
+                            (lambda () (interactive) (cl-incf shortcut-hits))))
+              (use-local-map km))
+            (setq app-a
+                  (egaf-mount
+                   :buffer buf-a :in 'detached :backend 'mock
+                   :width 640 :height 240 :state '(:q "")
+                   :render (lambda (_a st _w _h)
+                             (egaf-vstack :width 'fill :height 'fill :style st
+                               (egaf-ui-input :bind :q :id 'ai-in :height 28.0))))))
+          ;; Mount two sibling EGAF apps without focused inputs
+          (with-current-buffer buf-b
+            (egaf-mode)
+            (setq app-b
+                  (egaf-mount
+                   :buffer buf-b :in 'detached :backend 'mock
+                   :width 320 :height 120 :state '(:n 0)
+                   :render (lambda (a _st _w _h)
+                             (egaf-text (format "n=%d" (egaf-get a :n)))))))
+          (with-current-buffer buf-c
+            (egaf-mode)
+            (setq app-c
+                  (egaf-mount
+                   :buffer buf-c :in 'detached :backend 'mock
+                   :width 200 :height 80 :state '(:x 1)
+                   :render (lambda (_a _st _w _h) (egaf-text "temp")))))
+          ;; Focus `ai-in' via real pointer-down on `app-a'
+          (let* ((rect (egaf-layout-rect app-a 'ai-in))
+                 (cx (+ (nth 0 rect) 12.0))
+                 (cy (+ (nth 1 rect) 10.0)))
+            (egaf--handle-pointer-down app-a (list :x cx :y cy :button 'left))
+            (egaf--handle-click app-a (list :x cx :y cy :button 'left)))
+          (should (eq (egaf-app-focused-id app-a) 'ai-in))
+          ;; Now repeatedly flush sibling `app-b', open/close a modeless popup, and
+          ;; unmount `app-c' — previously these deleted `egaf--emulation-maps' from
+          ;; the global `emulation-mode-map-alists'!
+          (egaf-set app-b :n 1)
+          (egaf-refresh app-b)
+          (let ((pop (egaf-popup-open
+                      :name 'egaf-test-sibling-pop :backend 'mock :modeless t
+                      :width 240 :height 120
+                      :render (lambda (_pa _st _w _h) (egaf-text "hover card")))))
+            (egaf-popup-close pop))
+          (egaf-unmount app-c)
+          (setq app-c nil)
+          ;; Simulate real Emacs key-binding lookup in `buf-a' for BOTH English
+          ;; shortcut keys AND Chinese Hanzi + fullwidth CJK punctuation!
+          (with-current-buffer buf-a
+            (should (memq 'egaf--emulation-maps emulation-mode-map-alists))
+            (dolist (ch (string-to-list "asdfjkptq 筹码支撑，PE<20？"))
+              (let* ((cmd (key-binding (vector ch) t))
+                     (last-command-event ch))
+                (should (commandp cmd))
+                (should-not (eq cmd 'undefined))
+                (call-interactively cmd)))
+            (should (= shortcut-hits 0))
+            (should (equal (egaf-get app-a :q) "asdfjkptq 筹码支撑，PE<20？"))
+            ;; Also verify macOS `ns-put-working-text' advice updates inline preedit
+            (let ((ns-working-text "zhongwen"))
+              (egaf--ns-put-working-text-advice #'ignore)
+              (should (equal (plist-get (egaf--focused-editable-entry app-a) :preedit)
+                             "zhongwen"))
+              (egaf--ns-unput-working-text-advice #'ignore)
+              (should (null (plist-get (egaf--focused-editable-entry app-a) :preedit))))))
+      (dolist (a (list app-a app-b app-c))
+        (when (and a (egaf-live-p a)) (egaf-unmount a)))
+      (dolist (b (list buf-a buf-b buf-c))
+        (when (buffer-live-p b) (kill-buffer b))))))
+
+(ert-deftest egaf-test-dock-layout-side-width-splitter-and-drag-to-dock ()
+  "Verify `egaf-ui-dock-layout' pixel side resize and `egaf-ui-dock-drag-props' drop."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (buf (generate-new-buffer " *egaf-test-dock-drag*"))
+        (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-mount
+                 :buffer buf :in 'detached :backend 'mock
+                 :width 1200 :height 700
+                 :state '(:slot left :lw 240.0 :rw 280.0)
+                 :render
+                 (lambda (a st _vw _vh)
+                   (let ((slot (egaf-get a :slot 'left))
+                         (lw (egaf-get a :lw 240.0))
+                         (rw (egaf-get a :rw 280.0)))
+                     (egaf-ui-dock-layout
+                      (egaf-box :id 'dock-center :width 'fill :height 'fill)
+                      :id 'dock-host :style st
+                      :layout (list :watch slot :f5 'right)
+                      :panels
+                      (list
+                       (list :id 'watch :slot slot
+                             :width (when (eq slot 'left) lw)
+                             :min-width 190.0 :max-width 380.0
+                             :resizable t
+                             :on-width-change (lambda (nw) (egaf-set a :lw nw))
+                             :node
+                             (apply #'egaf-hstack
+                                    :id 'watch-hdr :width 'fill :height 30.0
+                                    (append
+                                     (egaf-ui-dock-drag-props
+                                      a 'watch :current-slot slot
+                                      :slots '(left bottom)
+                                      :host-id 'dock-host
+                                      :on-drop (lambda (ns) (egaf-set a :slot ns)))
+                                     (list (egaf-text "自选")))))
+                       (list :id 'f5 :slot 'right
+                             :width rw :min-width 220.0 :max-width 420.0
+                             :resizable t
+                             :on-width-change (lambda (nw) (egaf-set a :rw nw))
+                             :node (egaf-box :id 'f5-box :width 'fill :height 'fill))))))))
+          ;; 1. Drag left side-dock splitter +45dp -> `:lw' updates to 285dp
+          (let* ((sr (egaf-layout-rect app 'dock-host-lwsplit))
+                 (sx (+ (nth 0 sr) 2.0))
+                 (sy (+ (nth 1 sr) 40.0)))
+            (should sr)
+            (egaf--handle-drag app (list :type 'drag-start :x sx :y sy))
+            (egaf--handle-drag app (list :type 'drag-move :x (+ sx 45.0) :y sy))
+            (egaf--handle-drag app (list :type 'drag-end :x (+ sx 45.0) :y sy))
+            (should (= (round (egaf-get app :lw)) 285)))
+          ;; 2. Drag Watchlist header into bottom drop zone -> `:slot' becomes `'bottom'
+          (let* ((hr (egaf-layout-rect app 'watch-hdr))
+                 (hx (+ (nth 0 hr) 20.0))
+                 (hy (+ (nth 1 hr) 12.0)))
+            (should hr)
+            (egaf--handle-drag app (list :type 'drag-start :x hx :y hy))
+            (egaf--handle-drag app (list :type 'drag-move :x 520.0 :y 610.0))
+            (should (assq :dock-drop-preview (egaf-app-overlays app)))
+            (egaf--handle-drag app (list :type 'drag-end :x 520.0 :y 610.0))
+            (should-not (assq :dock-drop-preview (egaf-app-overlays app)))
+            (should (eq (egaf-get app :slot) 'bottom))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

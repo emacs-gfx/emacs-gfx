@@ -6396,5 +6396,253 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-all-cn-6000-multi-period-9bucket-hover-dock-replay-and-auto-breakout ()
+  "Verify 5400+ All-A screener, 9-bucket drilldown, AI input, dock & replay."
+  ;; Part 1: Real UI interactions (AI input, dock drag/resize, hover delay & Shift key-up,
+  ;; 1D replay pill, float breadth drilldown, dual hotlist, sector surge alert card)
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (egaf-market-persist-in-mock nil)
+         (orig-canvas (symbol-function 'egfx-canvas))
+         (cap-down nil)
+         (cap-move nil)
+         (cap-up nil)
+         (cap-click nil)
+         (cap-key nil))
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'egfx-canvas)
+                     (lambda (&rest args)
+                       (unless cap-down
+                         (setq cap-down (plist-get args :on-pointer-down)
+                               cap-move (plist-get args :on-pointer-move)
+                               cap-up (plist-get args :on-pointer-up)
+                               cap-click (plist-get args :on-click)
+                               cap-key (plist-get args :on-key)))
+                       (apply orig-canvas args))))
+            (let* ((buf (egaf-market))
+                   (app (and buf (egaf-buffer-app buf))))
+              (unwind-protect
+                  (progn
+                    (egfx-configure (egaf-canvas-of app) :width 1320 :height 840)
+                    ;; 1. P0 AI follow-up input immunity to sibling EGAF app flush/unmount
+                    (egaf-batch
+                      (egaf-set app :tab 'terminal)
+                      (egaf-set app :f5-dock-open t)
+                      (egaf-set app :f5-sub 'ai)
+                      (egaf-set app :ai-content "测试诊股报告"))
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'mkt-ai-followup-in))
+                    (egaf-app-click app 'mkt-ai-followup-in)
+                    (egaf-refresh app)
+                    (should (eq (egaf-app-focused-id app) 'mkt-ai-followup-in))
+                    ;; Mount & unmount a sibling dummy EGAF buffer to verify it NEVER strips
+                    ;; `egaf--emulation-maps' from global `emulation-mode-map-alists'!
+                    (let ((sib-buf (get-buffer-create " *egaf-mkt-sib-test*")))
+                      (unwind-protect
+                          (let ((sib (egaf-mount :name 'sib-dummy
+                                                 :buffer sib-buf
+                                                 :render (lambda (&rest _) (egaf-text "sib"))
+                                                 :width 200 :height 100)))
+                            (egaf-refresh sib)
+                            (egaf-unmount sib))
+                        (when (buffer-live-p sib-buf) (kill-buffer sib-buf))))
+                    (with-current-buffer buf
+                      (dolist (ch (string-to-list "asdfjkptz 筹码支撑在哪？"))
+                        (let ((cmd (key-binding (vector ch)))
+                              (last-command-event ch))
+                          (should (commandp cmd))
+                          (call-interactively cmd))))
+                    (should (equal (egaf-get app :ai-followup-input) "asdfjkptz 筹码支撑在哪？"))
+                    (should (eq (egaf-get app :tab) 'terminal))
+                    (should (eq (egaf-get app :f5-dock-open) t))
+                    (should (eq (egaf-get app :watch-open) t))
+
+                    ;; 2. Stationary `Shift' release (`key-up' on `lshift') immediately reverts preview
+                    (let ((orig-sym (egaf-get app :selected-symbol)))
+                      (egaf-batch
+                        (egaf-set app :shift-hover-select t)
+                        (egaf-set app :shift-hover-revert t))
+                      (egaf-market-ui-handle-item-hover
+                       app "sz002594" t '(:type hover-enter :modifiers (shift)))
+                      (should (equal (egaf-get app :selected-symbol) "sz002594"))
+                      (should (equal (egaf-get app :shift-origin-symbol) orig-sym))
+                      (funcall cap-key '(:type key-up :key-sym lshift :modifiers nil))
+                      (should (equal (egaf-get app :selected-symbol) orig-sym))
+                      (should (null (egaf-get app :shift-origin-symbol))))
+
+                    ;; 3. Watchlist header drag-to-dock (`left -> bottom') + side width splitter
+                    (should (eq (egaf-get app :watch-dock) 'left))
+                    (let ((spl-r (egaf-layout-rect app 'mkt-term-split-lwsplit))
+                          (cv (egaf-canvas-of app)))
+                      (should spl-r)
+                      (let ((sx (+ (nth 0 spl-r) 2.0))
+                            (sy (+ (nth 1 spl-r) 40.0)))
+                        (egfx-dispatch-event cv (list :type 'pointer-down :button 'left :x sx :y sy))
+                        (egfx-dispatch-event cv (list :type 'pointer-move :x (+ sx 48.0) :y sy))
+                        (egfx-dispatch-event cv (list :type 'pointer-up   :button 'left :x (+ sx 48.0) :y sy))
+                        (egaf-refresh app)
+                        (should (>= (or (egaf-get app :watch-custom-w) 0) 290))))
+                    (let* ((hdr-r (egaf-layout-rect app 'mkt-watch-filter-bar))
+                           (host-r (egaf-layout-rect app 'mkt-term-split))
+                           (cv (egaf-canvas-of app)))
+                      (should hdr-r)
+                      (should host-r)
+                      (let ((hx (+ (nth 0 hdr-r) (- (nth 2 hdr-r) 66.0)))
+                            (hy (+ (nth 1 hdr-r) 14.0))
+                            (tx (+ (nth 0 host-r) (* 0.5 (nth 2 host-r))))
+                            (ty (+ (nth 1 host-r) (* 0.86 (nth 3 host-r)))))
+                        (egfx-dispatch-event cv (list :type 'pointer-down :button 'left :x hx :y hy))
+                        (egfx-dispatch-event cv (list :type 'pointer-move :x tx :y ty))
+                        (egfx-dispatch-event cv (list :type 'pointer-up   :button 'left :x tx :y ty))
+                        (egaf-refresh app)
+                        (should (eq (egaf-get app :watch-dock) 'bottom))
+                        (egaf-set app :watch-dock 'left)
+                        (egaf-refresh app)))
+
+                    ;; 4. `1D' chart telemetry `[回溯 MM-DD 分时 ›]' 1-click button
+                    (egaf-set app :period "1D")
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'mkt-chart-hist-intra-btn))
+
+                    ;; 5. Screener 9-bucket chip label (`u1_5' -> `+5%~+1%') + hover delay setting
+                    (egaf-market-ui-switch-tab app 'screener)
+                    (egaf-set app :scr-pct-bucket "u1_5")
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'mkt-scr-bucket-chip))
+                    (egaf-market-ui-switch-tab app 'settings)
+                    (egfx-configure (egaf-canvas-of app) :width 1280 :height 980)
+                    (egaf-refresh app)
+                    (egaf-app-click app 'mkt-set-hdelay-28)
+                    (should (< (abs (- egaf-market-hover-delay 0.28)) 0.01))
+                    (should (< (abs (- (egaf-market-ui--effective-hover-delay app) 0.28)) 0.01))
+
+                    ;; 6. Review `人气榜' dual dimension (`人气总榜' <-> `飙升榜')
+                    (egaf-market-ui-switch-tab app 'review)
+                    (egaf-set app :review-sub 'hotlist)
+                    (egaf-market-api-load-review app "hotlist" "cn" "hot")
+                    (egaf-refresh app)
+                    (should (egaf-layout-rect app 'mkt-hotlist-rank-soar))
+                    (egaf-app-click app 'mkt-hotlist-rank-soar)
+                    (egaf-refresh app)
+                    (should (equal (egaf-get app :hotlist-rank-type) "soar"))
+                    (should (> (or (plist-get (car (egaf-get app :hotlist-rows)) :rank_change) 0) 20))
+
+                    ;; 7. Alerts modal global monitors (`热门板块急拉监控' + `底部突破 AI 自动复核推送')
+                    (let ((apop (egaf-market-ui-open-alerts app)))
+                      (unwind-protect
+                          (let ((papp (and apop (egaf-popup-app apop))))
+                            (should (egaf-live-p papp))
+                            (egaf-refresh papp)
+                            (should (egaf-layout-rect papp 'mkt-al-sec-surge-toggle))
+                            (should (egaf-layout-rect papp 'mkt-al-auto-breakout-toggle))
+                            (egaf-app-click papp 'mkt-al-auto-breakout-toggle)
+                            (should (eq egaf-market-auto-breakout-push t)))
+                        (when (egaf-popup-p apop) (egaf-popup-close apop)))))
+                (egaf-market-api-reset-all-preferences)
+                (when (egaf-live-p app) (egaf-unmount app))
+                (when (buffer-live-p buf) (kill-buffer buf)))))))
+      (egaf-market-api-reset-all-preferences)))
+
+  ;; Part 2: SQLite + Node ESM verification for 5400+ All-A limit, multi-period columns,
+  ;; 9-bucket SQL filtering, and `evaluateAutoBreakoutPush' deduplication
+  (let* ((node-bin (egaf-market-api--node-executable))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-allcn-6000-" t)))
+    (unwind-protect
+        (when (and node-bin (egaf-db-available-p))
+        (let* ((storage-url (egaf-market-test--file-url
+                             (expand-file-name "lib/storage.mjs" worker-dir)))
+               (alerts-url (egaf-market-test--file-url
+                            (expand-file-name "lib/alerts-engine.mjs" worker-dir)))
+               (db-mod (egaf-db-node-module))
+               (process-environment
+                (if (and (stringp db-mod) (file-exists-p db-mod))
+                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                  process-environment))
+               (script
+                (format
+                 "import { openMarketDb, upsertSecurityQuotes, upsertOhlcvBars, queryScreenerView, resolveSettledTradeDate, closeAllDbs } from %S;
+                  import { evaluateAutoBreakoutPush } from %S;
+                  const dir = %S;
+                  const db = openMarketDb(dir);
+                  const td = resolveSettledTradeDate(dir, 'sh000001');
+                  // Seed 3,200 CN A-shares to verify `LIMIT 6000' returns > 3,000 rows (never truncated at 260/600!)
+                  const quotes = [];
+                  for (let i = 0; i < 3200; i++) {
+                    const code = String(600000 + i);
+                    const sym = 'sh' + code;
+                    const pct = i === 0 ? 10.02 : (i < 50 ? 6.4 : (i < 350 ? 2.5 : (i < 500 ? 0.4 : -1.8)));
+                    quotes.push({
+                      symbol: sym, code, name: '测试股' + i, market: 'CN', asset_type: 'equity',
+                      trade_date: td, last: 15.6, prev_close: 15.0, open: 15.1, high: 15.8, low: 14.9,
+                      change_pct: pct, change: 0.6, speed_pct: 0.42, volume: 2e6, amount: 3.1e7,
+                      turnover_pct: 2.4, amplitude_pct: 3.1, pe_ttm: 18.5, pb: 2.1, roe: 14.2
+                    });
+                  }
+                  upsertSecurityQuotes(dir, quotes, td);
+                  db.prepare(`INSERT OR REPLACE INTO security_technicals
+                    (symbol, trade_date, bars_count, chg_5d, chg_10d, chg_20d, chg_60d, chg_mtd, chg_ytd, chg_1y, amp_1y_pct, zt_count_1y,
+                     ma5, ma10, ma20, ma60, vol_ma10, high_22d_prev, low_22d_prev, high_64d_prev, low_64d_prev, updated_at)
+                    VALUES ('sh600001', ?, 250, 8.2, 12.6, 18.4, 24.5, 9.1, 31.0, 45.2, 62.8, 4,
+                            15.1, 14.8, 14.5, 14.0, 800000, 15.2, 13.8, 17.5, 13.5, ?)`).run(td, Date.now());
+                  // Seed 105 stocks with >= 40 bars including 1 high-score (>= 85) strict bottom breakout (`sz000888')
+                  for (let k = 0; k < 105; k++) {
+                    const sym = k === 0 ? 'sz000888' : 'sz' + String(2000 + k).padStart(6, '0');
+                    const bars = [];
+                    for (let b = 0; b < 68; b++) {
+                      const d = b === 67 ? td : new Date(Date.UTC(2026, 8, 15 + b)).toISOString().slice(0, 10);
+                      const c = k === 0
+                        ? (b === 67 ? 11.15 : (b < 24 ? 14.5 - b * 0.16 : 10.2 + (b %% 4) * 0.08))
+                        : 18.0 + (b %% 3) * 0.05;
+                      bars.push({
+                        day: d, open: c - 0.08, high: c + 0.1, low: c - 0.1, close: c,
+                        volume: k === 0 && b === 67 ? 95000 : 14000,
+                        amount: (k === 0 && b === 67 ? 95000 : 14000) * c * 100,
+                        change_pct: k === 0 && b === 67 ? 6.8 : 0.2
+                      });
+                    }
+                    upsertOhlcvBars(dir, sym, '1D', 'qfq', bars);
+                  }
+                  const allRes = queryScreenerView(dir, { preset: 'all_cn', limit: 6000 });
+                  const bktRes = queryScreenerView(dir, { preset: 'all_cn', pct_bucket: 'u1_5', limit: 6000 });
+                  const push1 = await evaluateAutoBreakoutPush(dir, { force: true, useAi: false });
+                  const push2 = await evaluateAutoBreakoutPush(dir, { force: true, useAi: false });
+                  closeAllDbs();
+                  process.stdout.write(JSON.stringify({
+                    allLen: allRes.rows.length,
+                    bktLen: bktRes.rows.length,
+                    push1Len: push1.length,
+                    push1Sym: push1[0]?.symbol || '',
+                    push2Len: push2.length,
+                  }));"
+                 storage-url alerts-url tmp-dir))
+               (res (egaf-market-test--run-node-mjs node-bin script t)))
+          (should (>= (plist-get res :allLen) 3200))
+          (should (= (plist-get res :bktLen) 300))
+          (should (>= (plist-get res :push1Len) 1))
+          (should (member (plist-get res :push1Sym) '("sz000888" "sh600001")))
+          (should (= (plist-get res :push2Len) 0))
+          ;; Verify Elisp C `egaf-db' reader returns all 3,200+ rows, multi-period columns & 9-bucket filter!
+          (let ((egaf-market-state-dir tmp-dir)
+                (egfx-default-backend 'auto))
+            (let* ((local-all (cdr (egaf-market-api--read-local-screener "all_cn")))
+                   (all-rows (plist-get local-all :rows))
+                   (r1 (cl-find "sh600001" all-rows :test #'equal
+                                :key (lambda (r) (plist-get r :symbol))))
+                   (local-u15 (cdr (egaf-market-api--read-local-screener
+                                    '(:preset "all_cn" :pct_bucket "u1_5")))))
+              (should (>= (length all-rows) 3200))
+              (should r1)
+              (should (< (abs (- (plist-get r1 :chg_10d) 12.6)) 0.01))
+              (should (< (abs (- (plist-get r1 :chg_mtd) 9.1)) 0.01))
+              (should (< (abs (- (plist-get r1 :chg_1y) 45.2)) 0.01))
+              (should (< (abs (- (plist-get r1 :amp_1y_pct) 62.8)) 0.01))
+              (should (= (plist-get r1 :zt_days_1y) 4))
+              (should (< (abs (- (plist-get r1 :open) 15.1)) 0.01))
+              (should (= (length (plist-get local-u15 :rows)) 300))))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

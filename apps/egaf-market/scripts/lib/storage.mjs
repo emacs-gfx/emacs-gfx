@@ -5039,11 +5039,15 @@ const SCREENER_SORT_COLUMNS = {
   chg_10d: 'COALESCE(v.chg_10d, -9999)',
   chg_20d: 'COALESCE(v.chg_20d, -9999)',
   chg_60d: 'COALESCE(v.chg_60d, -9999)',
+  chg_mtd: 'COALESCE(v.chg_mtd, -9999)',
   ytd_pct: 'COALESCE(v.chg_ytd, -9999)',
   chg_ytd: 'COALESCE(v.chg_ytd, -9999)',
   chg_1y: 'COALESCE(v.chg_1y, -9999)',
+  amp_1y_pct: 'COALESCE(v.amp_1y_pct, -9999)',
   dd_52w_pct: 'COALESCE(v.dd_52w_pct, -9999)',
   zt_count_1y: 'COALESCE(v.zt_count_1y, 0)',
+  zt_days_1y: 'COALESCE(v.zt_count_1y, 0)',
+  speed_pct: 'COALESCE(v.speed_pct, -9999)',
   max_streak_1y: 'COALESCE(v.max_streak_1y, 0)',
 };
 
@@ -5054,6 +5058,7 @@ export function queryScreenerView(
     market = '',
     board_code = '',
     board_name = '',
+    pct_bucket = '',
     query = '',
     min_pct = null,
     max_pct = null,
@@ -5166,6 +5171,33 @@ export function queryScreenerView(
   if (only_zt_gene) {
     where.push('v.zt_count_1y >= 2');
   }
+  if (pct_bucket && String(pct_bucket).trim()) {
+    const bkt = String(pct_bucket).trim();
+    const limExpr =
+      "COALESCE(NULLIF(v.limit_pct, 0), CASE WHEN v.name LIKE '%ST%' THEN 5.0 WHEN v.symbol GLOB 'bj*' THEN 30.0 WHEN (v.symbol GLOB 'sh68*' OR v.symbol GLOB 'sz30*') THEN 20.0 ELSE 10.0 END)";
+    const ztSql = `(v.change_pct >= (${limExpr} - 0.25))`;
+    const dtSql = `(v.change_pct <= -(${limExpr} - 0.25))`;
+    switch (bkt) {
+      case 'zt': where.push(ztSql); break;
+      case 'u5p': where.push(`(v.change_pct > 5.0 AND NOT ${ztSql})`); break;
+      case 'u1_5': where.push(`(v.change_pct >= 1.0 AND v.change_pct <= 5.0 AND NOT ${ztSql})`); break;
+      case 'u0_1': where.push('(v.change_pct > 0.0 AND v.change_pct < 1.0)'); break;
+      case 'fl': case 'flat': where.push('ABS(v.change_pct) < 0.005'); break;
+      case 'd0_1': where.push('(v.change_pct < 0.0 AND v.change_pct > -1.0)'); break;
+      case 'd1_5': where.push(`(v.change_pct <= -1.0 AND v.change_pct >= -5.0 AND NOT ${dtSql})`); break;
+      case 'd5p': where.push(`(v.change_pct < -5.0 AND NOT ${dtSql})`); break;
+      case 'dt': where.push(dtSql); break;
+      case 'gt7': where.push('(v.change_pct >= 7.0 AND v.change_pct < 9.8)'); break;
+      case '5_7': case '5to7': where.push('(v.change_pct >= 5.0 AND v.change_pct < 7.0)'); break;
+      case '3_5': case '2to5': where.push('(v.change_pct >= 3.0 AND v.change_pct < 5.0)'); break;
+      case '0_3': case '0to2': where.push('(v.change_pct > 0.0 AND v.change_pct < 3.0)'); break;
+      case 'n0_3': case 'n0to2': where.push('(v.change_pct < 0.0 AND v.change_pct > -3.0)'); break;
+      case 'n3_5': case 'n2to5': where.push('(v.change_pct <= -3.0 AND v.change_pct > -5.0)'); break;
+      case 'n5_7': case 'n5to7': where.push('(v.change_pct <= -5.0 AND v.change_pct > -7.0)'); break;
+      case 'lt7': where.push('(v.change_pct <= -7.0 AND v.change_pct > -9.8)'); break;
+      default: break;
+    }
+  }
 
   const effSortKey =
     sort_by ||
@@ -5178,7 +5210,7 @@ export function queryScreenerView(
           : 'change_pct');
   const sortExpr = SCREENER_SORT_COLUMNS[effSortKey] || SCREENER_SORT_COLUMNS.change_pct;
   const dirSql = String(sort_dir || 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
-  const lim = Math.max(10, Math.min(600, Number(limit) || 160));
+  const lim = Math.max(10, Math.min(6500, Number(limit) || 160));
   const whereSql = where.join(' AND ');
 
   try {
@@ -5194,7 +5226,7 @@ export function queryScreenerView(
       db
         .prepare(`SELECT COUNT(*) AS c FROM v_security_overview v WHERE ${whereSql}`)
         .get(...params)?.c ?? 0;
-    const rows = db
+    const rawRows = db
       .prepare(
         `SELECT * FROM v_security_overview v
          WHERE ${whereSql}
@@ -5202,6 +5234,15 @@ export function queryScreenerView(
          LIMIT ?`
       )
       .all(...params, lim);
+    const rows = rawRows.map((r) => ({
+      ...r,
+      change: r.change ?? r.change_amt ?? 0,
+      industry: r.industry ?? r.industry_name ?? '',
+      pe_dyn: r.pe_dyn ?? r.pe_ttm ?? null,
+      ytd_pct: r.ytd_pct ?? r.chg_ytd ?? null,
+      zt_days_1y: r.zt_days_1y ?? r.zt_count_1y ?? null,
+      dividend_pct: r.dividend_pct ?? r.div_yield ?? null,
+    }));
     let maxTd = '';
     for (let i = 0; i < rows.length; i++) {
       if (rows[i].trade_date && rows[i].trade_date > maxTd) maxTd = rows[i].trade_date;

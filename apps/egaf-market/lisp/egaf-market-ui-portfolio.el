@@ -618,6 +618,20 @@
        :rows items
        :empty-title "暂无实盘持仓记录"
        :empty-subtitle "点击右上角「+ 记流水」「CSV 导入/导出」或按 C-x C-q 文本批量录入"
+       :on-scroll (lambda (&rest _)
+                    (egaf-market-ui-note-table-scroll app))
+       :on-row-hover
+       (lambda (row _id ridx entered-p &optional ev)
+         (egaf-market-ui-handle-item-hover
+          app (plist-get row :symbol) entered-p ev
+          (list :allow-unshifted 'preview-only
+                :anchor-id (intern (format "mkt-real-holdings-table-row-%d" ridx))
+                :placement 'top-start
+                :row row
+                :on-select-fn
+                (lambda (s)
+                  (egaf-set app :tab 'terminal)
+                  (egaf-market-api-select-symbol app s)))))
        :on-activate (lambda (row _id _idx)
                       (egaf-set app :tab 'terminal)
                       (egaf-market-api-select-symbol app (plist-get row :symbol)))

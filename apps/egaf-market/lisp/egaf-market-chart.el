@@ -309,13 +309,18 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
       (member period '("1d" "5d"))))
 
 (egaf-defcomponent egaf-market-chart-telemetry (&key app bar-vec hover-idx-ref
-                                                     mode prev-close main-ind
+                                                     period mode prev-close main-ind
                                                      up-color down-color decimals key)
   "Full-width unobstructed OHLCV telemetry strip + compact right pan/zoom."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
          (total (length bar-vec))
-         (intra-p (egaf-market-ui--intraday-mode-p mode))
+         (intra-p (egaf-market-ui--intraday-mode-p mode period))
+         (daily-1d-p (and app (not intra-p)
+                          (equal (or period
+                                     (egaf-untracked (egaf-get app :period))
+                                     "1D")
+                                 "1D")))
          (raw-off (if app (egaf-get app :chart-offset 0) 0))
          (raw-cnt (if app (egaf-get app :chart-count 90) 90))
          (win (egaf-market-ui--chart-window total intra-p raw-off raw-cnt))
@@ -329,6 +334,11 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                          (max 0 (1- end-idx)))))
          (active-bar (and (> total 0) (aref bar-vec active-idx)))
          (prev-bar (and (> active-idx 0) (aref bar-vec (1- active-idx))))
+         (init-ymd (and daily-1d-p active-bar
+                        (egaf-market-ui--bar-trade-ymd active-bar)))
+         (init-replay-lbl (if (and (stringp init-ymd) (>= (length init-ymd) 10))
+                              (format "回溯 %s 分时 ›" (substring init-ymd 5 10))
+                            "回溯分时 ›"))
          (tel (egaf-market-ui--format-bar-telemetry
                active-bar prev-bar intra-p prev-close main-ind up-color down-color st decimals))
          (ctrl-btn
@@ -364,9 +374,31 @@ Guards against pre-market/corrupt zero OHLC fields collapsing the Y-axis."
                   :size 10.5 :font nfont :weight 'medium
                   :color (nth 2 tel) :ellipsis t))
      (when (and app (not intra-p))
-       ;; Fixed-Width Viewport Pan & Zoom Controls (constant 5-button width -> 0px layout shift!)
+       ;; Fixed-Width 1D Replay Action + Viewport Pan & Zoom Controls (0px layout shift!)
        (let ((exh-p (plist-get (egaf-get app :kline) :exhausted)))
-         (egaf-hstack :gap 2.0 :align 'center :flex-shrink 0.0
+         (egaf-hstack :gap 2.5 :align 'center :flex-shrink 0.0
+           (when (and daily-1d-p (> total 0))
+             (egaf-box :id 'mkt-chart-hist-intra-btn
+                       :width 104.0 :height 18.5 :radius 3.5 :flex-shrink 0.0
+                       :align 'center :justify 'center :cursor 'hand
+                       :bg (egaf-style-get st :bg-subtle)
+                       :border (list 1.0 (egaf-style-get st :border-subtle))
+                       :hover (list :bg (egaf-style-get st :surface-hover))
+                       :tooltip "查看十字线所在交易日（或最新日）的历史分时走势（双击 K 线 / 按 RET 同效）"
+                       :on-click
+                       (lambda (_e)
+                         (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol))
+                                         "sh601899"))
+                                (h-ymd (and (eq (car-safe egaf-market-ui--hovered-bar-ymd) app)
+                                            (cdr egaf-market-ui--hovered-bar-ymd)))
+                                (fb-ymd (and active-bar
+                                             (egaf-market-ui--bar-trade-ymd active-bar)))
+                                (ymd (or h-ymd fb-ymd)))
+                           (when (and ymd (fboundp 'egaf-market-ui-open-hist-intraday-modal))
+                             (egaf-market-ui-open-hist-intraday-modal app sym ymd))))
+               (egaf-text init-replay-lbl :id 'mkt-chart-hist-intra-txt
+                          :size 9.6 :font nfont :weight 'medium :align 'center
+                          :color (egaf-style-get st :accent) :ellipsis nil)))
            (funcall ctrl-btn 'mkt-chart-left "‹" "向左滑动看更早历史 K 线 (, / 按住拖拽 / 双指横滑)"
                     (and (>= eff-off max-off) exh-p)
                     (lambda () (egaf-market-ui-chart-pan app nil)))
@@ -2286,12 +2318,17 @@ or missing segments."
              (nreverse cmds))))))))
 
 (egaf-defcomponent egaf-market-chart-crosshair (&key app bar-vec-ref geom-ref hover-idx-ref
-                                                     mode prev-close main-ind sub-ind sub-inds
+                                                     period mode prev-close main-ind sub-ind sub-inds
                                                      up-color down-color decimals key)
   "O(1) compositor crosshair overlay, multi-pane readout, drag-pan & wheel-zoom."
   (let* ((st (egaf-use-style))
          (nfont (egaf-market-ui--num-font st))
-         (intra-p (egaf-market-ui--intraday-mode-p mode))
+         (intra-p (egaf-market-ui--intraday-mode-p mode period))
+         (daily-1d-p (and app (not intra-p)
+                          (equal (or period
+                                     (egaf-untracked (egaf-get app :period))
+                                     "1D")
+                                 "1D")))
          (drag-anchor (egaf-use-ref :drag-anchor nil))
          (last-hover (egaf-use-ref :last-hover nil))
          (get-bars (lambda ()
@@ -2335,7 +2372,13 @@ or missing segments."
                    (mkt-xh-subbg-3  :opacity 0.0)
                    (mkt-xh-subtxt-3 :opacity 0.0)
                    (mkt-tel-day     :text ,(nth 0 tel))
-                   (mkt-tel-ohlc    :text ,(nth 1 tel) :color ,(nth 2 tel)))))))))
+                   (mkt-tel-ohlc    :text ,(nth 1 tel) :color ,(nth 2 tel))
+                   ,@(when daily-1d-p
+                       (let ((aymd (and act-bar (egaf-market-ui--bar-trade-ymd act-bar))))
+                         `((mkt-chart-hist-intra-txt
+                            :text ,(if (and (stringp aymd) (>= (length aymd) 10))
+                                       (format "回溯 %s 分时 ›" (substring aymd 5 10))
+                                     "回溯分时 ›"))))))))))))
     (ignore sub-inds)
     (egaf-vector
      :key (or key 'kline-xhair) :id 'mkt-kline-crosshair
@@ -2448,6 +2491,12 @@ or missing segments."
                            (nconc patches
                                   `((mkt-tel-day  :text ,(nth 0 tel))
                                     (mkt-tel-ohlc :text ,(nth 1 tel) :color ,(nth 2 tel)))
+                                  (when daily-1d-p
+                                    (let ((hymd (egaf-market-ui--bar-trade-ymd hb)))
+                                      `((mkt-chart-hist-intra-txt
+                                         :text ,(if (and (stringp hymd) (>= (length hymd) 10))
+                                                    (format "回溯 %s 分时 ›" (substring hymd 5 10))
+                                                  "回溯分时 ›")))))
                                   (unless intra-p
                                     `((mkt-xh-mainbg  :x ,ox :y ,(+ oy 2.0)
                                                       :w ,(if (> (or (plist-get g :offset) 0) 0)
@@ -2969,7 +3018,7 @@ or missing segments."
            (egaf-market-chart-telemetry
             :key (format "%s-tel" (or key "kline")) :app app :bar-vec bar-vec
             :hover-idx-ref hover-idx-ref
-            :mode mode :prev-close prev-close :main-ind m-ind
+            :period (or period "1D") :mode mode :prev-close prev-close :main-ind m-ind
             :up-color up-color :down-color down-color :decimals dec))
          (egaf-zstack
           :key (format "%s-stage" (or key "kline")) :width 'fill :height 'fill :flex 1.0
@@ -3002,7 +3051,8 @@ or missing segments."
              :key (format "%s-xhair" (or key "kline"))
              :app app :bar-vec-ref bar-vec-ref :geom-ref geom-ref
              :hover-idx-ref hover-idx-ref
-             :mode mode :prev-close prev-close :main-ind m-ind :sub-ind s-ind
+             :period (or period "1D") :mode mode :prev-close prev-close
+             :main-ind m-ind :sub-ind s-ind
              :sub-inds s-inds
              :up-color up-color :down-color down-color :decimals dec)))
          (when (and (not compact) app (not intra-p))

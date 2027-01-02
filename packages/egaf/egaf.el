@@ -866,6 +866,9 @@
 ;; Hook: egaf-outside-click-functions
 ;; Abnormal hook run with `(TARGET-APP EVENT)' on `pointer-down'; non-nil consumes click.
 ;;
+;; Hook: egaf-key-event-hook
+;; Abnormal hook run with `(APP EVENT)' on native `key-down' and `key-up' events.
+;;
 ;; Hook: egaf-before-action-hook
 ;; Abnormal hook run with `(APP ACTION ARGS)' before `egaf-app-call'.
 ;;
@@ -1363,6 +1366,10 @@
 ;; Function: egaf-ui-dock-layout (center &key panels layout bind (left-ratio 0.20) (right-ratio 0.22) (bottom-ratio 0.36) (resizable t) key id style)
 ;; Arrange CENTER and dockable PANELS across `left', `right', `bottom', `maximized', or `hidden'.
 ;;;###autoload (autoload 'egaf-ui-dock-layout "egaf" nil nil)
+;;
+;; Function: egaf-ui-dock-drag-props (app panel-id &key current-slot (slots '(left bottom right)) host-id on-drop)
+;; Build `:cursor' and `:on-drag' props for dragging PANEL-ID across dock drop zones.
+;;;###autoload (autoload 'egaf-ui-dock-drag-props "egaf" nil nil)
 ;;
 ;; Function: egaf-ui-dock-slot-menu (app event-or-xy current-slot on-pick &key (slots '(left bottom right maximized hidden)) extra-items)
 ;; Open a Portal context menu on APP switching a dock panel across SLOTS.

@@ -66,6 +66,9 @@
 ;; Variable: egaf-market-hover-select-symbol
 ;; Unshifted row hover behavior (`nil' off, `preview' mini-chart card, or `t').
 ;;
+;; Variable: egaf-market-hover-delay
+;; Dwell debounce delay in seconds before row hover preview or selection fires.
+;;
 ;; Variable: egaf-market-hover-open-overflow
 ;; When non-nil, hovering over `+N' overflow pills opens the quote popover.
 ;;
@@ -170,6 +173,9 @@
 ;;
 ;; Variable: egaf-market-alert-telegram
 ;; Non-nil invokes `egaf-market-alert-push-command' when an alert triggers.
+;;
+;; Variable: egaf-market-auto-breakout-push
+;; Non-nil enables automatic post-close/periodic bottom-breakout scan & push.
 ;;
 ;; Variable: egaf-market-ai-provider
 ;; Active AI Copilot provider ID (`"deepseek"', `"openrouter"', `"local"', etc.).
@@ -934,6 +940,7 @@
          (list :symbol sym :period per :adj adj :days 360
                :include_auction (if (egaf-market-api-want-auction-p app sym per) t :false)
                :include_prepost (if (egaf-market-api-want-us-prepost-p app sym per) t :false)
+               :auto_breakout_push (if (egaf-untracked (egaf-get app :auto-breakout-push nil)) t :false)
                :indicator_cfg (egaf-market-api-indicator-cfg app)
                :benchmarks (vconcat bms)
                :pinned_symbols (vconcat (or (egaf-untracked (egaf-get app :pinned-symbols)) nil))

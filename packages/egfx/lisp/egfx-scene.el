@@ -280,15 +280,20 @@ top-level parent frame coordinates and clears when hidden or unfocused."
                        (max 1.0 (float (or width 2.0)))
                        (max 1.0 (float (or height 18.0)))))
                 (t nil))))
-          (unless (equal rect (egfx-surface-ime-rect surf))
+          (let ((old-rect (egfx-surface-ime-rect surf))
+                (remote-p (eq (egfx-surface-backend surf) 'remote)))
             (setf (egfx-surface-ime-rect surf) rect)
-            (if (eq (egfx-surface-backend surf) 'remote)
-                (progn
-                  (setf (egfx-surface-ime-pushed-rect surf) rect)
-                  (when (functionp (egfx-canvas-on-scene canvas))
-                    (funcall (egfx-canvas-on-scene canvas) :ime-rect rect)))
-              (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf)))
-            (when (fboundp 'egfx--input-update-timer)
+            (cond
+             (remote-p
+              (unless (equal rect (egfx-surface-ime-pushed-rect surf))
+                (setf (egfx-surface-ime-pushed-rect surf) rect)
+                (when (functionp (egfx-canvas-on-scene canvas))
+                  (funcall (egfx-canvas-on-scene canvas) :ime-rect rect))))
+             ((or (not (equal rect old-rect))
+                  (and rect (null (egfx-surface-ime-pushed-rect surf))))
+              (egfx--sync-surface-ime-spot surf (egfx-surface-last-geometry surf))))
+            (when (and (not (equal rect old-rect))
+                       (fboundp 'egfx--input-update-timer))
               (egfx--input-update-timer)))
           rect)))))
 

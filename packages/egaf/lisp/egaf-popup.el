@@ -284,14 +284,31 @@ queued `HELP_EVENT' left in `kbd_buffer' right before hiding a child frame."
         (progn
           (setq egaf--popup-active-p t
                 egaf--popup-emulation-alist
-                (list (cons 'egaf--popup-active-p (egaf-popup-emulation-map top)))
-                emulation-mode-map-alists
-                (cons 'egaf--popup-emulation-alist
-                      (delq 'egaf--popup-emulation-alist emulation-mode-map-alists))))
+                (list (cons 'egaf--popup-active-p (egaf-popup-emulation-map top))))
+          (let ((gval (default-value 'emulation-mode-map-alists)))
+            (setq-default emulation-mode-map-alists
+                          (cons 'egaf--popup-emulation-alist
+                                (delq 'egaf--popup-emulation-alist
+                                      (copy-sequence gval)))))
+          (when (and (local-variable-p 'emulation-mode-map-alists)
+                     (not (egaf-buffer-editor-p)))
+            (setq-local emulation-mode-map-alists
+                        (cons 'egaf--popup-emulation-alist
+                              (delq 'egaf--popup-emulation-alist
+                                    (copy-sequence emulation-mode-map-alists)))))
+          (when (fboundp 'egaf--ensure-emulation-registered)
+            (egaf--ensure-emulation-registered)))
       (setq egaf--popup-active-p nil
-            egaf--popup-emulation-alist nil
-            emulation-mode-map-alists
-            (delq 'egaf--popup-emulation-alist emulation-mode-map-alists)))))
+            egaf--popup-emulation-alist nil)
+      (setq-default emulation-mode-map-alists
+                    (delq 'egaf--popup-emulation-alist
+                          (copy-sequence (default-value 'emulation-mode-map-alists))))
+      (when (local-variable-p 'emulation-mode-map-alists)
+        (setq-local emulation-mode-map-alists
+                    (delq 'egaf--popup-emulation-alist
+                          (copy-sequence emulation-mode-map-alists))))
+      (when (fboundp 'egaf--ensure-emulation-registered)
+        (egaf--ensure-emulation-registered)))))
 
 (defun egaf--popup-opaque-color (color &optional bg)
   "Normalize COLOR to an opaque `#RRGGBB' string for Emacs frame/face APIs.

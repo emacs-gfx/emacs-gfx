@@ -335,6 +335,133 @@ narrower split windows."
           (egaf-divider :orientation 'vertical :color (egaf-ui--tok st :border))
           (egaf-zstack :flex (- 1.0 r) :height 'fill :clip t right))))))
 
+(egaf-defcomponent egaf-ui--dock-width-splitter
+    (&key side width (min-width 180.0) (max-width 460.0) on-width-change st id)
+  "Interactive pixel-exact `ew-resize' divider handle for left/right side docks."
+  (let* ((start-w (egaf-use-signal :start-w (float (or width 236.0))))
+         (hov-sig (egaf-use-signal :hov nil))
+         (hov (egaf-sig-get hov-sig))
+         (left-p (eq side 'left)))
+    (egaf-box
+     :id id
+     :width 5.0 :height 'fill :flex-shrink 0.0
+     :align 'center :justify 'center
+     :cursor 'ew-resize
+     :bg (if hov (egaf-ui--tok st :accent-soft) (egaf-ui--tok st :bg-subtle))
+     :border-left (unless left-p (list 1.0 (egaf-ui--tok st :border)))
+     :border-right (when left-p (list 1.0 (egaf-ui--tok st :border)))
+     :on-hover (lambda (ev)
+                 (egaf-sig-set hov-sig (eq (plist-get ev :type) 'hover-enter)))
+     :on-drag (lambda (ev)
+                (let ((phase (plist-get ev :phase)))
+                  (when (eq phase 'start)
+                    (egaf-sig-set start-w (float (or width 236.0))))
+                  (when (and (memq phase '(move end))
+                             (functionp on-width-change))
+                    (let* ((dx (float (or (plist-get ev :dx) 0.0)))
+                           (raw (if left-p
+                                    (+ (egaf-sig-peek start-w) dx)
+                                  (- (egaf-sig-peek start-w) dx)))
+                           (clamped (float (round (max (float min-width)
+                                                       (min (float max-width) raw))))))
+                      (funcall on-width-change clamped)))))
+     (egaf-box :width 2.0 :height 26.0 :radius 2.0
+               :bg (if hov
+                       (egaf-ui--tok st :accent)
+                     (egaf-ui--tok st :border-strong))))))
+
+(defvar egaf-ui--dock-drag-target-table (make-hash-table :test #'eq :weakness 'key)
+  "Weak per-app active dock drop-zone target `(PANEL-ID . TARGET-SLOT)'.")
+
+(defun egaf-ui--dock-classify-drop-slot (rel-x rel-y hw hh slots current-slot)
+  "Classify pointer `(REL-X, REL-Y)' inside `HW x HH' into one of SLOTS."
+  (let ((nx (/ (float rel-x) (max 1.0 (float hw))))
+        (ny (/ (float rel-y) (max 1.0 (float hh)))))
+    (cond
+     ((and (memq 'left slots) (<= nx 0.28) (<= ny 0.72)) 'left)
+     ((and (memq 'right slots) (>= nx 0.72) (<= ny 0.72)) 'right)
+     ((and (memq 'bottom slots) (>= ny 0.56)) 'bottom)
+     ((and (memq 'maximized slots) (<= ny 0.16) (> nx 0.30) (< nx 0.70)) 'maximized)
+     ((memq current-slot slots) current-slot)
+     (t (car slots)))))
+
+(cl-defun egaf-ui-dock-drag-props (app panel-id &key current-slot
+                                       (slots '(left bottom right))
+                                       host-id on-drop)
+  "Build `:cursor' and `:on-drag' props for dragging PANEL-ID across SLOTS."
+  (list
+   :cursor 'move
+   :on-drag
+   (lambda (ev)
+     (when (and app (egaf-live-p app))
+       (let* ((phase (plist-get ev :phase))
+              (x (float (or (plist-get ev :x) 0.0)))
+              (y (float (or (plist-get ev :y) 0.0)))
+              (dx (float (or (plist-get ev :dx) 0.0)))
+              (dy (float (or (plist-get ev :dy) 0.0)))
+              (moved (>= (+ (* dx dx) (* dy dy)) 81.0))
+              (hrect (or (and host-id (egaf-layout-rect app host-id))
+                         (list 0.0 0.0
+                               (float (or (egaf-app-width app) 1000.0))
+                               (float (or (egaf-app-height app) 680.0)))))
+              (hx (float (nth 0 hrect)))
+              (hy (float (nth 1 hrect)))
+              (hw (max 120.0 (float (nth 2 hrect))))
+              (hh (max 120.0 (float (nth 3 hrect))))
+              (cand (egaf-ui--dock-classify-drop-slot
+                     (- x hx) (- y hy) hw hh slots current-slot)))
+         (cond
+          ((eq phase 'end)
+           (let ((prev (gethash app egaf-ui--dock-drag-target-table)))
+             (remhash app egaf-ui--dock-drag-target-table)
+             (egaf-overlay-clear app :dock-drop-preview)
+             (let ((chosen (and prev (cdr prev))))
+               (when (and chosen
+                          (not (eq chosen current-slot))
+                          (functionp on-drop))
+                 (funcall on-drop chosen)))))
+          ((and (memq phase '(start move))
+                (or moved (gethash app egaf-ui--dock-drag-target-table)))
+           (let ((prev (cdr-safe (gethash app egaf-ui--dock-drag-target-table))))
+             (unless (eq prev cand)
+               (puthash app (cons panel-id cand) egaf-ui--dock-drag-target-table)
+               (egaf-overlay-set
+                app :dock-drop-preview
+                (lambda (style _vw _vh)
+                  (let* ((ac (or (plist-get style :accent) "#3b82f6"))
+                         (fill (egaf-color-alpha ac (if (plist-get style :dark) 0.18 0.14)))
+                         (bd (egaf-color-alpha ac 0.78))
+                         (zrect (pcase cand
+                                  ('left   (list (+ hx 4.0) (+ hy 4.0)
+                                                 (max 160.0 (* hw 0.24)) (- hh 8.0)))
+                                  ('right  (let ((zw (max 180.0 (* hw 0.24))))
+                                             (list (- (+ hx hw) zw 4.0) (+ hy 4.0)
+                                                   zw (- hh 8.0))))
+                                  ('bottom (let ((zh (max 120.0 (* hh 0.36))))
+                                             (list (+ hx 4.0) (- (+ hy hh) zh 4.0)
+                                                   (- hw 8.0) zh)))
+                                  (_       (list (+ hx 8.0) (+ hy 8.0)
+                                                 (- hw 16.0) (- hh 16.0)))))
+                         (lbl (pcase cand
+                                ('left   "◧ 松手停靠至左侧边栏")
+                                ('right  "◨ 松手停靠至右侧边栏")
+                                ('bottom "⬓ 松手停靠至主区下方（上图下表）")
+                                (_       "⤢ 松手全屏展开面板"))))
+                    (egaf-portal
+                     :key "egaf-dock-drop-preview"
+                     :x (nth 0 zrect) :y (nth 1 zrect) :z 265
+                     :pointer-events 'none
+                     (egaf-box :width (nth 2 zrect) :height (nth 3 zrect)
+                               :align 'center :justify 'center
+                               :radius 8.0 :bg fill
+                               :border (list 1.5 bd)
+                       (egaf-box :padding '(6 14) :radius 6.0
+                                 :bg (plist-get style :surface-elevated)
+                                 :border (list 1.0 bd)
+                                 :shadow 'md
+                         (egaf-text lbl :size 12.0 :weight 'bold
+                                    :color (plist-get style :text)))))))))))))))))
+
 (defun egaf-ui--dock-lookup-slot (slot-map panel-id default-slot)
   "Resolve effective dock slot for PANEL-ID from plist SLOT-MAP or DEFAULT-SLOT."
   (let* ((kw (cond ((keywordp panel-id) panel-id)
@@ -413,18 +540,34 @@ slot symbols (`left', `right', `bottom', `maximized', `hidden')."
              (lr (max 0.12 (min 0.48 (float left-ratio))))
              (rr (max 0.12 (min 0.48 (float right-ratio))))
              (br (max 0.16 (min 0.65 (float bottom-ratio))))
-             (left-fixed-w (and (= (length left-ents) 1)
-                                (let ((sp (plist-get (car left-ents) :spec)))
-                                  (and (plist-member sp :resizable)
-                                       (null (plist-get sp :resizable))
-                                       (numberp (plist-get sp :width))
-                                       (float (plist-get sp :width))))))
-             (right-fixed-w (and (= (length right-ents) 1)
-                                 (let ((sp (plist-get (car right-ents) :spec)))
-                                   (and (plist-member sp :resizable)
-                                        (null (plist-get sp :resizable))
-                                        (numberp (plist-get sp :width))
-                                        (float (plist-get sp :width))))))
+             (left-sp (and (= (length left-ents) 1)
+                           (plist-get (car left-ents) :spec)))
+             (right-sp (and (= (length right-ents) 1)
+                            (plist-get (car right-ents) :spec)))
+             (left-on-w (and left-sp resizable
+                             (or (not (plist-member left-sp :resizable))
+                                 (plist-get left-sp :resizable))
+                             (numberp (plist-get left-sp :width))
+                             (functionp (plist-get left-sp :on-width-change))
+                             (plist-get left-sp :on-width-change)))
+             (right-on-w (and right-sp resizable
+                              (or (not (plist-member right-sp :resizable))
+                                  (plist-get right-sp :resizable))
+                              (numberp (plist-get right-sp :width))
+                              (functionp (plist-get right-sp :on-width-change))
+                              (plist-get right-sp :on-width-change)))
+             (left-fixed-w (and left-sp
+                                (numberp (plist-get left-sp :width))
+                                (or left-on-w
+                                    (and (plist-member left-sp :resizable)
+                                         (null (plist-get left-sp :resizable))))
+                                (float (plist-get left-sp :width))))
+             (right-fixed-w (and right-sp
+                                 (numberp (plist-get right-sp :width))
+                                 (or right-on-w
+                                     (and (plist-member right-sp :resizable)
+                                          (null (plist-get right-sp :resizable))))
+                                 (float (plist-get right-sp :width))))
              (mid-stage
               (if bot-node
                   (egaf-ui-split-pane
@@ -444,9 +587,20 @@ slot symbols (`left', `right', `bottom', `maximized', `hidden')."
                              :width 'fill :height 'fill :flex 1.0
                   (egaf-zstack :key 'dock-mid :width 'fill :height 'fill :flex 1.0 :clip t
                     mid-stage)
+                  (when right-on-w
+                    (egaf-ui--dock-width-splitter
+                     :key (intern (format "%s-rwsplit" base-k))
+                     :id (when (and id (symbolp id)) (intern (format "%s-rwsplit" id)))
+                     :side 'right
+                     :width right-fixed-w
+                     :min-width (float (or (plist-get right-sp :min-width) 216.0))
+                     :max-width (float (or (plist-get right-sp :max-width) 460.0))
+                     :on-width-change right-on-w
+                     :st st))
                   (egaf-zstack :key 'dock-right-fixed :width right-fixed-w :height 'fill
                                :flex-shrink 0.0 :clip t
-                               :border-left (list 1.0 (egaf-ui--tok st :border))
+                               :border-left (unless right-on-w
+                                              (list 1.0 (egaf-ui--tok st :border)))
                     right-node)))
                (t
                 (let ((eff-rr (if (and left-node (not left-fixed-w))
@@ -470,8 +624,19 @@ slot symbols (`left', `right', `bottom', `maximized', `hidden')."
                        :width 'fill :height 'fill :flex 1.0
             (egaf-zstack :key 'dock-left-fixed :width left-fixed-w :height 'fill
                          :flex-shrink 0.0 :clip t
-                         :border-right (list 1.0 (egaf-ui--tok st :border))
+                         :border-right (unless left-on-w
+                                         (list 1.0 (egaf-ui--tok st :border)))
               left-node)
+            (when left-on-w
+              (egaf-ui--dock-width-splitter
+               :key (intern (format "%s-lwsplit" base-k))
+               :id (when (and id (symbolp id)) (intern (format "%s-lwsplit" id)))
+               :side 'left
+               :width left-fixed-w
+               :min-width (float (or (plist-get left-sp :min-width) 184.0))
+               :max-width (float (or (plist-get left-sp :max-width) 420.0))
+               :on-width-change left-on-w
+               :st st))
             (egaf-zstack :key 'dock-rest :width 'fill :height 'fill :flex 1.0 :clip t
               stage-with-right)))
          (t
