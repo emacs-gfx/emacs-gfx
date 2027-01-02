@@ -324,7 +324,8 @@ Emacs on Windows (`w32') cannot parse 8-digit `#RRGGBBAA' colors and logs
   (when (and (framep frame) (frame-live-p frame))
     (let* ((obg (egaf--popup-opaque-color bg))
            (ofg (egaf--popup-opaque-color fg obg))
-           (obdr (egaf--popup-opaque-color border-color obg)))
+           (obdr (egaf--popup-opaque-color border-color obg))
+           (sig (list obg ofg obdr)))
       ;; Strip any frame-level transparency injected by user/Doom/transwin hooks
       ;; so popup dialogs and floating companion monitors stay 100% opaque.
       ;; On Cocoa (`ns'), `ns_set_alpha' ignores `nil', so explicitly restore
@@ -337,16 +338,19 @@ Emacs on Windows (`w32') cannot parse 8-digit `#RRGGBBAA' colors and logs
         (when (eq window-system 'ns)
           (ignore-errors (set-frame-parameter frame 'alpha-background 100)))
         (ignore-errors (set-frame-parameter frame 'alpha-background nil)))
-      (when obg
-        (set-frame-parameter frame 'background-color obg))
-      (when ofg
-        (set-frame-parameter frame 'foreground-color ofg))
-      (when (and obdr (facep 'child-frame-border))
-        (set-face-background 'child-frame-border obdr frame))
-      (when (and obdr (facep 'internal-border))
-        (set-face-background 'internal-border obdr frame))
-      (when (and obg (facep 'fringe))
-        (set-face-background 'fringe obg frame)))))
+      ;; Skip costly Cocoa `recompute_basic_faces' when pooled frame colors match.
+      (unless (equal (frame-parameter frame 'egaf--applied-theme) sig)
+        (set-frame-parameter frame 'egaf--applied-theme sig)
+        (when obg
+          (set-frame-parameter frame 'background-color obg))
+        (when ofg
+          (set-frame-parameter frame 'foreground-color ofg))
+        (when (and obdr (facep 'child-frame-border))
+          (set-face-background 'child-frame-border obdr frame))
+        (when (and obdr (facep 'internal-border))
+          (set-face-background 'internal-border obdr frame))
+        (when (and obg (facep 'fringe))
+          (set-face-background 'fringe obg frame))))))
 
 (defvar server-after-make-frame-hook)
 
@@ -583,11 +587,179 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
        keymap)
       out)))
 
+(defun egaf--popup-resolve-active-input (popup)
+  "Return focused or default editable identifier on POPUP's app, or nil."
+  (let* ((app (and (egaf-popup-p popup) (egaf-popup-app popup)))
+         (fallback (and (egaf-popup-p popup) (egaf-popup-input-id popup)))
+         (cur (and (egaf-app-p app) (egaf-app-focused-id app)))
+         (emap (and (egaf-app-p app) (egaf-app-editable-map app))))
+    (cond
+     ((and cur (hash-table-p emap) (gethash cur emap)) cur)
+     ((and fallback (hash-table-p emap) (gethash fallback emap)) fallback)
+     (t fallback))))
+
+(defun egaf--popup-active-type-char (ch)
+  "Type character CH into the active modal popup's focused input."
+  (when-let* ((pop (egaf-popup-active))
+              (app (egaf-popup-app pop))
+              ((egaf-live-p app))
+              (tid (egaf--popup-resolve-active-input pop)))
+    (unless (equal (egaf-app-focused-id app) tid)
+      (egaf-focus app tid))
+    (egaf-editable-type app tid (char-to-string ch))))
+
+(defun egaf--popup-active-edit-key (fwd)
+  "Forward edit key string FWD into the active modal popup's focused input."
+  (when-let* ((pop (egaf-popup-active))
+              (app (egaf-popup-app pop))
+              ((egaf-live-p app))
+              (tid (egaf--popup-resolve-active-input pop)))
+    (unless (equal (egaf-app-focused-id app) tid)
+      (egaf-focus app tid))
+    (egaf-dispatch-key app fwd)))
+
+(defvar egaf--popup-shared-modal-parent-map
+  (let ((km (make-sparse-keymap)))
+    (dolist (k '("ESC" "<escape>" "C-g"))
+      (define-key km (kbd k)
+                  (lambda ()
+                    (interactive)
+                    (if (or (minibufferp) (active-minibuffer-window))
+                        (abort-recursive-edit)
+                      (when-let* ((pop (egaf-popup-active)))
+                        (egaf-popup-abort pop))))))
+    (dolist (mvec0 '([down-mouse-1] [down-mouse-2] [down-mouse-3]))
+      (let ((mvec mvec0))
+        (define-key km mvec
+                    (lambda (ev)
+                      (interactive "e")
+                      (if (active-minibuffer-window)
+                          (let ((egaf--popup-active-p nil))
+                            (when-let* ((cmd (key-binding mvec t)))
+                              (call-interactively cmd)))
+                        (when-let* ((pop (egaf-popup-active)))
+                          (when (egaf-popup-close-on-outside-click pop)
+                            (let* ((pos (and (listp ev) (event-start ev)))
+                                   (w (and (consp pos) (posn-window pos)))
+                                   (pf (egaf-popup-frame pop)))
+                              (unless (or (and pf (window-live-p w)
+                                               (eq (window-frame w) pf))
+                                          (and (window-live-p w)
+                                               (egaf-buffer-editor-p (window-buffer w))))
+                                (if (functionp (egaf-popup-on-outside-click pop))
+                                    (funcall (egaf-popup-on-outside-click pop) pop ev)
+                                  (egaf-popup-abort pop)))))))))))
+    km)
+  "Shared parent emulation keymap for non-input modal `egaf-popup' frames.")
+
+(defvar egaf--popup-shared-input-parent-map
+  (let* ((km (make-sparse-keymap))
+         (self-cmd
+          (lambda ()
+            (interactive)
+            (if (or (minibufferp) (active-minibuffer-window))
+                (call-interactively #'self-insert-command)
+              (when (and (characterp last-command-event)
+                         (>= last-command-event 32))
+                (egaf--popup-active-type-char last-command-event))))))
+    (set-keymap-parent km egaf--popup-shared-modal-parent-map)
+    (cl-loop for ch from 32 to 126
+             do (define-key km (vector ch) self-cmd))
+    (dolist (kp '(("<kp-0>" . ?0) ("<kp-1>" . ?1) ("<kp-2>" . ?2) ("<kp-3>" . ?3)
+                  ("<kp-4>" . ?4) ("<kp-5>" . ?5) ("<kp-6>" . ?6) ("<kp-7>" . ?7)
+                  ("<kp-8>" . ?8) ("<kp-9>" . ?9)
+                  ("<kp-decimal>" . ?.) ("<kp-add>" . ?+) ("<kp-subtract>" . ?-)
+                  ("<kp-multiply>" . ?*) ("<kp-divide>" . ?/)
+                  ("<kp-space>" . ?\s) ("<kp-equal>" . ?=)))
+      (let ((kvec (kbd (car kp)))
+            (ch (cdr kp)))
+        (define-key km kvec
+                    (lambda ()
+                      (interactive)
+                      (if (or (minibufferp) (active-minibuffer-window))
+                          (let ((egaf--popup-active-p nil))
+                            (when-let* ((mb-cmd (key-binding (this-command-keys-vector) t)))
+                              (call-interactively mb-cmd)))
+                        (egaf--popup-active-type-char ch))))))
+    (define-key km [remap self-insert-command] self-cmd)
+    (dolist (spec egaf--popup-default-edit-keys)
+      (let ((kvec (kbd (car spec)))
+            (fwd (cdr spec)))
+        (define-key km kvec
+                    (lambda ()
+                      (interactive)
+                      (if (or (minibufferp) (active-minibuffer-window))
+                          (let ((egaf--popup-active-p nil))
+                            (when-let* ((cmd (key-binding kvec t)))
+                              (call-interactively cmd)))
+                        (egaf--popup-active-edit-key fwd))))))
+    (dolist (tk0 '("TAB" "<tab>"))
+      (let ((tk tk0))
+        (define-key km (kbd tk)
+                    (lambda ()
+                      (interactive)
+                      (if (or (minibufferp) (active-minibuffer-window))
+                          (let ((egaf--popup-active-p nil))
+                            (when-let* ((cmd (key-binding (kbd tk) t)))
+                              (call-interactively cmd)))
+                        (when-let* ((pop (egaf-popup-active))
+                                    (app (egaf-popup-app pop))
+                                    ((egaf-live-p app)))
+                          (egaf-focus-next app nil)))))))
+    (dolist (btk0 '("<backtab>" "S-TAB"))
+      (let ((btk btk0))
+        (define-key km (kbd btk)
+                    (lambda ()
+                      (interactive)
+                      (if (or (minibufferp) (active-minibuffer-window))
+                          (let ((egaf--popup-active-p nil))
+                            (when-let* ((cmd (key-binding (kbd btk) t)))
+                              (call-interactively cmd)))
+                        (when-let* ((pop (egaf-popup-active))
+                                    (app (egaf-popup-app pop))
+                                    ((egaf-live-p app)))
+                          (egaf-focus-next app t)))))))
+    (dolist (rk0 '("RET" "<return>"))
+      (let ((rk rk0))
+        (define-key km (kbd rk)
+                    (lambda ()
+                      (interactive)
+                      (if (or (minibufferp) (active-minibuffer-window))
+                          (let ((egaf--popup-active-p nil))
+                            (when-let* ((cmd (key-binding (kbd rk) t)))
+                              (call-interactively cmd)))
+                        (when-let* ((pop (egaf-popup-active))
+                                    (app (egaf-popup-app pop))
+                                    ((egaf-live-p app)))
+                          (if (egaf--focused-editable-entry app)
+                              (egaf-dispatch-key app "RET")
+                            (egaf-activate-focused app))))))))
+    (define-key km [t]
+                (lambda ()
+                  (interactive)
+                  (if (or (minibufferp) (active-minibuffer-window))
+                      (let ((egaf--popup-active-p nil))
+                        (when-let* ((cmd (key-binding (this-command-keys-vector) t)))
+                          (call-interactively cmd)))
+                    (when (and (characterp last-command-event)
+                               (>= last-command-event 32))
+                      (egaf--popup-active-type-char last-command-event)))))
+    km)
+  "Shared parent emulation keymap for input-enabled modal `egaf-popup' frames.")
+
 (defun egaf--popup-build-emulation-map
     (popup base-keymap input-id on-self-insert on-edit-key
            close-on-outside-click on-outside-click)
   "Build top-priority emulation keymap for POPUP."
-  (let* ((km (egaf--popup-wrap-keymap-for-minibuffer base-keymap))
+  (if (and (null on-self-insert) (null on-edit-key))
+      ;; O(|base-keymap|) fast path: inherit pre-built shared parent map instead
+      ;; of allocating ~160 closures per popup open.
+      (let ((km (egaf--popup-wrap-keymap-for-minibuffer base-keymap)))
+        (set-keymap-parent km (if input-id
+                                  egaf--popup-shared-input-parent-map
+                                egaf--popup-shared-modal-parent-map))
+        km)
+    (let* ((km (egaf--popup-wrap-keymap-for-minibuffer base-keymap))
          (resolve-target-input
           (lambda (app)
             (let ((cur (and (egaf-app-p app) (egaf-app-focused-id app)))
@@ -760,7 +932,7 @@ WIDTH, HEIGHT, and MARGIN are specified in logical `dp' and scaled by
                                    (characterp last-command-event)
                                    (>= last-command-event 32))
                           (funcall self-fn last-command-event)))))))
-    km))
+    km)))
 
 ;;;; Pool Cleanup on Parent Frame Deletion
 
@@ -1175,16 +1347,22 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
 (when (fboundp 'x-file-dialog)
   (advice-add 'x-file-dialog :around #'egaf--popup-around-file-dialog))
 
-(defun egaf--popup-prewarm (&optional parent-frame)
-  "Pre-allocate up to two hidden spare `child-frame' popups on PARENT-FRAME."
-  (let ((parent (or parent-frame (selected-frame))))
+(defvar egaf--popup-quick-prewarm-timer nil
+  "Short wall-clock timer warming the first spare popup right after mount.")
+
+(defun egaf--popup-prewarm (&optional parent-frame max-new)
+  "Pre-allocate hidden spare `child-frame' popups on PARENT-FRAME.
+When MAX-NEW is a positive integer, allocate at most MAX-NEW missing slots."
+  (let ((parent (or parent-frame (selected-frame)))
+        (created 0))
     (when (and (not noninteractive)
                (framep parent)
                (frame-live-p parent)
                (null (frame-parent parent))
                (display-graphic-p parent))
       (dolist (slot egaf--popup-spare-slots)
-        (unless (gethash (cons parent slot) egaf--popup-pool)
+        (when (and (or (null max-new) (< created max-new))
+                   (null (gethash (cons parent slot) egaf--popup-pool)))
           (ignore-errors
             (let* ((resolved-style (egaf-style-resolve 'emacs nil nil nil))
                    (bg (or (plist-get resolved-style :surface-chrome)
@@ -1230,10 +1408,14 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
                 ;; never set `alpha' to `0.0', which Emacs clamps to
                 ;; `frame-alpha-lower-limit' (`20%') and Cocoa leaves stuck at
                 ;; `0.20' when cleared to `nil'.
-                (puthash (cons parent slot) spare egaf--popup-pool)))))))))
+                (puthash (cons parent slot) spare egaf--popup-pool)
+                (cl-incf created)))))))))
 
 (defun egaf--popup-schedule-prewarm (&optional app)
-  "Schedule an idle pre-warm of spare popup child-frames for APP's host frame."
+  "Schedule pre-warm of spare popup child-frames for APP's host frame.
+Warms 1 spare slot on a short wall-clock timer (`0.03s') so immediate first-open
+clicks never stall on live-streaming apps whose activity resets idle timers,
+and replenishes remaining spare slots on idle."
   (when (and (not noninteractive)
              (or (null app)
                  (and (egaf-app-p app)
@@ -1244,18 +1426,29 @@ across standard minibuffers, multi-line Vertico/Ivy/Icomplete windows,
       (when (and (framep parent)
                  (frame-live-p parent)
                  (null (frame-parent parent))
-                 (display-graphic-p parent)
-                 (cl-some (lambda (slot)
-                            (null (gethash (cons parent slot) egaf--popup-pool)))
-                          egaf--popup-spare-slots)
-                 (not (timerp egaf--popup-prewarm-timer)))
-        (setq egaf--popup-prewarm-timer
-              (run-with-idle-timer
-               0.12 nil
-               (lambda (pf)
-                 (setq egaf--popup-prewarm-timer nil)
-                 (egaf--popup-prewarm pf))
-               parent))))))
+                 (display-graphic-p parent))
+        (when (and (cl-every (lambda (slot)
+                               (null (gethash (cons parent slot) egaf--popup-pool)))
+                             egaf--popup-spare-slots)
+                   (not (timerp egaf--popup-quick-prewarm-timer)))
+          (setq egaf--popup-quick-prewarm-timer
+                (run-at-time
+                 0.03 nil
+                 (lambda (pf)
+                   (setq egaf--popup-quick-prewarm-timer nil)
+                   (egaf--popup-prewarm pf 1))
+                 parent)))
+        (when (and (cl-some (lambda (slot)
+                              (null (gethash (cons parent slot) egaf--popup-pool)))
+                            egaf--popup-spare-slots)
+                   (not (timerp egaf--popup-prewarm-timer)))
+          (setq egaf--popup-prewarm-timer
+                (run-with-idle-timer
+                 0.18 nil
+                 (lambda (pf)
+                   (setq egaf--popup-prewarm-timer nil)
+                   (egaf--popup-prewarm pf))
+                 parent)))))))
 
 (add-hook 'egaf-app-mount-hook #'egaf--popup-schedule-prewarm)
 
@@ -1578,26 +1771,43 @@ without creating OS child frames.  Returns the `egaf-popup' handle."
             (funcall egaf--popup-remote-lifecycle-fn
                      :open popup remote-sess rx ry rw rh resolved-style))))
        ((and (egaf-popup-frame popup) (frame-live-p (egaf-popup-frame popup)))
-        (let ((cframe (egaf-popup-frame popup)))
+        (let ((cframe (egaf-popup-frame popup))
+              (was-vis (frame-visible-p (egaf-popup-frame popup))))
+          ;; 1. Pre-stage geometry and BOTH GPU scenes (popup card + backdrop
+          ;;    scrim) BEFORE changing OS window visibility so zero empty or
+          ;;    desynchronized frames can ever escape to WindowServer.
           (egfx-with-sync-inhibited
             (egaf--popup-position-frame popup win)
             (egaf-refresh app)
             (when (egaf-app-dirty app)
               (egaf--flush-app app))
+            (when (and (egaf-live-p prev-scrim)
+                       (not (eq prev-scrim eff-scrim))
+                       (not (egaf-app-headless prev-scrim))
+                       (egaf-app-dirty prev-scrim))
+              (egaf--flush-app prev-scrim))
+            (when (and (egaf-live-p eff-scrim)
+                       (not (egaf-app-headless eff-scrim))
+                       (egaf-app-dirty eff-scrim))
+              (egaf--flush-app eff-scrim))
+            ;; 2. Commit scrim drawable, child-frame visibility, and child-frame
+            ;;    Metal drawable together inside one native compositor batch.
             (if suspend-now
-                (when (frame-visible-p cframe)
+                (when was-vis
                   (make-frame-invisible cframe t))
-              (unless (frame-visible-p cframe)
+              (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
+                (egaf--popup-flush-scrim-now prev-scrim))
+              (egaf--popup-flush-scrim-now eff-scrim)
+              (unless was-vis
                 (make-frame-visible cframe))
+              (when (and was-vis (egaf-canvas-of app) (fboundp 'egfx-present-sync))
+                (ignore-errors (egfx-present-sync (egaf-canvas-of app))))
               (unless (eq window-system 'ns)
                 (ignore-errors (raise-frame cframe)))
               (unless (eq (selected-frame) parent)
                 (select-frame parent))
               (when (and (window-live-p win) (not (eq (selected-window) win)))
                 (select-window win)))
-            (when (and (egaf-live-p prev-scrim) (not (eq prev-scrim eff-scrim)))
-              (egaf--popup-flush-scrim-now prev-scrim))
-            (egaf--popup-flush-scrim-now eff-scrim)
             (when (fboundp 'egfx-refresh)
               (egfx-refresh (frame-root-window cframe))
               (when (and (egaf-live-p eff-scrim)
@@ -1758,12 +1968,16 @@ When ABORT is non-nil, pass non-nil ABORT to POPUP's `:on-close' callback."
             (when (and was-open (functionp cb))
               (funcall cb popup abort)))
         (egaf--popup-sync-emulation)
+        (when (egaf-live-p scrim)
+          (ignore-errors (egaf-overlay-clear scrim :popup-scrim))
+          (when (and (not (egaf-app-headless scrim))
+                     (egaf-app-dirty scrim))
+            (egaf--flush-app scrim)))
         (egfx-with-sync-inhibited
+          (when (egaf-live-p scrim)
+            (egaf--popup-flush-scrim-now scrim))
           (when (and (framep frame) (frame-live-p frame) (frame-visible-p frame))
             (make-frame-invisible frame t))
-          (when (egaf-live-p scrim)
-            (ignore-errors (egaf-overlay-clear scrim :popup-scrim))
-            (egaf--popup-flush-scrim-now scrim))
           (when was-open
             (egaf--popup-dismiss-tooltip t)
             (when (and (null (cl-find-if (lambda (p) (null (egaf--popup-remote-session p)))

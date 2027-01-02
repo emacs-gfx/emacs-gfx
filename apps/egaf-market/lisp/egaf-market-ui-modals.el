@@ -1341,11 +1341,23 @@ Optional ROW pre-fills symbol, share quantity, average cost, and notes."
        :query-fn
        (lambda (q done)
          (when (egaf-live-p app)
-           (let ((cmds (egaf-market-ui--match-omnibox-commands q)))
+           (let* ((cmds (egaf-market-ui--match-omnibox-commands q))
+                  (wl-set (let ((ht (make-hash-table :test #'equal)))
+                            (dolist (r (egaf-untracked (egaf-get app :watchlist)))
+                              (when-let* ((s (plist-get r :symbol)))
+                                (puthash s t ht)))
+                            ht))
+                  (local-hits (unless mock-p
+                                (egaf-market-api--search-local-securities q 24 wl-set))))
+             ;; 0ms Frame-0 instant recall from local `v_security_overview' SQLite view
+             (when (consp local-hits)
+               (funcall done (append cmds local-hits)))
              (egaf-market-api-call
               client "search_quotes" (list :query q)
               (lambda (ok data _err)
-                (funcall done (append cmds (when ok (plist-get data :items)))))))))
+                (let ((net-items (and ok (plist-get data :items))))
+                  (when (or net-items (null local-hits))
+                    (funcall done (append cmds net-items)))))))))
        :on-select
        (lambda (row q mode)
          (let ((cmd-id (and row (plist-get row :is_cmd) (plist-get row :cmd_id)))
@@ -5493,7 +5505,7 @@ pre-fills the target group name."
                  (list :line :x1 4.1 :y1 7.6 :x2 8.4 :y2 2.4
                        :stroke "#ffffff" :line-width 1.6))))))))
 
-(defun egaf-market-ui--dl-cat-status (cat-key cat-pl sync-scope exp-ymd st)
+(defun egaf-market-ui--dl-cat-status (cat-key cat-pl sync-scope sync-span exp-ymd st)
   "Compute `(STATUS-TEXT SUB-TEXT COLOR FRESH-P)' for Tongdaxin dataset CAT-KEY."
   (let* ((syms (or (plist-get cat-pl :symbols) 0))
          (rows (or (plist-get cat-pl :rows) 0))
@@ -5505,21 +5517,44 @@ pre-fills the target group name."
          (warn-col (egaf-style-get st :warning))
          (sec-col (egaf-style-get st :text-secondary))
          (mut-col (egaf-style-get st :text-muted))
+         (span-ok-p
+          (if (not (equal cat-key "daily"))
+              t
+            (pcase sync-span
+              ("1y"  (if (plist-member cat-pl :span_1y_ready)
+                         (not (null (plist-get cat-pl :span_1y_ready)))
+                       (>= rows (* 180 (max 1 syms)))))
+              ("3y"  (if (plist-member cat-pl :span_3y_ready)
+                         (not (null (plist-get cat-pl :span_3y_ready)))
+                       (>= rows (* 520 (max 1 syms)))))
+              ("all" (if (plist-member cat-pl :span_all_ready)
+                         (not (null (plist-get cat-pl :span_all_ready)))
+                       (>= rows (* 900 (max 1 syms)))))
+              (_ t))))
          (scope-fresh-p
-          (cond
-           ((equal cat-key "daily")
-            (pcase sync-scope
-              ("all_cn" (not (null (plist-get cat-pl :all_ready))))
-              ("core_indices" (not (null (plist-get cat-pl :core_ready))))
-              (_ (not (null up-p)))))
-           ((equal cat-key "market_review")
-            (not (null up-p)))
-           ((equal sync-scope "watchlist")
-            (not (null up-p)))
-           (t
-            (and (> syms (if (equal sync-scope "all_cn") 280 220))
-                 (not (string-empty-p cov-to))
-                 (or (string-empty-p exp-ymd) (not (string< cov-to exp-ymd))))))))
+          (and span-ok-p
+               (cond
+                ((equal cat-key "daily")
+                 (pcase sync-scope
+                   ("all_cn" (not (null (plist-get cat-pl :all_ready))))
+                   ("core_indices" (not (null (plist-get cat-pl :core_ready))))
+                   (_ (not (null up-p)))))
+                ((equal cat-key "market_review")
+                 (not (null up-p)))
+                ((equal sync-scope "watchlist")
+                 (not (null up-p)))
+                ((equal sync-scope "core_indices")
+                 (if (plist-member cat-pl :core_ready)
+                     (not (null (plist-get cat-pl :core_ready)))
+                   (and (>= syms 220)
+                        (not (string-empty-p cov-to))
+                        (or (string-empty-p exp-ymd) (not (string< cov-to exp-ymd))))))
+                (t
+                 (if (plist-member cat-pl :all_ready)
+                     (not (null (plist-get cat-pl :all_ready)))
+                   (and (>= syms 240)
+                        (not (string-empty-p cov-to))
+                        (or (string-empty-p exp-ymd) (not (string< cov-to exp-ymd))))))))))
     (cond
      ;; 1. Completely fresh for the active scope
      (scope-fresh-p
@@ -5538,13 +5573,27 @@ pre-fills the target group name."
             t))
      ;; 2. Has local data, but either behind latest trade date or narrower than chosen scope
      ((> rows 0)
-      (let ((behind-date-p (and (not (string-empty-p cov-to))
-                                (not (string-empty-p exp-ymd))
-                                (string< cov-to exp-ymd))))
+      (let* ((fresh-syms (or (plist-get cat-pl :fresh_symbols) 0))
+             (target-min (cond ((equal cat-key "daily")
+                                (if (equal sync-scope "all_cn") 4500 250))
+                               (t 240)))
+             (behind-date-p (and (not (string-empty-p cov-to))
+                                 (not (string-empty-p exp-ymd))
+                                 (string< cov-to exp-ymd)))
+             (universe-stored-p (and (not (equal sync-scope "watchlist"))
+                                     (>= syms target-min))))
         (list (cond (behind-date-p
                      (format "待补齐 · 至 %s" cov-to))
                     ((and (equal sync-scope "watchlist") (> w-tot 0) (< w-syn w-tot))
                      (format "部分同步 (%d/%d 只)" w-syn w-tot))
+                    ((and universe-stored-p (not span-ok-p))
+                     "待补齐全量历史")
+                    ((and universe-stored-p (> fresh-syms 0))
+                     (format "待增量至 %s (%d/%d 只)"
+                             (if (string-empty-p exp-ymd) cov-to exp-ymd)
+                             fresh-syms syms))
+                    (universe-stored-p
+                     (format "待增量同步 · 已存 %d 只" syms))
                     ((equal sync-scope "all_cn")
                      (format "本地已存 %d 只 (待扩全市场)" syms))
                     ((equal sync-scope "core_indices")
@@ -5558,7 +5607,7 @@ pre-fills the target group name."
                      (format "已存 %d 只 (自选 %d/%d)" syms w-syn w-tot))
                     (t
                      (format "已存 %d 只 · %d 根 K 线" syms rows)))
-              (if behind-date-p warn-col sec-col)
+              (if (or behind-date-p universe-stored-p) warn-col sec-col)
               nil)))
      ;; 3. Never downloaded yet
      (t
@@ -5573,6 +5622,11 @@ pre-fills the target group name."
 (defun egaf-market-ui-open-data-download (app)
   "Open Tongdaxin-style Post-Market Data Download & Maintenance Center."
   (when (egaf-live-p app)
+    ;; Pre-hydrate local SQLite warehouse inventory synchronously via C `egaf-db'
+    ;; before `egaf-popup-open' so Frame 0 renders real counts with zero layout jump.
+    (when (null (egaf-untracked (egaf-get app :db-stats)))
+      (when-let* ((local-dbs (egaf-market-api--read-local-db-stats)))
+        (egaf-set app :db-stats local-dbs)))
     (let* ((client (egaf-untracked (egaf-get app :client)))
            (mock-p (and client (egaf-market-client-mock-p client)))
            (pal (egaf-untracked (egaf-get app :theme 'emacs)))
@@ -5611,10 +5665,16 @@ pre-fills the target group name."
                       (cats (plist-get sync-st :categories))
                       (sync-run (egaf-get app :data-sync-running nil))
                       (sync-prog (egaf-get app :data-sync-progress))
-                      (sync-scope (egaf-get app :data-sync-scope "watchlist"))
+                      (sync-scope (let ((s (egaf-get app :data-sync-scope "watchlist")))
+                                    (if (member s '("watchlist" "core_indices" "all_cn"))
+                                        s
+                                      "watchlist")))
                       (checked-ds (or (egaf-get app :data-sync-datasets)
                                       '("daily" "min5_60" "f9_finance")))
-                      (sync-span (egaf-get app :data-sync-span "incremental"))
+                      (sync-span (let ((sp (egaf-get app :data-sync-span "incremental")))
+                                   (if (member sp '("incremental" "1y" "3y" "all"))
+                                       sp
+                                     "incremental")))
                       (force-p (egaf-get app :data-sync-force nil))
                       (last-res (egaf-get app :data-sync-last-result))
                       (auto-sync (egaf-get app :auto-sync-data t))
@@ -5665,16 +5725,12 @@ pre-fills the target group name."
                         (lambda (dk)
                           (egaf-market-ui--dl-cat-status
                            dk (plist-get cats (intern (concat ":" dk)))
-                           sync-scope exp-ymd st))
+                           sync-scope sync-span exp-ymd st))
                         checked-ds))
+                      (stale-checked-n
+                       (cl-count-if-not (lambda (quad) (nth 3 quad)) checked-statuses))
                       (all-checked-fresh
-                       (and (consp checked-ds)
-                            (or (equal sync-span "incremental")
-                                (and (equal sync-span "1y")
-                                     (>= bars-n (* 180 (max 1 cached-n))))
-                                (and (equal sync-span "3y")
-                                     (>= bars-n (* 520 (max 1 cached-n)))))
-                            (cl-every (lambda (quad) (nth 3 quad)) checked-statuses))))
+                       (and (consp checked-ds) (= stale-checked-n 0))))
                  (egaf-vstack :width 'fill :height 'fill
                               :bg (egaf-style-get st :surface)
                               :border (list 1.0 (egaf-style-get st :border-strong))
@@ -5767,11 +5823,12 @@ pre-fills the target group name."
                                         (equal (egaf-untracked (egaf-get app :data-sync-datasets))
                                                '("daily" "min5_60" "f9_finance")))
                                    (egaf-set app :data-sync-datasets '("daily")))
-                                  ((and (equal sk "watchlist")
-                                        (equal (egaf-untracked (egaf-get app :data-sync-datasets))
-                                               '("daily")))
-                                   (egaf-set app :data-sync-datasets
-                                             '("daily" "min5_60" "f9_finance")))))))))))
+                                 ((and (equal sk "watchlist")
+                                       (equal (egaf-untracked (egaf-get app :data-sync-datasets))
+                                              '("daily")))
+                                  (egaf-set app :data-sync-datasets
+                                            '("daily" "min5_60" "f9_finance")))))
+                               (egaf-market-api-save-snapshot-async app)))))))
                      (egaf-hstack :width 'fill :gap 6.0 :align 'center
                        (egaf-text "时间跨度" :size 10.5 :weight 'medium :width 54.0
                                   :color (egaf-style-get st :text-muted))
@@ -5789,7 +5846,8 @@ pre-fills the target group name."
                            :height 22.0 :pad-x 8.5 :radius 4.0 :font-size 10.2
                            :on-click (lambda (_e)
                                        (unless sync-run
-                                         (egaf-set app :data-sync-span spk))))))
+                                         (egaf-set app :data-sync-span spk)
+                                         (egaf-market-api-save-snapshot-async app))))))
                        (egaf-spacer)
                        (egaf-market-ui--chip
                         "强制重下修复" :id 'mkt-dl-force-toggle
@@ -5811,7 +5869,7 @@ pre-fills the target group name."
                                  (on-p (not (null (member dk checked-ds))))
                                  (cat-pl (plist-get cats (intern (concat ":" dk))))
                                  (quad (egaf-market-ui--dl-cat-status
-                                        dk cat-pl sync-scope exp-ymd st))
+                                        dk cat-pl sync-scope sync-span exp-ymd st))
                                  (st-main (nth 0 quad))
                                  (st-sub (nth 1 quad))
                                  (st-col (nth 2 quad)))
@@ -5840,7 +5898,8 @@ pre-fills the target group name."
                                                             (lambda (k) (or (equal k dk) (member k cur)))
                                                             '("daily" "min5_60" "min1_intra"
                                                               "f9_finance" "market_review")))))
-                                               (egaf-set app :data-sync-datasets nxt))))
+                                               (egaf-set app :data-sync-datasets nxt)
+                                               (egaf-market-api-save-snapshot-async app))))
                               (egaf-market-ui--dl-checkbox-icon on-p st)
                               (egaf-vstack :flex 1.0 :gap 1.5 :overflow 'hidden
                                 (egaf-text dtitle :size 11.5 :weight 'bold
@@ -5939,7 +5998,7 @@ pre-fills the target group name."
                               (force-p
                                (format "强制重下所选 (%d 项)" (length checked-ds)))
                               (t
-                               (format "开始增量下载 (%d 项)" (length checked-ds))))
+                               (format "开始增量下载 (%d 项)" (max 1 stale-checked-n))))
                         :id 'mkt-dl-start-btn
                         :variant (if (or sync-run (and all-checked-fresh (not force-p)))
                                      'secondary
@@ -7575,10 +7634,20 @@ never coexist and never race with window/buffer hooks."
            (ovr (egaf-market-ui-style-overrides
                  preset (egaf-market-ui--dark-palette-p app pal)))
            (src-win (get-buffer-window (egaf-app-buffer app) (selected-frame)))
-           (all-dates (egaf-market-ui--collect-daily-trade-dates app))
+           (dinfo (egaf-market-api-list-intraday-dates app symbol))
+           (all-dates (or (plist-get dinfo :dates)
+                          (egaf-market-ui--collect-daily-trade-dates app)))
            (base-nm (or (plist-get (egaf-untracked (egaf-get app :live-quote)) :name)
                         (egaf-market-api-lookup-symbol-name symbol)
                         symbol))
+           (init-local-kl
+            (unless mock-p
+              (let ((sp (egaf-market-api--read-local-kline
+                         app symbol "1d"
+                         (or (egaf-untracked (egaf-get app :adj)) "qfq")
+                         (egaf-market-api-indicator-cfg app)
+                         nil nil nil date-ymd)))
+                (and (consp (plist-get (cdr sp) :bars)) (cdr sp)))))
            (popup-box (list nil))
            (req-seq (list 0))
            (load-day
@@ -7622,7 +7691,10 @@ never coexist and never race with window/buffer hooks."
               :width 768
               :height 486
               :state (list :symbol symbol :name base-nm :date date-ymd
-                           :dates all-dates :loading t :payload nil :error nil)
+                           :dates all-dates
+                           :loading (null init-local-kl)
+                           :payload init-local-kl
+                           :error nil)
               :keymap
               (lambda (papp popup)
                 (let ((km (make-sparse-keymap)))
@@ -7687,6 +7759,15 @@ never coexist and never race with window/buffer hooks."
                                         :variant 'secondary :size 'xs
                                         :disabled (not has-next)
                                         :on-click (lambda (_e) (funcall step-day papp 1)))
+                        (egaf-ui-button "主图查看" :id 'mkt-hist1d-to-main
+                                        :variant 'secondary :size 'xs
+                                        :on-click
+                                        (lambda (_e)
+                                          (let ((td (or (egaf-untracked (egaf-get papp :date)) date-ymd)))
+                                            (when-let* ((p (car popup-box)))
+                                              (egaf-popup-close p))
+                                            (egaf-set app :tab 'terminal)
+                                            (egaf-market-api-set-intraday-date app td))))
                         (egaf-ui-button "关闭 ESC" :id 'mkt-hist1d-close :variant 'ghost :size 'xs
                                         :on-click (lambda (_e)
                                                     (when-let* ((p (car popup-box)))
@@ -7738,7 +7819,7 @@ never coexist and never race with window/buffer hooks."
                          :up-color up-col :down-color dn-col
                          :decimals dec))))))))))
         (setcar popup-box pop)
-        (when (egaf-popup-p pop)
+        (when (and (egaf-popup-p pop) (null init-local-kl))
           (funcall load-day (egaf-popup-app pop) date-ymd))
         pop))))
 

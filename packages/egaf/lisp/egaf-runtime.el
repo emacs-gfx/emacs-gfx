@@ -134,6 +134,7 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
   store           ; optional `egaf-store'
   state           ; hash-table: key -> `egaf-ref'
   instances       ; hash-table: path-key -> `egaf-instance'
+  (overlay-instances (make-hash-table :test #'equal)) ; overlay-only instances
   scroll-offsets  ; hash-table: scroll-id -> (SX . SY)
   (scroll-end-marks (make-hash-table :test #'equal)) ; scroll-id -> max-sy
   (scroll-ensure-marks (make-hash-table :test #'equal)) ; scroll-id -> last target-id
@@ -141,10 +142,16 @@ Any function returning non-nil consumes the pointer press as an outside-dismiss.
   scene           ; `egaf--scene'
   motion          ; `egaf--motion'
   lbox            ; latest laid-out `egaf-lbox' root
+  base-lbox       ; latest laid-out `egaf-lbox' without runtime overlays
   raw-tree        ; latest raw `egaf-node' tree from `render-fn'
+  base-styled-tree ; latest CSS-cascaded `egaf-node' tree without runtime overlays
+  base-concrete   ; latest reconciled concrete `egaf-node' tree without overlays
+  ov-concrete     ; latest reconciled concrete `egaf-node' tree for overlays
   concrete-tree   ; latest reconciled concrete `egaf-node' tree
   root-effect     ; `:phase 1' `egaf-effect' tracking `render-fn' reads
   (root-dirty t)
+  (base-dirty t)
+  (last-overlay-only nil)
   scope           ; `egaf-effect-scope' owned by app lifetime
   overlays        ; alist `((SLOT :node NODE :on-dismiss FN :timer TM) ...)'
   tooltip-timer
@@ -411,11 +418,13 @@ reset Emacs's internal `current-idle-time' clock."
 
 (setq egaf--drain-commit-function #'egaf--drain-commit-apps)
 
-(defun egaf--enqueue-app-commit (app &optional root-dirty-p)
+(defun egaf--enqueue-app-commit (app &optional root-dirty-p overlay-only-p)
   "Schedule APP for commit (immediately if outside reactive drain, else queued)."
   (when (and app (egaf-live-p app))
     (when root-dirty-p
       (setf (egaf-app-root-dirty app) t))
+    (unless overlay-only-p
+      (setf (egaf-app-base-dirty app) t))
     (setf (egaf-app-dirty app) t)
     (if (or egaf--draining (> egaf--batch-depth 0))
         (unless (memq app egaf--pending-apps)
@@ -3239,7 +3248,7 @@ never falls back to sibling or off-pointer scroll containers."
                                             :timer tm))))))
         (setf (egaf-app-overlays app) alist))
       (when (egaf-live-p app)
-        (egaf--enqueue-app-commit app nil))))
+        (egaf--enqueue-app-commit app nil t))))
   node)
 
 (defun egaf-overlay-clear (app &optional slot)
@@ -3257,7 +3266,7 @@ never falls back to sibling or off-pointer scroll containers."
             (setf (egaf-app-overlays app)
                   (assq-delete-all (car entry) (egaf-app-overlays app)))))
         (when (and changed (egaf-live-p app))
-          (egaf--enqueue-app-commit app nil))))))
+          (egaf--enqueue-app-commit app nil t))))))
 
 (defun egaf-close-overlays (app)
   "Close any active popup, modal, or tooltip overlays on APP."
@@ -3342,7 +3351,7 @@ Unless KEEP-HINT is non-nil, also clears the active statusbar / echo hint."
     (setf (egaf-app-overlays app)
           (assq-delete-all :tooltip (copy-sequence (egaf-app-overlays app))))
     (when (and flush (egaf-live-p app))
-      (egaf--enqueue-app-commit app nil))))
+      (egaf--enqueue-app-commit app nil t))))
 
 (defun egaf--schedule-tooltip (app chain)
   "Route `:tooltip' from CHAIN to statusbar/echo and optional micro-pill."
@@ -3496,6 +3505,33 @@ dialogs reuse their exact `eq' vnode across frames."
         (setf (egaf-app-focused-id app) nil
               (egaf-app-focus-visible app) nil))))))
 
+(defun egaf--overlay-tree-has-interactive-dom-p (node)
+  "Return non-nil when overlay NODE contains text, editable, or focus-trap."
+  (and (egaf-node-p node)
+       (let ((ty (egaf-node-type node))
+             (pr (egaf-node-props node)))
+         (or (memq ty '(text rich-text editable))
+             (plist-get pr :focus-trap)
+             (cl-some #'egaf--overlay-tree-has-interactive-dom-p
+                      (egaf-node-children node))))))
+
+(defun egaf--compose-concrete-with-overlays (base-conc ov-conc)
+  "Combine reconciled BASE-CONC and OV-CONC into APP's unified `concrete-tree'."
+  (cond
+   ((null ov-conc) base-conc)
+   ((null base-conc) ov-conc)
+   ((memq (egaf-node-type base-conc) '(box grid))
+    (egaf--node-make
+     :type (egaf-node-type base-conc)
+     :key (egaf-node-key base-conc)
+     :id (egaf-node-id base-conc)
+     :props (egaf-node-props base-conc)
+     :children (append (egaf-node-children base-conc)
+                       (egaf-node-children ov-conc))))
+   (t
+    (egaf-zstack :key 'egaf-overlay-host :width 'fill :height 'fill
+                 base-conc (egaf-node-children ov-conc)))))
+
 (defun egaf--commit-primary-concrete (app)
   "Lay out and commit APP's `concrete-tree' onto its primary host canvas."
   (when (and (egaf-live-p app)
@@ -3508,18 +3544,45 @@ dialogs reuse their exact `eq' vnode across frames."
            (vh (egaf-app-height app))
            (sc (egaf-app-cached-scale app))
            (style (egaf-app-style app))
-           (concrete (egaf-app-concrete-tree app))
+           (base-conc (egaf-app-base-concrete app))
+           (ov-conc (egaf-app-ov-concrete app))
+           (ov-only (and (egaf-app-last-overlay-only app)
+                         (egaf-lbox-p (egaf-app-base-lbox app))
+                         (not (eq (egaf-node-type
+                                   (egaf-lbox-node (egaf-app-base-lbox app)))
+                                  'scroll))))
            (egaf--current-app app)
            (egaf--current-context (egaf--app-root-context app vw vh sc style))
            (egaf--virtual-row-prepare-sig (cons style vw))
            (egaf--virtual-row-prepare-fn
             (lambda (n) (egaf--prepare-virtual-node n style vw)))
-           (lbox (egaf-layout concrete vw vh
-                              :scroll-offsets (egaf-app-scroll-offsets app))))
+           (base-lb (if ov-only
+                        (egaf-app-base-lbox app)
+                      (and base-conc
+                           (egaf-layout base-conc vw vh
+                                        :scroll-offsets (egaf-app-scroll-offsets app)))))
+           (lbox (cond
+                  ((and base-lb (not (eq (egaf-node-type (egaf-lbox-node base-lb))
+                                         'scroll)))
+                   (setf (egaf-app-base-lbox app) base-lb)
+                   (if ov-conc
+                       (egaf-layout-overlay-tree
+                        base-lb ov-conc vw vh
+                        :scroll-offsets (egaf-app-scroll-offsets app))
+                     base-lb))
+                  (t
+                   (setf (egaf-app-base-lbox app) nil)
+                   (egaf-layout (egaf-app-concrete-tree app) vw vh
+                                :scroll-offsets (egaf-app-scroll-offsets app)))))
+           (scrim-fast-p (and ov-only
+                              (not (egaf--overlay-tree-has-interactive-dom-p ov-conc))
+                              (not (egaf-app-focus-trap-active app)))))
+      (setf (egaf-app-last-overlay-only app) nil)
       (when lbox
         (setf (egaf-app-lbox app) lbox)
-        (egaf--sync-ensure-visible app lbox)
-        (egaf--sync-editables app lbox)
+        (unless scrim-fast-p
+          (egaf--sync-ensure-visible app lbox)
+          (egaf--sync-editables app lbox))
         (when (or (egaf-app-hovered-keys app)
                   (and (numberp (egaf-app-last-pointer-x app))
                        (numberp (egaf-app-last-pointer-y app))))
@@ -3556,8 +3619,9 @@ dialogs reuse their exact `eq' vnode across frames."
                          (not (null (egaf--find-lbox-by-key lbox tkey)))))))
             (unless still-valid
               (egaf--clear-tooltip app t))))
-        (egaf--sync-focus-trap app lbox)
-        (egaf--sync-emulation-keymaps app)
+        (unless scrim-fast-p
+          (egaf--sync-focus-trap app lbox)
+          (egaf--sync-emulation-keymaps app))
         (egaf--scene-flush
          (egaf-app-scene app) cv lbox (plist-get style :bg)
          (list :hovered-key (egaf-app-hovered-key app)
@@ -3572,9 +3636,10 @@ dialogs reuse their exact `eq' vnode across frames."
                :inspector (egaf--inspector-state app)
                :file-cache (egaf-app-file-cache app)
                :on-image-ready (egaf--on-image-ready-for app)))
-        (egaf--sync-ime-cursor-spot app)
-        (when (fboundp 'egaf--dom-notify-flush)
-          (egaf--dom-notify-flush app))))))
+        (unless scrim-fast-p
+          (egaf--sync-ime-cursor-spot app)
+          (when (fboundp 'egaf--dom-notify-flush)
+            (egaf--dom-notify-flush app)))))))
 
 (defun egaf--schedule-primary-commit (app)
   "Coalesce background primary host layout/scene sync on APP at 60 Hz."
@@ -3927,14 +3992,29 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
       (let* ((vw (egaf-app-width app))
              (vh (egaf-app-height app))
              (style (egaf-app-style app))
+             (base-conc (egaf-app-base-concrete app))
+             (ov-conc (egaf-app-ov-concrete app))
              (egaf--current-app app)
              (egaf--current-context
               (egaf--app-root-context app vw vh (egaf-app-cached-scale app) style))
              (egaf--virtual-row-prepare-sig (cons style vw))
              (egaf--virtual-row-prepare-fn
               (lambda (n) (egaf--prepare-virtual-node n style vw)))
-             (lbox (egaf-layout (egaf-app-concrete-tree app) vw vh
-                                :scroll-offsets (egaf-app-scroll-offsets app))))
+             (base-lb (and base-conc
+                           (egaf-layout base-conc vw vh
+                                        :scroll-offsets (egaf-app-scroll-offsets app))))
+             (lbox (if (and base-lb
+                            (not (eq (egaf-node-type (egaf-lbox-node base-lb)) 'scroll)))
+                       (progn
+                         (setf (egaf-app-base-lbox app) base-lb)
+                         (if ov-conc
+                             (egaf-layout-overlay-tree
+                              base-lb ov-conc vw vh
+                              :scroll-offsets (egaf-app-scroll-offsets app))
+                           base-lb))
+                     (setf (egaf-app-base-lbox app) nil)
+                     (egaf-layout (egaf-app-concrete-tree app) vw vh
+                                  :scroll-offsets (egaf-app-scroll-offsets app)))))
         (when lbox
           (setf (egaf-app-lbox app) lbox)
           (unless (egaf--app-active-peer app)
@@ -4152,6 +4232,10 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
       (let* ((need-root (or (egaf-app-root-dirty app)
                             size-changed
                             (null (egaf-app-raw-tree app))))
+             (need-base (or need-root
+                            (egaf-app-base-dirty app)
+                            (null (egaf-app-base-concrete app))
+                            (null (egaf-app-base-lbox app))))
              (reff (or (egaf-app-root-effect app)
                        (setf (egaf-app-root-effect app)
                              (egaf-reactive-effect-create
@@ -4173,29 +4257,47 @@ relative multiplier (e.g. 1.2), or `(:fixed . N)'."
                     (setf (egaf-app-raw-tree app) built)
                     built)
                 (egaf-app-raw-tree app)))
-             (styled-tree (if-let* ((sheet (egaf-app-styles app)))
-                              (and (egaf-node-p base-tree)
-                                   (egaf-css-cascade-tree base-tree sheet))
-                            base-tree))
+             (styled-tree
+              (if (and (not need-root)
+                       (egaf-node-p (egaf-app-base-styled-tree app)))
+                  (egaf-app-base-styled-tree app)
+                (let ((st-tree (if-let* ((sheet (egaf-app-styles app)))
+                                   (and (egaf-node-p base-tree)
+                                        (egaf-css-cascade-tree base-tree sheet))
+                                 base-tree)))
+                  (setf (egaf-app-base-styled-tree app) st-tree)
+                  st-tree)))
+             (base-conc
+              (if need-base
+                  (progn
+                    (setf (egaf-app-base-dirty app) nil)
+                    (let ((bc (and (egaf-node-p styled-tree)
+                                   (egaf--reconcile-root
+                                    styled-tree root-ctx app (egaf-app-instances app)
+                                    (lambda (_inst) (egaf--mark-dirty app))))))
+                      (setf (egaf-app-base-concrete app) bc)
+                      bc))
+                (egaf-app-base-concrete app)))
              (ov-nodes (egaf--build-runtime-overlay-nodes app style vw vh))
-             (full-raw (cond
-                        ((not (and ov-nodes (egaf-node-p styled-tree)))
-                         styled-tree)
-                        ((memq (egaf-node-type styled-tree) '(box grid))
-                         (egaf--node-make
-                          :type (egaf-node-type styled-tree)
-                          :key (egaf-node-key styled-tree)
-                          :id (egaf-node-id styled-tree)
-                          :props (egaf-node-props styled-tree)
-                          :children (append (egaf-node-children styled-tree) ov-nodes)))
-                        (t
-                         (egaf-zstack :key 'egaf-overlay-host :width 'fill :height 'fill
-                                      styled-tree ov-nodes))))
-             (concrete (and (egaf-node-p full-raw)
-                            (egaf--reconcile-root
-                             full-raw root-ctx app (egaf-app-instances app)
-                             (lambda (_inst) (egaf--mark-dirty app))))))
-        (setf (egaf-app-concrete-tree app) concrete)
+             (ov-insts (egaf-app-overlay-instances app))
+             (ov-conc
+              (if ov-nodes
+                  (let* ((ov-raw (egaf-zstack :key 'egaf-overlay-host
+                                              :width 'fill :height 'fill
+                                              ov-nodes))
+                         (ov-styled (if-let* ((sheet (egaf-app-styles app)))
+                                        (egaf-css-cascade-tree ov-raw sheet)
+                                      ov-raw)))
+                    (egaf--reconcile-root
+                     ov-styled root-ctx app ov-insts
+                     (lambda (_inst) (egaf--enqueue-app-commit app nil t))))
+                (when (and (hash-table-p ov-insts) (> (hash-table-count ov-insts) 0))
+                  (egaf--unmount-all-instances ov-insts))
+                nil))
+             (concrete (egaf--compose-concrete-with-overlays base-conc ov-conc)))
+        (setf (egaf-app-ov-concrete app) ov-conc
+              (egaf-app-concrete-tree app) concrete
+              (egaf-app-last-overlay-only app) (not need-base))
         (if (and egaf--sync-peer-input-p (egaf-app-peers app))
             (progn
               (dolist (peer (copy-sequence (egaf-app-peers app)))
@@ -4376,7 +4478,8 @@ with `:kind' in `(sibling-overlap content-bleed control-clipped)'."
 (defun egaf-refresh (app)
   "Force full root render -> keyed component reconcile -> layout -> GPU commit."
   (when (egaf-live-p app)
-    (setf (egaf-app-root-dirty app) t)
+    (setf (egaf-app-root-dirty app) t
+          (egaf-app-base-dirty app) t)
     (when (egaf--app-has-views-p app)
       (if (egaf--app-active-peer app)
           (setf (egaf-app-dirty app) t)
@@ -4628,11 +4731,17 @@ focus inside `egfx-events' process filters.  Runs synchronously in batch/mock."
         (setq egaf--window-hosted-apps (delq app egaf--window-hosted-apps))
         (egaf--update-window-hooks)
         (egaf--unmount-all-instances (egaf-app-instances app))
+        (when (hash-table-p (egaf-app-overlay-instances app))
+          (egaf--unmount-all-instances (egaf-app-overlay-instances app)))
         (let ((cv (egaf-app-canvas app)))
           (setf (egaf-app-headless app) nil
                 (egaf-app-canvas app) nil
                 (egaf-app-lbox app) nil
+                (egaf-app-base-lbox app) nil
                 (egaf-app-raw-tree app) nil
+                (egaf-app-base-styled-tree app) nil
+                (egaf-app-base-concrete app) nil
+                (egaf-app-ov-concrete app) nil
                 (egaf-app-concrete-tree app) nil)
           (when (and buf (buffer-live-p buf))
             (with-current-buffer buf

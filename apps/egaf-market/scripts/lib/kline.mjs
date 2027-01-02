@@ -8,6 +8,8 @@ import {
   getCachedDataset, putCachedDataset,
   getDbStats, getWarehouseCategoryStats, getMeta, setMeta, listSymbolDailyWatermarks,
   canonicalBarTs, isRegularSubdailyTs,
+  resolveSettledTradeDate, listAvailableIntradayDates,
+  querySecurityOverview, getIntradayOrderbook, backfillMissingTechnicals,
 } from './storage.mjs';
 import {
   enrichTechnicalIndicators, aggregateDailyBars, normalizeIndicatorConfig, ensureIntradayAvg,
@@ -1180,11 +1182,56 @@ async function fetchKline(
               return cf5?._full_f5 === true ? cf5 : null;
             })()
           : null;
+      const settledExpYmd = resolveSettledTradeDate(effStateDir, sym);
+      if (!fastQ) {
+        const localOv = querySecurityOverview(effStateDir, [sym])[0];
+        if (localOv && localOv.last > 0) {
+          fastQ = {
+            symbol: sym,
+            name: getCanonicalName(sym) || localOv.name || sym,
+            market: localOv.market || marketTagOf(sym),
+            decimals: localOv.decimals,
+            last: localOv.last,
+            prev_close: localOv.prev_close ?? localHit.prev_close,
+            open: localOv.open,
+            high: localOv.high,
+            low: localOv.low,
+            change: localOv.change_amt ?? localOv.change ?? null,
+            change_pct: localOv.change_pct,
+            volume: localOv.volume,
+            amount: localOv.amount,
+            avg_price: localOv.avg_price,
+            turnover_pct: localOv.turnover_pct,
+            amplitude_pct: localOv.amplitude_pct,
+            vol_ratio: localOv.vol_ratio,
+            pe_ttm: localOv.pe_ttm,
+            pe_dyn: localOv.pe_dyn ?? localOv.pe_ttm,
+            pb: localOv.pb,
+            roe: localOv.roe,
+            total_cap: localOv.total_cap,
+            float_cap: localOv.float_cap,
+            mcap_yi: localOv.mcap_yi,
+            industry: localOv.industry_name || '',
+            trade_date: localOv.trade_date || settledExpYmd,
+            time: localOv.quote_time || '',
+          };
+        }
+      }
+      if (include_f5 && !fastF5 && !isMarketSessionOpenNow(sym)) {
+        const localOb = getIntradayOrderbook(effStateDir, sym, settledExpYmd);
+        if (
+          localOb &&
+          localOb.trade_date === settledExpYmd &&
+          (localOb.asks?.length > 0 || localOb.bids?.length > 0)
+        ) {
+          fastF5 = { ...localOb, _full_f5: true, from_local_db: true };
+        }
+      }
       const upToDate = true;
       if (include_f5 && (!fastF5 || (!fastQ && isMarketSessionOpenNow(sym)))) {
         const [qm, f5Snap] = await Promise.all([
           !fastQ && isMarketSessionOpenNow(sym) ? fetchQuotesMap([sym]).catch(() => ({})) : Promise.resolve({}),
-          !fastF5 ? fetchF5Snapshot(sym, fastQ, state_dir).catch(() => null) : Promise.resolve(null),
+          !fastF5 ? fetchF5Snapshot(sym, fastQ, effStateDir).catch(() => null) : Promise.resolve(null),
         ]);
         if (qm[sym]) fastQ = qm[sym];
         if (f5Snap) fastF5 = f5Snap;
@@ -2055,13 +2102,12 @@ async function fetchKline(
         prevClose = refOpen;
       }
     }
+    const exhCap = storeLim >= 8000 ? storeLim - 25 : Math.min(storeLim - 25, 960);
     const exh =
       mode === 'candle' &&
       fetchedFromFullPull &&
       bars.length > 0 &&
-      (providerExh !== undefined
-        ? Boolean(providerExh)
-        : bars.length < Math.min(storeLim - 25, 960));
+      (providerExh !== undefined ? Boolean(providerExh) : bars.length < exhCap);
     let upRes = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, bars, {
       mode,
       prev_close: prevClose,
@@ -2076,10 +2122,11 @@ async function fetchKline(
       const fullFetched = sanitizeBars(rawFull, sym, pcode);
       if (fullFetched.length) {
         fetchedFromFullPull = true;
+        const fullExhCap = storeLim >= 8000 ? storeLim - 25 : Math.min(storeLim - 25, 960);
         const fullExh =
           fullProvExh !== undefined
             ? Boolean(fullProvExh)
-            : fullFetched.length < Math.min(storeLim - 25, 960);
+            : fullFetched.length < fullExhCap;
         upRes = upsertOhlcvBars(effStateDir, sym, pcode, adjMode, fullFetched, {
           mode,
           prev_close: prevClose,
@@ -2163,41 +2210,10 @@ async function prefetchKlinePeriods(
 }
 
 
-// Latest expected trading weekday (`YYYY-MM-DD') in SYMBOL's native exchange timezone
-// (New York `< 09:30 ET` for US symbols `yh_*`, Shanghai `< 09:25 CST` for CN/HK).
-function latestExpectedTradeDate(sym = '') {
-  const s = String(sym || '');
-  const isUs = s.startsWith('yh_');
-  const tz = isUs ? 'America/New_York' : 'Asia/Shanghai';
-  const openCutoff = isUs ? '09:30' : '09:25';
-  const fmt = new Intl.DateTimeFormat('en-CA', {
-    timeZone: tz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-    hour12: false,
-  });
-  const now = new Date();
-  const parts = fmt.formatToParts(now);
-  const get = (t) => parts.find((p) => p.type === t)?.value || '';
-  const hhmm = `${get('hour') === '24' ? '00' : get('hour')}:${get('minute')}`;
-  const stepBackInitial = hhmm < openCutoff ? 1 : 0;
-  const cursor = new Date(now.getTime() - stepBackInitial * 86400000);
-  for (let guard = 0; guard < 5; guard++) {
-    const p = fmt.formatToParts(cursor);
-    const wd = p.find((x) => x.type === 'weekday')?.value || '';
-    if (wd !== 'Sat' && wd !== 'Sun') {
-      const y = p.find((x) => x.type === 'year')?.value;
-      const m = p.find((x) => x.type === 'month')?.value;
-      const d = p.find((x) => x.type === 'day')?.value;
-      return `${y}-${m}-${d}`;
-    }
-    cursor.setTime(cursor.getTime() - 86400000);
-  }
-  return now.toISOString().slice(0, 10);
+// Latest settled/expected trading date (`YYYY-MM-DD') in SYMBOL's native exchange timezone,
+// honoring statutory holidays (`2027-01-01' -> `2026-12-31') and `exchange_sessions` ground truth.
+function latestExpectedTradeDate(sym = '', stateDir = null) {
+  return resolveSettledTradeDate(stateDir || getDefaultStateDir(), sym || 'sh000001');
 }
 
 function countWeekdaysBetween(fromYmd, toYmd) {
@@ -2217,33 +2233,20 @@ function countWeekdaysBetween(fromYmd, toYmd) {
 function getMarketDataSyncStatus(stateDir, watchSymbols = [], benchmarkSymbols = []) {
   const effStateDir = stateDir || getDefaultStateDir();
   const targets = [...new Set([...(benchmarkSymbols || []), ...(watchSymbols || [])].filter(Boolean))];
-  const rawExpectedDate = latestExpectedTradeDate();
-  const lastSyncDate = getMeta(effStateDir, 'last_sync_trade_date') || '';
+  const effectiveExpectedFor = (sym) => resolveSettledTradeDate(effStateDir, sym);
+  const expectedDate = effectiveExpectedFor('sh000001');
+  const rawLastSyncDate = getMeta(effStateDir, 'last_sync_trade_date') || '';
+  const lastSyncDate = rawLastSyncDate > expectedDate ? expectedDate : rawLastSyncDate;
   const lastSyncAt = getMeta(effStateDir, 'last_sync_at') || '';
   const lastSyncScope = getMeta(effStateDir, 'last_sync_scope') || 'watchlist';
   const lastSyncSummary = getMeta(effStateDir, 'last_sync_summary') || '';
   const watermarks = listSymbolDailyWatermarks(effStateDir, [...new Set(['sh000001', ...targets])]);
-  const syncedToday = Boolean(lastSyncDate && lastSyncDate >= rawExpectedDate);
-  const sseLastDay = watermarks.get('sh000001')?.last_day || '';
-  // When a sync already completed today on a market holiday (e.g. Jan 1 / May 1 / Oct 1),
-  // `sh000001` (`上证指数`) holds the true latest settled exchange trading date.
-  const settledFloorDate =
-    syncedToday &&
-    sseLastDay &&
-    sseLastDay <= rawExpectedDate &&
-    countWeekdaysBetween(sseLastDay, rawExpectedDate) <= 8
-      ? sseLastDay
-      : '';
-  const effectiveExpectedFor = (sym) => {
-    const raw = latestExpectedTradeDate(sym);
-    return settledFloorDate && settledFloorDate < raw ? settledFloorDate : raw;
-  };
-  const expectedDate = settledFloorDate || rawExpectedDate;
+  const syncedToday = Boolean(lastSyncDate && lastSyncDate >= expectedDate);
   const unsynced = [];
   for (const sym of targets) {
     const wm = watermarks.get(sym);
     const symExpected = effectiveExpectedFor(sym);
-    if (!wm || !wm.last_day || wm.last_day < symExpected || wm.count < 30) {
+    if (!wm || !wm.last_day || wm.last_day < symExpected || (wm.count < 20 && !wm.exhausted_head)) {
       unsynced.push(sym);
     }
   }
@@ -2459,16 +2462,20 @@ async function syncMarketDataWarehouse(
         }
       }
       if (effDatasets.includes('min5_60')) {
-        const mSyms = effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms;
+        const mSyms = (
+          effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms
+        ).filter((s) => !/^bj899\d{3}$/i.test(s));
         const mPers = effScope === 'watchlist' ? ['60m', '15m', '5m'] : ['60m', '15m'];
         for (const sym of mSyms) {
           tasks.push({ kind: 'min5_60', label: '5/15/60分钟线', sym, periods: mPers });
         }
       }
       if (effDatasets.includes('min1_intra')) {
-        const iSyms = effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 150)) : uniqSyms;
+        const iSyms = (
+          effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms
+        ).filter((s) => !/^bj899\d{3}$/i.test(s));
         for (const sym of iSyms) {
-          tasks.push({ kind: 'min1_intra', label: '1分钟与5日分时', sym, periods: ['1m', '5d'] });
+          tasks.push({ kind: 'min1_intra', label: '1分钟与5日分时', sym, periods: ['1m'] });
         }
       }
       if (effDatasets.includes('f9_finance') && typeof extraHooks?.syncF9Symbol === 'function') {
@@ -2483,10 +2490,11 @@ async function syncMarketDataWarehouse(
       }
     }
 
+    const expForSync = (s) => resolveSettledTradeDate(effStateDir, s);
     const dailyWms = effDatasets.includes('daily')
       ? listSymbolDailyWatermarks(effStateDir, uniqSyms)
       : new Map();
-    const prevCats = getWarehouseCategoryStats(effStateDir, watchSyms, latestExpectedTradeDate);
+    const prevCats = getWarehouseCategoryStats(effStateDir, watchSyms, expForSync);
 
     let done = 0;
     let seriesUpdated = 0;
@@ -2525,12 +2533,16 @@ async function syncMarketDataWarehouse(
           const sym = t.sym;
           if (t.kind === 'daily' && !force) {
             const wm = dailyWms.get(sym);
-            const expYmd = latestExpectedTradeDate(sym);
+            const expYmd = expForSync(sym);
             const symFloor = dailyFloorForSym(sym);
             const enoughHead =
               effSpan === 'all' || isCoreBenchmarkIdx(sym)
-                ? Boolean(wm?.exhausted_head || (wm?.count || 0) >= symFloor)
-                : (wm?.count || 0) >= symFloor;
+                ? Boolean(
+                    wm?.exhausted_head ||
+                      (wm?.count || 0) >= symFloor ||
+                      (wm?.min_day && wm.min_day > '1995-01-01' && (wm?.count || 0) >= 60)
+                  )
+                : (wm?.count || 0) >= symFloor || Boolean(wm?.exhausted_head);
             if (wm && enoughHead && wm.last_day && wm.last_day >= expYmd && t.periods.length === 1) {
               skippedFresh += 1;
               done += 1;
@@ -2553,9 +2565,13 @@ async function syncMarketDataWarehouse(
                   ? getCachedBars(effStateDir, sym, pcode, 'qfq', 0, limCheck) ||
                     getCachedBars(effStateDir, sym, pcode, 'none', 0, limCheck)
                   : null;
-                const expYmd = latestExpectedTradeDate(sym);
+                const expYmd = expForSync(sym);
                 const lastBefore = beforeBars?.bars?.length
-                  ? String(beforeBars.bars[beforeBars.bars.length - 1]?.day || beforeBars.bars[beforeBars.bars.length - 1]?.full_time || '').slice(0, 10)
+                  ? String(
+                      beforeBars.bars[beforeBars.bars.length - 1]?.full_time ||
+                        beforeBars.bars[beforeBars.bars.length - 1]?.day ||
+                        ''
+                    ).slice(0, 10)
                   : '';
                 const enoughBars =
                   Boolean(beforeBars?.exhausted) || (beforeBars?.bars?.length || 0) >= wantCnt;
@@ -2565,13 +2581,13 @@ async function syncMarketDataWarehouse(
                 const kl = await fetchKline(sym, {
                   period: pcode,
                   days: pcode === '1D' ? symDays : pcode === '1m' ? 120 : 360,
-                  adj: 'qfq',
+                  adj: pcode === '1m' ? 'none' : 'qfq',
                   include_f5: false,
                   state_dir: effStateDir,
                   force_network: Boolean(force),
                   background: true,
                 });
-                if (kl?.bars?.length) {
+                if (kl?.bars?.length && !kl.from_local_db) {
                   seriesUpdated += 1;
                   anyUpd = true;
                 }
@@ -2588,8 +2604,13 @@ async function syncMarketDataWarehouse(
             } catch { /* best-effort */ }
           } else if (t.kind === 'market_review') {
             try {
-              const upd = await extraHooks.syncMarketReview({ force: Boolean(force) });
-              seriesUpdated += Number(upd?.updated) || 1;
+              if (!force && prevCats?.market_review?.up_to_date) {
+                skippedFresh += 1;
+              } else {
+                const upd = await extraHooks.syncMarketReview({ force: Boolean(force) });
+                if (upd?.skipped) skippedFresh += 1;
+                else seriesUpdated += Number(upd?.updated) || 1;
+              }
               completedKinds.add('market_review');
             } catch { /* best-effort */ }
           }
@@ -2599,8 +2620,13 @@ async function syncMarketDataWarehouse(
       })
     );
 
+    if (!cancelWarehouseSyncRequested && effDatasets.includes('daily')) {
+      try {
+        backfillMissingTechnicals(effStateDir, 3000);
+      } catch { /* non-fatal */ }
+    }
     const cancelled = cancelWarehouseSyncRequested;
-    const tradeDate = latestExpectedTradeDate();
+    const tradeDate = expForSync('sh000001');
     const stamp = nowStamp();
     const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
     emitProg(tasks[Math.min(done, Math.max(0, total - 1))]?.sym || '', '校验水位线', true);
@@ -2705,30 +2731,77 @@ async function fetchHistoricalIntraday(rawSymbol, targetDateYmd, stateDir = getD
     throw new Error(`无效交易日期: ${targetDateYmd}`);
   }
   const ymdCompact = ymd.replace(/-/g, '');
-  const dsKey = `hist1d:${sym}:${ymd}`;
-  const expToday = latestExpectedTradeDate(sym);
+  const expToday = resolveSettledTradeDate(effStateDir, sym);
   const isHistoricalSettled = !expToday || ymd < expToday || !isMarketSessionOpenNow(sym);
-
-  if (effStateDir && ymd < expToday) {
-    const cached = getCachedDataset(effStateDir, dsKey);
-    if (cached?.payload?.bars?.length) {
-      return { ...cached.payload, from_local_db: true };
-    }
-  }
 
   // Resolve exact prior-day close & day OHLC summary from local `1D` warehouse or Eastmoney `klt=101`
   let prevClose = null;
   let dayBar = null;
+  let recentDailyDates = [];
   if (effStateDir) {
     try {
       const hitD = queryOhlcvBars(effStateDir, sym, '1D', 'qfq', { limit: 2500 });
       const dBars = hitD?.bars || [];
+      recentDailyDates = dBars
+        .slice(-120)
+        .map((b) => String(b.day || b.full_time || '').slice(0, 10))
+        .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+        .reverse();
       const idx = dBars.findIndex((b) => String(b.day || b.full_time || '').slice(0, 10) === ymd);
       if (idx >= 0) {
         dayBar = dBars[idx];
         if (idx > 0) prevClose = toNum(dBars[idx - 1]?.close);
       }
     } catch { /* fallback to network daily lookup below */ }
+  }
+
+  // 1. Direct `< 0.5 ms` SQLite `ohlcv_bars` projection (`1m` / `1d` / `5d` / `5m`)
+  if (effStateDir) {
+    const directHit = queryOhlcvBars(effStateDir, sym, '1d', 'qfq', { tradeDate: ymd });
+    if (directHit?.bars?.length >= 16) {
+      const bars = directHit.bars;
+      ensureIntradayAvg(bars);
+      const effPrev = prevClose ?? directHit.prev_close ?? toNum(dayBar?.open) ?? toNum(bars[0]?.open);
+      const lastBar = bars[bars.length - 1];
+      const effClose = toNum(dayBar?.close) ?? toNum(lastBar?.close);
+      const effOpen = toNum(dayBar?.open) ?? toNum(bars[0]?.open);
+      const effHigh = toNum(dayBar?.high) ?? Math.max(...bars.map((b) => toNum(b.high, b.close)));
+      const effLow = toNum(dayBar?.low) ?? Math.min(...bars.map((b) => toNum(b.low, b.close)));
+      const effAmt = toNum(dayBar?.amount) ?? bars.reduce((s, b) => s + toNum(b.amount, 0), 0);
+      const effVol = toNum(dayBar?.volume) ?? bars.reduce((s, b) => s + toNum(b.volume, 0), 0);
+      const chg = effClose !== null && effPrev ? roundN(effClose - effPrev, 4) : null;
+      const chgPct = effClose !== null && effPrev ? roundN(((effClose - effPrev) / effPrev) * 100, 2) : null;
+      const name = getCanonicalName(sym) || querySecurityOverview(effStateDir, [sym])[0]?.name || sym;
+      const availIntra = listAvailableIntradayDates(effStateDir, sym, 120);
+      return {
+        symbol: sym,
+        name,
+        date: ymd,
+        period: '1d',
+        mode: 'intraday',
+        precision: '1m',
+        prev_close: effPrev,
+        from_local_db: true,
+        available_dates: [...new Set([...availIntra, ...recentDailyDates])].slice(0, 120),
+        bars,
+        quote: {
+          symbol: sym,
+          name,
+          market: marketTagOf(sym),
+          decimals: isCnFundSym(sym) ? 3 : null,
+          trade_date: ymd,
+          last: effClose,
+          prev_close: effPrev,
+          open: effOpen,
+          high: effHigh,
+          low: effLow,
+          change: chg,
+          change_pct: chgPct,
+          volume: effVol,
+          amount: effAmt,
+        },
+      };
+    }
   }
 
   const secid = await resolveEmSecid(sym);
@@ -2790,21 +2863,21 @@ async function fetchHistoricalIntraday(rawSymbol, targetDateYmd, stateDir = getD
     }
   }
 
-  // 2. Recent 5-day 1-minute `trends2/get?ndays=5`
+  // 2. Recent 5-day 1-minute `trends2/get?ndays=5` (persist ALL 5 days into canonical `1m`!)
   if (!bars.length && secid && countWeekdaysBetween(ymd, expToday || ymd) <= 7) {
     try {
       const tu = `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${encodeURIComponent(secid)}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=5&iscr=0`;
       const td = (await fetchEmJsonWithMirror(tu, { timeoutMs: 3200 }))?.data;
       if (td?.name && !getCanonicalName(sym)) rememberCanonicalName(sym, String(td.name));
       if (Array.isArray(td?.trends) && td.trends.length) {
-        const matched = td.trends
+        const allFiveDays = td.trends
           .map((line) => {
             const p = String(line).split(',');
             const ft = usTzP ? convertShanghaiTsToNewYork(p[0]) : String(p[0] || '');
             const close = toNum(p[2]);
             const rawAvg = toNum(p[7]);
             return {
-              day: ft.slice(11, 16),
+              day: ft.slice(5, 16),
               full_time: ft,
               open: toNum(p[1], close),
               close,
@@ -2818,7 +2891,13 @@ async function fetchHistoricalIntraday(rawSymbol, targetDateYmd, stateDir = getD
                   : null,
             };
           })
-          .filter((b) => b.close !== null && b.full_time.startsWith(ymd));
+          .filter((b) => b.close !== null && /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(b.full_time));
+        if (effStateDir && allFiveDays.length) {
+          upsertOhlcvBars(effStateDir, sym, '1m', 'none', allFiveDays, { mode: 'candle' });
+        }
+        const matched = allFiveDays
+          .filter((b) => b.full_time.startsWith(ymd))
+          .map((b) => ({ ...b, day: b.full_time.slice(11, 16) }));
         if (matched.length) {
           bars = matched;
           precision = '1m';
@@ -2918,9 +2997,23 @@ async function fetchHistoricalIntraday(rawSymbol, targetDateYmd, stateDir = getD
     },
   };
 
-  if (effStateDir && isHistoricalSettled && ymd < expToday && bars.length > 0) {
-    putCachedDataset(effStateDir, dsKey, payload, { scope: 'hist_intraday', symbol: sym });
+  if (effStateDir && isHistoricalSettled && bars.length > 0) {
+    const storePer = precision === '1m' ? '1m' : precision === '5m' ? '5m' : '15m';
+    upsertOhlcvBars(
+      effStateDir,
+      sym,
+      storePer,
+      'none',
+      bars.map((b) => ({
+        ...b,
+        full_time: b.full_time?.startsWith(ymd) ? b.full_time : `${ymd} ${String(b.day || '').slice(-5)}`,
+        day: `${ymd.slice(5)} ${String(b.day || '').slice(-5)}`,
+      })),
+      { mode: 'candle', prev_close: prevClose }
+    );
   }
+  const availIntra = effStateDir ? listAvailableIntradayDates(effStateDir, sym, 120) : [];
+  payload.available_dates = [...new Set([ymd, ...availIntra, ...recentDailyDates])].slice(0, 120);
   return payload;
 }
 

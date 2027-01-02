@@ -5,8 +5,13 @@ import {
   cacheGet, cacheSet, lastGoodGet, lastGoodSet, dedupeInflight, toNum, roundN, nowStamp, fetchText, fetchEmJsonWithMirror,
 } from './http.mjs';
 import {
-  getCachedF9, putCachedF9, getCachedDataset, putCachedDataset, isCnPostCloseSettled, latestCnTradeDateYmd, getDbStats,
+  getCachedF9, putCachedF9, getCachedDataset, putCachedDataset,
+  cnSessionInfo, isCnPostCloseSettled, latestCnTradeDateYmd, resolveSettledTradeDate, getDbStats,
   queryOhlcvBars, getCachedTicks, listCachedDailySymbols, loadAllSymbolMeta,
+  upsertSecurityQuotes, upsertSecurityFundamentals, upsertBoardsAndMembers,
+  upsertSecurityFilings, querySecurityFilings,
+  upsertMarketDailySnapshot, getMarketDailySnapshot,
+  queryScreenerView, querySecurityOverview, queryBoardsView, queryBoardConstituentsView,
 } from './storage.mjs';
 import { PATTERN_PRESETS, evaluateTechnicalPattern } from './indicators.mjs';
 import { isCnFundSym, normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
@@ -1129,13 +1134,27 @@ async function fetchSectorsAndBreadth(boardKind = 'industry', stateDir = getDefa
     }
   }
 
+  const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
   if (!sectors.length) {
+    const dbBoards = queryBoardsView(stateDir, kind, 100);
+    const dbBreadth = getMarketDailySnapshot(stateDir, '', 'breadth')?.summary;
+    if (dbBoards.length) {
+      return cacheSet(ckey, {
+        kind,
+        sectors: dbBoards,
+        breadth: dbBreadth && (dbBreadth.up + dbBreadth.down > 0) ? dbBreadth : breadth,
+        from_local_db: true,
+      });
+    }
     const stale = lastGoodGet(ckey) || getCachedDataset(stateDir, dsKey)?.payload;
     if (stale?.sectors?.length) return stale;
   }
   const out = { kind, sectors, breadth };
   if (sectors.length) {
-    putCachedDataset(stateDir, dsKey, out, { scope: 'boards' });
+    upsertBoardsAndMembers(stateDir, sectors, null, settledTd);
+    if (breadth && (breadth.up + breadth.down > 0)) {
+      upsertMarketDailySnapshot(stateDir, settledTd, 'breadth', breadth, []);
+    }
   }
   return cacheSet(ckey, out);
 }
@@ -1240,17 +1259,21 @@ function synthesizeLocalWarehouseCnRows(stateDir, dailyCached, metaMap) {
 
 async function fetchFullMarketCnScreenerRows(stateDir, { forceNetwork = false, fullWarehouseEnrich = false } = {}) {
   const ckey = 'scr:all_cn_full_v2';
-  const masterDsKey = 'scr:all_cn_master_v2';
+  const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
   if (!forceNetwork) {
     const hit = cacheGet(ckey, 15000);
     if (Array.isArray(hit) && hit.length >= 1000) return hit;
-    const sqlMaster = getCachedDataset(stateDir, masterDsKey);
-    if (Array.isArray(sqlMaster?.payload) && sqlMaster.payload.length >= 1000) {
-      const ageMs = Date.now() - (Number(sqlMaster.updated_at) || 0);
-      if (ageMs < 15000 || isCnPostCloseSettled(sqlMaster.trade_date, sqlMaster.updated_at)) {
-        cacheSet(ckey, sqlMaster.payload);
-        lastGoodSet(ckey, sqlMaster.payload);
-        return sqlMaster.payload;
+    // Direct relational `v_security_overview` query (`< 3 ms`, zero 5MB JSON blob parse!)
+    if (cnSessionInfo().isPostClose) {
+      const sqlView = queryScreenerView(stateDir, { preset: 'all_cn', limit: 5600 });
+      if (
+        Array.isArray(sqlView?.rows) &&
+        sqlView.rows.length >= 3000 &&
+        sqlView.trade_date >= settledTd
+      ) {
+        cacheSet(ckey, sqlView.rows);
+        lastGoodSet(ckey, sqlView.rows);
+        return sqlView.rows;
       }
     }
   }
@@ -1393,17 +1416,14 @@ async function fetchFullMarketCnScreenerRows(stateDir, { forceNetwork = false, f
         dominantTd = rows[i].trade_date;
       }
     }
-    putCachedDataset(stateDir, masterDsKey, rows, {
-      scope: 'screener',
-      tradeDate: dominantTd || latestCnTradeDateYmd(),
-    });
+    upsertSecurityQuotes(stateDir, rows, dominantTd || settledTd);
     cacheSet(ckey, rows);
     lastGoodSet(ckey, rows);
     return rows;
   }
-  const prevMaster = getCachedDataset(stateDir, masterDsKey)?.payload;
-  if (Array.isArray(prevMaster) && prevMaster.length >= 200) {
-    return prevMaster;
+  const sqlFallback = queryScreenerView(stateDir, { preset: 'all_cn', limit: 5600 });
+  if (Array.isArray(sqlFallback?.rows) && sqlFallback.rows.length >= 200) {
+    return sqlFallback.rows;
   }
   if (dailyCached.length > 0) {
     const synth = synthesizeLocalWarehouseCnRows(stateDir, dailyCached, metaMap);
@@ -2335,12 +2355,6 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
     total: enrichedRows.length,
     rows: enrichedRows,
   };
-  if (enrichedRows.length) {
-    putCachedDataset(effStateDir, patDsKey, patOut, {
-      scope: 'screener',
-      tradeDate: maxLastDay || latestCnTradeDateYmd(),
-    });
-  }
   return patOut;
 }
 
@@ -2357,12 +2371,9 @@ async function fetchScreener(stateDir, params = {}) {
     if (hit) return hit;
     try {
       const cbOut = await fetchConvertibleBondScreener(effStateDir);
-      if (cbOut?.rows?.length) {
-        putCachedDataset(effStateDir, dsKey, cbOut, { scope: 'screener' });
-      }
       return cacheSet(ckey, cbOut);
     } catch {
-      const stale = lastGoodGet(ckey) || getCachedDataset(effStateDir, dsKey)?.payload;
+      const stale = lastGoodGet(ckey);
       if (stale) return stale;
     }
   }
@@ -2467,6 +2478,59 @@ async function fetchScreener(stateDir, params = {}) {
         fullWarehouseEnrich: Boolean(params.full_warehouse_enrich),
       })
     : cacheGet(ckey, 10000);
+  // Direct `< 2 ms` relational `v_security_overview` + `board_members` fast path when post-close settled!
+  const settledCnTd = resolveSettledTradeDate(effStateDir, 'sh000001');
+  if (
+    !rawRows &&
+    !params.force_network &&
+    cfg.market === 'CN' &&
+    cnSessionInfo().isPostClose
+  ) {
+    if (wantSpecificBoard) {
+      const bRows = queryBoardConstituentsView(effStateDir, boardCode, boardName, 200);
+      if (bRows.length >= 5 && bRows[0]?.trade_date >= settledCnTd) {
+        rawRows = bRows;
+        fromBoardEndpoint = true;
+      }
+    } else {
+      const vSort =
+        sortBy === 'roe'
+          ? 'roe'
+          : sortBy === 'inflow' || presetKey === 'cn_inflow'
+            ? 'inflow_wan'
+            : sortBy === 'amount' || presetKey === 'cn_active'
+              ? 'amount_yi'
+              : sortBy === 'mcap' || presetKey === 'cn_value'
+                ? 'mcap_yi'
+                : sortBy === 'turnover'
+                  ? 'turnover_pct'
+                  : 'change_pct';
+      const sqlView = queryScreenerView(effStateDir, {
+        preset: presetKey,
+        min_pe: minPe,
+        max_pe: maxPe,
+        min_pb: minPb,
+        max_pb: maxPb,
+        min_roe: minRoe,
+        min_mcap_yi: minMcap,
+        max_mcap_yi: maxMcap,
+        min_pct: minChg,
+        max_pct: maxChg,
+        min_turnover: minTurn,
+        min_inflow_wan: minInflowWan,
+        sort_by: vSort,
+        limit: Math.max(pz, 260),
+      });
+      if (
+        sqlView?.universe_count >= 3000 &&
+        sqlView.trade_date >= settledCnTd &&
+        sqlView.rows.length > 0 &&
+        (presetKey !== 'cn_inflow' || sqlView.rows.some((r) => r.inflow_wan != null))
+      ) {
+        rawRows = sqlView.rows;
+      }
+    }
+  }
   if (!rawRows) {
     if (isF10Board) {
       try {
@@ -2684,23 +2748,25 @@ async function fetchScreener(stateDir, params = {}) {
     total: filtered.length,
     rows,
   };
-  if (rows.length && !hasQuantFilters) {
+  if (rows.length) {
     let scrTd = '';
     for (let i = 0; i < Math.min(20, rows.length); i++) {
       if (rows[i]?.trade_date && rows[i].trade_date > scrTd) {
         scrTd = rows[i].trade_date;
       }
     }
-    if (!scrTd && cfg.market === 'CN') scrTd = latestCnTradeDateYmd();
-    const dsKey = pctBucket
-      ? `scr4:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${pctBucket}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`
-      : `scr3:${presetKey}:${params.board_code || ''}:${params.board_name || ''}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
-    putCachedDataset(effStateDir, dsKey, scrOut, { scope: 'screener', tradeDate: scrTd });
-    if ((boardCode || boardName) && !pctBucket) {
-      const resolvedKey = `scr3:${presetKey}:${boardCode}:${boardName}:${mcapFilter}:${peFilter}:${chgFilter}:${turnFilter}`;
-      if (resolvedKey !== dsKey) {
-        putCachedDataset(effStateDir, resolvedKey, scrOut, { scope: 'screener', tradeDate: scrTd });
-      }
+    if (!scrTd && cfg.market === 'CN') scrTd = settledCnTd;
+    if (!isFullAllCn) {
+      upsertSecurityQuotes(effStateDir, rows, scrTd);
+    }
+    if (wantSpecificBoard && (boardCode || boardName)) {
+      const effBCode = boardCode || `ind:${boardName}`;
+      upsertBoardsAndMembers(
+        effStateDir,
+        boardName ? [{ code: effBCode, name: boardName, kind: isSinaBoard && boardCode.startsWith('gn_') ? 'concept' : 'industry' }] : [],
+        { [effBCode]: { kind: isSinaBoard && boardCode.startsWith('gn_') ? 'concept' : 'industry', rows } },
+        scrTd
+      );
     }
   }
   return scrOut;
@@ -2968,7 +3034,11 @@ async function fetchStockNews(sym, stockName = '', stateDir = getDefaultStateDir
     } catch { /* optional */ }
   }
   if (items.length) {
+    upsertSecurityFilings(stateDir, sym, 'news', items);
     putCachedDataset(stateDir, dsKey, items, { scope: 'news' });
+  } else {
+    const dbNews = querySecurityFilings(stateDir, sym, 'news', 20);
+    if (dbNews.length) return cacheSet(dsKey, dbNews);
   }
   return cacheSet(dsKey, items);
 }
@@ -3067,7 +3137,7 @@ async function fetchStockDeepBrief(rawSymbol, stateDir = getDefaultStateDir()) {
 async function _fetchStockDeepBriefInner(sym, ckey, stateDir) {
   const isCnEtf = /^(sh51|sh56|sh58|sz15|sz16)\d{4}$/.test(sym);
   const isCnA = /^(sh|sz|bj)\d{6}$/.test(sym) && !/^sh000|^sz399|^bj899/.test(sym) && !isCnEtf;
-  const expectedTd = latestCnTradeDateYmd();
+  const expectedTd = resolveSettledTradeDate(stateDir, sym);
   const dsHit = getCachedDataset(stateDir, ckey, {
     maxAgeMs: isCnPostCloseSettled() ? 6 * 3600 * 1000 : 45000,
   });
@@ -4047,7 +4117,11 @@ async function _fetchStockDeepBriefInner(sym, ckey, stateDir) {
     northbound ||
     topFunds.length > 0
   ) {
-    putCachedDataset(stateDir, ckey, out, { scope: 'brief', tradeDate: expectedTd });
+    upsertSecurityFundamentals(stateDir, sym, {
+      fundamentals,
+      boards,
+      industry: industryBoards[0]?.name || '',
+    });
   }
   return cacheSet(ckey, out);
 }
@@ -4102,7 +4176,6 @@ async function _fetchF9ProfileInner(sym, ckey, stateDir) {
     };
     if (brPatch?.boards?.length) {
       putCachedF9(stateDir, sym, merged);
-      putCachedDataset(stateDir, ckey, merged, { scope: 'f9' });
     }
     return cacheSet(ckey, merged);
   }
@@ -4693,7 +4766,12 @@ async function _fetchF9ProfileInner(sym, ckey, stateDir) {
     }
   }
   putCachedF9(stateDir, sym, out);
-  putCachedDataset(stateDir, ckey, out, { scope: 'f9' });
+  if (Array.isArray(announcements) && announcements.length) {
+    upsertSecurityFilings(stateDir, sym, 'announcement', announcements);
+  }
+  if (Array.isArray(reports) && reports.length) {
+    upsertSecurityFilings(stateDir, sym, 'report', reports);
+  }
   return cacheSet(ckey, out);
 }
 
@@ -5747,9 +5825,6 @@ async function fetchMultiStockPk(stateDir, params = {}) {
     });
   }
   const outPk = { symbols: resolved, days, rows, series };
-  if (rows.length) {
-    putCachedDataset(effStateDir, dsKey, outPk, { scope: 'multi_pk' });
-  }
   return outPk;
 }
 

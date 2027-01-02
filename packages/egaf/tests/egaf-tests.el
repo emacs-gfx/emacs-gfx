@@ -6392,5 +6392,66 @@ width (never crushing left labels/descriptions into narrow vertical columns) and
       (when (and app (egaf-live-p app)) (egaf-unmount app))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
+(ert-deftest egaf-test-overlay-only-fast-commit-and-popup-scrim-reuse ()
+  "Verify mounting/clearing runtime overlays (`:popup-scrim' / `egaf-popup-open')
+skips reconciling & laying out the background app tree (`0' root renders and `eq'
+background `lbox' subtree identity preserved)."
+  (let* ((egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (buf (generate-new-buffer " *egaf-test-ov-fast*"))
+         (root-renders 0)
+         (app nil))
+    (unwind-protect
+        (progn
+          (setq app
+                (egaf-mount
+                 :name 'egaf-test-ov-fast
+                 :buffer buf :in 'detached :backend 'mock
+                 :width 960 :height 640
+                 :state '(:title "Workstation")
+                 :render
+                 (lambda (a _st _vw _vh)
+                   (cl-incf root-renders)
+                   (egaf-vstack :id 'bg-main :width 'fill :height 'fill :gap 6.0
+                     (egaf-text (egaf-get a :title) :id 'bg-title :size 14.0)
+                     (egaf-vstack :id 'bg-grid :width 'fill :flex 1.0 :gap 4.0
+                       (cl-loop for i from 0 below 40
+                                collect (egaf-hstack :key (format "r-%d" i)
+                                                     :height 14.0 :gap 8.0
+                                          (egaf-text (format "Row %d" i) :size 11.0)
+                                          (egaf-text "16.10 +9.97%" :size 11.0))))))))
+          (egaf-refresh app)
+          (let* ((before-renders root-renders)
+                 (before-children (length (egaf-lbox-children (egaf-app-lbox app))))
+                 (bg-child-before (car (egaf-lbox-children (egaf-app-lbox app)))))
+            (should (> before-renders 0))
+            (should bg-child-before)
+            ;; 1. Opening & closing a centered modal popup with `:scrim-app app'
+            ;;    must NOT re-run `app''s root `:render' and must preserve `eq'
+            ;;    identity of the background `lbox' subtree!
+            (let ((pop (egaf-popup-open
+                        :name 'egaf-test-ov-pop
+                        :scrim-app app
+                        :backend 'mock
+                        :width 420 :height 280
+                        :render (lambda (_pa _st _w _h)
+                                  (egaf-box :id 'pop-card :width 'fill :height 'fill
+                                    (egaf-text "Modal Ready"))))))
+              (unwind-protect
+                  (progn
+                    (should (= root-renders before-renders))
+                    (should (> (length (egaf-lbox-children (egaf-app-lbox app)))
+                               before-children))
+                    (should (eq (car (egaf-lbox-children (egaf-app-lbox app)))
+                                bg-child-before)))
+                (egaf-popup-close pop)))
+            (should (= root-renders before-renders))
+            (should (= (length (egaf-lbox-children (egaf-app-lbox app)))
+                       before-children))
+            (should (eq (car (egaf-lbox-children (egaf-app-lbox app)))
+                        bg-child-before))))
+      (when (and app (egaf-live-p app)) (egaf-unmount app))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
 (provide 'egaf-tests)
 ;;; egaf-tests.el ends here

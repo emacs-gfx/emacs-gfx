@@ -9,6 +9,7 @@ import {
 import {
   getDbStats, getCachedF9, getCachedDataset, pruneBarsCache, listAlertHistory, clearAlertHistory,
   listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, listAiAnalysisHistory, clearAiAnalyses, closeAllDbs,
+  resolveSettledTradeDate, listAvailableIntradayDates, backfillMissingTechnicals, queryScreenerView,
 } from './lib/storage.mjs';
 import { runBacktestOnBars } from './lib/indicators.mjs';
 import { liveStream, emitEvent, registerBreadthFetcher } from './lib/live-state.mjs';
@@ -65,6 +66,21 @@ for (let i = 2; i < process.argv.length; i++) {
 
 process.on('exit', () => closeAllDbs());
 registerBreadthFetcher(fetchBreadthSnapshot);
+
+// Incrementally finish backfilling 250-day `security_technicals` on migrated databases
+// in small idle slices so `v_security_overview` has 100% factor coverage without blocking RPCs.
+function scheduleBackgroundTechnicalsBackfill() {
+  const timer = setTimeout(() => {
+    try {
+      const sd = getDefaultStateDir();
+      if (!sd) return;
+      const res = backfillMissingTechnicals(sd, 450);
+      if (res.remaining > 0) scheduleBackgroundTechnicalsBackfill();
+    } catch { /* non-fatal */ }
+  }, 600);
+  if (typeof timer?.unref === 'function') timer.unref();
+}
+scheduleBackgroundTechnicalsBackfill();
 
 const BENCHMARK_INDICES = ['sh000001', 'sh000300', 'sz399006', 'hkHSTECH', 'yh_^IXIC', 'hf_GC', 'yh_USDCNH=X'];
 let alertIdSeq = 0;
@@ -213,16 +229,15 @@ async function dispatchRpc(msg) {
       return configureSyncDir(stateDir, p.sync_dir || '');
     case 'bootstrap': {
       const dash = await fetchDashboard(stateDir, { ...p, _op: msg.op });
-      // Pre-warm settled All-A cross-sectional dataset (`scr3:all_cn:::all:all:all:all')
+      // Pre-warm settled All-A relational overview (`v_security_overview')
       // silently in background if missing or stale so clicking `选股 -> 全部A股' opens in 0ms!
       setTimeout(() => {
         try {
-          const curAll = getCachedDataset(stateDir, 'scr3:all_cn:::all:all:all:all');
+          const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
+          const curView = queryScreenerView(stateDir, { preset: 'all_cn', limit: 10 });
           const freshEnough =
-            Array.isArray(curAll?.payload?.rows) &&
-            curAll.payload.rows.length >= 1000 &&
-            (Date.now() - (Number(curAll.updated_at) || 0) < 60000 ||
-              isCnPostCloseSettled(curAll.trade_date, curAll.updated_at));
+            (Number(curView?.universe_count) || 0) >= 4000 &&
+            String(curView?.trade_date || '') >= settledTd;
           if (!freshEnough) {
             fetchScreener(stateDir, { preset: 'all_cn' }).catch(() => { /* best-effort */ });
           }
@@ -646,9 +661,7 @@ async function dispatchRpc(msg) {
         extraHooks: {
           syncF9Symbol: async (sym, { force } = {}) => {
             if (!force) {
-              const hit =
-                getCachedF9(stateDir, sym, 7 * 86400 * 1000) ||
-                getCachedDataset(stateDir, `f9:${sym}`, { maxAgeMs: 7 * 86400 * 1000 })?.payload;
+              const hit = getCachedF9(stateDir, sym, 14 * 86400 * 1000);
               if (hit) return { skipped: true, updated: false };
             }
             const [f9, brief] = await Promise.allSettled([
@@ -660,7 +673,14 @@ async function dispatchRpc(msg) {
               updated: f9.status === 'fulfilled' || brief.status === 'fulfilled',
             };
           },
-          syncMarketReview: async () => {
+          syncMarketReview: async ({ force } = {}) => {
+            const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
+            if (!force) {
+              const sqlView = queryScreenerView(stateDir, { preset: 'all_cn', limit: 20 });
+              if (sqlView?.universe_count >= 4000 && sqlView.trade_date >= settledTd) {
+                return { skipped: true, updated: 0 };
+              }
+            }
             const jobs = await Promise.allSettled([
               fetchSectorsAndBreadth('industry', stateDir),
               fetchSectorsAndBreadth('concept', stateDir),
@@ -675,7 +695,11 @@ async function dispatchRpc(msg) {
         onProgress: (prog) => emitEvent('data_sync_progress', prog),
       });
       if ((p.scope || 'watchlist') === 'all_cn' && !syncRes?.cancelled) {
-        await fetchScreener(stateDir, { preset: 'all_cn', force_network: true }).catch(() => null);
+        const settledTd = resolveSettledTradeDate(stateDir, 'sh000001');
+        const curView = queryScreenerView(stateDir, { preset: 'all_cn', limit: 10 });
+        if (Boolean(p.force) || curView.universe_count < 4000 || curView.trade_date < settledTd) {
+          await fetchScreener(stateDir, { preset: 'all_cn', force_network: true }).catch(() => null);
+        }
       }
       return syncRes;
     }
@@ -726,6 +750,10 @@ async function dispatchRpc(msg) {
     }
     case 'hist_intraday':
       return await fetchHistoricalIntraday(p.symbol, p.date, stateDir);
+    case 'intraday_dates': {
+      const sym = await resolveSymbol(p.symbol);
+      return { symbol: sym, dates: listAvailableIntradayDates(stateDir, sym, p.limit || 120) };
+    }
     case 'breadth':
       return await fetchBreadthSnapshot();
     case 'sectors':

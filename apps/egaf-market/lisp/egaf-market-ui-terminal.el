@@ -1654,9 +1654,10 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
        (let* ((wb (plist-get f5 :weibi))
               (wc (plist-get f5 :weicha))
               (bid-ratio (if (numberp wb) (min 0.95 (max 0.05 (* 0.5 (+ 1.0 (/ wb 100.0))))) 0.5))
-              (f5-ticks (egaf-market-api--normalize-newest-ticks (plist-get f5 :ticks)))
+              (f5-ticks (egaf-market-api--normalize-newest-ticks
+                         (egaf-market-api--sanitize-cn-ticks sym (plist-get f5 :ticks) t)))
               (dock-ticks (and (equal (egaf-get app :dock-ticks-sym) sym)
-                               (egaf-get app :dock-ticks)))
+                               (egaf-market-api--sanitize-cn-ticks sym (egaf-get app :dock-ticks) nil)))
               (all-ticks (if (consp dock-ticks)
                              (egaf-market-api--merge-newest-ticks f5-ticks dock-ticks)
                            f5-ticks))
@@ -1665,7 +1666,21 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
               (bottom-p (not (eq tick-ord 'top)))
               (tick-off (max 0 (or (egaf-get app :f5-tick-offset 0) 0)))
               (last-px (plist-get q :last))
+              (pct (plist-get q :change_pct))
               (dec (egaf-market-ui--price-decimals (or last-px prev) (plist-get q :decimals)))
+              (lim-up (plist-get f5 :limit_up))
+              (lim-dn (plist-get f5 :limit_down))
+              (px-eps (+ 0.006 (* 0.5 (expt 10.0 (- dec)))))
+              (at-limit-up-p
+               (and (null asks) (consp bids)
+                    (or (and (numberp lim-up) (> lim-up 0) (numberp last-px)
+                             (<= (abs (- (float last-px) (float lim-up))) px-eps))
+                        (and (numberp pct) (>= pct 9.6)))))
+              (at-limit-dn-p
+               (and (null bids) (consp asks)
+                    (or (and (numberp lim-dn) (> lim-dn 0) (numberp last-px)
+                             (<= (abs (- (float last-px) (float lim-dn))) px-eps))
+                        (and (numberp pct) (<= pct -9.6)))))
               (ask1-px (plist-get (car (last asks)) :price))
               (bid1-px (plist-get (car bids) :price))
               (spread (and (numberp ask1-px) (numberp bid1-px) (>= ask1-px bid1-px)
@@ -1688,7 +1703,7 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
               (sidebar-hero-p (and (not in-bottom)
                                    (eq (egaf-get app :hero-layout 'standard) 'sidebar)))
               (asks-h (if asks (* 19.0 (length asks)) 22.0))
-              (bids-h (* 19.0 (length bids)))
+              (bids-h (if bids (* 19.0 (length bids)) 22.0))
               (micro-h (if sidebar-hero-p 156.0 84.0))
               (book-h (+ 8.0 27.5 asks-h 29.0 bids-h micro-h 6.0))
               (hit-rows-ref (egaf-use-ref :f5-hit-rows nil))
@@ -1902,7 +1917,7 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                          (px-x (+ pad-x (min 92.0 (* inner-w 0.42))))
                          (bar-rx (- rx 48.0))
                          (bar-max (max 12.0 (- bar-rx (+ px-x 8.0))))
-                         (n-lv (+ (max 1 (length asks)) (length bids)))
+                         (n-lv (+ (max 1 (length asks)) (max 1 (length bids))))
                          (row-h (min 18.0 (max 12.5 (/ (max 110.0 (- h 48.0)) (float (max 1 n-lv))))))
                          (y 5.0)
                          (hit-rows nil)
@@ -1926,10 +1941,14 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                     (if (null asks)
                         (progn
                           (push (list :text :x pad-x :y (+ y 8.0)
-                                      :text (if (or f5-loading kl-loading)
-                                                "正在同步五档买卖盘口…"
-                                              "暂无五档委卖盘口")
-                                      :size 9.8 :color (if (or f5-loading kl-loading) acc-col muted-col)
+                                      :text (cond (at-limit-up-p "涨停封板 · 五档卖盘已清空")
+                                                  ((and (null bids) (or f5-loading kl-loading)) "正在同步五档买卖盘口…")
+                                                  (t "暂无五档委卖盘口"))
+                                      :size 9.8
+                                      :weight (if at-limit-up-p 'medium 'normal)
+                                      :color (cond (at-limit-up-p up-col)
+                                                   ((and (null bids) (or f5-loading kl-loading)) acc-col)
+                                                   (t muted-col))
                                       :valign 'middle)
                                 cmds)
                           (setq y (+ y row-h)))
@@ -1969,25 +1988,39 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                                   :size 9.0 :font nfont :color muted-col :align 'right :valign 'middle)
                             cmds))
                     (setq y (+ y 21.0))
-                    (dolist (lv bids)
-                      (let* ((n (plist-get lv :level))
-                             (p (plist-get lv :price))
-                             (v (or (plist-get lv :vol) 0))
-                             (bw (max 2.0 (* bar-max (/ (float v) max-book-vol))))
-                             (cy (+ y (* 0.5 row-h))))
-                        (push (list :text :x pad-x :y cy :text (format "买%d" n)
-                                    :size 9.5 :color muted-col :valign 'middle)
-                              cmds)
-                        (push (list :text :x px-x :y cy :text (egaf-market-ui--fmt-price p dec)
-                                    :size 10.0 :font nfont :weight 'medium
-                                    :color (funcall px-col p) :align 'right :valign 'middle)
-                              cmds)
-                        (push (list :rect :x (- bar-rx bw) :y (- cy 4.0) :w bw :h 8.0 :radius 1.5 :fill up-bar) cmds)
-                        (push (list :text :x rx :y cy :text (format "%d" (round v))
-                                    :size 9.5 :font nfont :color sec-col :align 'right :valign 'middle)
-                              cmds)
-                        (when (numberp p) (push (list y (+ y row-h) p 'short) hit-rows))
-                        (setq y (+ y row-h))))
+                    (if (null bids)
+                        (progn
+                          (push (list :text :x pad-x :y (+ y 8.0)
+                                      :text (cond (at-limit-dn-p "跌停封板 · 五档买盘已清空")
+                                                  ((and (null asks) (or f5-loading kl-loading)) "正在同步五档委买盘口…")
+                                                  (t "暂无五档委买盘口"))
+                                      :size 9.8
+                                      :weight (if at-limit-dn-p 'medium 'normal)
+                                      :color (cond (at-limit-dn-p dn-col)
+                                                   ((and (null asks) (or f5-loading kl-loading)) acc-col)
+                                                   (t muted-col))
+                                      :valign 'middle)
+                                cmds)
+                          (setq y (+ y row-h)))
+                      (dolist (lv bids)
+                        (let* ((n (plist-get lv :level))
+                               (p (plist-get lv :price))
+                               (v (or (plist-get lv :vol) 0))
+                               (bw (max 2.0 (* bar-max (/ (float v) max-book-vol))))
+                               (cy (+ y (* 0.5 row-h))))
+                          (push (list :text :x pad-x :y cy :text (format "买%d" n)
+                                      :size 9.5 :color muted-col :valign 'middle)
+                                cmds)
+                          (push (list :text :x px-x :y cy :text (egaf-market-ui--fmt-price p dec)
+                                      :size 10.0 :font nfont :weight 'medium
+                                      :color (funcall px-col p) :align 'right :valign 'middle)
+                                cmds)
+                          (push (list :rect :x (- bar-rx bw) :y (- cy 4.0) :w bw :h 8.0 :radius 1.5 :fill up-bar) cmds)
+                          (push (list :text :x rx :y cy :text (format "%d" (round v))
+                                      :size 9.5 :font nfont :color sec-col :align 'right :valign 'middle)
+                                cmds)
+                          (when (numberp p) (push (list y (+ y row-h) p 'short) hit-rows))
+                          (setq y (+ y row-h)))))
                     (egaf-untracked (egaf-set-value hit-rows-ref (nreverse hit-rows)))
                     (nreverse cmds))))
                (egaf-vstack :flex 1.0 :height 'fill :overflow 'hidden
@@ -2033,10 +2066,14 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                   (if (null asks)
                       (progn
                         (push (list :text :x pad-x :y (+ y 9.0)
-                                    :text (if (or f5-loading kl-loading)
-                                              "正在同步五档买卖盘口…"
-                                            "暂无五档委卖盘口")
-                                    :size 10.5 :color (if (or f5-loading kl-loading) acc-col muted-col)
+                                    :text (cond (at-limit-up-p "涨停封板 · 五档卖盘已清空")
+                                                ((and (null bids) (or f5-loading kl-loading)) "正在同步五档买卖盘口…")
+                                                (t "暂无五档委卖盘口"))
+                                    :size 10.3
+                                    :weight (if at-limit-up-p 'medium 'normal)
+                                    :color (cond (at-limit-up-p up-col)
+                                                 ((and (null bids) (or f5-loading kl-loading)) acc-col)
+                                                 (t muted-col))
                                     :valign 'middle)
                               cmds)
                         (setq y (+ y 22.0)))
@@ -2093,28 +2130,42 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
                           cmds))
                   (setq y (+ y 26.0))
                   ;; 4. Bids 买1..买5
-                  (dolist (lv bids)
-                    (let* ((n (plist-get lv :level))
-                           (p (plist-get lv :price))
-                           (v (or (plist-get lv :vol) 0))
-                           (bw (max 2.0 (* bar-max (/ (float v) max-book-vol))))
-                           (cy (+ y 9.5)))
-                      (push (list :text :x pad-x :y cy :text (format "买%d" n)
-                                  :size 10.0 :color muted-col :valign 'middle)
-                            cmds)
-                      (push (list :text :x px-x :y cy
-                                  :text (egaf-market-ui--fmt-price p dec)
-                                  :size 10.5 :font nfont :weight 'medium
-                                  :color (funcall px-col p) :align 'right :valign 'middle)
-                            cmds)
-                      (push (list :rect :x (- bar-rx bw) :y (- cy 5.0)
-                                  :w bw :h 10.0 :radius 1.5 :fill up-bar)
-                            cmds)
-                      (push (list :text :x rx :y cy :text (format "%d" (round v))
-                                  :size 10.0 :font nfont :color sec-col :align 'right :valign 'middle)
-                            cmds)
-                      (when (numberp p) (push (list y (+ y 19.0) p 'short) hit-rows))
-                      (setq y (+ y 19.0))))
+                  (if (null bids)
+                      (progn
+                        (push (list :text :x pad-x :y (+ y 9.0)
+                                    :text (cond (at-limit-dn-p "跌停封板 · 五档买盘已清空")
+                                                ((and (null asks) (or f5-loading kl-loading)) "正在同步五档委买盘口…")
+                                                (t "暂无五档委买盘口"))
+                                    :size 10.3
+                                    :weight (if at-limit-dn-p 'medium 'normal)
+                                    :color (cond (at-limit-dn-p dn-col)
+                                                 ((and (null asks) (or f5-loading kl-loading)) acc-col)
+                                                 (t muted-col))
+                                    :valign 'middle)
+                              cmds)
+                        (setq y (+ y 22.0)))
+                    (dolist (lv bids)
+                      (let* ((n (plist-get lv :level))
+                             (p (plist-get lv :price))
+                             (v (or (plist-get lv :vol) 0))
+                             (bw (max 2.0 (* bar-max (/ (float v) max-book-vol))))
+                             (cy (+ y 9.5)))
+                        (push (list :text :x pad-x :y cy :text (format "买%d" n)
+                                    :size 10.0 :color muted-col :valign 'middle)
+                              cmds)
+                        (push (list :text :x px-x :y cy
+                                    :text (egaf-market-ui--fmt-price p dec)
+                                    :size 10.5 :font nfont :weight 'medium
+                                    :color (funcall px-col p) :align 'right :valign 'middle)
+                              cmds)
+                        (push (list :rect :x (- bar-rx bw) :y (- cy 5.0)
+                                    :w bw :h 10.0 :radius 1.5 :fill up-bar)
+                              cmds)
+                        (push (list :text :x rx :y cy :text (format "%d" (round v))
+                                    :size 10.0 :font nfont :color sec-col :align 'right :valign 'middle)
+                              cmds)
+                        (when (numberp p) (push (list y (+ y 19.0) p 'short) hit-rows))
+                        (setq y (+ y 19.0)))))
                   ;; 5. Divider 1 + 2x4 Microstructure (18dp inter-column gap -> crisp Gestalt separation!)
                   (setq y (+ y 5.0))
                   (push (list :line :x1 pad-x :y1 y :x2 rx :y2 y :stroke bd-sub :line-width 1.0) cmds)
@@ -3582,7 +3633,12 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (raw-lf5 (egaf-get app :live-f5))
          (raw-br (egaf-get app :stock-brief))
          (br (and (equal (plist-get raw-br :symbol) sym) raw-br))
-         (q (or (and (equal (plist-get raw-lq :symbol) sym) raw-lq)
+         (hist-d (and (equal (egaf-get app :period) "1d")
+                      (egaf-get app :intraday-date)))
+         (q (or (and hist-d
+                     (equal (plist-get (plist-get kl :quote) :symbol) sym)
+                     (plist-get kl :quote))
+                (and (equal (plist-get raw-lq :symbol) sym) raw-lq)
                 (and (equal (plist-get (plist-get kl :quote) :symbol) sym) (plist-get kl :quote))
                 (cl-find sym (append (egaf-untracked (egaf-get app :watchlist))
                                      (egaf-untracked (egaf-get app :benchmarks)))
@@ -3650,12 +3706,14 @@ Identical 1-click direct actions across `sidebar', `bottom', and `fullscreen'."
          (egaf-text (format "%s · %s" (egaf-market-ui--short-code sym) mkt)
                     :size 10.5 :font nfont :color mut-col :ellipsis nil)
          (egaf-market-ui--meta-sep st 11.0)
-         (let* ((sess (if sim-p
-                          '("仿真竞价" . open)
-                        (egaf-market-ui--session-status mkt)))
+         (let* ((sess (cond
+                       (hist-d (cons (format "历史分时 %s" hist-d) 'hist))
+                       (sim-p '("仿真竞价" . open))
+                       (t (egaf-market-ui--session-status mkt))))
                 (slbl (car sess))
                 (sst (cdr sess))
-                (scol (cond (sim-p (egaf-style-get st :warning))
+                (scol (cond ((eq sst 'hist) (egaf-style-get st :accent))
+                            (sim-p (egaf-style-get st :warning))
                             ((eq sst 'open) (egaf-style-get st :success))
                             ((eq sst 'pre)  (egaf-style-get st :warning))
                             (t              mut-col)))
@@ -4222,6 +4280,16 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
          (dtool (egaf-get app :draw-tool nil))
          (show-cyq (egaf-get app :show-cyq nil))
          (bt-open (egaf-get app :backtest-open nil))
+         (hist-d (and (equal period "1d") (egaf-get app :intraday-date)))
+         (kl-date (and (equal period "1d")
+                       (let* ((kl (egaf-get app :kline))
+                              (d (or (plist-get kl :date)
+                                     (plist-get (car (last (plist-get kl :bars))) :full_time)
+                                     "")))
+                         (and (stringp d) (>= (length d) 10)
+                              (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}" d)
+                              (substring d 0 10)))))
+         (disp-1d-date (or hist-d kl-date (egaf-market-api--expected-trade-date sym)))
          (adj-lbl (pcase adj
                     ("none" "不复权 ▾")
                     ("hfq"  "后复权 ▾")
@@ -4294,8 +4362,97 @@ user-pinned tickers (`:pinned-symbols') or real holdings (`:real-holdings')."
              (egaf-icon 'sliders :size 11.0
                         :color (egaf-style-get st :text-muted)))))))
      (egaf-spacer)
-     ;; Right Zone: Call Auction / Price Adjustment Selector + Interactive Chart Action Tools
+     ;; Right Zone: Historical Intraday Switcher / Call Auction / Price Adjustment + Chart Action Tools
      (egaf-hstack :gap 3.0 :row-gap 3.0 :wrap t :align 'center
+       (when (and (equal period "1d") (eq clayout '1x1))
+         (egaf-hstack :id 'mkt-intra-date-bar :gap 2.0 :align 'center
+           (egaf-market-ui--chip
+            "‹" :id 'mkt-intra-prev-day :st st
+            :height 21.0 :pad-x 5.5 :radius 4.0 :font-size 10.5 :font nfont
+            :tooltip "切换到前一个交易日历史分时 (快捷键 ,)"
+            :on-click (lambda (_e) (egaf-market-api-step-intraday-date app -1)))
+           (egaf-market-ui--chip
+            (if hist-d
+                (format "历史 %s ▾" hist-d)
+              (format "%s ▾" (or disp-1d-date "当日分时")))
+            :id 'mkt-intra-date-menu :st st
+            :active (not (null hist-d))
+            :height 21.0 :pad-x 6.5 :radius 4.0 :font-size 10.0 :font nfont
+            :tooltip "切换任意历史交易日分时走势（本地已缓存分钟线毫秒级直出）"
+            :on-click
+            (lambda (ev)
+              (let* ((live-sym (or (egaf-untracked (egaf-get app :selected-symbol)) sym))
+                     (dinfo (egaf-market-api-list-intraday-dates app live-sym))
+                     (all-dates (plist-get dinfo :dates))
+                     (local-set (plist-get dinfo :local-dates))
+                     (latest-d (or (plist-get dinfo :latest) disp-1d-date))
+                     (hist-cands (seq-take (cdr (reverse all-dates)) 14)))
+                (egaf-ui-popup-menu
+                 app ev
+                 (append
+                  (list
+                   (list (format "%s最新交易日分时 (%s)"
+                                 (if (null hist-d) "✓ " "  ")
+                                 (or latest-d "最新"))
+                         (lambda (_e) (egaf-market-api-set-intraday-date app nil))))
+                  (when hist-cands
+                    (cons
+                     'separator
+                     (cl-loop
+                      for d in hist-cands
+                      for idx from 0
+                      for tag = (cond ((= idx 0) "昨日")
+                                      ((= idx 1) "前日")
+                                      (t nil))
+                      for loc-p = (member d local-set)
+                      collect
+                      (let ((target-d d))
+                        (list (format "%s%s%s%s"
+                                      (if (equal hist-d target-d) "✓ " "  ")
+                                      target-d
+                                      (if tag (format " (%s)" tag) "")
+                                      (if loc-p " · 本地秒开" ""))
+                              (lambda (_e)
+                                (egaf-market-api-set-intraday-date app target-d)))))))
+                  `(separator
+                    ("输入任意历史交易日 (YYYY-MM-DD)…"
+                     ,(lambda (_e)
+                        (egaf-call-with-minibuffer
+                         app
+                         (lambda ()
+                           (let ((inp (ignore-errors
+                                        (read-string "查看历史分时日期 (YYYY-MM-DD，留空回最新): "
+                                                     (or hist-d "")))))
+                             (when (stringp inp)
+                               (let ((tr (string-trim inp)))
+                                 (if (string-empty-p tr)
+                                     (egaf-market-api-set-intraday-date app nil)
+                                   (if (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" tr)
+                                       (egaf-market-api-set-intraday-date app tr)
+                                     (egaf-ui-notify app "日期格式应为 YYYY-MM-DD，例如 2026-12-30"
+                                                     :variant 'warning :placement 'top-center)))))))))
+                    ("独立弹窗打开历史分时回溯…"
+                     ,(lambda (_e)
+                        (egaf-market-ui-open-hist-intraday-modal
+                         app live-sym (or hist-d disp-1d-date latest-d)))))))))))
+           (egaf-market-ui--chip
+            "›" :id 'mkt-intra-next-day :st st
+            :height 21.0 :pad-x 5.5 :radius 4.0 :font-size 10.5 :font nfont
+            :tooltip (if hist-d
+                         "切换到后一个交易日分时 (快捷键 .)"
+                       "当前已是最新交易日分时")
+            :on-click (lambda (_e)
+                        (when hist-d
+                          (egaf-market-api-step-intraday-date app 1))))
+           (when hist-d
+             (egaf-market-ui--chip
+              "回最新" :id 'mkt-intra-reset-day :st st
+              :active t
+              :height 21.0 :pad-x 6.5 :radius 4.0 :font-size 10.0
+              :tooltip "退出历史分时，回到最新交易日分时 (快捷键 0 或 ESC)"
+              :on-click (lambda (_e) (egaf-market-api-set-intraday-date app nil))))))
+       (when (and (equal period "1d") (eq clayout '1x1))
+         (egaf-market-ui--meta-sep st 10.5))
        (when (and intra-p (egaf-market-api-cn-auction-capable-p sym period))
          (let ((auc-on (egaf-market-api-want-auction-p app sym period)))
            (egaf-market-ui--chip

@@ -811,7 +811,12 @@ async function fetchOptionContractKline(params = {}, stateDir = getDefaultStateD
         });
       }
       if (bars.length >= 2) {
-        putCachedBars(stateDir, code, '1D', 'none', 'candle', null, bars, false);
+        putCachedBars(stateDir, code, '1D', 'none', {
+          mode: 'candle',
+          prev_close: null,
+          bars,
+          exhausted: false,
+        });
         const out = {
           code,
           source: 'exchange',
@@ -849,7 +854,12 @@ async function fetchOptionContractKline(params = {}, stateDir = getDefaultStateD
         });
       }
       if (bars.length >= 2) {
-        putCachedBars(stateDir, `op_${occ}`, '1D', 'none', 'candle', null, bars, false);
+        putCachedBars(stateDir, `op_${occ}`, '1D', 'none', {
+          mode: 'candle',
+          prev_close: null,
+          bars,
+          exhausted: false,
+        });
         const out = {
           code: `op_${occ}`,
           source: 'exchange',

@@ -1782,7 +1782,7 @@ Win32 ANSI codepage (`CP1252') `argv' corruption on non-ASCII CJK literals."
 import { evaluateTechnicalRuleOnBars } from %S;
 import { extractMentionedEntities } from %S;
 import { runBacktestOnBars } from %S;
-import { getDbStats, putCachedBars, getCachedBars, pruneBarsCache } from %S;
+import { getDbStats, putCachedBars, getCachedBars, putCachedTicks, pruneBarsCache } from %S;
 const dir = %S;
 const rb = rebuildHoldingsFromTxns([
   { symbol: 'sh601899', name: '紫金矿业', action: 'buy', qty: 1000, price: 15.0, fee: 5 },
@@ -1800,6 +1800,7 @@ const bars = Array.from({length: 80}, (_, i) => {
   return { day: '2026-' + String(1 + Math.floor(i/28)).padStart(2,'0') + '-' + String(1 + (i%%28)).padStart(2,'0'), open: c-0.1, high: c+0.4, low: c-0.4, close: c, volume: i===79 ? 6000 : 1000 };
 });
 putCachedBars(dir, 'sh601899', '1D', 'qfq', { mode: 'candle', prev_close: 16, exhausted: false, bars });
+putCachedTicks(dir, 'sh601899', '2026-01-02', 15.0, [{ time: '15:00:00', price: 15.2, vol: 20, dir: 'B' }]);
 const cached = getCachedBars(dir, 'sh601899', '1D', 'qfq', 86400000);
 const bt = runBacktestOnBars(bars, { strategy: 'ma_cross' });
 const ents = extractMentionedEntities('工信部支持中芯国际与600519扩张，英伟达同步走强');
@@ -1809,6 +1810,7 @@ const fees = estimateOrderFees('sh601899', true, 100000);
 const starRule = marketTradeRules('sh688981');
 const stats = getDbStats(dir);
 const pruned = pruneBarsCache(dir, 0);
+const afterPrune = getCachedBars(dir, 'sh601899', '1D', 'qfq', 86400000);
 process.stdout.write(JSON.stringify({
   qty: rb.holdings[0].qty,
   realized: Math.round(rb.realizedBySym.get('sh601899') * 100) / 100,
@@ -1818,6 +1820,7 @@ process.stdout.write(JSON.stringify({
   skip2: i2.skipped,
   expRows: exp.rows_count,
   cachedLen: cached?.bars?.length || 0,
+  afterPruneLen: afterPrune?.bars?.length || 0,
   btMarkers: bt.markers.length,
   entsLen: ents.length,
   alertHit: Boolean(alertHit),
@@ -1841,6 +1844,7 @@ process.stdout.write(JSON.stringify({
           (should (= (plist-get out :skip2) 2))
           (should (= (plist-get out :expRows) 2))
           (should (= (plist-get out :cachedLen) 80))
+          (should (= (plist-get out :afterPruneLen) 80))
           (should (>= (plist-get out :btMarkers) 2))
           (should (>= (plist-get out :entsLen) 3))
           (should (plist-get out :alertHit))
@@ -6097,6 +6101,188 @@ in (anchor off-screen left), zooming out (anchor mid-screen), and panning."
       (egaf-market-api-reset-all-preferences)
       (when (egaf-live-p app) (ignore-errors (egaf-unmount app)))
       (when (buffer-live-p buf) (kill-buffer buf))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
+(ert-deftest egaf-market-test-38-relational-v13-holiday-intraday-and-dl-freshness ()
+  "Verify relational SQLite v13 views (`v_security_overview' / `v_board_overview'),
+statutory CN holiday date resolution (`2027-01-01/02 -> 2026-12-31'), unified `1m'
+to `1d'/`5d'/historical intraday projection, inline `历史分时' ribbon controls,
+limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市以来全量'
+(`all') download freshness."
+  (let* ((tmp-dir (make-temp-file "egaf-mkt-v13-" t))
+         (egaf-market-state-directory tmp-dir)
+         (egaf-market-sync-directory tmp-dir)
+         (egfx-default-backend 'mock)
+         (egaf-motion-enabled nil)
+         (node-info (egaf-market-api-node-info t))
+         (node-bin (plist-get node-info :path))
+         (storage-url
+          (egaf-market-test--file-url
+           (expand-file-name "scripts/lib/storage.mjs"
+                             (file-name-directory (locate-library "egaf-market"))))))
+    (unwind-protect
+        (progn
+          ;; 1. Statutory CN holiday trade-date resolution in Elisp (`2027-01-01' & `2027-01-02' -> `2026-12-31')
+          (should (egaf-market-api--cn-holiday-ymd-p "2027-01-01"))
+          (should (egaf-market-api--cn-holiday-ymd-p "2027-01-02"))
+          (should-not (egaf-market-api--cn-holiday-ymd-p "2026-12-31"))
+          (let ((ny-jan1 (encode-time 0 30 10 1 1 2027 (* 8 3600)))
+                (ny-jan2 (encode-time 0 25 9 2 1 2027 (* 8 3600))))
+            (should (equal (egaf-market-api--latest-cn-trade-date ny-jan1) "2026-12-31"))
+            (should (equal (egaf-market-api--latest-cn-trade-date ny-jan2) "2026-12-31"))
+            (should (= (egaf-market-api--count-weekdays-between "2026-12-31" "2027-01-03") 0)))
+
+          ;; 2. Main-Board post-15:00 odd-lot closing noise sanitization vs STAR/ChiNext fixed-price neutral `'N'
+          (let ((mb-ticks '((:time "15:29:30" :price 16.10 :vol 1 :dir "S")
+                            (:time "15:05:45" :price 16.10 :vol 3 :dir "S")
+                            (:time "15:00:00" :price 16.10 :vol 4820 :dir "B")
+                            (:time "14:56:57" :price 16.10 :vol 350 :dir "B")))
+                (kc-ticks '((:time "15:20:00" :price 88.50 :vol 10 :dir "S")
+                            (:time "15:00:00" :price 88.50 :vol 900 :dir "B"))))
+            (let ((clean-mb (egaf-market-api--sanitize-cn-ticks "sz000158" mb-ticks t))
+                  (clean-kc (egaf-market-api--sanitize-cn-ticks "sh688041" kc-ticks t)))
+              (should (= (length clean-mb) 2))
+              (should (equal (plist-get (car clean-mb) :time) "15:00:00"))
+              (should (= (length clean-kc) 2))
+              (should (equal (plist-get (car clean-kc) :dir) "N"))))
+
+          ;; 3. Node `storage.mjs' relational v13 schema, views, Pinyin, and unified `1m' projection
+          (when (and (plist-get node-info :ok) (stringp node-bin))
+            (let* ((db-mod (egaf-db-node-module))
+                   (process-environment
+                    (if (and (stringp db-mod) (file-exists-p db-mod))
+                        (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                      process-environment))
+                   (script
+                    (format
+                     "import * as st from %S;
+                      const dir = %S;
+                      st.upsertSecurityMaster(dir, [{
+                        symbol: 'sz000158', code: '000158', name: '常山北明',
+                        market: 'CN', asset_type: 'equity', industry_name: 'IT服务Ⅱ', industry_code: 'BK0737'
+                      }]);
+                      st.upsertSecurityQuotes(dir, [{
+                        symbol: 'sz000158', trade_date: '2026-12-31',
+                        last: 16.10, prev_close: 14.64, open: 14.75, high: 16.10, low: 14.71,
+                        change_amt: 1.46, change_pct: 9.97, volume: 2081234, amount: 3278000000,
+                        turnover_pct: 12.84, main_inflow: 1901000000
+                      }]);
+                      st.upsertSecurityFundamentals(dir, 'sz000158', {
+                        report_date: '2026-09-30',
+                        pe_ttm: -45.2, pb: 4.38, total_cap: 25738000000, float_cap: 25510000000
+                      });
+                      st.upsertOhlcvBars(dir, 'sz000158', '1D', 'qfq', [
+                        { day: '2026-12-29', open: 14.10, high: 14.50, low: 14.00, close: 14.30, volume: 900000, amount: 1280000000 },
+                        { day: '2026-12-30', open: 14.32, high: 14.80, low: 14.20, close: 14.64, volume: 1100000, amount: 1590000000 },
+                        { day: '2026-12-31', open: 14.75, high: 16.10, low: 14.71, close: 16.10, volume: 2081234, amount: 3278000000 },
+                      ], { mode: 'candle', exhausted: true });
+                      st.upsertOhlcvBars(dir, 'sz000158', '1m', 'none', [
+                        { day: '12-30 09:31', full_time: '2026-12-30 09:31', open: 14.32, high: 14.45, low: 14.30, close: 14.40, volume: 12000, amount: 17280000 },
+                        { day: '12-30 15:00', full_time: '2026-12-30 15:00', open: 14.60, high: 14.65, low: 14.58, close: 14.64, volume: 25000, amount: 36600000 },
+                        { day: '12-31 09:31', full_time: '2026-12-31 09:31', open: 14.75, high: 15.10, low: 14.75, close: 15.05, volume: 42000, amount: 63000000 },
+                        { day: '12-31 15:00', full_time: '2026-12-31 15:00', open: 16.10, high: 16.10, low: 16.10, close: 16.10, volume: 18000, amount: 28980000 },
+                      ], { mode: 'candle', exhausted: false });
+                      const ov = st.querySecurityOverview(dir, ['sz000158'])[0];
+                      const pyHits = st.searchSecuritiesLocal(dir, 'csbm', 5);
+                      const klLatest = st.queryOhlcvBars(dir, 'sz000158', '1d', 'qfq');
+                      const klHist = st.queryOhlcvBars(dir, 'sz000158', '1d', 'qfq', { limit: 360, tradeDate: '2026-12-30' });
+                      const holTd = st.latestCnTradeDateYmd(Date.parse('2027-01-02T09:30:00+08:00'));
+                      st.closeAllDbs();
+                      console.log(JSON.stringify({
+                        pinyin: ov?.pinyin,
+                        pyHitSym: pyHits[0]?.symbol,
+                        latestPrev: klLatest?.prev_close,
+                        latestBars: klLatest?.bars?.length,
+                        histPrev: klHist?.prev_close,
+                        histClose: klHist?.bars?.[klHist.bars.length - 1]?.close,
+                        holTd,
+                      }));"
+                     storage-url tmp-dir))
+                   (res (egaf-market-test--run-node-mjs node-bin script t)))
+              (should (equal (plist-get res :pinyin) "csbm"))
+              (should (equal (plist-get res :pyHitSym) "sz000158"))
+              (should (< (abs (- (plist-get res :latestPrev) 14.64)) 1e-4))
+              (should (= (plist-get res :latestBars) 2))
+              (should (< (abs (- (plist-get res :histPrev) 14.30)) 1e-4))
+              (should (< (abs (- (plist-get res :histClose) 14.64)) 1e-4))
+              (should (equal (plist-get res :holTd) "2026-12-31"))))
+
+          ;; 4. Real pointer-click test of inline Historical Intraday controls, Limit-Up F5 status,
+          ;;    and `all` (上市以来全量) Data Download freshness status!
+          (let ((st (egaf-style-resolve 'dark 'modern)))
+            (let ((quad-all (egaf-market-ui--dl-cat-status
+                             "daily"
+                             '(:symbols 5451 :rows 6644874 :coverage_to "2026-12-31"
+                               :all_ready t :span_all_ready t :up_to_date t)
+                             "all_cn" "all" "2026-12-31" st)))
+              (should (eq (nth 3 quad-all) t))))
+          (let ((orig-canvas (symbol-function 'egfx-canvas))
+                (cap-down nil) (cap-up nil) (cap-click nil)
+                (buf nil) (app nil))
+            (cl-letf (((symbol-function 'egfx-canvas)
+                       (lambda (&rest args)
+                         (unless cap-down
+                           (setq cap-down (plist-get args :on-pointer-down)
+                                 cap-up (plist-get args :on-pointer-up)
+                                 cap-click (plist-get args :on-click)))
+                         (apply orig-canvas args))))
+              (unwind-protect
+                  (cl-flet ((click-id (id)
+                              (let ((r (egaf-layout-rect app id)))
+                                (should r)
+                                (let ((cx (+ (nth 0 r) (* 0.5 (nth 2 r))))
+                                      (cy (+ (nth 1 r) (* 0.5 (nth 3 r)))))
+                                  (funcall cap-down (list :type 'pointer-down :button 'left :x cx :y cy))
+                                  (funcall cap-up   (list :type 'pointer-up   :button 'left :x cx :y cy :clicks 1))
+                                  (when (functionp cap-click)
+                                    (funcall cap-click (list :type 'click :button 'left :x cx :y cy :clicks 1)))))))
+                    (setq buf (egaf-market)
+                          app (egaf-buffer-app buf))
+                    (egfx-configure (egaf-canvas-of app) :width 1280 :height 800)
+                    (egaf-refresh app)
+                    ;; Switch to `分时' (`1d') -> inline historical intraday date bar appears!
+                    (click-id 'mkt-tf-1d)
+                    (egaf-refresh app)
+                    (should (equal (egaf-get app :period) "1d"))
+                    (should (egaf-layout-rect app 'mkt-intra-prev-day))
+                    (should (egaf-layout-rect app 'mkt-intra-date-menu))
+                    (should-not (egaf-layout-rect app 'mkt-intra-reset-day))
+                    ;; Click `[‹]' (`前一日') -> switches to previous trading day & reveals `[回最新]'!
+                    (click-id 'mkt-intra-prev-day)
+                    (egaf-refresh app)
+                    (should (stringp (egaf-get app :intraday-date)))
+                    (should (egaf-layout-rect app 'mkt-intra-reset-day))
+                    ;; Click `[回最新]' -> clears `:intraday-date' back to nil!
+                    (click-id 'mkt-intra-reset-day)
+                    (egaf-refresh app)
+                    (should (null (egaf-get app :intraday-date)))
+                    ;; Verify limit-up empty asks renders `"涨停封板 · 五档卖盘已清空"' in F5 vector!
+                    (let ((orig-vec (symbol-function 'egaf-vector))
+                          (book-render nil))
+                      (cl-letf (((symbol-function 'egaf-vector)
+                                 (lambda (&rest vargs)
+                                   (when (eq (plist-get vargs :id) 'mkt-f5-orderbook-vec)
+                                     (setq book-render (plist-get vargs :render)))
+                                   (apply orig-vec vargs))))
+                        (egaf-batch
+                          (egaf-set app :selected-symbol "sz000158")
+                          (egaf-set app :f5-dock-open t)
+                          (egaf-set app :f5-sub 'orderbook)
+                          (egaf-set app :live-quote '(:symbol "sz000158" :name "常山北明" :market "CN"
+                                                      :last 16.10 :prev_close 14.64 :change_pct 9.97))
+                          (egaf-set app :live-f5 '(:symbol "sz000158" :limit_up 16.10 :limit_down 13.18
+                                                   :asks nil :bids ((:level 1 :price 16.10 :vol 102714)))))
+                        (egaf-refresh app)
+                        (should (functionp book-render))
+                        (let ((vcmds (funcall book-render 264.0 195.0)))
+                          (should (cl-some (lambda (c)
+                                             (equal (plist-get (cdr c) :text)
+                                                    "涨停封板 · 五档卖盘已清空"))
+                                           vcmds))))))
+                (when (and app (egaf-live-p app)) (ignore-errors (egaf-unmount app)))
+                (when (buffer-live-p buf) (kill-buffer buf))))))
+      (egaf-market-api-reset-all-preferences)
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 

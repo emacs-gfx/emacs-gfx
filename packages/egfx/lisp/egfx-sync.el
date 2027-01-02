@@ -62,18 +62,32 @@
     (setq egfx--sync-batch-opened t)
     (egfx--native-sync-batch-begin)))
 
+(defun egfx--call-with-sync-inhibited (fn)
+  "Run zero-arg FN coalescing `egfx--sync' and `egfx-present-sync' in one batch."
+  (let* ((outermost (= egfx--sync-inhibit-depth 0))
+         (egfx--sync-inhibit-depth (1+ egfx--sync-inhibit-depth))
+         (egfx--sync-batch-active
+          (or egfx--sync-batch-active
+              (and (fboundp 'egfx--native-sync-batch-begin)
+                   (fboundp 'egfx--native-sync-batch-end))))
+         (egfx--sync-batch-opened (if outermost nil egfx--sync-batch-opened)))
+    (unwind-protect
+        (prog1
+            (funcall fn)
+          (when (and outermost egfx--sync-dirty)
+            (setq egfx--sync-dirty nil)
+            (let ((egfx--sync-inhibit-depth 0))
+              (egfx--sync))))
+      (when (and outermost egfx--sync-batch-opened)
+        (setq egfx--sync-batch-opened nil)
+        (egfx--native-sync-batch-end)))))
+
 (defmacro egfx-with-sync-inhibited (&rest body)
   "Execute BODY while coalescing all `egfx--sync' triggers into a single pass.
 Nested calls are supported.  If any sync trigger arrives while BODY runs,
 a single coalesced `egfx--sync' runs once the outermost form exits."
   (declare (indent 0) (debug t))
-  `(let ((egfx--sync-inhibit-depth (1+ egfx--sync-inhibit-depth)))
-     (unwind-protect
-         (progn ,@body)
-       (when (and (= egfx--sync-inhibit-depth 1) egfx--sync-dirty)
-         (setq egfx--sync-dirty nil)
-         (let ((egfx--sync-inhibit-depth 0))
-           (egfx--sync))))))
+  `(egfx--call-with-sync-inhibited (lambda () ,@body)))
 
 (defun egfx--clear-mirror-overlays (surface)
   "Delete any secondary-window mirror overlays belonging to SURFACE."
@@ -369,9 +383,12 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
 
 (defun egfx--sync-pass (target)
   "Execute one synchronization pass for TARGET (surface, buffer, window, or all)."
-  (let ((egfx--sync-batch-active (and (fboundp 'egfx--native-sync-batch-begin)
-                                      (fboundp 'egfx--native-sync-batch-end)))
-        (egfx--sync-batch-opened nil))
+  (let* ((own-batch (not egfx--sync-batch-active))
+         (egfx--sync-batch-active
+          (or egfx--sync-batch-active
+              (and (fboundp 'egfx--native-sync-batch-begin)
+                   (fboundp 'egfx--native-sync-batch-end))))
+         (egfx--sync-batch-opened (if own-batch nil egfx--sync-batch-opened)))
     (unwind-protect
         (cond
          ((egfx-surface-p target)
@@ -401,7 +418,8 @@ a single coalesced `egfx--sync' runs once the outermost form exits."
           (dolist (s (copy-sequence egfx--surfaces))
             (when (egfx-surface-anchor s)
               (ignore-errors (egfx--sync-one s))))))
-      (when egfx--sync-batch-opened
+      (when (and own-batch egfx--sync-batch-opened)
+        (setq egfx--sync-batch-opened nil)
         (egfx--native-sync-batch-end)))))
 
 (defun egfx--sync (&optional target)

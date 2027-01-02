@@ -482,12 +482,14 @@
                         (cdr (egaf-market-api--read-local-dataset
                               (format "brief:%s" init-sym) 120.0)))))
          (init-scr (unless mock-p
-                     (cdr (egaf-market-api--read-local-dataset "scr3:cn_inflow:::all:all:all:all"))))
+                     (or (cdr (egaf-market-api--read-local-screener "cn_inflow"))
+                         (cdr (egaf-market-api--read-local-dataset "scr3:cn_inflow:::all:all:all:all")))))
          (init-rev (unless mock-p
                      (when-let* ((rd (cdr (egaf-market-api--read-local-dataset "review:telegraph"))))
                        (plist-put (copy-sequence rd) :kind "telegraph"))))
          (init-boards (unless (or mock-p (plist-get init-dash :sectors))
-                        (cdr (egaf-market-api--read-local-dataset "boards:industry"))))
+                        (or (cdr (egaf-market-api--read-local-boards-view "industry"))
+                            (cdr (egaf-market-api--read-local-dataset "boards:industry")))))
          (snap-kl (plist-get init-dash :kline))
          (seed-q (or (and (equal (plist-get snap-kl :symbol) init-sym)
                           (numberp (plist-get (plist-get snap-kl :quote) :last))
@@ -497,8 +499,7 @@
                      (cl-find init-sym init-bms
                               :test #'equal :key (lambda (r) (plist-get r :symbol)))))
          (raw-init-f5-pair (unless mock-p
-                             (egaf-market-api--read-local-dataset
-                              (format "f5:%s" init-sym) 'latest-cn-settled)))
+                             (egaf-market-api--read-local-orderbook init-sym)))
          (raw-init-f5 (or (plist-get snap-kl :f5) (cdr raw-init-f5-pair)))
          (init-f5 (if mock-p
                       raw-init-f5
@@ -553,9 +554,16 @@
            :data-sync-status nil
            :data-sync-running nil
            :data-sync-progress nil
-           :data-sync-scope "watchlist"
-           :data-sync-datasets '("daily" "min5_60" "f9_finance")
-           :data-sync-span "incremental"
+           :data-sync-scope (let ((s (plist-get snap :data_sync_scope)))
+                              (if (member s '("watchlist" "core_indices" "all_cn"))
+                                  s
+                                "watchlist"))
+           :data-sync-datasets (or (plist-get snap :data_sync_datasets)
+                                   '("daily" "min5_60" "f9_finance"))
+           :data-sync-span (let ((sp (plist-get snap :data_sync_span)))
+                             (if (member sp '("incremental" "1y" "3y" "all"))
+                                 sp
+                               "incremental"))
            :data-sync-force nil
            :data-sync-last-result nil
            :data-sync-reminded-date nil
@@ -585,7 +593,7 @@
            :browse-queue nil
            :alerts (plist-get init-dash :alerts)
            :alert-history nil
-           :db-stats nil
+           :db-stats (unless mock-p (egaf-market-api--read-local-db-stats))
            :boards-sub 'industry
            :board-kind "industry"
            :review-sub 'telegraph
@@ -603,6 +611,8 @@
            :loading (and (not mock-p) (null snap) (null init-kl))
            :query ""
            :period init-per
+           :intraday-date nil
+           :intraday-dates nil
            :last-candle-period (if (member init-per '("1d" "5d")) "1D" init-per)
            :show-cyq nil
            :sync-cursor-day nil
@@ -1219,6 +1229,10 @@ Optional SCOPE may be `\"stock\"', `\"pk\"', `\"review\"', or `\"portfolio\"'."
                    (egaf-set a :ruler-a nil)
                    (egaf-set a :ruler-b nil))
                  t)
+                ((and (eq (egaf-untracked (egaf-get a :tab)) 'terminal)
+                      (equal (egaf-untracked (egaf-get a :period)) "1d")
+                      (egaf-untracked (egaf-get a :intraday-date)))
+                 (egaf-market-api-set-intraday-date a nil) t)
                 ((egaf-untracked (egaf-get a :watch-maximized))
                  (egaf-set a :watch-maximized nil) t)
                 ((egaf-untracked (egaf-get a :f5-drawer-open))

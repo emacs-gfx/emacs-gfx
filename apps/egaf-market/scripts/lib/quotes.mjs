@@ -5,8 +5,10 @@ import {
 } from './http.mjs';
 import {
   getCachedTicks, putCachedTicks, getCachedDataset, putCachedDataset,
-  isCnPostCloseSettled, latestCnTradeDateYmd, isLatestCnSessionSettled,
-  queryOhlcvBars,
+  cnSessionInfo, isCnPostCloseSettled, latestCnTradeDateYmd, isLatestCnSessionSettled,
+  resolveSettledTradeDate, queryOhlcvBars,
+  upsertSecurityQuotes, upsertIntradayOrderbook, getIntradayOrderbook,
+  querySecurityOverview, searchSecuritiesLocal,
 } from './storage.mjs';
 import { liveStream } from './live-state.mjs';
 import {
@@ -20,21 +22,100 @@ import {
 } from './units.mjs';
 import { loadWatchlist } from './state-files.mjs';
 
+function sanitizeCnTapeTicks(sym, rawTicks, { compactSidebar = false } = {}) {
+  if (!Array.isArray(rawTicks) || !rawTicks.length) return [];
+  const lo = String(sym || '').toLowerCase();
+  if (!/^(sh|sz|bj)\d{6}$/.test(lo) || /^(sh000|sz399|bj899)/.test(lo)) return rawTicks;
+  const hasAfterHours = /^(sh68[89]|sz30)/.test(lo);
+  const regular = [];
+  const afterHours = [];
+  for (const tk of rawTicks) {
+    const tm = String(tk?.time || '').trim();
+    if (!tm) continue;
+    if (tm > '15:00:59') {
+      if (!hasAfterHours || tm < '15:05:00') continue;
+      // Post-close fixed-price trades (`盘后定价交易`) match passively at the closing price;
+      // never label them as active sell `'S'` (`↓` green arrow).
+      afterHours.push({ ...tk, dir: 'N', session: 'after' });
+    } else {
+      regular.push(tk);
+    }
+  }
+  if (!compactSidebar) {
+    return regular.length ? [...regular, ...afterHours] : afterHours;
+  }
+  // rawTicks in F5 sidebar is reverse-chronological (`newest first` or sliced).
+  // Preserve regular `14:55..15:00` closing auction & continuous tape so 1-lot
+  // post-close prints never push the entire regular session off-screen!
+  if (!regular.length) return afterHours.slice(0, 20);
+  if (!afterHours.length) return regular;
+  const firstIsNewest = String(rawTicks[0]?.time || '') >= String(rawTicks[rawTicks.length - 1]?.time || '');
+  return firstIsNewest
+    ? [...afterHours.slice(0, 2), ...regular]
+    : [...regular, ...afterHours.slice(-2)];
+}
+
 async function searchWithLiveQuotes(stateDir, query) {
   const q = String(query || '').trim();
-  const watchSet = new Set(loadWatchlist(stateDir));
+  const effStateDir = stateDir || getDefaultStateDir();
+  const watchList = loadWatchlist(effStateDir);
+  const watchSet = new Set(watchList);
+
+  // Layer 0: Direct SQLite `v_security_overview` relational search (`< 0.8 ms` across 5,450+ stocks,
+  // matching code, symbol, Chinese name, and Pinyin initials!).
+  const localRows = q
+    ? searchSecuritiesLocal(effStateDir, q, 14)
+    : querySecurityOverview(effStateDir, watchList.slice(0, 12));
+  const settledNow = cnSessionInfo().isPostClose;
+  const isPureAsciiTicker = /^[A-Za-z.^=-]{2,10}$/.test(q) && localRows.length < 3;
+  if (
+    localRows.length > 0 &&
+    !isPureAsciiTicker &&
+    ((!q && settledNow && localRows.length >= Math.min(6, watchList.length)) ||
+      (q && settledNow && localRows.length >= 4 && localRows.every((r) => r.last != null)))
+  ) {
+    return localRows.slice(0, 14).map((r) => ({
+      symbol: r.symbol,
+      name: getCanonicalName(r.symbol) || r.name || r.symbol,
+      market: r.market || marketTagOf(r.symbol),
+      type_label: inferDirectTypeLabel(r.symbol),
+      decimals: r.decimals ?? (isCnFundSym(r.symbol) ? 3 : null),
+      last: r.last ?? null,
+      change: r.change_amt ?? r.change ?? null,
+      change_pct: r.change_pct ?? null,
+      industry: r.industry_name || '',
+      in_watchlist: watchSet.has(r.symbol),
+    }));
+  }
+
   let candidates;
   if (!q) {
     const seeds = [...watchSet].slice(0, 12);
     candidates = seeds.map((s) => ({ symbol: s, name: getCanonicalName(s) || s, market: marketTagOf(s), type_label: inferDirectTypeLabel(s) }));
   } else {
-    candidates = (await searchSymbols(q)).slice(0, 12);
+    const netCands = await searchSymbols(q).catch(() => []);
+    const mergedMap = new Map();
+    for (const r of localRows) {
+      mergedMap.set(r.symbol, {
+        symbol: r.symbol,
+        name: r.name || r.symbol,
+        market: r.market || marketTagOf(r.symbol),
+        type_label: inferDirectTypeLabel(r.symbol),
+        local_row: r,
+      });
+    }
+    for (const c of netCands) {
+      if (c?.symbol && !mergedMap.has(c.symbol)) {
+        mergedMap.set(c.symbol, c);
+      }
+    }
+    candidates = [...mergedMap.values()].slice(0, 14);
   }
   const syms = candidates.map((c) => c.symbol);
   const qmap = syms.length ? await fetchQuotesMap(syms) : {};
   return candidates
     .map((c) => {
-      const live = qmap[c.symbol];
+      const live = qmap[c.symbol] || c.local_row;
       const canon = getCanonicalName(c.symbol);
       const bestName =
         canon ||
@@ -50,7 +131,7 @@ async function searchWithLiveQuotes(stateDir, query) {
         type_label: c.type_label || inferDirectTypeLabel(c.symbol),
         decimals: live?.decimals ?? (isCnFundSym(c.symbol) ? 3 : null),
         last: live?.last ?? null,
-        change: live?.change ?? null,
+        change: live?.change ?? live?.change_amt ?? null,
         change_pct: live?.change_pct ?? null,
         in_watchlist: watchSet.has(c.symbol),
       };
@@ -899,13 +980,64 @@ async function fetchQuotesMap(rawSymbols, { force = false } = {}) {
       );
     })(),
   ]);
+  const missingForSql = [];
   for (const sym of normList) {
     if (!out[sym]) {
       const stale = lastGoodGet(`q:${sym}`);
       if (stale) out[sym] = stale;
+      else missingForSql.push(sym);
+    }
+  }
+  if (missingForSql.length) {
+    const localOv = querySecurityOverview(getDefaultStateDir(), missingForSql);
+    for (const r of localOv) {
+      if (r?.symbol && r.last > 0) {
+        out[r.symbol] = {
+          symbol: r.symbol,
+          name: r.name || r.symbol,
+          market: r.market || marketTagOf(r.symbol),
+          decimals: r.decimals,
+          last: r.last,
+          prev_close: r.prev_close,
+          open: r.open,
+          high: r.high,
+          low: r.low,
+          change: r.change_amt ?? r.change ?? 0,
+          change_pct: r.change_pct ?? 0,
+          volume: r.volume ?? 0,
+          amount: r.amount ?? 0,
+          avg_price: r.avg_price,
+          turnover_pct: r.turnover_pct,
+          amplitude_pct: r.amplitude_pct,
+          vol_ratio: r.vol_ratio,
+          pe_ttm: r.pe_ttm,
+          pe_dyn: r.pe_dyn ?? r.pe_ttm,
+          pb: r.pb,
+          roe: r.roe,
+          total_cap: r.total_cap,
+          float_cap: r.float_cap,
+          mcap_yi: r.mcap_yi,
+          industry: r.industry_name || '',
+          chg_3d: r.chg_3d,
+          chg_5d: r.chg_5d,
+          chg_10d: r.chg_10d,
+          chg_20d: r.chg_20d,
+          chg_60d: r.chg_60d,
+          chg_ytd: r.chg_ytd,
+          trade_date: r.trade_date || '',
+          time: r.quote_time || '',
+        };
+      }
     }
   }
   await enrichBatchQuoteMetrics(out, normList);
+  const fetchedFresh =
+    needEmBoard.length > 0 || needSina.length > 0 || needHk.length > 0 || needUs.length > 0;
+  if (fetchedFresh) {
+    try {
+      upsertSecurityQuotes(getDefaultStateDir(), out);
+    } catch { /* non-fatal write-through */ }
+  }
   return out;
 }
 
@@ -1299,6 +1431,27 @@ async function fetchF5Snapshot(sym, baseQuote = null, stateDir = getDefaultState
 }
 
 async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
+  const effStateDir = stateDir || getDefaultStateDir();
+  const isCnSym = /^(sh|sz|bj)\d{6}$/i.test(sym);
+  const expectedTd = resolveSettledTradeDate(effStateDir, sym);
+  if (isCnSym && cnSessionInfo().isPostClose) {
+    const localOb = getIntradayOrderbook(effStateDir, sym, expectedTd);
+    if (
+      localOb &&
+      localOb.trade_date === expectedTd &&
+      (localOb.asks?.length > 0 || localOb.bids?.length > 0) &&
+      (!localOb.ticks?.length ||
+        localOb.ticks.some((t) => String(t?.time || '') <= '15:00:59'))
+    ) {
+      const hydrated = {
+        ...localOb,
+        ticks: sanitizeCnTapeTicks(sym, localOb.ticks || [], { compactSidebar: true }),
+        _full_f5: true,
+        from_local_db: true,
+      };
+      return cacheSet(ckey, hydrated);
+    }
+  }
   const asks = [];
   const bids = [];
   const out = {
@@ -1659,8 +1812,8 @@ async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
         )?.data;
         if (Array.isArray(d?.details)) {
           const usTzP = isUsSessionSym(sym);
-          out.ticks = d.details
-            .slice(-140)
+          const mapped = d.details
+            .slice(-220)
             .reverse()
             .map((s) => {
               const p = String(s).split(',');
@@ -1673,6 +1826,7 @@ async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
                 dir: bs === 2 ? 'B' : bs === 1 ? 'S' : 'N',
               };
             });
+          out.ticks = sanitizeCnTapeTicks(sym, mapped, { compactSidebar: true }).slice(0, 60);
         }
       } catch { /* optional */ }
       if (!out.ticks.length && tCode && /^(sh|sz|bj)\d{6}$/.test(sym)) {
@@ -1685,7 +1839,7 @@ async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
           );
           const arr = mx?.data?.data;
           if (Array.isArray(arr) && arr.length) {
-            out.ticks = arr.map((row) => {
+            const mapped = arr.map((row) => {
               const p = String(row).split('/');
               return {
                 time: p[1] || '',
@@ -1694,6 +1848,7 @@ async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
                 dir: p[6] === 'B' || p[6] === 'S' ? p[6] : 'N',
               };
             });
+            out.ticks = sanitizeCnTapeTicks(sym, mapped, { compactSidebar: true }).slice(0, 60);
           }
         } catch { /* optional */ }
       }
@@ -1761,13 +1916,11 @@ async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
   if (!out.industry_code && out.industry) {
     out.industry_code = industryBoardCodeMap.get(out.industry) || '';
   }
-  const expectedTd = latestCnTradeDateYmd();
   const outTd = normalizeTradeDateYmd(out.trade_date || baseQuote?.trade_date) || expectedTd;
   out.trade_date = outTd;
-  const prevEntry = getCachedDataset(stateDir, ckey);
-  const prevF5 = lastGoodGet(ckey) || prevEntry?.payload || null;
-  const prevTd =
-    normalizeTradeDateYmd(prevF5?.trade_date || prevEntry?.trade_date) || '';
+  const prevF5 =
+    lastGoodGet(ckey) || getIntradayOrderbook(effStateDir, sym, outTd) || null;
+  const prevTd = normalizeTradeDateYmd(prevF5?.trade_date) || '';
   const sameTradeDayP = Boolean(prevTd && prevTd === outTd);
   if (prevF5) {
     // Tier-1 single-day views (`五档` asks/bids, `逐笔` ticks & today's capital flow)
@@ -1830,7 +1983,7 @@ async function _fetchF5SnapshotInner(sym, baseQuote, stateDir, ckey) {
     out.chg_5d !== null ||
     out.main_inflow !== null
   ) {
-    putCachedDataset(stateDir, ckey, out, { scope: 'f5', tradeDate: outTd });
+    upsertIntradayOrderbook(effStateDir, sym, outTd, out);
   }
   return cacheSet(ckey, out);
 }
@@ -2008,7 +2161,7 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
   const ckey = `f1_full:${sym}`;
   const dsKey = `f1:${sym}`;
   const isCnSym = /^(sh|sz|bj)\d{6}$/.test(sym);
-  const expectedCnTd = isCnSym ? latestCnTradeDateYmd() : '';
+  const expectedCnTd = isCnSym ? resolveSettledTradeDate(effStateDir, sym) : '';
   const ticksCoverCnClose = (arr) => {
     if (!Array.isArray(arr) || !arr.length) return false;
     const t0 = String(arr[0]?.time || '');
@@ -2019,15 +2172,18 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
     const hit = cacheGet(ckey, 2600);
     if (hit) return hit;
     const dsHit = getCachedDataset(effStateDir, dsKey);
+    const dsSanitized = isCnSym && dsHit?.payload?.ticks?.length
+      ? sanitizeCnTapeTicks(sym, dsHit.payload.ticks, { compactSidebar: false })
+      : dsHit?.payload?.ticks;
     if (
-      dsHit?.payload?.ticks?.length >= 10 &&
+      dsSanitized?.length >= 10 &&
       (!isCnSym || !dsHit.trade_date || dsHit.trade_date === expectedCnTd) &&
       (Date.now() - dsHit.updated_at < 3500 ||
         (isCnSym &&
           isLatestCnSessionSettled(dsHit.trade_date, dsHit.updated_at) &&
-          ticksCoverCnClose(dsHit.payload.ticks)))
+          ticksCoverCnClose(dsSanitized)))
     ) {
-      return cacheSet(ckey, dsHit.payload);
+      return cacheSet(ckey, { ...dsHit.payload, ticks: dsSanitized });
     }
   }
 
@@ -2035,7 +2191,12 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
   const cachedTicksRow =
     rawCachedTicksRow &&
     (!isCnSym || !rawCachedTicksRow.trade_date || rawCachedTicksRow.trade_date === expectedCnTd)
-      ? rawCachedTicksRow
+      ? {
+          ...rawCachedTicksRow,
+          ticks: isCnSym
+            ? sanitizeCnTapeTicks(sym, rawCachedTicksRow.ticks || [], { compactSidebar: false })
+            : rawCachedTicksRow.ticks,
+        }
       : null;
   const settledTicksHit =
     !force &&
@@ -2131,6 +2292,10 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
     } catch { /* fall back to SQLite */ }
   }
 
+  if (isCnSym && ticks.length) {
+    ticks = sanitizeCnTapeTicks(sym, ticks, { compactSidebar: false });
+  }
+
   // 3. Persist to SQLite `ticks_cache`, or load same-session cached tape / live F5 fallback
   if (ticks.length && !settledTicksHit) {
     putCachedTicks(effStateDir, sym, tradeDate, prevClose, ticks);
@@ -2142,12 +2307,18 @@ async function fetchFullDayTicks(stateDir, rawSymbol, { force = false } = {}) {
         ? rawDbHit
         : null;
     if (sameSessionDbHit?.ticks?.length) {
-      ticks = sameSessionDbHit.ticks;
-      tradeDate = sameSessionDbHit.trade_date || tradeDate;
-    } else {
+      const cleanedDbTicks = isCnSym
+        ? sanitizeCnTapeTicks(sym, sameSessionDbHit.ticks, { compactSidebar: false })
+        : sameSessionDbHit.ticks;
+      if (cleanedDbTicks.length) {
+        ticks = cleanedDbTicks;
+        tradeDate = sameSessionDbHit.trade_date || tradeDate;
+      }
+    }
+    if (!ticks.length) {
       const f5 = await fetchF5Snapshot(sym, q, effStateDir).catch(() => null);
       if (Array.isArray(f5?.ticks) && f5.ticks.length) {
-        ticks = f5.ticks.slice().reverse().map((t) => ({
+        ticks = sanitizeCnTapeTicks(sym, f5.ticks, { compactSidebar: false }).slice().reverse().map((t) => ({
           ...t,
           amount: roundN(toNum(t.price, 0) * toNum(t.vol, 0) * (isLots ? lotMult : 1), 0),
           count: 0,

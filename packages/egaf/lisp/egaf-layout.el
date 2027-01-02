@@ -2732,6 +2732,70 @@ Returns a pure `egaf-lbox' tree with resolved screen coords and hoisted portals.
         (aset egaf--bench-sink 2
               (+ (aref egaf--bench-sink 2) (* 1000.0 (- (float-time) t0))))))))
 
+(cl-defun egaf-layout-overlay-tree (base-lbox ov-concrete width height &key scroll-offsets)
+  "Overlay laid-out OV-CONCRETE onto cached BASE-LBOX in O(|OV-CONCRETE|).
+Preserves `eq' identity of every child in BASE-LBOX so `egaf-scene' skips
+unchanged background subtrees in O(1), while resolving `:anchor' portals
+against BASE-LBOX."
+  (if (or (null base-lbox) (null ov-concrete))
+      base-lbox
+    (let ((t0 (and egaf--bench-sink (float-time))))
+      (prog1
+          (if (functionp egaf-layout-engine)
+              (let ((ov-lb (funcall egaf-layout-engine ov-concrete width height
+                                    (list :scroll-offsets scroll-offsets))))
+                (egaf--lbox-make
+                 :node (egaf-lbox-node base-lbox)
+                 :key (egaf-lbox-key base-lbox)
+                 :id (egaf-lbox-id base-lbox)
+                 :x (egaf-lbox-x base-lbox) :y (egaf-lbox-y base-lbox)
+                 :w (egaf-lbox-w base-lbox) :h (egaf-lbox-h base-lbox)
+                 :abs-x (egaf-lbox-abs-x base-lbox) :abs-y (egaf-lbox-abs-y base-lbox)
+                 :content-w (egaf-lbox-content-w base-lbox)
+                 :content-h (egaf-lbox-content-h base-lbox)
+                 :cols (egaf-lbox-cols base-lbox)
+                 :clip-rect (egaf-lbox-clip-rect base-lbox)
+                 :auto-clip (egaf-lbox-auto-clip base-lbox)
+                 :children (append (egaf-lbox-children base-lbox)
+                                   (and ov-lb (egaf-lbox-children ov-lb)))))
+            (let* ((vw (max 1.0 (float width)))
+                   (vh (max 1.0 (float height)))
+                   (portals-cell (list nil))
+                   (claimed (unless egaf--layout-isolated-p
+                              (make-hash-table :test #'eq :size 32)))
+                   (ctx (list :vw vw :vh vh
+                              :scroll-offsets scroll-offsets
+                              :portals-cell portals-cell
+                              :claimed claimed))
+                   (ov-lb (egaf--layout-node ov-concrete vw vh "egaf-ov" ctx))
+                   (vp-clip (list 0.0 0.0 vw vh)))
+              (setf (egaf-lbox-w ov-lb) vw
+                    (egaf-lbox-h ov-lb) vh)
+              (egaf--resolve-screen-coords ov-lb 0.0 0.0 vp-clip)
+              (let* ((flow-ovs (egaf-lbox-children ov-lb))
+                     (portal-ovs (when (car portals-cell)
+                                   (egaf--layout-portals
+                                    base-lbox (car portals-cell) vw vh ctx)))
+                     (extra (nconc (copy-sequence flow-ovs) portal-ovs)))
+                (if (null extra)
+                    base-lbox
+                  (egaf--lbox-make
+                   :node (egaf-lbox-node base-lbox)
+                   :key (egaf-lbox-key base-lbox)
+                   :id (egaf-lbox-id base-lbox)
+                   :x (egaf-lbox-x base-lbox) :y (egaf-lbox-y base-lbox)
+                   :w vw :h vh
+                   :abs-x (egaf-lbox-abs-x base-lbox) :abs-y (egaf-lbox-abs-y base-lbox)
+                   :content-w (egaf-lbox-content-w base-lbox)
+                   :content-h (egaf-lbox-content-h base-lbox)
+                   :cols (egaf-lbox-cols base-lbox)
+                   :clip-rect (egaf-lbox-clip-rect base-lbox)
+                   :auto-clip (egaf-lbox-auto-clip base-lbox)
+                   :children (append (egaf-lbox-children base-lbox) extra))))))
+        (when t0
+          (aset egaf--bench-sink 2
+                (+ (aref egaf--bench-sink 2) (* 1000.0 (- (float-time) t0)))))))))
+
 (defun egaf--lbox-visible-in-clip-p (lb)
   "Return non-nil when LB vertically intersects its resolved `clip-rect'."
   (let ((cr (egaf-lbox-clip-rect lb)))

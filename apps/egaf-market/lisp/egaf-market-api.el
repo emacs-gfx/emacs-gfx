@@ -949,6 +949,9 @@ a strictly local cache directory while routing portable JSON/Org files there."
                            :saved_at (round (* 1000.0 (float-time)))
                            :selected_symbol (egaf-untracked (egaf-get app :selected-symbol))
                            :period (egaf-untracked (egaf-get app :period))
+                           :data_sync_scope (egaf-untracked (egaf-get app :data-sync-scope))
+                           :data_sync_span (egaf-untracked (egaf-get app :data-sync-span))
+                           :data_sync_datasets (egaf-untracked (egaf-get app :data-sync-datasets))
                            :benchmarks (egaf-untracked (egaf-get app :benchmarks))
                            :watchlist wl
                            :pinned_quotes (egaf-untracked (egaf-get app :pinned-quotes))
@@ -1011,8 +1014,109 @@ a strictly local cache directory while routing portable JSON/Org files there."
      ((string-prefix-p "yh_" s) "US")
      (t "CN"))))
 
+(defun egaf-market-api--db-schema-version (db)
+  "Return integer `schema_version' of `egaf-db' handle DB, or 0."
+  (let ((sv (and (egaf-db-live-p db)
+                 (ignore-errors (egaf-db-get-meta db "schema_version" 0)))))
+    (cond ((numberp sv) (truncate sv))
+          ((stringp sv) (string-to-number sv))
+          (t 0))))
+
+(defun egaf-market-api--read-local-overview-map (symbols &optional db-in)
+  "Query relational `v_security_overview' for SYMBOLS via C `egaf-db'.
+Returns a hash-table mapping `symbol -> quote-plist', or nil."
+  (let ((uniq (delete-dups (cl-remove-if-not
+                            (lambda (s) (and (stringp s) (not (string-empty-p s))))
+                            symbols)))
+        (db (or db-in (egaf-market-api--open-local-db))))
+    (when (and uniq (egaf-db-live-p db)
+               (>= (egaf-market-api--db-schema-version db) 13))
+      (condition-case nil
+          (let* ((ph (mapconcat (lambda (_) "?") uniq ","))
+                 (sql (format
+                       "SELECT symbol, code, name, market, decimals, trade_date,
+                               last, prev_close, open, high, low, change_amt, change_pct,
+                               volume, amount, turnover_pct, amplitude_pct, vol_ratio,
+                               pe_ttm, pe_dyn, pe_static, pb, roe, div_yield,
+                               total_cap, float_cap, mcap_yi, industry_name, industry_code,
+                               main_in, main_out, main_inflow, main_net_pct,
+                               chg_3d, chg_5d, chg_10d, chg_20d, chg_60d, chg_120d, chg_1y,
+                               chg_ytd, high_52w, low_52w, hist_high, hist_low,
+                               zt_count_1y, zb_count_1y, max_streak_1y, cur_streak,
+                               weibi_pct, weicha, outer_vol, inner_vol, avg_price
+                        FROM v_security_overview WHERE symbol IN (%s)"
+                       ph))
+                 (rows (egaf-db-query db sql uniq))
+                 (tbl (make-hash-table :test #'equal)))
+            (dolist (r rows)
+              (let ((sym (nth 0 r))
+                    (lst (nth 6 r)))
+                (when (and (stringp sym) (numberp lst) (> lst 0))
+                  (puthash
+                   sym
+                   (list :symbol sym
+                         :code (or (nth 1 r) sym)
+                         :name (or (and (stringp (nth 2 r)) (not (string-empty-p (nth 2 r))) (nth 2 r))
+                                   sym)
+                         :market (or (nth 3 r) (egaf-market-api--market-tag-of sym))
+                         :decimals (nth 4 r)
+                         :trade_date (or (nth 5 r) "")
+                         :last (float lst)
+                         :prev_close (nth 7 r)
+                         :open (nth 8 r)
+                         :high (nth 9 r)
+                         :low (nth 10 r)
+                         :change (nth 11 r)
+                         :change_pct (nth 12 r)
+                         :volume (nth 13 r)
+                         :amount (nth 14 r)
+                         :turnover_pct (nth 15 r)
+                         :amplitude_pct (nth 16 r)
+                         :vol_ratio (nth 17 r)
+                         :pe (nth 18 r)
+                         :pe_ttm (nth 18 r)
+                         :pe_dyn (nth 19 r)
+                         :pe_static (nth 20 r)
+                         :pb (nth 21 r)
+                         :roe_pct (nth 22 r)
+                         :dividend_pct (nth 23 r)
+                         :total_cap (nth 24 r)
+                         :float_cap (nth 25 r)
+                         :mcap_yi (nth 26 r)
+                         :industry (nth 27 r)
+                         :industry_code (nth 28 r)
+                         :main_in (nth 29 r)
+                         :main_out (nth 30 r)
+                         :main_inflow (nth 31 r)
+                         :main_net_pct (nth 32 r)
+                         :chg_3d (nth 33 r)
+                         :chg_5d (nth 34 r)
+                         :chg_10d (nth 35 r)
+                         :chg_20d (nth 36 r)
+                         :chg_60d (nth 37 r)
+                         :chg_120d (nth 38 r)
+                         :chg_1y (nth 39 r)
+                         :chg_ytd (nth 40 r)
+                         :ytd_pct (nth 40 r)
+                         :high_52w (nth 41 r)
+                         :low_52w (nth 42 r)
+                         :hist_high (nth 43 r)
+                         :hist_low (nth 44 r)
+                         :zt_count_1y (nth 45 r)
+                         :zb_count_1y (nth 46 r)
+                         :max_streak_1y (nth 47 r)
+                         :cur_streak (nth 48 r)
+                         :weibi (nth 49 r)
+                         :weicha (nth 50 r)
+                         :outer_vol (nth 51 r)
+                         :inner_vol (nth 52 r)
+                         :avg_price (nth 53 r))
+                   tbl))))
+            tbl)
+        (error nil)))))
+
 (defun egaf-market-api--hydrate-boot-quotes (target-symbols &rest row-pools)
-  "Hydrate TARGET-SYMBOLS with `0 ms' prices from ROW-POOLS or SQLite bars.
+  "Hydrate TARGET-SYMBOLS with `0 ms' prices from ROW-POOLS or SQLite views/bars.
 Eliminates blank `—' dashes across watchlist, pulse bar, and pinned strip."
   (let* ((by-sym (make-hash-table :test #'equal))
          (db-path (expand-file-name "market.sqlite" (egaf-market-api--state-dir)))
@@ -1029,20 +1133,27 @@ Eliminates blank `—' dashes across watchlist, pulse bar, and pinned strip."
                         (and (not (numberp (plist-get cur :last)))
                              (numberp (plist-get r :last))))
                 (puthash s r by-sym)))))))
-    (let ((syms (or target-symbols
-                    (let ((acc nil))
-                      (maphash (lambda (k _v) (push k acc)) by-sym)
-                      (nreverse acc)))))
+    (let* ((syms (or target-symbols
+                     (let ((acc nil))
+                       (maphash (lambda (k _v) (push k acc)) by-sym)
+                       (nreverse acc))))
+           (ov-map (and (egaf-db-live-p db)
+                        (egaf-market-api--read-local-overview-map syms db))))
       (delq
        nil
        (mapcar
         (lambda (sym)
           (when (and (stringp sym) (not (string-empty-p sym)))
             (let* ((existing (gethash sym by-sym))
+                   (ov-row (and ov-map (gethash sym ov-map)))
                    (has-px (and (numberp (plist-get existing :last))
                                 (> (plist-get existing :last) 0))))
-              (if has-px
-                  existing
+              (cond
+               ((and has-px ov-row)
+                (egaf-market-api--merge-fresh-quote ov-row existing))
+               (has-px existing)
+               (ov-row ov-row)
+               (t
                 (let* ((meta-row (and (egaf-db-live-p db)
                                       (car (ignore-errors
                                              (egaf-db-query
@@ -1111,7 +1222,7 @@ Eliminates blank `—' dashes across watchlist, pulse bar, and pinned strip."
                           :change_pct (plist-get cat-pl :change_pct)))
                    (t
                     (list :symbol sym :name nm :market mkt :decimals dec
-                          :last nil :change nil :change_pct nil))))))))
+                          :last nil :change nil :change_pct nil)))))))))
         syms)))))
 
 (defun egaf-market-api-save-snapshot-async (app)
@@ -4145,6 +4256,7 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
                (trig-als (plist-get data :newly_triggered_alerts))
                (cur-kl (egaf-untracked (egaf-get app :kline)))
                (cur-kl-ok (and (consp cur-kl)
+                               (null (egaf-untracked (egaf-get app :intraday-date)))
                                (equal (plist-get cur-kl :symbol) cur-sym)
                                (equal (plist-get cur-kl :period) cur-per)))
                (cur-bars (and cur-kl-ok (egaf-untracked (egaf-get app :kline-bars))))
@@ -4529,7 +4641,9 @@ workspace lists without overwriting active symbol, period, or K-line."
                           (not (equal (plist-get raw-kl :period) cur-per)))
                      (and (plist-get raw-kl :adj)
                           (not (equal (plist-get raw-kl :adj) cur-adj))))))
-           (stream-healthy-p (or sim-p stale-gen-p kl-mismatch-p
+           (hist-intra-p (and (equal cur-per "1d")
+                              (egaf-untracked (egaf-get app :intraday-date))))
+           (stream-healthy-p (or sim-p hist-intra-p stale-gen-p kl-mismatch-p
                                  (and eff-poll-p
                                       (or (plist-get data :stream_healthy)
                                           (null raw-kl)))))
@@ -4914,22 +5028,102 @@ workspace lists without overwriting active symbol, period, or K-line."
       (and (file-readable-p db-path)
            (ignore-errors (egaf-db-open db-path :readonly t))))))
 
+(defconst egaf-market-api--cn-closed-ranges
+  '(("2025-01-01" . "2025-01-01")
+    ("2025-01-28" . "2025-02-04")
+    ("2025-04-04" . "2025-04-06")
+    ("2025-05-01" . "2025-05-05")
+    ("2025-05-31" . "2025-06-02")
+    ("2025-10-01" . "2025-10-08")
+    ("2026-01-01" . "2026-01-03")
+    ("2026-02-15" . "2026-02-23")
+    ("2026-04-04" . "2026-04-06")
+    ("2026-05-01" . "2026-05-05")
+    ("2026-06-19" . "2026-06-21")
+    ("2026-09-25" . "2026-09-27")
+    ("2026-10-01" . "2026-10-07")
+    ("2027-01-01" . "2027-01-03")
+    ("2027-02-06" . "2027-02-14")
+    ("2027-04-03" . "2027-04-05")
+    ("2027-05-01" . "2027-05-05")
+    ("2027-06-09" . "2027-06-11")
+    ("2027-09-15" . "2027-09-17")
+    ("2027-10-01" . "2027-10-07"))
+  "Statutory mainland CN A-share holiday closure ranges.")
+
+(defun egaf-market-api--cn-holiday-ymd-p (ymd)
+  "Return non-nil when `YYYY-MM-DD' YMD is a statutory CN A-share holiday."
+  (and (stringp ymd) (= (length ymd) 10)
+       (or (cl-some (lambda (pair)
+                      (and (not (string< ymd (car pair)))
+                           (not (string< (cdr pair) ymd))))
+                    egaf-market-api--cn-closed-ranges)
+           (let ((md (substring ymd 5 10)))
+             (or (equal md "01-01")
+                 (equal md "05-01")
+                 (and (not (string< md "10-01"))
+                      (not (string< "10-07" md))))))))
+
+(defvar egaf-market-api--cn-session-memo nil
+  "Cached `(EXPIRES-AT . SETTLED-YMD)' read from SQLite `exchange_sessions'.")
+
+(defun egaf-market-api--db-cn-settled-ymd (calendar-ymd today-ymd hhmm)
+  "Refine CALENDAR-YMD against SQLite `exchange_sessions' when refreshed today."
+  (let ((now (float-time)))
+    (if (and egaf-market-api--cn-session-memo
+             (< now (car egaf-market-api--cn-session-memo)))
+        (or (cdr egaf-market-api--cn-session-memo) calendar-ymd)
+      (let ((resolved calendar-ymd))
+        (when (>= hhmm 925)
+          (when-let* ((db (egaf-market-api--open-local-db)))
+            (when (>= (egaf-market-api--db-schema-version db) 13)
+              (condition-case nil
+                  (when-let* ((row (car (egaf-db-query
+                                         db
+                                         "SELECT latest_trade_date, updated_at
+                                          FROM exchange_sessions WHERE market = 'CN'"
+                                         nil)))
+                              (ltd (nth 0 row))
+                              (upd-ms (or (nth 1 row) 0)))
+                    (when (and (stringp ltd) (= (length ltd) 10)
+                               (string< ltd calendar-ymd)
+                               (> upd-ms 0))
+                      (let* ((ud (decode-time (seconds-to-time (/ (float upd-ms) 1000.0))
+                                              (* 8 3600)))
+                             (uymd (format "%04d-%02d-%02d" (nth 5 ud) (nth 4 ud) (nth 3 ud)))
+                             (uhm (+ (* 100 (nth 2 ud)) (nth 1 ud))))
+                        (when (and (equal uymd today-ymd) (>= uhm 925))
+                          (setq resolved ltd)))))
+                (error nil)))))
+        (setq egaf-market-api--cn-session-memo (cons (+ now 12.0) resolved))
+        resolved))))
+
 (defun egaf-market-api--latest-cn-trade-date (&optional now-time)
-  "Return `YYYY-MM-DD' of the active or most recent CN trading day in CST."
+  "Return `YYYY-MM-DD' of the active or most recent CN trading day in CST.
+Accounts for weekends, statutory CN holidays, and `exchange_sessions'."
   (let* ((tm (or now-time (current-time)))
          (cst (decode-time tm (* 8 3600)))
-         (dow (nth 6 cst))
          (hhmm (+ (* 100 (nth 2 cst)) (nth 1 cst)))
-         (back-days (cond ((= dow 6) 1)
-                          ((= dow 0) 2)
-                          ((< hhmm 915) (if (= dow 1) 3 1))
-                          (t 0)))
-         (target-cst (if (zerop back-days)
-                         cst
-                       (decode-time (time-subtract tm (seconds-to-time (* back-days 86400)))
-                                    (* 8 3600)))))
-    (format "%04d-%02d-%02d"
-            (nth 5 target-cst) (nth 4 target-cst) (nth 3 target-cst))))
+         (today-ymd (format "%04d-%02d-%02d" (nth 5 cst) (nth 4 cst) (nth 3 cst)))
+         (step-tm (if (< hhmm 915)
+                      (time-subtract tm (seconds-to-time 86400))
+                    tm))
+         (found nil))
+    (dotimes (i 16)
+      (unless found
+        (let* ((cand-tm (if (zerop i)
+                            step-tm
+                          (time-subtract step-tm (seconds-to-time (* i 86400)))))
+               (dc (decode-time cand-tm (* 8 3600)))
+               (dow (nth 6 dc))
+               (ymd (format "%04d-%02d-%02d" (nth 5 dc) (nth 4 dc) (nth 3 dc))))
+          (when (and (> dow 0) (< dow 6)
+                     (not (egaf-market-api--cn-holiday-ymd-p ymd)))
+            (setq found ymd)))))
+    (let ((cal-ymd (or found today-ymd)))
+      (if now-time
+          cal-ymd
+        (egaf-market-api--db-cn-settled-ymd cal-ymd today-ymd hhmm)))))
 
 (defun egaf-market-api--us-session-sym-p (symbol)
   "Return non-nil when SYMBOL trades on New York `09:30..16:00' Eastern hours."
@@ -5007,8 +5201,11 @@ workspace lists without overwriting active symbol, period, or K-line."
            (cur (+ t0 86400.0))
            (cnt 0))
       (while (<= cur (+ t1 60.0))
-        (let ((dow (nth 6 (decode-time (seconds-to-time cur) 0))))
-          (when (and (> dow 0) (< dow 6))
+        (let* ((dc (decode-time (seconds-to-time cur) 0))
+               (dow (nth 6 dc))
+               (ymd (format "%04d-%02d-%02d" (nth 5 dc) (nth 4 dc) (nth 3 dc))))
+          (when (and (> dow 0) (< dow 6)
+                     (not (egaf-market-api--cn-holiday-ymd-p ymd)))
             (setq cnt (1+ cnt))))
         (setq cur (+ cur 86400.0)))
       cnt)))
@@ -5473,6 +5670,51 @@ on the very first frame without waiting for network I/O."
       (when (or (null (plist-get out :limit_rule))
                 (string-empty-p (or (plist-get out :limit_rule) "")))
         (setq out (plist-put out :limit_rule "无涨跌幅限制")))))
+    ;; 1b. Fast O(1) relational hydration from `v_security_overview' + `security_fundamentals'
+    (when-let* ((db (egaf-market-api--open-local-db)))
+      (when (>= (egaf-market-api--db-schema-version db) 13)
+        (when-let* ((ov-tbl (egaf-market-api--read-local-overview-map (list symbol) db))
+                    (ov (gethash symbol ov-tbl)))
+          (dolist (pair '((:turnover_pct  . :turnover_pct)
+                          (:amplitude_pct . :amplitude_pct)
+                          (:vol_ratio     . :vol_ratio)
+                          (:pe_ttm        . :pe_ttm)
+                          (:pe_dyn        . :pe_dyn)
+                          (:pe_static     . :pe_static)
+                          (:pb            . :pb)
+                          (:total_cap     . :total_cap)
+                          (:float_cap     . :float_cap)
+                          (:industry      . :industry)
+                          (:industry_code . :industry_code)
+                          (:main_in       . :main_in)
+                          (:main_out      . :main_out)
+                          (:main_inflow   . :main_inflow)
+                          (:main_net_pct  . :main_net_pct)
+                          (:chg_3d        . :chg_3d)
+                          (:chg_5d        . :chg_5d)
+                          (:chg_10d       . :chg_10d)
+                          (:chg_20d       . :chg_20d)
+                          (:chg_60d       . :chg_60d)
+                          (:chg_120d      . :chg_120d)
+                          (:chg_1y        . :chg_1y)
+                          (:chg_ytd       . :chg_ytd)
+                          (:high_52w      . :high_52w)
+                          (:low_52w       . :low_52w)
+                          (:hist_high     . :hist_high)
+                          (:hist_low      . :hist_low)))
+            (when (and (null (plist-get out (car pair)))
+                       (plist-get ov (cdr pair)))
+              (setq out (plist-put out (car pair) (plist-get ov (cdr pair)))))))
+        (when (null (plist-get out :total_shares))
+          (condition-case nil
+              (when-let* ((sf (car (egaf-db-query
+                                    db
+                                    "SELECT total_shares, float_shares
+                                     FROM security_fundamentals WHERE symbol = ?"
+                                    (list symbol)))))
+                (when (nth 0 sf) (setq out (plist-put out :total_shares (nth 0 sf))))
+                (when (nth 1 sf) (setq out (plist-put out :float_shares (nth 1 sf)))))
+            (error nil)))))
     ;; 2. Sub-0.4ms local C `egaf-db' `ohlcv_bars' (`1D' `qfq') stage returns & extremes
     (when (or (null (plist-get out :chg_3d))
               (null (plist-get out :chg_5d))
@@ -5570,6 +5812,7 @@ on the very first frame without waiting for network I/O."
          (hhmm (+ (* 100 (nth 2 now-cst)) (nth 1 now-cst)))
          (today-ymd (format "%04d-%02d-%02d"
                             (nth 5 now-cst) (nth 4 now-cst) (nth 3 now-cst)))
+         (holiday-p (egaf-market-api--cn-holiday-ymd-p today-ymd))
          (td (and (stringp trade-date) (>= (length trade-date) 10)
                   (substring trade-date 0 10)))
          (upd-cst (and (numberp updated-ms) (> updated-ms 0)
@@ -5579,13 +5822,14 @@ on the very first frame without waiting for network I/O."
                        (format "%04d-%02d-%02d"
                                (nth 5 upd-cst) (nth 4 upd-cst) (nth 3 upd-cst))))
          (upd-hhmm (and upd-cst (+ (* 100 (nth 2 upd-cst)) (nth 1 upd-cst))))
-         ;; Weekday statutory holiday: snapshot updated today after 09:25 CST
-         ;; whose exchange `trade_date' is still an earlier date (`td < today-ymd').
-         (holiday-settled-p (and td upd-ymd
-                                 (string< td today-ymd)
-                                 (equal upd-ymd today-ymd)
-                                 (>= hhmm 925)
-                                 (>= upd-hhmm 925)))
+         ;; Weekday statutory holiday: either known holiday calendar date or snapshot
+         ;; updated today after 09:25 CST whose exchange `trade_date' is earlier.
+         (holiday-settled-p (or holiday-p
+                                (and td upd-ymd
+                                     (string< td today-ymd)
+                                     (equal upd-ymd today-ymd)
+                                     (>= hhmm 925)
+                                     (>= upd-hhmm 925))))
          (closed-p (or (= dow 0) (= dow 6) (< hhmm 915) (>= hhmm 1508)
                        holiday-settled-p)))
     (and closed-p
@@ -5644,10 +5888,264 @@ seconds, `'cn-settled', or nil."
               (cons fresh-p payload)))
         (error nil)))))
 
-(defun egaf-market-api--read-local-f9 (symbol)
-  "Read cached F9 fundamentals for SYMBOL from `dataset_cache' or `f9_cache'."
+(defun egaf-market-api--sanitize-cn-ticks (symbol ticks &optional compact-p)
+  "Sanitize post-15:00 CN ticks for SYMBOL on TICKS.
+Filters post-15:00 odd-lot closing noise on Main Board and normalizes post-15:05
+fixed-price prints (`盘后定价交易') on STAR/ChiNext (`688'/`300') to neutral `'N'."
+  (if (not (consp ticks))
+      ticks
+    (let ((ls (downcase (or symbol ""))))
+      (if (or (not (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls))
+              (string-match-p "\\`\\(sh000\\|sz399\\|bj899\\)" ls))
+          ticks
+        (let ((has-after-p (string-match-p "\\`\\(sh68[89]\\|sz30\\)" ls))
+              (reg nil)
+              (after nil))
+          (dolist (tk ticks)
+            (let ((tm (string-trim (or (plist-get tk :time) ""))))
+              (when (not (string-empty-p tm))
+                (if (string< "15:00:59" tm)
+                    (when (and has-after-p (not (string< tm "15:05:00")))
+                      (let ((clean (copy-sequence tk)))
+                        (setq clean (plist-put clean :dir "N")
+                              clean (plist-put clean :after_hours t))
+                        (push clean after)))
+                  (push tk reg)))))
+          (setq reg (nreverse reg)
+                after (nreverse after))
+          (let ((newest-first-p
+                 (and (>= (length ticks) 2)
+                      (string< (or (plist-get (car (last ticks)) :time) "")
+                               (or (plist-get (car ticks) :time) "")))))
+            (cond
+             ((null after) reg)
+             ((and compact-p (consp reg))
+              (if newest-first-p
+                  (append (seq-take after 3) reg)
+                (append reg (last after 3))))
+             (newest-first-p (append after reg))
+             (t (append reg after)))))))))
+
+(defun egaf-market-api--read-local-orderbook (symbol)
+  "Read cached 5-level orderbook & F5 metadata for SYMBOL via C `egaf-db'.
+Queries relational `intraday_orderbooks' + `v_security_overview' (`v13+'),
+falling back to `dataset_cache' (`f5:SYMBOL')."
   (when (and (stringp symbol) (not (string-empty-p symbol)))
-    (or (egaf-market-api--read-local-dataset (format "f9:%s" symbol) 120.0)
+    (or (when-let* ((db (egaf-market-api--open-local-db)))
+          (when (>= (egaf-market-api--db-schema-version db) 13)
+            (condition-case nil
+                (when-let* ((row (car (egaf-db-query
+                                       db
+                                       "SELECT trade_date, prev_close, last,
+                                               limit_up, limit_down, asks_json, bids_json,
+                                               ticks_json, updated_at
+                                        FROM intraday_orderbooks WHERE symbol = ?
+                                        ORDER BY trade_date DESC LIMIT 1"
+                                       (list symbol)))))
+                  (let* ((td (or (nth 0 row) ""))
+                         (upd-ms (or (nth 8 row) 0))
+                         (age-s (if (> upd-ms 0)
+                                    (- (float-time) (/ (float upd-ms) 1000.0))
+                                  1e9))
+                         (asks (and (stringp (nth 5 row))
+                                    (egaf-market-api--json-to-lisp (nth 5 row))))
+                         (bids (and (stringp (nth 6 row))
+                                    (egaf-market-api--json-to-lisp (nth 6 row))))
+                         (raw-tks (and (stringp (nth 7 row))
+                                       (egaf-market-api--json-to-lisp (nth 7 row))))
+                         (tks (egaf-market-api--sanitize-cn-ticks symbol raw-tks t))
+                         (ov-tbl (egaf-market-api--read-local-overview-map (list symbol) db))
+                         (ov (and ov-tbl (gethash symbol ov-tbl)))
+                         (fresh-p (or (< age-s 8.0)
+                                      (egaf-market-api--latest-cn-settled-p td upd-ms)))
+                         (base (list :symbol symbol
+                                     :trade_date td
+                                     :prev_close (or (nth 1 row) (plist-get ov :prev_close))
+                                     :last (or (nth 2 row) (plist-get ov :last))
+                                     :weibi (plist-get ov :weibi)
+                                     :weicha (plist-get ov :weicha)
+                                     :outer_vol (plist-get ov :outer_vol)
+                                     :inner_vol (plist-get ov :inner_vol)
+                                     :vol_ratio (plist-get ov :vol_ratio)
+                                     :avg_price (plist-get ov :avg_price)
+                                     :limit_up (nth 3 row)
+                                     :limit_down (nth 4 row)
+                                     :asks asks
+                                     :bids bids
+                                     :ticks tks
+                                     :_full_f5 t)))
+                    (cons fresh-p (egaf-market-api--derive-instant-f5 symbol ov base))))
+              (error nil))))
+        (egaf-market-api--read-local-dataset (format "f5:%s" symbol) 'latest-cn-settled))))
+
+(defun egaf-market-api--read-local-f9 (symbol)
+  "Read cached F9 fundamentals for SYMBOL from relational tables or `f9_cache'."
+  (when (and (stringp symbol) (not (string-empty-p symbol)))
+    (or (when-let* ((db (egaf-market-api--open-local-db)))
+          (when (>= (egaf-market-api--db-schema-version db) 13)
+            (condition-case nil
+                (when-let* ((srow (car (egaf-db-query
+                                        db
+                                        "SELECT code, name, market, list_date, industry_name,
+                                                industry_code, region, chairman, employees,
+                                                website, main_business, intro
+                                         FROM securities WHERE symbol = ?"
+                                        (list symbol))))
+                            (frow (car (egaf-db-query
+                                        db
+                                        "SELECT report_date, pe_ttm, pe_dyn, pe_static, pb, ps_ttm,
+                                                div_yield, roe, gross_margin,
+                                                net_margin, debt_ratio, total_shares,
+                                                float_shares, total_cap, float_cap,
+                                                pe_p20, pe_median, pe_p80, pe_percentile,
+                                                pb_p20, pb_median, pb_p80, pb_percentile,
+                                                updated_at
+                                         FROM security_fundamentals WHERE symbol = ?"
+                                        (list symbol))))
+                            (fin-rows (egaf-db-query
+                                       db
+                                       "SELECT report_date, period_label, eps, bps, roe,
+                                               revenue_yi, revenue_yoy, profit_yi, profit_yoy,
+                                               gross_margin, net_margin, debt_ratio, ocf_yi
+                                        FROM security_financial_reports
+                                        WHERE symbol = ? ORDER BY report_period DESC LIMIT 12"
+                                       (list symbol)))
+                            ((consp fin-rows)))
+                  (let* ((ov-tbl (egaf-market-api--read-local-overview-map (list symbol) db))
+                         (q (or (and ov-tbl (gethash symbol ov-tbl))
+                                (list :symbol symbol :name (nth 1 srow) :market (nth 2 srow))))
+                         (h-rows (egaf-db-query
+                                  db
+                                  "SELECT rank, holder_name, holder_type, hold_shares, hold_pct, change_label
+                                   FROM security_holders
+                                   WHERE symbol = ? ORDER BY report_date DESC, rank ASC LIMIT 10"
+                                  (list symbol)))
+                         (d-rows (egaf-db-query
+                                  db
+                                  "SELECT ex_date, plan_text, status, cash_per_10
+                                   FROM security_dividends
+                                   WHERE symbol = ? ORDER BY plan_date DESC LIMIT 10"
+                                  (list symbol)))
+                         (b-rows (egaf-db-query
+                                  db
+                                  "SELECT board_code, board_name, board_kind, board_change_pct
+                                   FROM v_security_boards WHERE symbol = ?"
+                                  (list symbol)))
+                         (fl-rows (egaf-db-query
+                                   db
+                                   "SELECT kind, id, published_at, title, summary, source, institution, rating, url
+                                    FROM security_filings
+                                    WHERE symbol = ? ORDER BY published_at DESC LIMIT 36"
+                                   (list symbol)))
+                         (vband (list :pe_p20 (nth 15 frow)
+                                      :pe_median (nth 16 frow)
+                                      :pe_p80 (nth 17 frow)
+                                      :pe_percentile (nth 18 frow)
+                                      :pb_p20 (nth 19 frow)
+                                      :pb_median (nth 20 frow)
+                                      :pb_p80 (nth 21 frow)
+                                      :pb_percentile (nth 22 frow)))
+                         (upd-ms (or (nth 23 frow) 0))
+                         (age-s (if (> upd-ms 0)
+                                    (- (float-time) (/ (float upd-ms) 1000.0))
+                                  1e9))
+                         (fresh-p (or (< age-s 120.0)
+                                      (egaf-market-api--cn-post-close-p "" upd-ms)))
+                         (news nil) (anns nil) (reps nil))
+                    (dolist (fl fl-rows)
+                      (pcase (nth 0 fl)
+                        ((or "ann" "announcement")
+                         (push (list :code (nth 1 fl) :date (nth 2 fl) :title (nth 3 fl)
+                                     :column (or (nth 5 fl) "公告") :url (or (nth 8 fl) ""))
+                               anns))
+                        ("report"
+                         (push (list :date (nth 2 fl) :title (nth 3 fl)
+                                     :org (or (nth 6 fl) (nth 5 fl) "") :rating (or (nth 7 fl) "")
+                                     :url (or (nth 8 fl) ""))
+                               reps))
+                        (_
+                         (push (list :time (nth 2 fl) :title (nth 3 fl)
+                                     :summary (or (nth 4 fl) "") :source (or (nth 5 fl) "")
+                                     :url (or (nth 8 fl) ""))
+                               news))))
+                    (cons
+                     fresh-p
+                     (list :schema 4
+                           :symbol symbol
+                           :name (or (nth 1 srow) symbol)
+                           :market (or (nth 2 srow) "CN")
+                           :quote q
+                           :profile (list :name (nth 1 srow)
+                                          :code (nth 0 srow)
+                                          :list_date (or (nth 3 srow) "")
+                                          :industry (or (nth 4 srow) "")
+                                          :industry_code (or (nth 5 srow) "")
+                                          :region (or (nth 6 srow) "")
+                                          :chairman (or (nth 7 srow) "")
+                                          :employees (nth 8 srow)
+                                          :website (or (nth 9 srow) "")
+                                          :main_business (or (nth 10 srow) "")
+                                          :intro (or (nth 11 srow) ""))
+                           :valuation (append
+                                       (list :pe_ttm (nth 1 frow)
+                                             :pe_dyn (nth 2 frow)
+                                             :pe_static (nth 3 frow)
+                                             :pb (nth 4 frow)
+                                             :ps_ttm (nth 5 frow)
+                                             :dividend_yield_pct (nth 6 frow)
+                                             :roe (nth 7 frow)
+                                             :gross_margin (nth 8 frow)
+                                             :net_margin (nth 9 frow)
+                                             :debt_ratio (nth 10 frow)
+                                             :total_shares (nth 11 frow)
+                                             :float_shares (nth 12 frow)
+                                             :total_mcap (nth 13 frow)
+                                             :float_mcap (nth 14 frow))
+                                       vband)
+                           :financials
+                           (mapcar (lambda (fr)
+                                     (list :report_date (nth 0 fr)
+                                           :period (or (nth 1 fr) (nth 0 fr))
+                                           :eps (nth 2 fr)
+                                           :bps (nth 3 fr)
+                                           :roe (nth 4 fr)
+                                           :revenue (nth 5 fr)
+                                           :revenue_yoy (nth 6 fr)
+                                           :profit (nth 7 fr)
+                                           :profit_yoy (nth 8 fr)
+                                           :gross_margin (nth 9 fr)
+                                           :net_margin (nth 10 fr)
+                                           :debt_ratio (nth 11 fr)
+                                           :ocf (nth 12 fr)))
+                                   fin-rows)
+                           :holders
+                           (mapcar (lambda (hr)
+                                     (list :rank (nth 0 hr)
+                                           :name (nth 1 hr)
+                                           :type (or (nth 2 hr) "")
+                                           :shares (nth 3 hr)
+                                           :pct (nth 4 hr)
+                                           :change (or (nth 5 hr) "")))
+                                   h-rows)
+                           :dividends
+                           (mapcar (lambda (dr)
+                                     (list :ex_date (nth 0 dr)
+                                           :plan (nth 1 dr)
+                                           :progress (or (nth 2 dr) "")
+                                           :cash_per_10 (nth 3 dr)))
+                                   d-rows)
+                           :boards
+                           (mapcar (lambda (br)
+                                     (list :code (nth 0 br)
+                                           :name (nth 1 br)
+                                           :kind (nth 2 br)
+                                           :change_pct (nth 3 br)))
+                                   b-rows)
+                           :news (nreverse news)
+                           :announcements (nreverse anns)
+                           :reports (nreverse reps)))))
+              (error nil))))
+        (egaf-market-api--read-local-dataset (format "f9:%s" symbol) 120.0)
         (when-let* ((db (egaf-market-api--open-local-db)))
           (condition-case nil
               (when-let* ((row (car (egaf-db-query
@@ -5665,6 +6163,380 @@ seconds, `'cn-settled', or nil."
                                     (egaf-market-api--cn-post-close-p "" upd-ms))))
                   (cons fresh-p payload)))
             (error nil))))))
+
+(defun egaf-market-api--search-local-securities (query &optional limit wl-set)
+  "Search relational `v_security_overview' in `< 0.5 ms' via C `egaf-db'.
+Matches code, symbol, Pinyin initials, Chinese name, and industry."
+  (let ((q (string-trim (or query ""))))
+    (when (not (string-empty-p q))
+      (when-let* ((db (egaf-market-api--open-local-db)))
+        (when (>= (egaf-market-api--db-schema-version db) 13)
+          (condition-case nil
+              (let* ((lq (downcase q))
+                     (lim (max 6 (min 40 (or limit 20))))
+                     (like-prefix (concat lq "%"))
+                     (like-any (concat "%" q "%"))
+                     (like-low-any (concat "%" lq "%"))
+                     (ascii-p (string-match-p "\\`[a-z0-9]+\\'" lq))
+                     (glob-prefix (concat lq "*"))
+                     (rows
+                      (if ascii-p
+                          (or (egaf-db-query
+                               db
+                               (format
+                                "WITH hit AS (
+                                   SELECT symbol, code, name, pinyin, market, asset_type, decimals, industry_name
+                                   FROM securities
+                                   WHERE code GLOB ? OR pinyin GLOB ? OR symbol GLOB ?
+                                 )
+                                 SELECT h.symbol, h.code, h.name, h.market, h.asset_type, h.decimals,
+                                        q.last, q.change_pct, h.industry_name
+                                 FROM hit h
+                                 LEFT JOIN security_quotes q ON q.symbol = h.symbol
+                                 LEFT JOIN security_fundamentals f ON f.symbol = h.symbol
+                                 ORDER BY
+                                   CASE
+                                     WHEN h.code = ? OR h.symbol = ? THEN 0
+                                     WHEN h.pinyin = ? OR h.code GLOB ? THEN 1
+                                     ELSE 2
+                                   END ASC,
+                                   COALESCE(f.total_cap, 0) DESC
+                                 LIMIT %d"
+                                lim)
+                               (list glob-prefix glob-prefix glob-prefix
+                                     lq lq lq glob-prefix))
+                              (egaf-db-query
+                               db
+                               (format
+                                "WITH hit AS (
+                                   SELECT symbol, code, name, pinyin, market, asset_type, decimals, industry_name
+                                   FROM securities
+                                   WHERE lower(symbol) LIKE ? OR lower(code) LIKE ? OR pinyin LIKE ?
+                                 )
+                                 SELECT h.symbol, h.code, h.name, h.market, h.asset_type, h.decimals,
+                                        q.last, q.change_pct, h.industry_name
+                                 FROM hit h
+                                 LEFT JOIN security_quotes q ON q.symbol = h.symbol
+                                 LEFT JOIN security_fundamentals f ON f.symbol = h.symbol
+                                 ORDER BY COALESCE(f.total_cap, 0) DESC
+                                 LIMIT %d"
+                                lim)
+                               (list like-low-any like-low-any like-low-any)))
+                        (egaf-db-query
+                         db
+                         (format
+                          "WITH hit AS (
+                             SELECT symbol, code, name, pinyin, market, asset_type, decimals, industry_name
+                             FROM securities
+                             WHERE name LIKE ? OR industry_name LIKE ? OR lower(symbol) LIKE ? OR pinyin LIKE ?
+                           )
+                           SELECT h.symbol, h.code, h.name, h.market, h.asset_type, h.decimals,
+                                  q.last, q.change_pct, h.industry_name
+                           FROM hit h
+                           LEFT JOIN security_quotes q ON q.symbol = h.symbol
+                           LEFT JOIN security_fundamentals f ON f.symbol = h.symbol
+                           ORDER BY
+                             CASE
+                               WHEN h.name = ? THEN 0
+                               WHEN h.name LIKE ? THEN 1
+                               ELSE 2
+                             END ASC,
+                             COALESCE(f.total_cap, 0) DESC
+                           LIMIT %d"
+                          lim)
+                         (list like-any like-any like-low-any like-prefix
+                               q (concat q "%"))))))
+                (mapcar
+                 (lambda (r)
+                   (let* ((sym (nth 0 r))
+                          (mkt (or (nth 3 r) "CN"))
+                          (atype (or (nth 4 r) "equity"))
+                          (tlbl (cond ((equal atype "index") "指数")
+                                      ((equal atype "etf") "ETF")
+                                      ((equal mkt "HK") "港股")
+                                      ((equal mkt "US") "美股")
+                                      (t "A股"))))
+                     (list :symbol sym
+                           :code (or (nth 1 r) sym)
+                           :name (or (nth 2 r) sym)
+                           :market mkt
+                           :decimals (nth 5 r)
+                           :type_label tlbl
+                           :industry (nth 8 r)
+                           :last (nth 6 r)
+                           :change_pct (nth 7 r)
+                           :in_watchlist (and (hash-table-p wl-set)
+                                              (not (null (gethash sym wl-set)))))))
+                 rows))
+            (error nil)))))))
+
+(defun egaf-market-api--read-local-boards-view (kind)
+  "Query relational `v_board_overview' + `market_daily_snapshots' via C `egaf-db'."
+  (when-let* ((db (egaf-market-api--open-local-db)))
+    (when (>= (egaf-market-api--db-schema-version db) 13)
+      (condition-case nil
+          (let* ((eff-k (or kind "industry"))
+                 (rows (egaf-db-query
+                        db
+                        "SELECT board_code, name, kind, trade_date, change_pct,
+                                turnover_pct, amount_yi, inflow_yi, main_net_pct,
+                                up_count, down_count, flat_count,
+                                leader_symbol, leader_name, leader_pct, updated_at, member_count
+                         FROM v_board_overview
+                         WHERE kind = ?
+                         ORDER BY change_pct DESC LIMIT 120"
+                        (list eff-k))))
+            (when (consp rows)
+              (let* ((td (or (nth 3 (car rows)) ""))
+                     (upd-ms (or (nth 15 (car rows)) 0))
+                     (fresh-p (or (< (- (float-time) (/ (float upd-ms) 1000.0)) 10.0)
+                                  (egaf-market-api--cn-post-close-p td upd-ms)))
+                     (br-row (car (egaf-db-query
+                                   db
+                                   "SELECT summary_json FROM market_daily_snapshots
+                                    WHERE snapshot_kind = 'breadth'
+                                    ORDER BY trade_date DESC LIMIT 1"
+                                   nil)))
+                     (breadth (and (stringp (car br-row))
+                                   (ignore-errors (egaf-market-api--json-to-lisp (car br-row)))))
+                     (sectors
+                      (mapcar
+                       (lambda (r)
+                         (list :code (nth 0 r)
+                               :name (nth 1 r)
+                               :kind (nth 2 r)
+                               :trade_date (nth 3 r)
+                               :change_pct (or (nth 4 r) 0.0)
+                               :turnover_pct (nth 5 r)
+                               :amount_yi (nth 6 r)
+                               :inflow_yi (nth 7 r)
+                               :main_inflow (and (numberp (nth 7 r)) (* (float (nth 7 r)) 1e8))
+                               :main_net_pct (nth 8 r)
+                               :up_count (or (nth 9 r) 0)
+                               :down_count (or (nth 10 r) 0)
+                               :flat_count (or (nth 11 r) 0)
+                               :leader_symbol (or (nth 12 r) "")
+                               :leader (or (nth 13 r) "")
+                               :leader_name (or (nth 13 r) "")
+                               :leader_pct (or (nth 14 r) 0.0)
+                               :count (or (nth 16 r) 0)))
+                       rows)))
+                (cons fresh-p (list :kind eff-k :sectors sectors :breadth breadth)))))
+        (error nil)))))
+
+(defun egaf-market-api--read-local-screener (preset &optional bcode bname pct-bkt mcap pe chg turn)
+  "Query relational `v_security_overview' directly via C `egaf-db' for Screener.
+Returns `(SETTLED-P . SCREENER-PLIST)' in `< 3 ms' when CN stocks are populated."
+  (when (and (not (member preset '("hk_hot" "us_hot" "cbond")))
+             (not (string-prefix-p "pat_" (or preset ""))))
+    (when-let* ((db (egaf-market-api--open-local-db)))
+      (when (>= (egaf-market-api--db-schema-version db) 13)
+        (condition-case nil
+            (let ((cn-cnt (or (caar (egaf-db-query
+                                     db
+                                     "SELECT COUNT(*) FROM v_security_overview
+                                      WHERE market = 'CN' AND asset_type = 'equity' AND last > 0"
+                                     nil))
+                              0)))
+              (when (>= cn-cnt 3000)
+                (let ((wheres '("v.market = 'CN'" "v.asset_type = 'equity'" "v.last > 0"))
+                      (params nil)
+                      (join-sql "")
+                      (order-sql "v.change_pct DESC"))
+                  (cond
+                   ((and (stringp bcode) (not (string-empty-p bcode)))
+                    (setq join-sql "JOIN board_members bm ON bm.symbol = v.symbol")
+                    (push "bm.board_code = ?" wheres)
+                    (push bcode params))
+                   ((and (stringp bname) (not (string-empty-p bname)))
+                    (push "(v.industry_name = ? OR EXISTS (SELECT 1 FROM board_members bm JOIN boards b ON b.board_code = bm.board_code WHERE bm.symbol = v.symbol AND b.name = ?))"
+                          wheres)
+                    (push bname params)
+                    (push bname params)))
+                  (pcase (or mcap "all")
+                    ("mega"  (push "v.mcap_yi >= 1000" wheres))
+                    ("large" (push "v.mcap_yi >= 300 AND v.mcap_yi < 1000" wheres))
+                    ("mid"   (push "v.mcap_yi >= 100 AND v.mcap_yi < 300" wheres))
+                    ("small" (push "v.mcap_yi > 0 AND v.mcap_yi < 100" wheres)))
+                  (pcase (or pe "all")
+                    ("low15"   (push "v.pe_ttm > 0 AND v.pe_ttm <= 15" wheres))
+                    ("mid30"   (push "v.pe_ttm > 15 AND v.pe_ttm <= 30" wheres))
+                    ("growth"  (push "v.pe_ttm > 30 AND v.pe_ttm <= 80" wheres))
+                    ("high"    (push "v.pe_ttm > 80" wheres))
+                    ("loss"    (push "v.pe_ttm < 0" wheres)))
+                  (pcase (or chg "all")
+                    ("limit_up" (push "v.change_pct >= 9.6" wheres))
+                    ("up5"      (push "v.change_pct >= 5" wheres))
+                    ("up"       (push "v.change_pct > 0" wheres))
+                    ("down"     (push "v.change_pct < 0" wheres))
+                    ("dn5"      (push "v.change_pct <= -5" wheres)))
+                  (pcase (or turn "all")
+                    ("hot10" (push "v.turnover_pct >= 10" wheres))
+                    ("act5"  (push "v.turnover_pct >= 5" wheres))
+                    ("mid2"  (push "v.turnover_pct >= 2 AND v.turnover_pct < 5" wheres))
+                    ("calm"  (push "v.turnover_pct > 0 AND v.turnover_pct < 2" wheres)))
+                  (when (and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
+                    (pcase pct-bkt
+                      ("zt"    (push "v.change_pct >= 9.8" wheres))
+                      ("dt"    (push "v.change_pct <= -9.8" wheres))
+                      ("gt7"   (push "v.change_pct >= 7 AND v.change_pct < 9.8" wheres))
+                      ("5to7"  (push "v.change_pct >= 5 AND v.change_pct < 7" wheres))
+                      ("2to5"  (push "v.change_pct >= 2 AND v.change_pct < 5" wheres))
+                      ("0to2"  (push "v.change_pct > 0 AND v.change_pct < 2" wheres))
+                      ("flat"  (push "ABS(v.change_pct) < 0.001" wheres))
+                      ("n0to2" (push "v.change_pct < 0 AND v.change_pct > -2" wheres))
+                      ("n2to5" (push "v.change_pct <= -2 AND v.change_pct > -5" wheres))
+                      ("n5to7" (push "v.change_pct <= -5 AND v.change_pct > -7" wheres))
+                      ("lt7"   (push "v.change_pct <= -7 AND v.change_pct > -9.8" wheres))))
+                  (pcase preset
+                    ("cn_inflow"     (setq order-sql "COALESCE(v.main_inflow, -1e18) DESC"))
+                    ("cn_outflow"    (setq order-sql "COALESCE(v.main_inflow, 1e18) ASC"))
+                    ("cn_gainers"    (setq order-sql "v.change_pct DESC"))
+                    ("cn_losers"     (setq order-sql "v.change_pct ASC"))
+                    ("cn_active"     (setq order-sql "COALESCE(v.amount, 0) DESC"))
+                    ("cn_turnover"   (setq order-sql "COALESCE(v.turnover_pct, 0) DESC"))
+                    ("cn_value"
+                     (push "v.pe_ttm > 0 AND v.pe_ttm <= 25 AND COALESCE(v.roe, 10) >= 8" wheres)
+                     (setq order-sql "v.pe_ttm ASC"))
+                    ("cn_dividend"
+                     (push "COALESCE(v.div_yield, 0) > 1.5" wheres)
+                     (setq order-sql "v.div_yield DESC"))
+                    ("cn_roe"
+                     (push "COALESCE(v.roe, 0) >= 12" wheres)
+                     (setq order-sql "v.roe DESC"))
+                    ("cn_5d_strong"  (setq order-sql "COALESCE(v.chg_5d, -999) DESC"))
+                    ("cn_20d_strong" (setq order-sql "COALESCE(v.chg_20d, -999) DESC"))
+                    ("cn_ytd_strong" (setq order-sql "COALESCE(v.chg_ytd, -999) DESC"))
+                    ("cn_52w_high"
+                     (push "v.high_52w > 0" wheres)
+                     (setq order-sql "COALESCE(v.dd_52w_pct, -999) DESC"))
+                    ("cn_limit_gene"
+                     (push "COALESCE(v.zt_count_1y, 0) > 0" wheres)
+                     (setq order-sql "v.cur_streak DESC, v.zt_count_1y DESC"))
+                    (_ (setq order-sql "v.change_pct DESC")))
+                  (setq params (nreverse params))
+                  (let* ((where-sql (mapconcat #'identity (nreverse wheres) " AND "))
+                         (tot (or (caar (egaf-db-query
+                                         db
+                                         (format "SELECT COUNT(*) FROM v_security_overview v %s WHERE %s"
+                                                 join-sql where-sql)
+                                         params))
+                                  0))
+                         (rows (egaf-db-query
+                                db
+                                (format
+                                 "SELECT v.symbol, v.code, v.name, v.market, v.decimals,
+                                         v.trade_date, v.last, v.change_amt, v.change_pct,
+                                         v.volume, v.amount, v.turnover_pct, v.amplitude_pct,
+                                         v.vol_ratio, v.pe_ttm, v.pb, v.roe, v.div_yield,
+                                         v.total_cap, v.float_cap, v.mcap_yi, v.industry_name,
+                                         v.main_inflow, v.main_net_pct, v.chg_5d, v.chg_20d,
+                                         v.chg_60d, v.chg_ytd, v.high_52w, v.low_52w, v.dd_52w_pct,
+                                         v.zt_count_1y, v.max_streak_1y, v.cur_streak
+                                  FROM v_security_overview v %s
+                                  WHERE %s
+                                  ORDER BY %s
+                                  LIMIT 260"
+                                 join-sql where-sql order-sql)
+                                params))
+                         (exp-td (egaf-market-api--latest-cn-trade-date))
+                         (top-td (or (nth 5 (car rows)) ""))
+                         (settled-p (and (consp rows)
+                                         (not (string-empty-p top-td))
+                                         (not (string< top-td exp-td))
+                                         (egaf-market-api--cn-post-close-p top-td 0)))
+                         (mapped
+                          (mapcar
+                           (lambda (r)
+                             (list :symbol (nth 0 r)
+                                   :code (or (nth 1 r) (nth 0 r))
+                                   :name (or (nth 2 r) (nth 0 r))
+                                   :market (or (nth 3 r) "CN")
+                                   :decimals (nth 4 r)
+                                   :trade_date (or (nth 5 r) "")
+                                   :last (nth 6 r)
+                                   :change (nth 7 r)
+                                   :change_pct (nth 8 r)
+                                   :volume (nth 9 r)
+                                   :amount (nth 10 r)
+                                   :turnover_pct (nth 11 r)
+                                   :amplitude_pct (nth 12 r)
+                                   :vol_ratio (nth 13 r)
+                                   :pe (nth 14 r)
+                                   :pe_ttm (nth 14 r)
+                                   :pb (nth 15 r)
+                                   :roe_pct (nth 16 r)
+                                   :dividend_pct (nth 17 r)
+                                   :total_cap (nth 18 r)
+                                   :float_cap (nth 19 r)
+                                   :mcap_yi (nth 20 r)
+                                   :industry (or (nth 21 r) "")
+                                   :main_inflow (nth 22 r)
+                                   :main_net_pct (nth 23 r)
+                                   :chg_5d (nth 24 r)
+                                   :chg_20d (nth 25 r)
+                                   :chg_60d (nth 26 r)
+                                   :ytd_pct (nth 27 r)
+                                   :chg_ytd (nth 27 r)
+                                   :high_52w (nth 28 r)
+                                   :low_52w (nth 29 r)
+                                   :dd_52w_pct (nth 30 r)
+                                   :zt_count_1y (nth 31 r)
+                                   :max_streak_1y (nth 32 r)
+                                   :cur_streak (nth 33 r)))
+                           rows)))
+                    (when (consp mapped)
+                      (cons settled-p
+                            (list :preset preset
+                                  :board_code bcode
+                                  :board_name bname
+                                  :total tot
+                                  :from_local_view t
+                                  :rows mapped)))))))
+          (error nil))))))
+
+(defun egaf-market-api--read-local-db-stats ()
+  "Read local SQLite warehouse inventory stats synchronously via C `egaf-db'."
+  (when-let* ((db (egaf-market-api--open-local-db)))
+    (condition-case nil
+        (let* ((db-path (expand-file-name "market.sqlite" (egaf-market-api--state-dir)))
+               (wal-path (concat db-path "-wal"))
+               (sz (+ (float (or (file-attribute-size (file-attributes db-path)) 0))
+                      (float (or (file-attribute-size (file-attributes wal-path)) 0))))
+               (sv (egaf-market-api--db-schema-version db))
+               (wm-row (car (egaf-db-query
+                             db
+                             "SELECT COUNT(DISTINCT substr(series_key, 1, instr(series_key, ':') - 1)),
+                                     COALESCE(SUM(item_count), 0),
+                                     MIN(CASE WHEN series_key LIKE 'sh%' OR series_key LIKE 'sz%' OR series_key LIKE 'bj%'
+                                              THEN substr(min_cursor, 1, 10) END),
+                                     MAX(CASE WHEN series_key LIKE 'sh%' OR series_key LIKE 'sz%' OR series_key LIKE 'bj%'
+                                              THEN substr(max_cursor, 1, 10) END)
+                              FROM _egaf_watermarks WHERE scope = 'ohlcv'"
+                             nil)))
+               (f9-n (if (>= sv 13)
+                         (or (caar (egaf-db-query
+                                    db "SELECT COUNT(*) FROM security_fundamentals WHERE report_date != '' OR total_shares > 0" nil))
+                             0)
+                       (or (caar (egaf-db-query db "SELECT COUNT(*) FROM f9_cache" nil)) 0)))
+               (ds-n (if (>= sv 13)
+                         (+ (or (caar (egaf-db-query db "SELECT COUNT(*) FROM market_daily_snapshots" nil)) 0)
+                            (or (caar (egaf-db-query db "SELECT COUNT(*) FROM boards" nil)) 0))
+                       (or (caar (egaf-db-query db "SELECT COUNT(*) FROM dataset_cache" nil)) 0)))
+               (last-at (ignore-errors (egaf-db-get-meta db "last_data_sync_at" "")))
+               (last-dt (ignore-errors (egaf-db-get-meta db "last_data_sync_date" "")))
+               (last-sum (ignore-errors (egaf-db-get-meta db "last_data_sync_summary" ""))))
+          (list :cached_symbols (or (nth 0 wm-row) 0)
+                :ohlcv_rows (or (nth 1 wm-row) 0)
+                :f9_entries f9-n
+                :dataset_entries ds-n
+                :coverage_from (or (nth 2 wm-row) "")
+                :coverage_to (or (nth 3 wm-row) "")
+                :size_kb (/ (fround (* (/ sz 1024.0) 10.0)) 10.0)
+                :last_sync_at (if (stringp last-at) last-at "")
+                :last_sync_date (if (stringp last-dt) last-dt "")
+                :last_sync_summary (if (stringp last-sum) last-sum "")))
+      (error nil))))
 
 (defun egaf-market-api--normalize-newest-ticks (ticks)
   "Return TICKS ordered newest-first (`15:00' at head, `09:30' at tail)."
@@ -5710,15 +6582,19 @@ seconds, `'cn-settled', or nil."
           b))))))
 
 (defun egaf-market-api-lookup-symbol-name (symbol)
-  "Return cached display name for SYMBOL from catalog or `symbol_meta', or nil."
+  "Return cached display name for SYMBOL from catalog or local SQLite."
   (when (and (stringp symbol) (not (string-empty-p symbol)))
     (or (plist-get (cdr (assoc symbol egaf-market-api-benchmark-catalog)) :name)
         (plist-get (cdr (assoc symbol egaf-market-api--mock-custom-etfs)) :name)
         (when-let* ((db (egaf-market-api--open-local-db)))
           (condition-case nil
-              (let ((nm (caar (egaf-db-query
-                               db "SELECT name FROM symbol_meta WHERE symbol = ?"
-                               (list symbol)))))
+              (let ((nm (or (and (>= (egaf-market-api--db-schema-version db) 13)
+                                 (caar (egaf-db-query
+                                        db "SELECT name FROM securities WHERE symbol = ?"
+                                        (list symbol))))
+                            (caar (egaf-db-query
+                                   db "SELECT name FROM symbol_meta WHERE symbol = ?"
+                                   (list symbol))))))
                 (and (stringp nm) (not (string-empty-p nm))
                      (not (equal nm symbol))
                      nm))
@@ -5769,7 +6645,8 @@ ticks during midday lunch break, and rejects `> 8s'-old ticks during trading."
                             (tks (and same-day-p
                                       (stringp (nth 2 row))
                                       (egaf-market-api--json-to-lisp (nth 2 row))))
-                            (norm (egaf-market-api--normalize-newest-ticks tks))
+                            (clean-tks (egaf-market-api--sanitize-cn-ticks symbol tks nil))
+                            (norm (egaf-market-api--normalize-newest-ticks clean-tks))
                             (upd-ms (or (nth 1 row) 0))
                             (age-s (if (> upd-ms 0)
                                        (- (float-time) (/ (float upd-ms) 1000.0))
@@ -5786,7 +6663,8 @@ ticks during midday lunch break, and rejects `> 8s'-old ticks during trading."
                                            (equal (substring td 0 (min 10 (length td)))
                                                   expected-td))))
                       (tks (and same-day-p (plist-get pl :ticks)))
-                      (norm (egaf-market-api--normalize-newest-ticks tks))
+                      (clean-tks (egaf-market-api--sanitize-cn-ticks symbol tks nil))
+                      (norm (egaf-market-api--normalize-newest-ticks clean-tks))
                       (usable (funcall ticks-usable-p norm (if (car ds) 1.0 999.0) td 0)))
             (cons usable norm))))))
 
@@ -5955,9 +6833,10 @@ ticks during midday lunch break, and rejects `> 8s'-old ticks during trading."
     (nreverse acc)))
 
 (defun egaf-market-api--read-local-kline (app symbol period adj ind-cfg
-                                              &optional seed-quote seed-f5 max-bars)
+                                              &optional seed-quote seed-f5 max-bars target-ymd)
   "Read `(SYMBOL, PERIOD, ADJ)' from `market.sqlite' via C `egaf-db'.
-Optional MAX-BARS sets candle window size (default `1200').
+Optional MAX-BARS sets candle window size (default `1200'); optional TARGET-YMD
+(`YYYY-MM-DD') projects single-day historical intraday bars onto `1d'.
 Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
   (when (and (egaf-db-available-p)
              (not (eq egfx-default-backend 'mock))
@@ -5965,33 +6844,159 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
              (not (egaf-market-api-want-us-prepost-p app symbol (or period "1D"))))
     (let* ((db-path (expand-file-name "market.sqlite" (egaf-market-api--state-dir)))
            (db (and (file-readable-p db-path) (egaf-db-open db-path :readonly t)))
-           (sv (and (egaf-db-live-p db) (egaf-db-get-meta db "schema_version" 0))))
-      (when (and (egaf-db-live-p db)
-                 (>= (cond ((numberp sv) sv)
-                           ((stringp sv) (string-to-number sv))
-                           (t 0))
-                     4))
+           (sv (egaf-market-api--db-schema-version db)))
+      (when (and (egaf-db-live-p db) (>= sv 4))
         (condition-case nil
             (let* ((eff-per (or period "1D"))
                    (eff-adj (or adj "qfq"))
+                   (hist-1d-p (and (equal eff-per "1d")
+                                   (stringp target-ymd)
+                                   (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'"
+                                                   target-ymd)))
                    (agg-per-p (member eff-per '("1W" "1M" "1Q" "1Y")))
                    (candle-cap (min 16000 (max 360 (or max-bars 1200))))
                    (skey (format "%s:%s:%s" symbol eff-per eff-adj))
                    (wm (egaf-db-get-watermark db "ohlcv" skey))
+                   (src-precision "1m")
+                   (derived-intra-p nil)
+                   (intra-date nil)
                    (row-lim (if (equal eff-per "5d") 2200 (+ candle-cap 90)))
-                   (rows (egaf-db-query
-                          db
-                          (format
-                           "SELECT ts, day, open, high, low, close, volume, amount,
-                                   avg, turnover, amplitude, change_pct, change_amt
-                            FROM ohlcv_bars
-                            WHERE symbol = ? AND period = ? AND adj = ?
-                            ORDER BY ts DESC LIMIT %d"
-                           row-lim)
-                          (list symbol eff-per eff-adj)))
+                   (rows
+                    (cond
+                     ;; Unified `1d' / Historical Intraday projection from canonical `1m' (with `1d'/`5d'/`5m' fallback)
+                     ((equal eff-per "1d")
+                      (let* ((exp-td (egaf-market-api--expected-trade-date symbol))
+                             (ls-s (downcase symbol))
+                             (reg-s-p (or (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls-s)
+                                          (string-prefix-p "hk" ls-s)
+                                          (egaf-market-api--us-session-sym-p ls-s)))
+                             (want-d
+                              (or (and hist-1d-p target-ymd)
+                                  (and reg-s-p exp-td)
+                                  (let ((mx (caar (egaf-db-query
+                                                   db
+                                                   "SELECT substr(MAX(ts), 1, 10) FROM ohlcv_bars
+                                                    WHERE symbol = ? AND period IN ('1m', '1d', '5d')"
+                                                   (list symbol)))))
+                                    (and (stringp mx) (= (length mx) 10) mx))))
+                             (lo-ts (and want-d (concat want-d " 00:00")))
+                             (hi-ts (and want-d (concat want-d " 23:59:59")))
+                             (query-day-per
+                              (lambda (per-code)
+                                (when want-d
+                                  (or (egaf-db-query
+                                       db
+                                       "SELECT ts, day, open, high, low, close, volume, amount,
+                                               avg, turnover, amplitude, change_pct, change_amt
+                                        FROM ohlcv_bars
+                                        WHERE symbol = ? AND period = ? AND adj = 'none'
+                                          AND ts >= ? AND ts <= ?
+                                        ORDER BY ts ASC"
+                                       (list symbol per-code lo-ts hi-ts))
+                                      (egaf-db-query
+                                       db
+                                       "SELECT ts, day, open, high, low, close, volume, amount,
+                                               avg, turnover, amplitude, change_pct, change_amt
+                                        FROM ohlcv_bars
+                                        WHERE symbol = ? AND period = ? AND adj = ?
+                                          AND ts >= ? AND ts <= ?
+                                        ORDER BY ts ASC"
+                                       (list symbol per-code eff-adj lo-ts hi-ts))))))
+                             (r-1m (funcall query-day-per "1m"))
+                             (r-1d (funcall query-day-per "1d"))
+                             (r-5d (when (and (null r-1m) (null r-1d))
+                                     (funcall query-day-per "5d")))
+                             (best (cond
+                                    ((and (consp r-1m) (>= (length r-1m) (length r-1d)))
+                                     (setq derived-intra-p t
+                                           wm (or (egaf-db-get-watermark db "ohlcv" (format "%s:1m:none" symbol))
+                                                  (egaf-db-get-watermark db "ohlcv" (format "%s:1m:%s" symbol eff-adj))
+                                                  wm))
+                                     r-1m)
+                                    ((consp r-1d) r-1d)
+                                    ((consp r-5d)
+                                     (setq derived-intra-p t)
+                                     r-5d)
+                                    ;; For historical intraday dates older than 1m window, project offline `5m'/`15m'!
+                                    (hist-1d-p
+                                     (let ((r-5m (funcall query-day-per "5m")))
+                                       (if (consp r-5m)
+                                           (progn (setq derived-intra-p t src-precision "5m") r-5m)
+                                         (let ((r-15m (funcall query-day-per "15m")))
+                                           (when (consp r-15m)
+                                             (setq derived-intra-p t src-precision "15m")
+                                             r-15m))))))))
+                        (setq intra-date want-d)
+                        best))
+                     ;; Unified `5d' projection from `5d' OR canonical `1m'
+                     ((equal eff-per "5d")
+                      (let* ((r-5d (egaf-db-query
+                                    db
+                                    (format
+                                     "SELECT ts, day, open, high, low, close, volume, amount,
+                                             avg, turnover, amplitude, change_pct, change_amt
+                                      FROM ohlcv_bars
+                                      WHERE symbol = ? AND period = '5d' AND adj IN ('none', ?)
+                                      ORDER BY ts DESC LIMIT %d"
+                                     row-lim)
+                                    (list symbol eff-adj)))
+                             (r-1m (egaf-db-query
+                                    db
+                                    "SELECT ts, day, open, high, low, close, volume, amount,
+                                            avg, turnover, amplitude, change_pct, change_amt
+                                     FROM ohlcv_bars
+                                     WHERE symbol = ? AND period = '1m' AND adj IN ('none', ?)
+                                     ORDER BY ts DESC LIMIT 1600"
+                                    (list symbol eff-adj)))
+                             (max-5d (or (caar r-5d) ""))
+                             (max-1m (or (caar r-1m) "")))
+                        (if (and (consp r-1m)
+                                 (or (null r-5d)
+                                     (string< max-5d max-1m)
+                                     (> (length r-1m) (+ (length r-5d) 40))))
+                            (let ((chron (nreverse r-1m))
+                                  (dates nil))
+                              (dolist (r chron)
+                                (let ((d (and (stringp (car r)) (>= (length (car r)) 10)
+                                              (substring (car r) 0 10))))
+                                  (when (and d (not (member d dates)))
+                                    (push d dates))))
+                              (let ((keep-dates (seq-take dates 5)))
+                                (setq derived-intra-p t
+                                      wm (or (egaf-db-get-watermark db "ohlcv" (format "%s:1m:none" symbol))
+                                             (egaf-db-get-watermark db "ohlcv" (format "%s:1m:%s" symbol eff-adj))
+                                             wm))
+                                (cl-remove-if-not
+                                 (lambda (r)
+                                   (and (stringp (car r)) (>= (length (car r)) 10)
+                                        (member (substring (car r) 0 10) keep-dates)))
+                                 chron)))
+                          (and (consp r-5d) (nreverse r-5d)))))
+                     ;; Standard candle periods (`1m/5m/15m/30m/60m/1D/1W/1M/1Q/1Y')
+                     (t
+                      (let ((raw (or (egaf-db-query
+                                      db
+                                      (format
+                                       "SELECT ts, day, open, high, low, close, volume, amount,
+                                               avg, turnover, amplitude, change_pct, change_amt
+                                        FROM ohlcv_bars
+                                        WHERE symbol = ? AND period = ? AND adj = ?
+                                        ORDER BY ts DESC LIMIT %d"
+                                       row-lim)
+                                      (list symbol eff-per eff-adj))
+                                     (when (equal eff-per "1m")
+                                       (egaf-db-query
+                                        db
+                                        (format
+                                         "SELECT ts, day, open, high, low, close, volume, amount,
+                                                 avg, turnover, amplitude, change_pct, change_amt
+                                          FROM ohlcv_bars
+                                          WHERE symbol = ? AND period = '1m' AND adj = 'none'
+                                          ORDER BY ts DESC LIMIT %d"
+                                         row-lim)
+                                        (list symbol))))))
+                        (and (consp raw) (nreverse raw))))))
                    (total-avail (or (plist-get wm :item-count) (length rows))))
-              (when (consp rows)
-                (setq rows (nreverse rows)))
               ;; Derive `1W/1M/1Q/1Y' offline directly from deeper/fresher `1D' SQLite rows
               ;; whenever post-market warehouse sync populated `1D' rows.
               (when agg-per-p
@@ -6031,45 +7036,67 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                   (egaf-market-api--regular-subdaily-ts-p
                                    symbol eff-per (car r) (nth 6 r) want-auc))
                                 rows))))
-                (when (equal eff-per "1d")
-                  (let ((latest-d (substring (or (caar (last rows)) "") 0
-                                             (min 10 (length (or (caar (last rows)) "")))))
-                        (exp-td (egaf-market-api--expected-trade-date symbol))
-                        (ls-s (downcase symbol)))
-                    (if (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" latest-d)
-                        (if (and (or (string-match-p "\\`\\(sh\\|sz\\|bj\\)[0-9]\\{6\\}\\'" ls-s)
-                                     (string-prefix-p "hk" ls-s)
-                                     (egaf-market-api--us-session-sym-p ls-s))
-                                 exp-td
-                                 (not (equal latest-d exp-td)))
-                            (setq rows nil)
-                          (setq rows (cl-remove-if-not
-                                      (lambda (r) (string-prefix-p latest-d (or (car r) "")))
-                                      rows)))
-                      (setq rows nil))))
                 (when (and (consp rows)
-                           ;; Reject legacy poisoned `1d'/`5d' rows stored with `mode:"candle"'
-                           ;; or multi-day `MM-DD HH:MM' 5m candle labels before Worker v10 cleans them.
-                           (not (and (member eff-per '("1d" "5d"))
-                                     (equal (plist-get (plist-get wm :meta) :mode) "candle")))
-                           (not (and (equal eff-per "1d")
-                                     (cl-some (lambda (r) (> (length (or (nth 1 r) "")) 5))
-                                              rows))))
-                  (let* ((meta-row (car (egaf-db-query
-                                         db
-                                         "SELECT name, market, decimals FROM symbol_meta WHERE symbol = ?"
-                                         (list symbol))))
+                           (or derived-intra-p
+                               (and (not (and (member eff-per '("1d" "5d"))
+                                              (equal (plist-get (plist-get wm :meta) :mode) "candle")))
+                                    (not (and (equal eff-per "1d")
+                                              (cl-some (lambda (r) (> (length (or (nth 1 r) "")) 5))
+                                                       rows))))))
+                  (let* ((ov-tbl (and (>= sv 13)
+                                      (not hist-1d-p)
+                                      (egaf-market-api--read-local-overview-map (list symbol) db)))
+                         (ov-q (and ov-tbl (gethash symbol ov-tbl)))
+                         (meta-row (or (and (>= sv 13)
+                                            (car (egaf-db-query
+                                                  db
+                                                  "SELECT name, market, decimals FROM securities WHERE symbol = ?"
+                                                  (list symbol))))
+                                       (car (egaf-db-query
+                                             db
+                                             "SELECT name, market, decimals FROM symbol_meta WHERE symbol = ?"
+                                             (list symbol)))))
                          (meta (plist-get wm :meta))
                          (mode-str (if (member eff-per '("1d" "5d")) "intraday" "candle"))
-                         (wm-prev (plist-get meta :prev_close))
+                         (first-ymd (let ((fts (or (caar rows) "")))
+                                      (and (>= (length fts) 10) (substring fts 0 10))))
+                         (sql-prev-c
+                          (when (and first-ymd (member eff-per '("1d" "5d")))
+                            (caar (egaf-db-query
+                                   db
+                                   "SELECT close FROM ohlcv_bars
+                                    WHERE symbol = ? AND period = '1D' AND adj IN ('qfq', 'none', 'raw')
+                                      AND substr(ts, 1, 10) < ?
+                                    ORDER BY CASE adj WHEN 'qfq' THEN 0 ELSE 1 END, ts DESC LIMIT 1"
+                                   (list symbol first-ymd)))))
+                         (hist-d1-row
+                          (when (and hist-1d-p intra-date)
+                            (car (egaf-db-query
+                                  db
+                                  "SELECT open, high, low, close, volume, amount, change_pct, change_amt
+                                   FROM ohlcv_bars
+                                   WHERE symbol = ? AND period = '1D' AND adj IN ('qfq', 'none', 'raw')
+                                     AND substr(ts, 1, 10) = ?
+                                   ORDER BY CASE adj WHEN 'qfq' THEN 0 ELSE 1 END LIMIT 1"
+                                  (list symbol intra-date)))))
+                         (wm-prev (or sql-prev-c (plist-get meta :prev_close)))
                          (daily-p (member eff-per '("1D" "1W" "1M" "1Q" "1Y")))
                          (bars
                           (mapcar
                            (lambda (r)
                              (let* ((ts (nth 0 r))
-                                    (dy (if daily-p
-                                            (substring ts 0 (min 10 (length ts)))
-                                          (or (nth 1 r) ts)))
+                                    (dy (cond
+                                         (daily-p
+                                          (substring ts 0 (min 10 (length ts))))
+                                         ((equal eff-per "1d")
+                                          (if (and (stringp ts)
+                                                   (string-match "\\([0-9]\\{2\\}:[0-9]\\{2\\}\\)\\'" ts))
+                                              (match-string 1 ts)
+                                            (or (nth 1 r) ts)))
+                                         ((and (equal eff-per "5d")
+                                               (stringp ts) (>= (length ts) 16))
+                                          (substring ts 5 16))
+                                         (t (or (nth 1 r) ts))))
                                     (b (list :day dy
                                              :full_time ts
                                              :open (nth 2 r)
@@ -6099,22 +7126,48 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                    (<= total-avail 1300)
                                    (> (length enriched) 1300))))
                          (tail-b (car (last enriched)))
-                         (cname (or (car meta-row) (plist-get seed-quote :name) symbol))
+                         (cname (or (car meta-row)
+                                    (plist-get ov-q :name)
+                                    (plist-get seed-quote :name)
+                                    symbol))
                          (def-mkt (cond ((string-prefix-p "yh_" symbol) "US")
                                         ((string-prefix-p "hk" symbol) "HK")
                                         ((or (string-prefix-p "nf_" symbol)
                                              (string-prefix-p "hf_" symbol)) "FUT")
                                         (t "CN")))
-                         (raw-q (or (and seed-quote (copy-sequence seed-quote))
-                                    (list :symbol symbol
-                                          :name cname
-                                          :market (or (nth 1 meta-row) def-mkt)
-                                          :decimals (nth 2 meta-row)
-                                          :last (plist-get tail-b :close)
-                                          :prev_close wm-prev)))
-                         (prev-c (if (equal eff-per "5d")
-                                     (or wm-prev (plist-get (car enriched) :open))
-                                   (or (plist-get raw-q :prev_close) wm-prev)))
+                         (raw-q (cond
+                                 (hist-1d-p
+                                  (list :symbol symbol
+                                        :name cname
+                                        :market (or (nth 1 meta-row) def-mkt)
+                                        :decimals (nth 2 meta-row)
+                                        :trade_date intra-date
+                                        :open (nth 0 hist-d1-row)
+                                        :high (nth 1 hist-d1-row)
+                                        :low (nth 2 hist-d1-row)
+                                        :last (or (nth 3 hist-d1-row) (plist-get tail-b :close))
+                                        :volume (nth 4 hist-d1-row)
+                                        :amount (nth 5 hist-d1-row)
+                                        :change_pct (nth 6 hist-d1-row)
+                                        :change (nth 7 hist-d1-row)
+                                        :prev_close wm-prev))
+                                 (seed-quote
+                                  (if ov-q
+                                      (egaf-market-api--merge-fresh-quote ov-q seed-quote)
+                                    (copy-sequence seed-quote)))
+                                 (ov-q (copy-sequence ov-q))
+                                 (t
+                                  (list :symbol symbol
+                                        :name cname
+                                        :market (or (nth 1 meta-row) def-mkt)
+                                        :decimals (nth 2 meta-row)
+                                        :last (plist-get tail-b :close)
+                                        :prev_close wm-prev))))
+                         (prev-c (cond
+                                  (hist-1d-p (or sql-prev-c (plist-get (car enriched) :open)))
+                                  ((equal eff-per "5d")
+                                   (or sql-prev-c wm-prev (plist-get (car enriched) :open)))
+                                  (t (or (plist-get raw-q :prev_close) sql-prev-c wm-prev))))
                          (q (let ((qq (copy-sequence raw-q))
                                   (lst (or (plist-get raw-q :last) (plist-get tail-b :close))))
                               (when (and (stringp cname) (not (equal cname symbol))
@@ -6163,15 +7216,20 @@ Returns `(FRESH-P . KLINE-PLIST)' when local `ohlcv_bars' exist, or nil."
                                       :period eff-per
                                       :adj eff-adj
                                       :mode mode-str
+                                      :date (or intra-date first-ymd)
+                                      :precision src-precision
                                       :prev_close prev-c
                                       :exhausted slice-exh-p
                                       :from_local_db t
                                       :updated_sec upd-sec
                                       :bars enriched
                                       :quote q
-                                      :f5 seed-f5))
-                         (fresh-p (not (null (egaf-market-api--validate-and-patch-kline
-                                              app symbol eff-per kl-pl upd-sec seed-quote)))))
+                                      :f5 (unless hist-1d-p seed-f5)))
+                         (fresh-p (if hist-1d-p
+                                      (consp enriched)
+                                    (not (null (egaf-market-api--validate-and-patch-kline
+                                                app symbol eff-per kl-pl upd-sec
+                                                (or seed-quote ov-q)))))))
                     (cons fresh-p kl-pl)))))
           (error nil))))))
 
@@ -6232,10 +7290,14 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                (adj (egaf-untracked (egaf-get app :adj)))
                (cur-kl (egaf-untracked (egaf-get app :kline)))
                (lq (egaf-untracked (egaf-get app :live-quote)))
+               (hist-intra-p (and (equal per "1d")
+                                  (egaf-untracked (egaf-get app :intraday-date))))
                (kl-current-p
                 (and (consp cur-kl)
-                     (egaf-market-api--validate-and-patch-kline
-                      app sym per cur-kl now lq))))
+                     (if hist-intra-p
+                         (consp (plist-get cur-kl :bars))
+                       (egaf-market-api--validate-and-patch-kline
+                        app sym per cur-kl now lq)))))
           ;; If active chart lagged while hidden/asleep (e.g. stopped at 11:20
           ;; when revealed during 11:33 lunch break), clear stale bars immediately
           ;; so the user never sees frozen pre-break data!
@@ -6368,9 +7430,11 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                (prev-per (egaf-untracked (egaf-get app :period)))
                (prev-adj (egaf-untracked (egaf-get app :adj)))
                (same-sym-p (and (stringp prev-sym) (equal symbol prev-sym)))
+               (was-hist-1d-p (not (null (egaf-untracked (egaf-get app :intraday-date)))))
                (eff-period (or period prev-per "1D"))
                (eff-adj (or adj prev-adj "qfq"))
                (view-changed (or force-reload
+                                 was-hist-1d-p
                                  (not (and same-sym-p
                                            (equal eff-period prev-per)
                                            (equal eff-adj prev-adj)))))
@@ -6396,8 +7460,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                    (raw-lf5 (egaf-untracked (egaf-get app :live-f5)))
                    (cur-live-q (and same-sym-p (equal (plist-get raw-lq :symbol) symbol) raw-lq))
                    (sql-f5-pair (unless (and same-sym-p (equal (plist-get raw-lf5 :symbol) symbol) raw-lf5)
-                                  (egaf-market-api--read-local-dataset
-                                   (format "f5:%s" symbol) 'latest-cn-settled)))
+                                  (egaf-market-api--read-local-orderbook symbol)))
                    (snap-p (egaf-untracked (egaf-get app :is-snapshot)))
                    (wl-q (and (not snap-p)
                               (cl-find symbol
@@ -6405,7 +7468,10 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                                (egaf-untracked (egaf-get app :benchmarks))
                                                (egaf-untracked (egaf-get app :pinned-quotes)))
                                        :test #'equal :key (lambda (r) (plist-get r :symbol)))))
-                   (fresh-live-q (or cur-live-q wl-q))
+                   (ov-q (unless (or cur-live-q wl-q)
+                           (let ((tbl (egaf-market-api--read-local-overview-map (list symbol))))
+                             (and tbl (gethash symbol tbl)))))
+                   (fresh-live-q (or cur-live-q wl-q ov-q))
                    (ref-prev (or (egaf-market-api--quote-prev-close cur-live-q)
                                  (egaf-market-api--quote-prev-close wl-q)))
                    (clk (egaf-market-api--session-clock symbol app fresh-live-q))
@@ -6463,6 +7529,9 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                 (egaf-set app :loading (and (null hit) (not (egaf-market-client-mock-p client)) t))
                 (egaf-set app :selected-symbol symbol)
                 (egaf-set app :committed-symbol symbol)
+                (egaf-set app :intraday-date nil)
+                (when (not same-sym-p)
+                  (egaf-set app :intraday-dates nil))
                 (egaf-set app :period eff-period)
                 (unless (member eff-period '("1d" "5d"))
                   (egaf-set app :last-candle-period eff-period))
@@ -6838,8 +7907,12 @@ Preserves any manual benchmark/sector/stock overlays pinned by the user."
                              preset (or bcode "") (or bname "") mcap pe chg turn))
                     (t ckey)))
            (mem-hit (egaf-market-api--cache-get client ckey))
-           (sql-hit (unless mem-hit
-                      (egaf-market-api--read-local-dataset ds-key 'cn-settled)))
+           (view-hit (unless mem-hit
+                       (egaf-market-api--read-local-screener
+                        preset bcode bname pct-bkt mcap pe chg turn)))
+           (sql-hit (or view-hit
+                        (unless mem-hit
+                          (egaf-market-api--read-local-dataset ds-key 'cn-settled))))
            (cn-preset-p (not (member preset '("hk_hot" "us_hot"))))
            (cn-clk (and cn-preset-p (egaf-market-api--session-clock "sh000001" app)))
            (cn-closed-p (and cn-clk (memq (plist-get cn-clk :phase) '(closed pre-open))))
@@ -6934,7 +8007,8 @@ Preserves any manual benchmark/sector/stock overlays pinned by the user."
            (ckey (format "boards:%s" eff-kind))
            (mem-hit (egaf-market-api--cache-get client ckey))
            (sql-hit (unless mem-hit
-                      (egaf-market-api--read-local-dataset ckey 'cn-settled)))
+                      (or (egaf-market-api--read-local-boards-view eff-kind)
+                          (egaf-market-api--read-local-dataset ckey 'cn-settled))))
            (hit (or mem-hit
                     (when sql-hit
                       (egaf-market-api--cache-put client ckey (cdr sql-hit))
@@ -7542,23 +8616,214 @@ removing user-selected benchmark, sector, or peer-stock overlays."
           (egaf-market-api-remove-overlay app overlay-sym)
         (egaf-market-api-load-overlay app overlay-sym overlay-label nil)))))
 
+(defun egaf-market-api-list-intraday-dates (app &optional symbol)
+  "Return `(:dates LIST :local-dates LIST :latest YMD)' for SYMBOL on APP.
+Queries local SQLite `1D' and sub-daily (`1m/1d/5d/5m') bars in `< 0.5 ms'."
+  (let* ((sym (or symbol
+                  (and (egaf-live-p app) (egaf-untracked (egaf-get app :selected-symbol)))
+                  "sh000001"))
+         (exp-td (egaf-market-api--expected-trade-date sym))
+         (local-sub nil)
+         (all-d nil))
+    (when-let* ((db (egaf-market-api--open-local-db)))
+      (condition-case nil
+          (progn
+            (dolist (r (egaf-db-query
+                        db
+                        "SELECT DISTINCT substr(ts, 1, 10) AS d
+                         FROM ohlcv_bars
+                         WHERE symbol = ? AND period IN ('1m', '1d', '5d', '5m')
+                           AND length(ts) >= 10
+                         ORDER BY d DESC LIMIT 120"
+                        (list sym)))
+              (let ((d (car r)))
+                (when (and (stringp d) (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" d))
+                  (push d local-sub)
+                  (push d all-d))))
+            (dolist (r (egaf-db-query
+                        db
+                        "SELECT substr(ts, 1, 10) AS d
+                         FROM ohlcv_bars
+                         WHERE symbol = ? AND period = '1D' AND adj IN ('qfq', 'none', 'raw')
+                           AND length(ts) >= 10
+                         GROUP BY d ORDER BY d DESC LIMIT 260"
+                        (list sym)))
+              (let ((d (car r)))
+                (when (and (stringp d) (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" d))
+                  (push d all-d)))))
+        (error nil)))
+    (when (and (null all-d) (egaf-live-p app))
+      (dolist (b (plist-get (egaf-untracked (egaf-get app :kline)) :bars))
+        (let ((s (or (plist-get b :full_time) (plist-get b :day) "")))
+          (when (and (stringp s) (>= (length s) 10)
+                     (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}" s))
+            (push (substring s 0 10) all-d)))))
+    (when (and (stringp exp-td) (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" exp-td))
+      (push exp-td all-d))
+    ;; Fallback recent non-holiday weekdays when offline/mock
+    (when (<= (length (delete-dups (copy-sequence all-d))) 1)
+      (let ((tm (current-time)))
+        (dotimes (i 18)
+          (let* ((dc (decode-time (time-subtract tm (seconds-to-time (* i 86400))) (* 8 3600)))
+                 (dow (nth 6 dc))
+                 (ymd (format "%04d-%02d-%02d" (nth 5 dc) (nth 4 dc) (nth 3 dc))))
+            (when (and (> dow 0) (< dow 6)
+                       (not (egaf-market-api--cn-holiday-ymd-p ymd)))
+              (push ymd all-d))))))
+    (let* ((sorted (sort (delete-dups all-d) #'string<))
+           (local-sorted (sort (delete-dups local-sub) #'string<))
+           (latest (car (last sorted))))
+      (list :dates sorted
+            :local-dates local-sorted
+            :latest (or latest exp-td)))))
+
 (defun egaf-market-api-load-hist-intraday (app symbol date-ymd callback)
   "Load historical single-day intraday curve for SYMBOL on DATE-YMD.
-Reads immutable SQLite `hist1d:SYMBOL:DATE-YMD' immediately when present,
-otherwise calls worker `hist_intraday' RPC and invokes CALLBACK `(OK DATA ERR)'."
+Projects directly from local SQLite `ohlcv_bars' (`1m/1d/5d/5m') in `< 0.8 ms'
+when present, otherwise calls worker `hist_intraday' RPC (which persists `1m'
+bars permanently) and invokes CALLBACK `(OK DATA ERR)'."
   (when (and (egaf-live-p app) (stringp symbol) (stringp date-ymd))
     (let* ((client (egaf-untracked (egaf-get app :client)))
-           (ds-key (format "hist1d:%s:%s" symbol date-ymd))
-           (sql-hit (and (not (and client (egaf-market-client-mock-p client)))
-                         (egaf-market-api--read-local-dataset ds-key 315360000.0))))
-      (if (and sql-hit (consp (plist-get (cdr sql-hit) :bars)))
-          (funcall callback t (cdr sql-hit) nil)
+           (mock-p (and client (egaf-market-client-mock-p client)))
+           (adj (or (egaf-untracked (egaf-get app :adj)) "qfq"))
+           (ind-cfg (egaf-market-api-indicator-cfg app))
+           (sql-pair (and (not mock-p)
+                          (egaf-market-api--read-local-kline
+                           app symbol "1d" adj ind-cfg nil nil nil date-ymd)))
+           (sql-pl (cdr sql-pair))
+           (ds-hit (and (not mock-p)
+                        (null (plist-get sql-pl :bars))
+                        (egaf-market-api--read-local-dataset
+                         (format "hist1d:%s:%s" symbol date-ymd) 315360000.0))))
+      (cond
+       ((and sql-pl (consp (plist-get sql-pl :bars)))
+        (funcall callback t sql-pl nil))
+       ((and ds-hit (consp (plist-get (cdr ds-hit) :bars)))
+        (funcall callback t (cdr ds-hit) nil))
+       (mock-p
+        (let* ((base (egaf-market-api--mock-dashboard symbol "1d" nil))
+               (kl (copy-sequence (plist-get base :kline))))
+          (setq kl (plist-put kl :date date-ymd))
+          (funcall callback t kl nil)))
+       (t
         (egaf-market-api-call
          client "hist_intraday"
          (list :symbol symbol :date date-ymd)
          (lambda (ok data err)
            (when (functionp callback)
-             (funcall callback ok data err))))))))
+             (funcall callback ok data err)))))))))
+
+(defun egaf-market-api-set-intraday-date (app date-ymd)
+  "Switch main `分时' (`1d') chart on APP to DATE-YMD (or nil for latest).
+Renders instantaneously (`< 0.8 ms') from local SQLite `1m' bars when cached,
+and fetches/persists via `hist_intraday' otherwise."
+  (when (egaf-live-p app)
+    (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (adj (or (egaf-untracked (egaf-get app :adj)) "qfq"))
+           (dinfo (egaf-market-api-list-intraday-dates app sym))
+           (dates (plist-get dinfo :dates))
+           (latest (or (plist-get dinfo :latest)
+                       (egaf-market-api--expected-trade-date sym)))
+           (clean-d (and (stringp date-ymd) (string-trim date-ymd))))
+      (if (or (null clean-d)
+              (string-empty-p clean-d)
+              (and latest (not (string< clean-d latest))))
+          (progn
+            (egaf-set app :intraday-date nil)
+            (egaf-market-api-select-symbol app sym "1d" adj t))
+        (when (string-match-p "\\`[0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\'" clean-d)
+          (let* ((client (egaf-untracked (egaf-get app :client)))
+                 (mock-p (and client (egaf-market-client-mock-p client)))
+                 (ind-cfg (egaf-market-api-indicator-cfg app))
+                 (gen (and (egaf-market-client-p client)
+                           (cl-incf (egaf-market-client-kline-gen client))))
+                 (sql-pair (unless mock-p
+                             (egaf-market-api--read-local-kline
+                              app sym "1d" adj ind-cfg nil nil nil clean-d)))
+                 (local-kl (and (consp (plist-get (cdr sql-pair) :bars))
+                                (cdr sql-pair))))
+            (egaf-batch
+              (egaf-set app :last-interact-ts (float-time))
+              (egaf-set app :period "1d")
+              (egaf-set app :intraday-date clean-d)
+              (egaf-set app :intraday-dates dates)
+              (egaf-set app :chart-offset 0)
+              (egaf-set app :chart-offset-float 0.0)
+              (if local-kl
+                  (progn
+                    (egaf-set app :loading nil)
+                    (egaf-set app :kline local-kl)
+                    (egaf-set app :kline-bars (plist-get local-kl :bars)))
+                (let ((nm (or (plist-get (egaf-untracked (egaf-get app :live-quote)) :name)
+                              (egaf-market-api-lookup-symbol-name sym)
+                              sym)))
+                  (egaf-set app :loading (not mock-p))
+                  (egaf-set app :kline
+                            (list :symbol sym :name nm :period "1d" :adj adj
+                                  :mode "intraday" :date clean-d :bars nil))
+                  (egaf-set app :kline-bars nil))))
+            (unless local-kl
+              (egaf-market-api-load-hist-intraday
+               app sym clean-d
+               (lambda (ok data err)
+                 (when (and (egaf-live-p app)
+                            (or (null gen) (= gen (egaf-market-client-kline-gen client)))
+                            (equal (egaf-untracked (egaf-get app :selected-symbol)) sym)
+                            (equal (egaf-untracked (egaf-get app :intraday-date)) clean-d))
+                   (if (and ok (consp (plist-get data :bars)))
+                       (let* ((bars (egaf-market-api--ensure-intraday-avg
+                                     (plist-get data :bars)))
+                              (kl-pl (list :symbol sym
+                                           :name (or (plist-get data :name)
+                                                     (egaf-market-api-lookup-symbol-name sym)
+                                                     sym)
+                                           :period "1d"
+                                           :adj adj
+                                           :mode "intraday"
+                                           :date (or (plist-get data :date) clean-d)
+                                           :precision (or (plist-get data :precision) "1m")
+                                           :prev_close (plist-get data :prev_close)
+                                           :quote (plist-get data :quote)
+                                           :bars bars)))
+                         (egaf-batch
+                           (egaf-set app :loading nil)
+                           (egaf-set app :kline kl-pl)
+                           (egaf-set app :kline-bars bars)
+                           (when-let* ((av (plist-get data :available_dates)))
+                             (egaf-set app :intraday-dates
+                                       (sort (delete-dups (append (copy-sequence dates) av))
+                                             #'string<)))))
+                     (egaf-set app :loading nil)
+                     (egaf-ui-notify
+                      app (format "%s %s: %s"
+                                  (or (egaf-market-api-lookup-symbol-name sym) sym)
+                                  clean-d
+                                  (or err "暂未获取到该历史交易日的分时走势"))
+                      :variant 'warning :placement 'top-center))))))))))))
+
+(defun egaf-market-api-step-intraday-date (app delta)
+  "Step main `分时' (`1d') date on APP by DELTA trading days (`-1' / `+1')."
+  (when (egaf-live-p app)
+    (let* ((sym (or (egaf-untracked (egaf-get app :selected-symbol)) "sh601899"))
+           (dinfo (egaf-market-api-list-intraday-dates app sym))
+           (dates (plist-get dinfo :dates))
+           (latest (plist-get dinfo :latest))
+           (cur-d (or (egaf-untracked (egaf-get app :intraday-date)) latest)))
+      (when (and (consp dates) cur-d)
+        (let* ((pos (cl-position cur-d dates :test #'equal))
+               (eff-idx (or pos
+                            (cl-position-if (lambda (d) (not (string< d cur-d))) dates)
+                            (1- (length dates))))
+               (nxt-idx (+ eff-idx (if (< delta 0) -1 1))))
+          (cond
+           ((< nxt-idx 0)
+            (egaf-ui-notify app (format "已到达本地日历最早交易日 (%s)" (car dates))
+                            :variant 'info :duration 1.6 :placement 'top-center))
+           ((>= nxt-idx (1- (length dates)))
+            (when (egaf-untracked (egaf-get app :intraday-date))
+              (egaf-market-api-set-intraday-date app nil)))
+           (t
+            (egaf-market-api-set-intraday-date app (nth nxt-idx dates)))))))))
 
 (defun egaf-market-api-load-preview-kline (app symbol period callback)
   "Load non-destructive mini-chart K-line/intraday data for SYMBOL and PERIOD.
@@ -8417,10 +9682,14 @@ SCOPE-OR-CALLBACK may be a scope (`\"watchlist\"', `\"core_indices\"',
 `\"all_cn\"') or a completion CALLBACK; QUIET-P suppresses notifications."
   (when (egaf-live-p app)
     (let* ((has-scope-p (and scope-or-callback (not (functionp scope-or-callback))))
-           (eff-scope (cond
+           (raw-scope (cond
                        ((stringp scope-or-callback) scope-or-callback)
-                       ((symbolp scope-or-callback) (symbol-name scope-or-callback))
-                       (t (or (egaf-untracked (egaf-get app :data-sync-scope)) "watchlist"))))
+                       ((and scope-or-callback (symbolp scope-or-callback))
+                        (symbol-name scope-or-callback))
+                       (t (egaf-untracked (egaf-get app :data-sync-scope)))))
+           (eff-scope (if (member raw-scope '("watchlist" "core_indices" "all_cn"))
+                          raw-scope
+                        "watchlist"))
            (eff-cb (if has-scope-p callback scope-or-callback))
            (eff-ds (if quiet-p
                        '("daily" "min5_60" "f9_finance")

@@ -40,12 +40,18 @@
       (list start-idx end-idx (- end-idx start-idx) off max-off))))
 
 (defun egaf-market-ui-chart-pan (app &optional delta-bars)
-  "Pan visible K-line window on APP by DELTA-BARS (>0 older, <0 newer)."
+  "Pan visible K-line window on APP by DELTA-BARS (>0 older, <0 newer).
+On `1d' intraday, steps historical trading day backward/forward."
   (when (egaf-live-p app)
-    (let* ((kl (egaf-untracked (egaf-get app :kline)))
+    (let* ((per (egaf-untracked (egaf-get app :period)))
+           (kl (egaf-untracked (egaf-get app :kline)))
            (intra-p (equal (plist-get kl :mode) "intraday"))
            (total (length (plist-get kl :bars))))
-      (when (and (not intra-p) (> total 0))
+      (cond
+       ((equal per "1d")
+        (egaf-market-api-step-intraday-date
+         app (if (> (or delta-bars 1) 0) -1 1)))
+       ((and (not intra-p) (> total 0))
         (let* ((cnt (or (egaf-untracked (egaf-get app :chart-count)) 90))
                (cur-off (or (egaf-untracked (egaf-get app :chart-offset)) 0))
                (vis (min total (max (min 18 total) (round cnt))))
@@ -61,7 +67,7 @@
                 (when (>= next-off (max 0 (- max-off 85)))
                   (egaf-market-api-extend-kline-history app)))
             (when (and (> step 0) (not (plist-get kl :exhausted)))
-              (egaf-market-api-extend-kline-history app step))))))))
+              (egaf-market-api-extend-kline-history app step)))))))))
 
 (defun egaf-market-ui-chart-pan-smooth (app delta-bars-float)
   "Smoothly accumulate fractional trackpad pan DELTA-BARS-FLOAT on APP."
@@ -134,13 +140,16 @@ fractional zoom state so 1-bar adjustments feel smooth without jumpy steps."
 (defun egaf-market-ui-chart-reset (app)
   "Reset K-line viewport on APP back to latest live bar and default zoom."
   (when (egaf-live-p app)
-    (let ((def-cnt (or (egaf-untracked (egaf-get app :default-chart-count)) 90)))
-      (egaf-batch
-        (egaf-set app :last-interact-ts (float-time))
-        (egaf-set app :chart-offset 0)
-        (egaf-set app :chart-offset-float 0.0)
-        (egaf-set app :chart-count def-cnt)
-        (egaf-set app :chart-count-float (float def-cnt))))))
+    (if (and (equal (egaf-untracked (egaf-get app :period)) "1d")
+             (egaf-untracked (egaf-get app :intraday-date)))
+        (egaf-market-api-set-intraday-date app nil)
+      (let ((def-cnt (or (egaf-untracked (egaf-get app :default-chart-count)) 90)))
+        (egaf-batch
+          (egaf-set app :last-interact-ts (float-time))
+          (egaf-set app :chart-offset 0)
+          (egaf-set app :chart-offset-float 0.0)
+          (egaf-set app :chart-count def-cnt)
+          (egaf-set app :chart-count-float (float def-cnt)))))))
 
 (defun egaf-market-ui--bar-ohlc (b)
   "Return sanitized positive `(OPEN HIGH LOW CLOSE)' floats for bar plist B.

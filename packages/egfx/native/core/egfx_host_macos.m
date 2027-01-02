@@ -2336,10 +2336,20 @@ egfx_macos_schedule_tx_layers_reset (NSArray<CAMetalLayer *> *layers)
 	if (!layers || layers.count == 0)
 		return;
 	NSArray<CAMetalLayer *> *snap = [layers copy];
-	dispatch_async(dispatch_get_main_queue(), ^{
-		for (CAMetalLayer *ml in snap)
-			ml.presentsWithTransaction = NO;
-	});
+	/* Defer clearing `presentsWithTransaction' until AFTER CoreAnimation commits
+	   the enclosing implicit/explicit CATransaction to WindowServer.  A bare
+	   `dispatch_async(main_queue)' can run inside CFRunLoop BEFORE CoreAnimation's
+	   `kCFRunLoopBeforeWaiting' commit observer, desynchronizing scrim and popup
+	   drawables by a VSync frame. */
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	[CATransaction setCompletionBlock:^{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			for (CAMetalLayer *ml in snap)
+				ml.presentsWithTransaction = NO;
+		});
+	}];
+	[CATransaction commit];
 }
 
 void
