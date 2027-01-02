@@ -18,11 +18,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import ctypes
 import hashlib
 import json
 import os
 import platform
+import re
+import shutil
+import subprocess
 import struct
 import sys
 import threading
@@ -676,11 +680,13 @@ class TelegramWorker:
         self.chats: Dict[int, Dict[str, Any]] = {}
         self.folders: List[Dict[str, Any]] = []
         self.chat_actions: Dict[int, str] = {}
+        self.chat_action_deadlines: Dict[int, float] = {}
         self.messages_by_chat: Dict[int, Dict[int, Dict[str, Any]]] = {}
         self.active_chat_id: int = 0
         self.active_list_spec: str = "main"
 
         self._td_seq = 0
+        self._select_gen = 0
         self._td_waiters: Dict[str, Callable[[Dict[str, Any]], None]] = {}
         self._chats_dirty = False
         self._last_chats_push = 0.0
@@ -688,6 +694,7 @@ class TelegramWorker:
         self._private_chat_by_uid: Dict[int, int] = {}
         self._group_chat_by_gid: Dict[int, int] = {}
         self._sgroup_chat_by_sgid: Dict[int, int] = {}
+        self._chat_by_avatar_fid: Dict[int, int] = {}
         self._patched_chats: Dict[int, bool] = {}
         self._status_patched_chats: Dict[int, bool] = {}
         self._last_patch_push = 0.0
@@ -699,8 +706,12 @@ class TelegramWorker:
         self._hydrated_replies: Dict[str, bool] = {}
         self._hydrated_admins: Dict[int, bool] = {}
         self.chat_admins: Dict[int, Dict[int, str]] = {}
+        self._replaced_temp_ids: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        self._saved_proxies: List[Dict[str, Any]] = []
         self._reinit_after_close = False
+        self._wipe_db_on_reinit = False
         self._init_done = threading.Event()
+        self._closed_event = threading.Event()
 
         resolved_lib = discover_tdjson_library(tdjson_lib)
         self.td: Optional[TdJsonBinding] = None
@@ -784,13 +795,13 @@ class TelegramWorker:
             if isinstance(existing, dict):
                 ex_loc = existing.get("local") or {}
                 in_loc = fobj.get("local") or {}
-                # Never clobber an already-completed or further-progressed file record
-                # with a stale embedded dict stored inside an older chat/message object.
-                if bool(ex_loc.get("is_downloading_completed")) and not bool(
-                    in_loc.get("is_downloading_completed")
-                ):
+                ex_path = str(ex_loc.get("path") or "")
+                ex_valid = bool(ex_loc.get("is_downloading_completed")) and bool(ex_path) and os.path.isfile(ex_path)
+                # Never clobber an already-completed (and still-present on disk!) or
+                # further-progressed file record with a stale embedded dict.
+                if ex_valid and not bool(in_loc.get("is_downloading_completed")):
                     fobj = existing
-                elif int(ex_loc.get("downloaded_size") or 0) > int(
+                elif ex_valid and int(ex_loc.get("downloaded_size") or 0) > int(
                     in_loc.get("downloaded_size") or 0
                 ):
                     fobj = existing
@@ -799,9 +810,12 @@ class TelegramWorker:
             else:
                 self.files[fid] = fobj
         loc = fobj.get("local") or {}
+        rem = fobj.get("remote") or {}
         path = str(loc.get("path") or "")
         completed = bool(loc.get("is_downloading_completed")) and bool(path) and os.path.isfile(path)
         active = bool(loc.get("is_downloading_active"))
+        uploading = bool(rem.get("is_uploading_active"))
+        uploaded = int(rem.get("uploaded_size") or 0)
         size = int(fobj.get("size") or fobj.get("expected_size") or 0)
         downloaded = int(loc.get("downloaded_size") or 0)
 
@@ -828,8 +842,10 @@ class TelegramWorker:
             "file_id": fid,
             "path": path if completed else "",
             "size": size,
-            "downloaded": downloaded,
-            "downloading": active,
+            "downloaded": downloaded if not uploading else max(downloaded, uploaded),
+            "downloading": active or uploading,
+            "uploading": uploading,
+            "uploaded": uploaded,
             "completed": completed,
         }
 
@@ -843,19 +859,26 @@ class TelegramWorker:
                 "size": 0,
                 "downloaded": 0,
                 "downloading": False,
+                "uploading": False,
+                "uploaded": 0,
                 "completed": False,
             }
         loc = fobj.get("local") or {}
+        rem = fobj.get("remote") or {}
         path = str(loc.get("path") or "")
         completed = bool(loc.get("is_downloading_completed")) and bool(path) and os.path.isfile(path)
+        uploading = bool(rem.get("is_uploading_active"))
+        uploaded = int(rem.get("uploaded_size") or 0)
         size = int(fobj.get("size") or fobj.get("expected_size") or 0)
         downloaded = int(loc.get("downloaded_size") or 0)
         return {
             "file_id": fid,
             "path": path if completed else "",
             "size": size,
-            "downloaded": downloaded,
-            "downloading": bool(loc.get("is_downloading_active")),
+            "downloaded": downloaded if not uploading else max(downloaded, uploaded),
+            "downloading": bool(loc.get("is_downloading_active")) or uploading,
+            "uploading": uploading,
+            "uploaded": uploaded,
             "completed": completed,
         }
 
@@ -1656,6 +1679,106 @@ class TelegramWorker:
                 grouped.append(m)
         return grouped
 
+    def _coalesce_album_in_chat(
+        self,
+        cid: int,
+        raw_msg: Dict[str, Any],
+        auto_media: bool = False,
+    ) -> Tuple[List[int], Dict[str, Any]]:
+        """Normalize `raw_msg`; if part of a visual `media_album_id`, return `(member_ids, grouped_msg)`."""
+        aid = str(raw_msg.get("media_album_id") or "")
+        if not aid or aid == "0":
+            return [], self._normalize_message(raw_msg, auto_media=auto_media)
+        with self._state_lock:
+            bucket = self.messages_by_chat.get(cid) or {}
+            ch_ref = self.chats.get(cid)
+            siblings = [
+                m
+                for m in bucket.values()
+                if str(m.get("media_album_id") or "") == aid
+            ]
+        if len(siblings) <= 1:
+            return [], self._normalize_message(raw_msg, ch_ref, auto_media=auto_media)
+        norm_sibs = sorted(
+            [self._normalize_message(m, ch_ref, auto_media=auto_media) for m in siblings],
+            key=lambda x: (x["date"], x["id"]),
+        )
+        grouped = self._group_album_messages(norm_sibs)
+        for gm in grouped:
+            if str(gm.get("album_id") or "") == aid and (gm.get("content") or {}).get("kind") == "album":
+                member_ids = [int(x["id"]) for x in norm_sibs]
+                return member_ids, gm
+        return [], self._normalize_message(raw_msg, ch_ref, auto_media=auto_media)
+
+    def _finalize_sent_message(self, cid: int, raw_msg: Dict[str, Any]) -> Dict[str, Any]:
+        """Resolve `send_*` response against any fast `updateMessageSendSucceeded` that arrived first."""
+        mid = int(raw_msg.get("id") or 0)
+        with self._state_lock:
+            replaced = self._replaced_temp_ids.pop((cid, mid), None)
+            effective = replaced if isinstance(replaced, dict) else raw_msg
+            eff_id = int(effective.get("id") or 0)
+            if eff_id > 0:
+                self.messages_by_chat.setdefault(cid, {})[eff_id] = effective
+        return self._normalize_message(effective, auto_media=True)
+
+    def _snapshot_enabled_proxies(self) -> List[Dict[str, Any]]:
+        if self.td is None:
+            return []
+        existing = self.td_call_sync({"@type": "getProxies"}, timeout=1.8)
+        saved: List[Dict[str, Any]] = []
+        for p in existing.get("proxies") or []:
+            if isinstance(p, dict) and p.get("is_enabled"):
+                saved.append(dict(p))
+        return saved
+
+    def _restore_saved_proxies(self) -> None:
+        if self.td is None or not self._saved_proxies:
+            return
+        proxies = list(self._saved_proxies)
+        self._saved_proxies.clear()
+        for p in proxies:
+            inn = p.get("proxy") if isinstance(p.get("proxy"), dict) else p
+            srv = str(inn.get("server") or "").strip()
+            prt = int(inn.get("port") or 0)
+            pt = inn.get("type")
+            if srv and prt > 0 and isinstance(pt, dict):
+                self.td_call(
+                    {
+                        "@type": "addProxy",
+                        "proxy": {"@type": "proxy", "server": srv, "port": prt, "type": pt},
+                        "enable": True,
+                        "comment": "egaf-telegram",
+                    }
+                )
+
+    def _clear_runtime_caches(self) -> None:
+        with self._state_lock:
+            self.me = None
+            self.users.clear()
+            self.basic_groups.clear()
+            self.supergroups.clear()
+            self.files.clear()
+            self.chats.clear()
+            self.folders = []
+            self.chat_actions.clear()
+            self.chat_action_deadlines.clear()
+            self.messages_by_chat.clear()
+            self.active_chat_id = 0
+            self._private_chat_by_uid.clear()
+            self._group_chat_by_gid.clear()
+            self._sgroup_chat_by_sgid.clear()
+            self._chat_by_avatar_fid.clear()
+            self._patched_chats.clear()
+            self._status_patched_chats.clear()
+            self._dirty_files.clear()
+            self._auto_downloaded.clear()
+            self._hydrated_albums.clear()
+            self._hydrated_replies.clear()
+            self._hydrated_admins.clear()
+            self.chat_admins.clear()
+            self._replaced_temp_ids.clear()
+            self._last_chats_fp = ""
+
     def _chat_is_listed(self, chat: Optional[Dict[str, Any]]) -> bool:
         """Return True iff CHAT belongs to any user chat list (main, archive, or folder)."""
         if not isinstance(chat, dict):
@@ -2042,6 +2165,7 @@ class TelegramWorker:
 
         self._init_done.set()
         if kind in ("authorizationStateWaitPhoneNumber", "authorizationStateReady"):
+            self._restore_saved_proxies()
             self._auto_heal_dead_local_proxy()
 
         if kind == "authorizationStateWaitPhoneNumber":
@@ -2085,6 +2209,13 @@ class TelegramWorker:
 
         if kind == "authorizationStateReady":
             self.auth_state = "ready"
+            self.qr_link = ""
+            self.qr_path = ""
+            for old_qr in self.qr_dir.glob("tg-qr-*.png"):
+                try:
+                    old_qr.unlink()
+                except OSError:
+                    pass
 
             def _on_me(res: Dict[str, Any]) -> None:
                 if res.get("@type") == "user":
@@ -2102,16 +2233,20 @@ class TelegramWorker:
             return
 
         if kind == "authorizationStateClosed":
-            if self._reinit_after_close and self.td is not None:
+            if self._reinit_after_close and self.td is not None and self._running:
+                wipe_db = self._wipe_db_on_reinit
                 self._reinit_after_close = False
-                import shutil as _shutil
-
-                _shutil.rmtree(str(self.td_db_dir), ignore_errors=True)
+                self._wipe_db_on_reinit = False
+                self._init_done.clear()
+                self._clear_runtime_caches()
+                if wipe_db:
+                    shutil.rmtree(str(self.td_db_dir), ignore_errors=True)
                 self.td_db_dir.mkdir(parents=True, exist_ok=True)
                 self.td.client_id = self.td._create()
                 self.td_call({"@type": "getOption", "name": "version"})
                 return
             self.auth_state = "closed"
+            self._closed_event.set()
             self.emit_event("auth", self.auth_snapshot())
 
     def _process_td_object(self, obj: Dict[str, Any]) -> None:
@@ -2224,6 +2359,11 @@ class TelegramWorker:
                 listed = self._chat_is_listed(ch)
                 with self._state_lock:
                     self.chats[cid] = ch
+                    cph = ch.get("photo")
+                    if isinstance(cph, dict):
+                        afid = int((cph.get("small") or {}).get("id") or 0)
+                        if afid > 0:
+                            self._chat_by_avatar_fid[afid] = cid
                     if ct == "chatTypePrivate":
                         puid = int(ct_obj.get("user_id") or 0)
                         if puid > 0:
@@ -2255,6 +2395,7 @@ class TelegramWorker:
             "updateChatUnreadMentionCount",
             "updateChatUnreadReactionCount",
             "updateChatIsMarkedAsUnread",
+            "updateChatPermissions",
         ):
             cid = int(obj.get("chat_id") or 0)
             list_changed = False
@@ -2266,6 +2407,13 @@ class TelegramWorker:
                         ch["title"] = obj.get("title")
                     elif otype == "updateChatPhoto":
                         ch["photo"] = obj.get("photo")
+                        cph = ch.get("photo")
+                        if isinstance(cph, dict):
+                            afid = int((cph.get("small") or {}).get("id") or 0)
+                            if afid > 0:
+                                self._chat_by_avatar_fid[afid] = cid
+                    elif otype == "updateChatPermissions":
+                        ch["permissions"] = obj.get("permissions")
                     elif otype == "updateChatLastMessage":
                         ch["last_message"] = obj.get("last_message")
                         pos_list = obj.get("positions")
@@ -2328,7 +2476,9 @@ class TelegramWorker:
             _, sname, _ = self._sender_info(obj.get("sender_id"), auto_media=False)
             short = sname.split(" ")[0] if sname else ""
             if act == "chatActionCancel" or not act:
-                self.chat_actions.pop(cid, None)
+                with self._state_lock:
+                    self.chat_actions.pop(cid, None)
+                    self.chat_action_deadlines.pop(cid, None)
             else:
                 verb = "typing…"
                 if "Voice" in act:
@@ -2339,7 +2489,9 @@ class TelegramWorker:
                     verb = "sending video…"
                 elif "Document" in act:
                     verb = "uploading file…"
-                self.chat_actions[cid] = f"{short + ' is ' if short else ''}{verb}"
+                with self._state_lock:
+                    self.chat_actions[cid] = f"{short + ' is ' if short else ''}{verb}"
+                    self.chat_action_deadlines[cid] = time.time() + 6.0
             with self._state_lock:
                 if cid in self.chats and self._should_track_chat(cid):
                     self._patched_chats[cid] = True
@@ -2352,20 +2504,14 @@ class TelegramWorker:
                 with self._state_lock:
                     self.files[fid] = fobj
                 finfo = self._file_info(fid)
-                if finfo["completed"] or finfo["downloading"]:
+                if finfo["completed"] or finfo["downloading"] or finfo.get("uploading"):
                     with self._state_lock:
                         self._dirty_files[fid] = True
                 if finfo["completed"]:
-                    # Check if this completed file belongs to any tracked chat avatar
                     with self._state_lock:
-                        for ccid, cch in self.chats.items():
-                            cph = cch.get("photo")
-                            if (
-                                isinstance(cph, dict)
-                                and int((cph.get("small") or {}).get("id") or 0) == fid
-                                and self._should_track_chat(ccid, cch)
-                            ):
-                                self._patched_chats[ccid] = True
+                        av_cid = self._chat_by_avatar_fid.get(fid)
+                        if av_cid is not None and self._should_track_chat(av_cid, self.chats.get(av_cid)):
+                            self._patched_chats[av_cid] = True
             return
 
         if otype == "updateNewMessage":
@@ -2379,10 +2525,14 @@ class TelegramWorker:
                     if tracked:
                         self.messages_by_chat.setdefault(cid, {})[mid] = msg
                 if tracked:
-                    self.emit_event(
-                        "new_message",
-                        {"message": self._normalize_message(msg, auto_media=is_active)},
-                    )
+                    member_ids, out_msg = self._coalesce_album_in_chat(cid, msg, auto_media=is_active)
+                    if len(member_ids) > 1:
+                        self.emit_event(
+                            "album_coalesced",
+                            {"chat_id": cid, "member_ids": member_ids, "message": out_msg},
+                        )
+                    else:
+                        self.emit_event("new_message", {"message": out_msg})
             return
 
         if otype == "updateMessageSendSucceeded":
@@ -2395,16 +2545,63 @@ class TelegramWorker:
                 bucket = self.messages_by_chat.setdefault(cid, {})
                 bucket.pop(old_id, None)
                 bucket[mid] = msg
+                if old_id > 0:
+                    if len(self._replaced_temp_ids) >= 256:
+                        self._replaced_temp_ids.pop(next(iter(self._replaced_temp_ids)), None)
+                    self._replaced_temp_ids[(cid, old_id)] = msg
+            member_ids, out_msg = self._coalesce_album_in_chat(cid, msg, auto_media=is_active)
+            if len(member_ids) > 1:
+                self.emit_event(
+                    "album_coalesced",
+                    {
+                        "chat_id": cid,
+                        "old_id": old_id,
+                        "member_ids": member_ids,
+                        "message": out_msg,
+                    },
+                )
+            else:
+                self.emit_event(
+                    "message_replaced",
+                    {"chat_id": cid, "old_id": old_id, "message": out_msg},
+                )
+            return
+
+        if otype == "updateMessageSendFailed":
+            msg = obj.get("message") or {}
+            old_id = int(obj.get("old_message_id") or 0)
+            cid = int(msg.get("chat_id") or 0)
+            mid = int(msg.get("id") or 0)
+            err_obj = obj.get("error") or {}
+            err_msg = str(err_obj.get("message") or obj.get("error_message") or "Send failed")
+            with self._state_lock:
+                is_active = cid == self.active_chat_id
+                bucket = self.messages_by_chat.setdefault(cid, {})
+                if old_id > 0:
+                    bucket.pop(old_id, None)
+                    self._replaced_temp_ids[(cid, old_id)] = msg
+                if mid > 0:
+                    bucket[mid] = msg
             self.emit_event(
-                "message_replaced",
-                {"chat_id": cid, "old_id": old_id, "message": self._normalize_message(msg, auto_media=is_active)},
+                "message_send_failed",
+                {
+                    "chat_id": cid,
+                    "old_id": old_id,
+                    "error": err_msg,
+                    "message": self._normalize_message(msg, auto_media=is_active),
+                },
             )
             return
 
-        if otype in ("updateMessageContent", "updateMessageEdited", "updateMessageInteractionInfo"):
+        if otype in (
+            "updateMessageContent",
+            "updateMessageEdited",
+            "updateMessageInteractionInfo",
+            "updateMessagePinned",
+        ):
             cid = int(obj.get("chat_id") or 0)
             mid = int(obj.get("message_id") or 0)
-            norm_msg: Optional[Dict[str, Any]] = None
+            existing_ref: Optional[Dict[str, Any]] = None
             with self._state_lock:
                 is_active = cid == self.active_chat_id
                 existing = (self.messages_by_chat.get(cid) or {}).get(mid)
@@ -2415,9 +2612,18 @@ class TelegramWorker:
                         existing["edit_date"] = obj.get("edit_date")
                     elif otype == "updateMessageInteractionInfo":
                         existing["interaction_info"] = obj.get("interaction_info")
-                    norm_msg = self._normalize_message(existing, auto_media=is_active)
-            if norm_msg is not None:
-                self.emit_event("message_updated", {"message": norm_msg})
+                    elif otype == "updateMessagePinned":
+                        existing["is_pinned"] = bool(obj.get("is_pinned"))
+                    existing_ref = existing
+            if existing_ref is not None:
+                member_ids, out_msg = self._coalesce_album_in_chat(cid, existing_ref, auto_media=is_active)
+                if len(member_ids) > 1:
+                    self.emit_event(
+                        "album_coalesced",
+                        {"chat_id": cid, "member_ids": member_ids, "message": out_msg},
+                    )
+                else:
+                    self.emit_event("message_updated", {"message": out_msg})
             return
 
         if otype == "updateDeleteMessages":
@@ -2729,13 +2935,34 @@ class TelegramWorker:
         # Kick TDLib initialization immediately
         self.td_call({"@type": "getOption", "name": "version"})
         while self._running:
-            obj = self.td.receive(0.10)
+            has_pending = bool(
+                self._dirty_files
+                or self._chats_dirty
+                or self._patched_chats
+                or self._status_patched_chats
+                or self.chat_action_deadlines
+                or self.auth_state != "ready"
+            )
+            wait_sec = 0.05 if not self._running else (0.10 if has_pending else 1.50)
+            obj = self.td.receive(wait_sec)
             if obj is not None:
                 try:
                     self._process_td_object(obj)
                 except Exception:
                     pass
             now = time.time()
+            if self.chat_action_deadlines:
+                with self._state_lock:
+                    expired_cids = [
+                        acid
+                        for acid, dl in list(self.chat_action_deadlines.items())
+                        if now >= dl
+                    ]
+                    for acid in expired_cids:
+                        self.chat_action_deadlines.pop(acid, None)
+                        self.chat_actions.pop(acid, None)
+                        if acid in self.chats and self._should_track_chat(acid):
+                            self._patched_chats[acid] = True
             if self._dirty_files and (now - self._last_files_push) >= 0.14:
                 with self._state_lock:
                     fids = list(self._dirty_files.keys())
@@ -2758,6 +2985,7 @@ class TelegramWorker:
                         self.emit_event("chats_updated", snap)
                 elif self._patched_chats and (now - self._last_patch_push) >= 0.12:
                     with self._state_lock:
+                        cur_spec = self.active_list_spec or "main"
                         cids = list(self._patched_chats.keys())
                         self._patched_chats.clear()
                         for cid in cids:
@@ -2768,7 +2996,7 @@ class TelegramWorker:
                             if cid in self.chats and self._should_track_chat(cid)
                         ]
                     self._last_patch_push = now
-                    patched = [self._normalize_chat(c, "main") for c in raw_list if c is not None]
+                    patched = [self._normalize_chat(c, cur_spec) for c in raw_list if c is not None]
                     if patched:
                         mu, at, au, cu = self._unread_counters()
                         self.emit_event(
@@ -2783,6 +3011,7 @@ class TelegramWorker:
                         )
                 elif self._status_patched_chats and (now - self._last_status_push) >= 3.0:
                     with self._state_lock:
+                        cur_spec = self.active_list_spec or "main"
                         scids = list(self._status_patched_chats.keys())
                         self._status_patched_chats.clear()
                         raw_s = [
@@ -2791,7 +3020,7 @@ class TelegramWorker:
                             if cid in self.chats and self._should_track_chat(cid)
                         ]
                     self._last_status_push = now
-                    spatched = [self._normalize_chat(c, "main") for c in raw_s if c is not None]
+                    spatched = [self._normalize_chat(c, cur_spec) for c in raw_s if c is not None]
                     if spatched:
                         mu, at, au, cu = self._unread_counters()
                         self.emit_event(
@@ -2804,29 +3033,49 @@ class TelegramWorker:
                                 "category_unreads": cu,
                             },
                         )
+        # Drain TDLib close events cleanly before thread exit
+        while not self._closed_event.is_set():
+            obj_end = self.td.receive(0.05)
+            if obj_end is None:
+                break
+            try:
+                self._process_td_object(obj_end)
+            except Exception:
+                break
 
     # ---- RPC Operations ----
 
     def _build_formatted_text(self, text: str, parse_markdown: bool = True) -> Dict[str, Any]:
-        if parse_markdown and self.td is not None and any(ch in text for ch in ("`", "*", "_", "[")):
-            parsed = self.td.execute(
-                {
-                    "@type": "parseTextEntities",
-                    "text": text,
-                    "parse_mode": {"@type": "textParseModeMarkdown", "version": 2},
-                }
+        if parse_markdown and self.td is not None and any(ch in text for ch in ("`", "*", "_", "~", "|", "[")):
+            has_snake_case = bool(re.search(r"[A-Za-z0-9]_[A-Za-z0-9]", text))
+            has_explicit_md = (
+                "`" in text
+                or "**" in text
+                or "__" in text
+                or "~~" in text
+                or "||" in text
+                or ("](" in text and "[" in text)
             )
-            if isinstance(parsed, dict) and parsed.get("@type") == "formattedText":
-                return parsed
-            parsed_v1 = self.td.execute(
-                {
-                    "@type": "parseTextEntities",
-                    "text": text,
-                    "parse_mode": {"@type": "textParseModeMarkdown", "version": 1},
-                }
-            )
-            if isinstance(parsed_v1, dict) and parsed_v1.get("@type") == "formattedText":
-                return parsed_v1
+            if has_explicit_md or not has_snake_case:
+                parsed = self.td.execute(
+                    {
+                        "@type": "parseTextEntities",
+                        "text": text,
+                        "parse_mode": {"@type": "textParseModeMarkdown", "version": 2},
+                    }
+                )
+                if isinstance(parsed, dict) and parsed.get("@type") == "formattedText":
+                    return parsed
+                if not has_snake_case:
+                    parsed_v1 = self.td.execute(
+                        {
+                            "@type": "parseTextEntities",
+                            "text": text,
+                            "parse_mode": {"@type": "textParseModeMarkdown", "version": 1},
+                        }
+                    )
+                    if isinstance(parsed_v1, dict) and parsed_v1.get("@type") == "formattedText":
+                        return parsed_v1
         return {"@type": "formattedText", "text": text, "entities": []}
 
     def _fetch_history_batch(
@@ -2957,7 +3206,9 @@ class TelegramWorker:
         if op == "auth_use_phone":
             self.auth_mode = "phone"
             if self.auth_state == "wait_qr" and self.td is not None:
+                self._saved_proxies = self._snapshot_enabled_proxies()
                 self._reinit_after_close = True
+                self._wipe_db_on_reinit = True
                 self.auth_state = "wait_phone"
                 self.td_call({"@type": "close"})
             self.reply_ok(req_id, self.auth_snapshot())
@@ -3021,11 +3272,20 @@ class TelegramWorker:
             except Exception:
                 pass
             self.api_id, self.api_hash, self.api_source = aid, ahash, "egaf-telegram"
+            if self.td is not None and self.auth_state != "ready":
+                self._saved_proxies = self._snapshot_enabled_proxies()
+                self._reinit_after_close = True
+                self._wipe_db_on_reinit = True
+                self.td_call({"@type": "close"})
             self.reply_ok(req_id, self.auth_snapshot())
             return
 
         if op == "auth_logout":
-            self.td_call_sync({"@type": "logOut"})
+            if self.td is not None:
+                self._saved_proxies = self._snapshot_enabled_proxies()
+                self._reinit_after_close = True
+                self._wipe_db_on_reinit = False
+                self.td_call_sync({"@type": "logOut"}, timeout=6.0)
             self.reply_ok(req_id, self.auth_snapshot())
             return
 
@@ -3154,6 +3414,33 @@ class TelegramWorker:
             self.reply_ok(req_id, self.snapshot_chats(spec))
             return
 
+        if op == "load_more_chats":
+            spec = str(params.get("list_spec") or self.active_list_spec or "main")
+            lim = max(30, min(200, int(params.get("limit") or 80)))
+            cl_obj: Dict[str, Any] = {"@type": "chatListMain"}
+            if spec == "archive":
+                cl_obj = {"@type": "chatListArchive"}
+            elif spec.startswith("folder:"):
+                cl_obj = {"@type": "chatListFolder", "chat_folder_id": int(spec.split(":", 1)[1])}
+            self.td_call_sync({"@type": "loadChats", "chat_list": cl_obj, "limit": lim}, timeout=4.0)
+            self.reply_ok(req_id, self.snapshot_chats(spec))
+            return
+
+        if op in ("cancel_download", "open_message_content"):
+            if op == "cancel_download":
+                fid = int(params.get("file_id") or 0)
+                if fid > 0:
+                    self._auto_downloaded.pop(fid, None)
+                    self.td_call({"@type": "cancelDownloadFile", "file_id": fid, "only_if_pending": False})
+                self.reply_ok(req_id, self._file_info(fid))
+            else:
+                cid = int(params.get("chat_id") or 0)
+                mid = int(params.get("message_id") or 0)
+                if cid != 0 and mid > 0:
+                    self.td_call({"@type": "openMessageContent", "chat_id": cid, "message_id": mid})
+                self.reply_ok(req_id, {"ok": True})
+            return
+
         if op == "search_chats":
             q = str(params.get("query") or "").strip()
             if not q:
@@ -3205,17 +3492,37 @@ class TelegramWorker:
             with self._state_lock:
                 prev_cid = self.active_chat_id
                 self.active_chat_id = cid
+                self._select_gen += 1
+                my_gen = self._select_gen
+                cur_spec = self.active_list_spec or "main"
+                if prev_cid != 0 and prev_cid != cid:
+                    prev_b = self.messages_by_chat.get(prev_cid)
+                    if prev_b and len(prev_b) > 160:
+                        keep_ids = sorted(prev_b.keys())[-120:]
+                        self.messages_by_chat[prev_cid] = {k: prev_b[k] for k in keep_ids}
             if prev_cid != 0 and prev_cid != cid:
                 self.td_call({"@type": "closeChat", "chat_id": prev_cid})
             self.td_call({"@type": "openChat", "chat_id": cid})
             # Phase 1: Strictly instant (< 3 ms) memory / local SQLite read — ZERO network stalls!
-            init_msgs = self._fetch_history_batch(cid, topic_id, 0, limit, only_local=True)
-            if not init_msgs and isinstance(ch_cached.get("last_message"), dict):
-                lm = ch_cached["last_message"]
+            if topic_id > 0:
                 with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[int(lm.get("id") or 0)] = lm
-                init_msgs = [self._normalize_message(lm, ch_cached)]
-            norm_chat = self._normalize_chat(ch_cached, "main")
+                    cached_t = [
+                        self._normalize_message(m, ch_cached)
+                        for m in (self.messages_by_chat.get(cid) or {}).values()
+                        if int((m.get("topic_id") or {}).get("forum_topic_id") or m.get("message_thread_id") or 0)
+                        == topic_id
+                    ]
+                init_msgs = self._group_album_messages(
+                    sorted(cached_t, key=lambda x: (x["date"], x["id"]))[-limit:]
+                )
+            else:
+                init_msgs = self._fetch_history_batch(cid, 0, 0, limit, only_local=True)
+                if not init_msgs and isinstance(ch_cached.get("last_message"), dict):
+                    lm = ch_cached["last_message"]
+                    with self._state_lock:
+                        self.messages_by_chat.setdefault(cid, {})[int(lm.get("id") or 0)] = lm
+                    init_msgs = [self._normalize_message(lm, ch_cached)]
+            norm_chat = self._normalize_chat(ch_cached, cur_spec)
 
             self.reply_ok(
                 req_id,
@@ -3231,10 +3538,17 @@ class TelegramWorker:
 
             # Phase 2: Non-blocking remote sync for newer messages, admin badges, pinned bar & forum topics
             def _bg_sync() -> None:
+                with self._state_lock:
+                    if self._select_gen != my_gen or self.active_chat_id != cid:
+                        return
                 self._hydrate_chat_admins_sync(cid, ch_cached)
                 remote_msgs = self._fetch_history_batch(cid, topic_id, 0, limit, only_local=False)
                 if not remote_msgs and init_msgs:
                     remote_msgs = init_msgs
+                with self._state_lock:
+                    still_current = self._select_gen == my_gen and self.active_chat_id == cid
+                if not still_current:
+                    return
                 if auto_read and remote_msgs:
                     all_mids: List[int] = []
                     for rm in remote_msgs:
@@ -3279,6 +3593,9 @@ class TelegramWorker:
                                 "is_pinned": bool(ft.get("is_pinned")),
                             }
                         )
+                with self._state_lock:
+                    if self._select_gen != my_gen or self.active_chat_id != cid:
+                        return
                 self.emit_event(
                     "chat_synced",
                     {
@@ -3379,9 +3696,10 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发送失败"))
             else:
-                with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res)})
+                if sched_date > 0:
+                    self.reply_ok(req_id, {"message": self._normalize_message(res), "scheduled": True})
+                else:
+                    self.reply_ok(req_id, {"message": self._finalize_sent_message(cid, res)})
             return
 
         if op == "send_file":
@@ -3478,10 +3796,10 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发送附件失败"))
             else:
-                if sched_date <= 0:
-                    with self._state_lock:
-                        self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res), "scheduled": sched_date > 0})
+                if sched_date > 0:
+                    self.reply_ok(req_id, {"message": self._normalize_message(res), "scheduled": True})
+                else:
+                    self.reply_ok(req_id, {"message": self._finalize_sent_message(cid, res), "scheduled": False})
             return
 
         if op == "send_album":
@@ -3578,14 +3896,10 @@ class TelegramWorker:
                 self.reply_err(req_id, str(res.get("message") or "发送多图相册失败"))
             else:
                 raw_msgs = [m for m in (res.get("messages") or []) if isinstance(m, dict)]
-                if sched_date <= 0:
-                    with self._state_lock:
-                        bucket = self.messages_by_chat.setdefault(cid, {})
-                        for rm in raw_msgs:
-                            rmid = int(rm.get("id") or 0)
-                            if rmid > 0:
-                                bucket[rmid] = rm
-                norm_list = [self._normalize_message(m) for m in raw_msgs]
+                if sched_date > 0:
+                    norm_list = [self._normalize_message(m) for m in raw_msgs]
+                else:
+                    norm_list = [self._finalize_sent_message(cid, m) for m in raw_msgs]
                 self.reply_ok(
                     req_id,
                     {"messages": self._group_album_messages(norm_list), "scheduled": sched_date > 0},
@@ -3654,30 +3968,54 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发送语音失败"))
             else:
-                with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res)})
+                self.reply_ok(req_id, {"message": self._finalize_sent_message(cid, res)})
             return
 
         if op == "edit_message":
             cid = int(params.get("chat_id") or 0)
             mid = int(params.get("message_id") or 0)
             text = str(params.get("text") or "").strip()
+            is_caption = bool(params.get("is_caption", False))
+            with self._state_lock:
+                existing_m = (self.messages_by_chat.get(cid) or {}).get(mid) or {}
+            ctype = str((existing_m.get("content") or {}).get("@type") or "")
+            if ctype and ctype != "messageText":
+                is_caption = True
             fmt = self._build_formatted_text(text, True)
-            res = self.td_call_sync(
-                {
-                    "@type": "editMessageText",
-                    "chat_id": cid,
-                    "message_id": mid,
-                    "input_message_content": {"@type": "inputMessageText", "text": fmt},
-                }
-            )
+            if is_caption:
+                res = self.td_call_sync(
+                    {
+                        "@type": "editMessageCaption",
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "caption": fmt,
+                    }
+                )
+            else:
+                res = self.td_call_sync(
+                    {
+                        "@type": "editMessageText",
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "input_message_content": {"@type": "inputMessageText", "text": fmt},
+                    }
+                )
+                if res.get("@type") == "error":
+                    res = self.td_call_sync(
+                        {
+                            "@type": "editMessageCaption",
+                            "chat_id": cid,
+                            "message_id": mid,
+                            "caption": fmt,
+                        }
+                    )
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "编辑消息失败"))
             else:
                 with self._state_lock:
                     self.messages_by_chat.setdefault(cid, {})[mid] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res)})
+                _, out_msg = self._coalesce_album_in_chat(cid, res, auto_media=True)
+                self.reply_ok(req_id, {"message": out_msg})
             return
 
         if op == "delete_messages":
@@ -4555,9 +4893,7 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发送失败"))
             else:
-                with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res)})
+                self.reply_ok(req_id, {"message": self._finalize_sent_message(cid, res)})
             return
 
         if op == "send_poll":
@@ -4594,9 +4930,7 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发起投票失败"))
             else:
-                with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res)})
+                self.reply_ok(req_id, {"message": self._finalize_sent_message(cid, res)})
             return
 
         if op == "send_dice":
@@ -4618,9 +4952,7 @@ class TelegramWorker:
             if res.get("@type") == "error":
                 self.reply_err(req_id, str(res.get("message") or "发送骰子失败"))
             else:
-                with self._state_lock:
-                    self.messages_by_chat.setdefault(cid, {})[int(res.get("id") or 0)] = res
-                self.reply_ok(req_id, {"message": self._normalize_message(res)})
+                self.reply_ok(req_id, {"message": self._finalize_sent_message(cid, res)})
             return
 
         if op == "get_message_link":
@@ -5207,7 +5539,11 @@ class TelegramWorker:
                     )
                     return
 
-            # 2. Universal HTTPS fallback (honoring local proxy if reachable)
+            # 2. Optional HTTPS fallback (strictly opt-in to protect message privacy)
+            if not bool(params.get("allow_external_fallback", False)):
+                td_err = str(td_tr.get("message") or "当前账号不支持原生 Telegram 翻译")
+                self.reply_err(req_id, f"Telegram 原生翻译不可用: {td_err}")
+                return
             tl_code = "zh-CN" if to_lang == "zh" else to_lang
             url = (
                 "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto"
@@ -5692,6 +6028,22 @@ class TelegramWorker:
                 timeout=12.0,
             )
             fast = self.td_call_sync({"@type": "getStorageStatisticsFast"}, timeout=4.0)
+            with self._state_lock:
+                self._auto_downloaded.clear()
+                evicted_fids: List[int] = []
+                for fid, fobj in list(self.files.items()):
+                    loc = fobj.get("local")
+                    if isinstance(loc, dict):
+                        fpath = str(loc.get("path") or "")
+                        if fpath and not os.path.isfile(fpath):
+                            loc = dict(loc)
+                            loc["path"] = ""
+                            loc["is_downloading_completed"] = False
+                            loc["downloaded_size"] = 0
+                            updated_f = dict(fobj)
+                            updated_f["local"] = loc
+                            self.files[fid] = updated_f
+                            evicted_fids.append(fid)
             self.reply_ok(
                 req_id,
                 {
@@ -5699,6 +6051,7 @@ class TelegramWorker:
                     "files_size": int(fast.get("files_size") or fast.get("size") or 0),
                     "file_count": int(fast.get("file_count") or fast.get("count") or 0),
                     "database_size": int(fast.get("database_size") or 0),
+                    "evicted_file_ids": evicted_fids,
                 },
             )
             return
@@ -5739,24 +6092,63 @@ class TelegramWorker:
         self.reply_err(req_id, f"Unknown worker op: {op}")
 
 
+def _pid_is_tdlib_worker(pid: int) -> bool:
+    """Verify `pid` is actually a `tdlib-worker.py` process before signaling it."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if platform.system().lower() == "windows":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+                check=False,
+            )
+            out = proc.stdout.decode("utf-8", errors="replace").lower()
+            return "python" in out
+        except Exception:
+            return False
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            raw = proc_cmd.read_bytes().decode("utf-8", errors="replace")
+            return "tdlib-worker.py" in raw
+        except Exception:
+            pass
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        cmd_str = proc.stdout.decode("utf-8", errors="replace")
+        return "tdlib-worker.py" in cmd_str
+    except Exception:
+        return False
+
+
 def _cleanup_stale_worker_pid(pid_file: Path) -> None:
-    """Terminate any orphaned previous tdlib-worker.py holding the same state_dir lock."""
+    """Terminate any orphaned previous `tdlib-worker.py` holding the same `state_dir`."""
     if not pid_file.is_file():
         return
     try:
         old_pid = int(pid_file.read_text(encoding="utf-8").strip())
     except Exception:
         return
-    if old_pid <= 0 or old_pid == os.getpid():
+    if not _pid_is_tdlib_worker(old_pid):
         return
     try:
         import signal as _signal
 
         os.kill(old_pid, _signal.SIGTERM)
-        for _ in range(12):
-            time.sleep(0.03)
+        for _ in range(30):
+            time.sleep(0.05)
             os.kill(old_pid, 0)
-        os.kill(old_pid, _signal.SIGKILL)
+        if _pid_is_tdlib_worker(old_pid):
+            os.kill(old_pid, _signal.SIGKILL)
     except OSError:
         pass
 
@@ -5779,25 +6171,53 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     st_dir = Path(os.path.expanduser(args.state_dir))
     st_dir.mkdir(parents=True, exist_ok=True)
     pid_file = st_dir / "worker.pid"
-    _cleanup_stale_worker_pid(pid_file)
+    lock_file = st_dir / "worker.lock"
+    lock_fh = None
+    try:
+        lock_fh = open(lock_file, "a+", encoding="utf-8")
+        if platform.system().lower() != "windows":
+            import fcntl as _fcntl
+
+            try:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            except OSError:
+                _cleanup_stale_worker_pid(pid_file)
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        else:
+            _cleanup_stale_worker_pid(pid_file)
+    except Exception:
+        _cleanup_stale_worker_pid(pid_file)
     try:
         pid_file.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
         pass
 
     worker = TelegramWorker(st_dir, args.tdjson_lib)
+    rpc_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="td-rpc")
+    shutting_down = threading.Lock()
 
     def _hard_shutdown(*_sig_args: Any) -> None:
+        if not shutting_down.acquire(blocking=False):
+            return
+        try:
+            if worker.td is not None and worker.auth_state != "closed":
+                worker.td.send({"@type": "close"})
+                worker._closed_event.wait(1.5)
+        except Exception:
+            pass
         worker._running = False
         try:
-            if worker.td is not None:
-                worker.td.send({"@type": "close"})
-                time.sleep(0.06)
+            rpc_pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
         try:
             if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_file.unlink()
+        except Exception:
+            pass
+        try:
+            if lock_fh is not None:
+                lock_fh.close()
         except Exception:
             pass
         os._exit(0)
@@ -5823,11 +6243,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             req_id = int(req.get("id") or 0)
             op = str(req.get("op") or "")
             params = req.get("params") if isinstance(req.get("params"), dict) else {}
-            threading.Thread(
-                target=worker.handle_rpc,
-                args=(req_id, op, params),
-                daemon=True,
-            ).start()
+            rpc_pool.submit(worker.handle_rpc, req_id, op, params)
     except (EOFError, OSError, KeyboardInterrupt):
         pass
 

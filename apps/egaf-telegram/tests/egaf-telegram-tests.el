@@ -265,10 +265,10 @@
                 (click-id 'tg-nav-settings)
                 (should (egaf-layout-rect app 'tg-settings-modal))
                 (should (null (egaf-layout-audit app)))
-                (click-id 'tg-font-modern-kai)
-                (should (eq (egaf-get app :font-preset) 'modern-kai))
-                (should (eq (egaf-style-get (egaf-style app) :typography) 'modern-kai))
-                (click-id 'tg-font-wenkai)
+                (click-id 'egaf-set-typo-source-sans)
+                (should (eq (egaf-get app :font-preset) 'source-sans))
+                (should (eq (egaf-style-get (egaf-style app) :typography) 'source-sans))
+                (click-id 'egaf-set-typo-wenkai)
                 (should (eq (egaf-get app :font-preset) 'wenkai))
                 (should (null (egaf-layout-audit app)))
                 (egaf-dismiss-or-escape app)
@@ -1342,6 +1342,173 @@ sys.stderr.write('ISOLATION_OK\\n')
             (when (buffer-live-p buf)
               (egaf-unmount app)
               (kill-buffer buf))))))))
+
+(ert-deftest egaf-telegram-test-theme-cache-integrity-geometry-and-shared-lifecycle ()
+  "Verify theme-switch bubble cache integrity, media geometry, albums, and shared client."
+  (let ((egfx-default-backend 'mock)
+        (egaf-motion-enabled nil)
+        (orig-canvas (symbol-function 'egfx-canvas))
+        (cap-resize nil))
+    (save-window-excursion
+      (cl-letf (((symbol-function 'egfx-canvas)
+                 (lambda (&rest args)
+                   (unless cap-resize
+                     (setq cap-resize (plist-get args :on-resize)))
+                   (apply orig-canvas args))))
+        (let* ((buf (egaf-telegram))
+               (app (egaf-buffer-app buf))
+               (cl (egaf-get app :client)))
+          (unwind-protect
+              (progn
+                ;; 1. Theme switch `tg-night` -> `tg-day` must NEVER poison bubble cache with dark VNodes!
+                (egaf-telegram-ui-apply-style app 'tg-night 'modern-kai)
+                (should (eq (egaf-get app :font-preset) 'wenkai))
+                (let* ((st-night (egaf-style app))
+                       (sample-msg (car (egaf-get app :messages)))
+                       (vn-night (egaf-telegram-ui--render-message-cached
+                                  app st-night sample-msg "supergroup" nil 720.0
+                                  t t nil nil nil nil nil nil 0.0 1.0 'tg-night 'wenkai)))
+                  (should (equal (egaf-style-get st-night :surface-2) "#2C3038"))
+                  (egaf-telegram-ui-apply-style app 'tg-day 'wenkai)
+                  (let* ((st-day (egaf-style app))
+                         (vn-day (egaf-telegram-ui--render-message-cached
+                                  app st-day sample-msg "supergroup" nil 720.0
+                                  t t nil nil nil nil nil nil 0.0 1.0 'tg-day 'wenkai)))
+                    (should (equal (egaf-style-get st-day :surface-2) "#EEF1F6"))
+                    (should-not (eq vn-night vn-day))))
+
+              ;; 2. Settings modal embeds unified `egaf-ui-appearance-settings-section` + custom pair `F` cycle
+              (egaf-set app :settings-modal-open t)
+              (should (egaf-layout-rect app 'tg-appearance-section))
+              (egaf-telegram-ui-apply-style
+               app nil (egaf-typography-pair "PragmataPro" "LXGW WenKai"))
+              (egaf-telegram-ui-cycle-font app)
+              (should (symbolp (egaf-get app :font-preset)))
+              (egaf-set app :settings-modal-open nil)
+
+              ;; 3. Media bubble tight width (`380 + 4 = 384px`, no 56px dead slab) & centered play overlay
+              (let ((vid-msg (cl-find-if
+                              (lambda (m)
+                                (equal (plist-get (plist-get m :content) :kind) "video"))
+                              (egaf-get app :messages))))
+                (when vid-msg
+                  (let* ((vid-id (plist-get vid-msg :id))
+                         (mrect (egaf-layout-rect app (intern (format "tg-media-%s" vid-id))))
+                         (row-rect (egaf-layout-rect app (intern (format "tg-msg-%s" vid-id)))))
+                    (should mrect)
+                    (should row-rect)
+                    (should (<= (abs (- (nth 2 mrect) 380.0)) 1.0))))
+                ;; Round `video_note` in fullscreen viewer preserves 1:1 aspect ratio
+                (let ((vnote-msg (list :id 99801 :chat_id 777001 :sender_id 2002
+                                       :sender_name "Elena" :date 1798301600
+                                       :is_outgoing nil :delivery "incoming"
+                                       :content '(:kind "video_note" :width 360 :height 360
+                                                  :duration 12 :text ""))))
+                  (egaf-telegram-api-open-media-viewer cl app vnote-msg 0)
+                  (should (egaf-get app :media-open))
+                  (should (null (egaf-layout-audit app)))
+                  (egaf-telegram-api-close-media-viewer app)))
+
+              ;; 4. Co-mounted `egaf-telegram-sidebar` shares singleton client & mirrors state
+              (let* ((sb-buf (egaf-telegram-sidebar))
+                     (sb-app (egaf-buffer-app sb-buf)))
+                (unwind-protect
+                    (progn
+                      (should (eq cl (egaf-get sb-app :client)))
+                      (egaf-telegram-api-select-chat cl app 777002)
+                      (should (eql (egaf-get sb-app :active-chat-id) 777002)))
+                  (when (buffer-live-p sb-buf)
+                    (egaf-unmount sb-app)
+                    (kill-buffer sb-buf)))
+                ;; Closing sidebar must NOT kill main app's client
+                (should (egaf-live-p app))
+                (should (egaf-telegram-client-bootstrapped-worker cl)))
+
+              ;; 5. Live `album_coalesced`, `send_*` vs `message_replaced` race, and full album delete
+              (egaf-telegram-api-select-chat cl app 777001)
+              (let ((alb-m1 '(:id 88001 :chat_id 777001 :album_id "alb-live-1"
+                              :sender_id 2002 :sender_name "Elena" :date 1798302000
+                              :is_outgoing t :delivery "sent" :preview "Photo"
+                              :content (:kind "photo" :width 800 :height 600 :text "Live album")))
+                    (alb-grouped '(:id 88001 :chat_id 777001 :album_id "alb-live-1"
+                                   :sender_id 2002 :sender_name "Elena" :date 1798302000
+                                   :is_outgoing t :delivery "sent" :preview "Album"
+                                   :content (:kind "album" :text "Live album"
+                                             :items ((:message_id 88001 :kind "photo" :width 800 :height 600)
+                                                     (:message_id 88002 :kind "photo" :width 800 :height 600))))))
+                (egaf-telegram-api--on-worker-event
+                 cl (list :event "new_message" :data (list :message alb-m1)))
+                (egaf-telegram-api--on-worker-event
+                 cl (list :event "album_coalesced"
+                          :data (list :chat_id 777001 :member_ids '(88001 88002)
+                                      :message alb-grouped)))
+                (let ((hits (cl-remove-if-not
+                             (lambda (m) (memql (plist-get m :id) '(88001 88002)))
+                             (egaf-get app :messages))))
+                  (should (= (length hits) 1))
+                  (should (equal (plist-get (plist-get (car hits) :content) :kind) "album"))
+                  ;; Deleting grouped album sends ALL item message_ids!
+                  (let ((deleted-ids nil))
+                    (cl-letf (((symbol-function 'egaf-telegram-api-call)
+                               (lambda (_c op params cb)
+                                 (when (equal op "delete_messages")
+                                   (setq deleted-ids (append (plist-get params :message_ids) nil)))
+                                 (when cb (funcall cb t '(:ok t) nil)))))
+                      (egaf-telegram-api-delete-message cl app (car hits)))
+                    (should (equal deleted-ids '(88001 88002))))))
+
+              ;; Fast `message_replaced` arriving before `append-sent-msg` never leaves duplicate temp ID
+              (egaf-telegram-api--on-worker-event
+               cl (list :event "message_replaced"
+                        :data '(:chat_id 777001 :old_id 70001
+                                :message (:id 90001 :chat_id 777001 :date 1798302100
+                                          :is_outgoing t :delivery "sent" :preview "Fast"
+                                          :content (:kind "text" :text "Fast")))))
+              (egaf-telegram-api--append-sent-msg
+               cl app '(:id 70001 :chat_id 777001 :date 1798302100
+                        :is_outgoing t :delivery "pending" :preview "Fast"
+                        :content (:kind "text" :text "Fast")))
+              (should-not (cl-find 70001 (egaf-get app :messages)
+                                   :key (lambda (m) (plist-get m :id)) :test #'eql))
+              (should (cl-find 90001 (egaf-get app :messages)
+                               :key (lambda (m) (plist-get m :id)) :test #'eql))
+
+              ;; `:viewing-history-slice` is protected against live `new_message` tail appends
+              (egaf-set app :viewing-history-slice t)
+              (let ((slice-len (length (egaf-get app :messages))))
+                (egaf-telegram-api--on-worker-event
+                 cl (list :event "new_message"
+                          :data '(:message (:id 90099 :chat_id 777001 :date 1798302500
+                                            :is_outgoing nil :delivery "incoming"
+                                            :preview "Tail" :content (:kind "text" :text "Tail")))))
+                (should (= (length (egaf-get app :messages)) slice-len)))
+              (egaf-set app :viewing-history-slice nil)
+
+              ;; 6. Voice note EOF replay reset + decoupling from `:media-video-muted` + global mute hook
+              (egaf-set app :media-video-muted t)
+              (let ((vmsg '(:id 90105 :chat_id 777001 :date 1798302600
+                            :is_outgoing nil :delivery "incoming"
+                            :content (:kind "voice" :duration 12 :text ""))))
+                (egaf-telegram-api-toggle-voice cl app vmsg)
+                (should (egaf-get app :voice-playing))
+                ;; Simulate reaching EOF (`pos >= dur - 0.35`), pause, then replay -> resets to 0.0!
+                (egaf-batch
+                  (egaf-set app :voice-playing nil)
+                  (egaf-set app :voice-pos 11.9))
+                (egaf-telegram-api-toggle-voice cl app vmsg)
+                (should (egaf-get app :voice-playing))
+                (should (< (egaf-get app :voice-pos) 0.1))
+                (egaf-telegram-api--on-global-mute t)
+                (should-not (egaf-get app :voice-playing)))
+
+              ;; 7. 3-width responsive `egaf-layout-audit` gate (`500px`, `860px`, `1240px`)
+              (dolist (vw '(500 860 1240))
+                (egfx-configure (egaf-canvas-of app) :width vw :height 780)
+                (when (functionp cap-resize)
+                  (funcall cap-resize (egaf-canvas-of app) vw 780))
+                (should (null (egaf-layout-audit app)))))
+          (when (buffer-live-p buf)
+            (egaf-telegram-quit))))))))
 
 (provide 'egaf-telegram-tests)
 ;;; egaf-telegram-tests.el ends here

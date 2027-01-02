@@ -38,6 +38,7 @@
 (cl-defstruct (egaf-telegram-client (:constructor egaf-telegram-client-create))
   worker
   app
+  apps
   mock-p
   demo-p
   (mock-seq 9000)
@@ -47,6 +48,7 @@
   mock-topics
   mock-profiles
   (chat-cache (make-hash-table :test #'equal))
+  (replaced-ids (make-hash-table :test #'equal))
   mpv-proc
   mpv-sock
   voice-timer
@@ -61,10 +63,12 @@
   voice-pending-fid
   voice-pending-msg
   (bootstrapped-chat nil)
+  (bootstrapped-worker nil)
   (file-save-pending (make-hash-table :test #'eql))
   (mock-scheduled (make-hash-table :test #'eql))
   record-proc
   record-file
+  record-target
   (record-start-time 0.0)
   record-timer
   (last-typing-time 0.0)
@@ -73,9 +77,161 @@
   dnd-queue
   dnd-timer
   ui-cache-timer
+  settings-timer
+  search-timer
+  comp-timer
+  (loading-more-chats nil)
   draft-timer
   scroll-watch-timer
   (last-scroll-y 1e9))
+
+(defvar egaf-telegram-api--shared-clients (make-hash-table :test #'equal)
+  "Process-wide `egaf-telegram-client' map keyed by `(STATE-DIR . MOCK-P)'.")
+
+(defconst egaf-telegram-api--mirrored-keys
+  '(:auth-state :auth-error :qr-link :qr-path :password-hint :connection-state
+    :demo-mode :me :active-folder :folders :has-folders :chats
+    :main-unread :archived-total :archived-unread :category-unreads
+    :active-chat-id :active-chat :has-active-chat :active-chat-can-send
+    :active-chat-kind :active-chat-muted :active-chat-username
+    :active-topic-id :topics :messages :has-older :pinned-message
+    :voice-msg :voice-playing :voice-pos :voice-dur :voice-speed :loading)
+  "Shared domain state keys synchronized across co-mounted `egaf-telegram' views.")
+
+(defun egaf-telegram-api-shared-client (&optional mock-p)
+  "Return shared `egaf-telegram-client' for active `egaf-telegram-state-dir'."
+  (let* ((is-mock (not (null mock-p)))
+         (key (cons (egaf-telegram-api-local-dir) is-mock))
+         (existing (gethash key egaf-telegram-api--shared-clients))
+         (has-live (and (egaf-telegram-client-p existing)
+                        (cl-some #'egaf-live-p
+                                 (egaf-telegram-client-apps existing)))))
+    (if (and (egaf-telegram-client-p existing)
+             (or (not is-mock) has-live))
+        existing
+      (let ((cl (egaf-telegram-client-create :mock-p is-mock)))
+        (puthash key cl egaf-telegram-api--shared-clients)
+        cl))))
+
+(defun egaf-telegram-api--live-apps (client)
+  "Return list of live `egaf-app' instances attached to CLIENT."
+  (when (egaf-telegram-client-p client)
+    (let ((live (cl-remove-if-not #'egaf-live-p
+                                  (egaf-telegram-client-apps client))))
+      (setf (egaf-telegram-client-apps client) live)
+      (if (consp live)
+          live
+        (let ((primary (egaf-telegram-client-app client)))
+          (when (and primary (egaf-live-p primary))
+            (list primary)))))))
+
+(defun egaf-telegram-api-attach-app (client app)
+  "Attach APP to CLIENT; return non-nil when CLIENT is already bootstrapped."
+  (when (and (egaf-telegram-client-p client) app)
+    (let* ((live (egaf-telegram-api--live-apps client))
+           (already (and (egaf-telegram-client-bootstrapped-worker client)
+                         (cl-some (lambda (a) (not (eq a app))) live))))
+      (unless (memq app live)
+        (setf (egaf-telegram-client-apps client) (append live (list app))))
+      (when (or (null (egaf-telegram-client-app client))
+                (not (egaf-live-p (egaf-telegram-client-app client)))
+                (eq (egaf-app-name app) 'egaf-telegram))
+        (setf (egaf-telegram-client-app client) app))
+      already)))
+
+(defun egaf-telegram-api-detach-app (client app)
+  "Detach unmounting APP from CLIENT and promote any remaining sibling view."
+  (when (egaf-telegram-client-p client)
+    (let ((rem (delq app (copy-sequence (egaf-telegram-client-apps client)))))
+      (setq rem (cl-remove-if-not #'egaf-live-p rem))
+      (setf (egaf-telegram-client-apps client) rem)
+      (when (eq (egaf-telegram-client-app client) app)
+        (setf (egaf-telegram-client-app client) (car rem))))))
+
+(defun egaf-telegram-api-mirror-from-sibling (client target-app)
+  "Copy shared domain state from an active sibling view on CLIENT to TARGET-APP."
+  (when (and (egaf-telegram-client-p client) (egaf-live-p target-app))
+    (when-let* ((src (cl-find-if (lambda (a)
+                                   (and (not (eq a target-app)) (egaf-live-p a)))
+                                 (egaf-telegram-api--live-apps client))))
+      (egaf-batch
+        (dolist (k egaf-telegram-api--mirrored-keys)
+          (egaf-set target-app k (egaf-untracked (egaf-get src k))))))))
+
+(defun egaf-telegram-api--sync-siblings (client source-app &optional keys)
+  "Mirror shared state KEYS from SOURCE-APP to sibling views on CLIENT."
+  (when (and (egaf-telegram-client-p client) (egaf-live-p source-app))
+    (let ((others (delq source-app (copy-sequence (egaf-telegram-api--live-apps client)))))
+      (when (consp others)
+        (let ((ks (or keys egaf-telegram-api--mirrored-keys)))
+          (dolist (dst others)
+            (when (egaf-live-p dst)
+              (egaf-batch
+                (dolist (k ks)
+                  (egaf-set dst k (egaf-untracked (egaf-get source-app k))))))))))))
+
+(defun egaf-telegram-api--put-chat-cache (client key val)
+  "Store VAL at KEY in CLIENT `chat-cache' with bounded capacity (<= 36 entries)."
+  (let ((tbl (egaf-telegram-client-chat-cache client)))
+    (when (hash-table-p tbl)
+      (when (and (>= (hash-table-count tbl) 36)
+                 (null (gethash key tbl)))
+        (let ((victim (catch 'pick
+                        (maphash (lambda (k _v)
+                                   (unless (equal k key)
+                                     (throw 'pick k)))
+                                 tbl)
+                        nil)))
+          (when victim (remhash victim tbl))))
+      (puthash key val tbl))))
+
+(defun egaf-telegram-api--msg-all-ids (msg)
+  "Return deduplicated list of all TDLib message IDs represented by MSG."
+  (let* ((mid (and (consp msg) (plist-get msg :id)))
+         (cnt (and (consp msg) (plist-get msg :content)))
+         (items (and (consp cnt) (equal (plist-get cnt :kind) "album")
+                     (plist-get cnt :items)))
+         (ids nil))
+    (dolist (it items)
+      (let ((imid (plist-get it :message_id)))
+        (when (and (integerp imid) (/= imid 0) (not (memql imid ids)))
+          (push imid ids))))
+    (when (and (integerp mid) (/= mid 0) (not (memql mid ids)))
+      (push mid ids))
+    (nreverse ids)))
+
+(defun egaf-telegram-api--expand-marked-ids (app marked-ids)
+  "Expand MARKED-IDS across any grouped album items in APP `:messages'."
+  (let ((msgs (egaf-untracked (egaf-get app :messages)))
+        (out nil))
+    (dolist (id marked-ids)
+      (let ((hit (cl-find id msgs :key (lambda (m) (plist-get m :id)) :test #'eql)))
+        (dolist (sub-id (if hit (egaf-telegram-api--msg-all-ids hit) (list id)))
+          (unless (memql sub-id out)
+            (push sub-id out)))))
+    (nreverse out)))
+
+(defun egaf-telegram-api--merge-album-into-list (msgs grouped-msg &optional member-ids old-id)
+  "Replace any individual album siblings in MSGS with coalesced GROUPED-MSG."
+  (let* ((gmid (plist-get grouped-msg :id))
+         (all-mids (delete-dups
+                    (delq nil (append (list gmid old-id)
+                                      member-ids
+                                      (egaf-telegram-api--msg-all-ids grouped-msg)))))
+         (inserted nil)
+         (out nil))
+    (dolist (m msgs)
+      (let ((mid (plist-get m :id)))
+        (if (or (memql mid all-mids)
+                (and (not (string-empty-p (or (plist-get grouped-msg :album_id) "")))
+                     (equal (plist-get m :album_id) (plist-get grouped-msg :album_id))))
+            (unless inserted
+              (push grouped-msg out)
+              (setq inserted t))
+          (push m out))))
+    (unless inserted
+      (push grouped-msg out))
+    (nreverse out)))
 
 ;;;; Formatting & Color Utilities
 
@@ -438,9 +594,9 @@ Optional REJECT-FN filters out unusable matches (such as 0-byte Windows Store
                                :false-object :false))
         (error nil)))))
 
-(defun egaf-telegram-api-save-settings (app)
-  "Persist UI preferences of APP atomically (`0600') to `settings.json'."
-  (when (and app (egaf-live-p app)
+(defun egaf-telegram-api--write-settings-sync (app)
+  "Write UI preferences of APP atomically (`0600') to `settings.json'."
+  (when (and app
              (not noninteractive)
              (not (eq egfx-default-backend 'mock)))
     (let* ((dir (egaf-telegram-api-local-dir))
@@ -461,11 +617,14 @@ Optional REJECT-FN filters out unusable matches (such as 0-byte Windows Store
                ht)
       (puthash "ret_behavior" (symbol-name (or (egaf-untracked (egaf-get app :ret-behavior)) 'send)) ht)
       (puthash "auto_read" (if (egaf-untracked (egaf-get app :auto-read)) t :false) ht)
+      (puthash "external_translate" (if (egaf-untracked (egaf-get app :external-translate)) t :false) ht)
       (puthash "folder_rail_open" (if (egaf-untracked (egaf-get app :folder-rail-open)) t :false) ht)
       (let* ((buf (egaf-app-buffer app))
              (win (and (buffer-live-p buf) (get-buffer-window buf t)))
+             (sc (max 0.5 (float (or (egaf-app-cached-scale app) 1.0))))
              (dock-info-p (and (egaf-untracked (egaf-get app :info-open))
-                               (or (null win) (>= (window-pixel-width win) 1060)))))
+                               (or (null win)
+                                   (>= (/ (float (window-pixel-width win)) sc) 1060.0)))))
         (puthash "info_open" (if dock-info-p t :false) ht))
       (puthash "notify_mentions" (if (egaf-untracked (egaf-get app :notify-mentions)) t :false) ht)
       (puthash "proxy_mode" (or (egaf-untracked (egaf-get app :proxy-mode)) "direct") ht)
@@ -482,6 +641,38 @@ Optional REJECT-FN filters out unusable matches (such as 0-byte Windows Store
               (ignore-errors (set-file-modes tmp #o600)))
             (rename-file tmp path t))
         (error (ignore-errors (when (file-exists-p tmp) (delete-file tmp))))))))
+
+(defun egaf-telegram-api-flush-settings (app)
+  "Immediately flush any pending debounced settings write for APP."
+  (when app
+    (let ((cl (egaf-untracked (egaf-get app :client))))
+      (when (and (egaf-telegram-client-p cl)
+                 (timerp (egaf-telegram-client-settings-timer cl)))
+        (ignore-errors (cancel-timer (egaf-telegram-client-settings-timer cl)))
+        (setf (egaf-telegram-client-settings-timer cl) nil)
+        (egaf-telegram-api--write-settings-sync app)))))
+
+(defun egaf-telegram-api-save-settings (app &optional immediate)
+  "Persist UI preferences of APP to `settings.json' (debounced unless IMMEDIATE)."
+  (when (and app
+             (not noninteractive)
+             (not (eq egfx-default-backend 'mock)))
+    (let ((cl (egaf-untracked (egaf-get app :client))))
+      (if (or immediate (not (egaf-telegram-client-p cl)))
+          (progn
+            (when (and (egaf-telegram-client-p cl)
+                       (timerp (egaf-telegram-client-settings-timer cl)))
+              (ignore-errors (cancel-timer (egaf-telegram-client-settings-timer cl)))
+              (setf (egaf-telegram-client-settings-timer cl) nil))
+            (egaf-telegram-api--write-settings-sync app))
+        (when (timerp (egaf-telegram-client-settings-timer cl))
+          (ignore-errors (cancel-timer (egaf-telegram-client-settings-timer cl))))
+        (setf (egaf-telegram-client-settings-timer cl)
+              (run-at-time
+               0.25 nil
+               (lambda ()
+                 (setf (egaf-telegram-client-settings-timer cl) nil)
+                 (egaf-telegram-api--write-settings-sync app))))))))
 
 (defun egaf-telegram-api-ui-cache-file ()
   "Return path to fast local UI snapshot file `<state-dir>/ui-cache.eld'."
@@ -524,9 +715,11 @@ conversation workspace with zero QR login screen flash."
     (when (file-exists-p path)
       (ignore-errors (delete-file path)))))
 
-(defun egaf-telegram-api-save-ui-cache (app)
-  "Persist compact Frame-0 UI snapshot of APP atomically (`0600') to disk."
-  (let ((cl (and app (egaf-live-p app) (egaf-untracked (egaf-get app :client)))))
+(defun egaf-telegram-api-save-ui-cache (app &optional force)
+  "Persist compact Frame-0 UI snapshot of APP atomically (`0600') to disk.
+When FORCE is non-nil, writes even if APP is currently in `:on-unmount'."
+  (let ((cl (and app (or force (egaf-live-p app))
+                 (egaf-untracked (egaf-get app :client)))))
     (when (and cl
                (not noninteractive)
                (not (eq egfx-default-backend 'mock))
@@ -1987,6 +2180,26 @@ conversation workspace with zero QR login screen flash."
         (egaf-telegram-api-schedule-ui-cache-save cl app))
       (run-hook-with-args 'egaf-telegram-state-change-hook app))))
 
+(defun egaf-telegram-api--chat-matches-folder-p (chat folder-spec)
+  "Return non-nil when normalized CHAT belongs to FOLDER-SPEC."
+  (let* ((spec (or folder-spec "main"))
+         (ord (string-to-number (or (plist-get chat :order) "0")))
+         (arch (egaf-telegram-api--json-bool (plist-get chat :is_archived)))
+         (kind (or (plist-get chat :kind) "private"))
+         (unread (or (plist-get chat :unread_count) 0))
+         (marked (egaf-telegram-api--json-bool (plist-get chat :is_marked_unread))))
+    (cond
+     ((equal spec "archive") arch)
+     ((equal spec "unread") (and (not arch) (or (> unread 0) marked)))
+     ((equal spec "personal") (and (not arch) (member kind '("private" "saved"))))
+     ((equal spec "groups") (and (not arch) (member kind '("group" "supergroup"))))
+     ((equal spec "channels") (and (not arch) (equal kind "channel")))
+     ((equal spec "bots") (and (not arch) (equal kind "bot")))
+     ((string-prefix-p "folder:" spec)
+      (or (> ord 0)
+          (memql (string-to-number (substring spec 7)) (plist-get chat :folders))))
+     (t (and (not arch) (> ord 0))))))
+
 (defun egaf-telegram-api--apply-chats-patch (app data)
   "Patch changed single-chat entries in DATA into APP `:chats' in O(N)."
   (when (and app (egaf-live-p app) (consp data))
@@ -2002,35 +2215,41 @@ conversation workspace with zero QR login screen flash."
            (order-changed nil)
            (changed nil)
            (fresh-active nil))
+
       (dolist (pc patched)
         (when-let* ((cid (plist-get pc :id)))
-          (puthash cid pc pht)
+          (puthash cid (egaf-telegram-api--sanitize-chat-entry pc) pht)
           (when (and active-cid (eql cid active-cid))
-            (setq fresh-active pc))))
+            (setq fresh-active (gethash cid pht)))))
       (when (> (hash-table-count pht) 0)
-        (let ((next-list
-               (mapcar (lambda (old)
-                         (let* ((cid (plist-get old :id))
-                                (upd (gethash cid pht)))
-                           (if (not upd)
-                               old
-                             (unless (equal old upd)
-                               (setq changed t)
-                               (unless (equal (plist-get old :order)
-                                              (plist-get upd :order))
-                                 (setq order-changed t)))
-                             upd)))
-                       cur-chats)))
+        (let* ((cur-folder (or (egaf-untracked (egaf-get app :active-folder)) "main"))
+               (seen (make-hash-table :test #'eql))
+               (next-list nil))
+          (dolist (old cur-chats)
+            (let* ((cid (plist-get old :id))
+                   (upd (gethash cid pht)))
+              (puthash cid t seen)
+              (if (not upd)
+                  (push old next-list)
+                (if (not (egaf-telegram-api--chat-matches-folder-p upd cur-folder))
+                    (setq changed t order-changed t)
+                  (unless (equal old upd)
+                    (setq changed t)
+                    (unless (and (equal (plist-get old :order) (plist-get upd :order))
+                                 (eq (egaf-telegram-api--json-bool (plist-get old :is_pinned))
+                                     (egaf-telegram-api--json-bool (plist-get upd :is_pinned))))
+                      (setq order-changed t)))
+                  (push upd next-list)))))
+          (maphash
+           (lambda (cid upd)
+             (when (and (not (gethash cid seen))
+                        (egaf-telegram-api--chat-matches-folder-p upd cur-folder))
+               (setq changed t order-changed t)
+               (push upd next-list)))
+           pht)
+          (setq next-list (nreverse next-list))
           (when order-changed
-            (setq next-list
-                  (sort next-list
-                        (lambda (a b)
-                          (let ((pa (egaf-telegram-api--json-bool (plist-get a :is_pinned)))
-                                (pb (egaf-telegram-api--json-bool (plist-get b :is_pinned))))
-                            (if (not (eq pa pb))
-                                pa
-                              (> (string-to-number (or (plist-get a :order) "0"))
-                                 (string-to-number (or (plist-get b :order) "0")))))))))
+            (setq next-list (egaf-telegram-api--sort-chats next-list)))
           (egaf-batch
             (when changed
               (egaf-set app :chats next-list))
@@ -2040,13 +2259,45 @@ conversation workspace with zero QR login screen flash."
             (when (numberp arch-t) (egaf-set app :archived-total arch-t))
             (when (numberp arch-u) (egaf-set app :archived-unread arch-u))
             (when (consp cat-u) (egaf-set app :category-unreads cat-u)))
-          (when changed
+          (when-let* ((cl (egaf-untracked (egaf-get app :client))))
+            (egaf-telegram-api--sync-siblings
+             cl app '(:chats :active-chat :has-active-chat :active-chat-can-send
+                      :active-chat-kind :active-chat-muted :active-chat-username
+                      :main-unread :archived-total :archived-unread :category-unreads)))
+          (when (or changed (numberp main-u))
             (run-hook-with-args 'egaf-telegram-state-change-hook app)))))))
+
+(defun egaf-telegram-api-ensure-gui-chat (client app)
+  "Select initial conversation once at least one GUI view is attached to CLIENT."
+  (when (and (egaf-telegram-client-p client)
+             (egaf-live-p app)
+             (eq (egaf-untracked (egaf-get app :auth-state)) 'ready)
+             (or noninteractive
+                 (eq egfx-default-backend 'mock)
+                 (cl-some #'egaf-has-view-p (egaf-telegram-api--live-apps client))))
+    (let ((chats (egaf-untracked (egaf-get app :chats)))
+          (cur-cid (egaf-untracked (egaf-get app :active-chat-id)))
+          (cur-tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0)))
+      (when (and (consp chats)
+                 (or (null cur-cid)
+                     (not (egaf-telegram-client-bootstrapped-chat client))))
+        (setf (egaf-telegram-client-bootstrapped-chat client) t)
+        (let ((target-cid
+               (if (and cur-cid
+                        (cl-find cur-cid chats
+                                 :key (lambda (c) (plist-get c :id))
+                                 :test #'eql))
+                   cur-cid
+                 (plist-get (car chats) :id))))
+          (when target-cid
+            (egaf-telegram-api-select-chat
+             client app target-cid (if (eql target-cid cur-cid) cur-tid 0))))))))
 
 (defun egaf-telegram-api--apply-auth-snapshot (app snap)
   "Apply authentication snapshot SNAP onto APP."
   (when (and app (egaf-live-p app) (consp snap))
-    (let* ((raw-st (or (plist-get snap :auth_state) "initializing"))
+    (let* ((cl (egaf-untracked (egaf-get app :client)))
+           (raw-st (or (plist-get snap :auth_state) "initializing"))
            (st-sym (intern (replace-regexp-in-string "_" "-" raw-st))))
       (egaf-batch
         (egaf-set app :auth-state st-sym)
@@ -2064,32 +2315,18 @@ conversation workspace with zero QR login screen flash."
       (cond
        ((memq st-sym '(wait-qr wait-phone wait-code wait-password))
         (egaf-telegram-api-clear-ui-cache)
+        (when cl (setf (egaf-telegram-client-bootstrapped-chat cl) nil))
         (egaf-batch
           (egaf-set app :chats nil)
           (egaf-set app :active-chat-id nil)
           (egaf-telegram-api--sync-active-chat-meta app nil)
           (egaf-set app :messages nil)))
        ((eq st-sym 'ready)
-        (let* ((cl (egaf-untracked (egaf-get app :client)))
-               (chats (egaf-untracked (egaf-get app :chats)))
-               (cur-cid (egaf-untracked (egaf-get app :active-chat-id)))
-               (cur-tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0)))
-          (when (and cl (consp chats)
-                     (or (null cur-cid)
-                         (not (egaf-telegram-client-bootstrapped-chat cl))))
-            (setf (egaf-telegram-client-bootstrapped-chat cl) t)
-            (let ((target-cid
-                   (if (and cur-cid
-                            (cl-find cur-cid chats
-                                     :key (lambda (c) (plist-get c :id))
-                                     :test #'eql))
-                       cur-cid
-                     (plist-get (car chats) :id))))
-              (when target-cid
-                (egaf-telegram-api-select-chat
-                 cl app target-cid (if (eql target-cid cur-cid) cur-tid 0)))))
-          (when cl
-            (egaf-telegram-api-schedule-ui-cache-save cl app))))))))
+        (when cl
+          (egaf-telegram-api-ensure-gui-chat cl app)
+          (egaf-telegram-api-schedule-ui-cache-save cl app))))
+      (when cl
+        (egaf-telegram-api--sync-siblings cl app)))))
 
 (defun egaf-telegram-api--patch-file-entry (fobj file-ht)
   "Return updated copy of file plist FOBJ if its `:file_id' is in FILE-HT."
@@ -2285,21 +2522,23 @@ conversation workspace with zero QR login screen flash."
 
 (defun egaf-telegram-api--on-worker-event (client payload)
   "Handle unsolicited NDJSON push PAYLOAD from TDLib worker on CLIENT."
-  (let ((app (egaf-telegram-client-app client))
+  (let ((app (or (car (egaf-telegram-api--live-apps client))
+                 (egaf-telegram-client-app client)))
         (ev (plist-get payload :event))
         (data (plist-get payload :data)))
     (when (and app (egaf-live-p app)
                (not (egaf-telegram-client-demo-p client)))
+      (setf (egaf-telegram-client-app client) app)
       (pcase ev
         ("auth"
          (egaf-telegram-api--apply-auth-snapshot app data))
         ("connection"
          (when-let* ((st (plist-get data :state)))
-           (egaf-set app :connection-state (intern st))))
+           (egaf-set app :connection-state (intern st))
+           (egaf-telegram-api--sync-siblings client app '(:connection-state))))
         ("chats_patched"
-         (let ((cur-folder (or (egaf-untracked (egaf-get app :active-folder)) "main"))
-               (q (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
-           (when (and (equal cur-folder "main") (string-empty-p q))
+         (let ((q (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
+           (when (string-empty-p q)
              (let* ((meta (egaf-telegram-api--client-scroll-meta client))
                     (dt (- (float-time)
                            (float (or (plist-get meta :last-wheel-time) 0.0)))))
@@ -2330,7 +2569,6 @@ conversation workspace with zero QR login screen flash."
                            (when-let* ((pend (plist-get meta :deferred-patch)))
                              (plist-put meta :deferred-patch nil)
                              (when (and (egaf-live-p app)
-                                        (equal (or (egaf-untracked (egaf-get app :active-folder)) "main") "main")
                                         (string-empty-p
                                          (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
                                (egaf-telegram-api--apply-chats-patch app pend))))))))
@@ -2342,11 +2580,8 @@ conversation workspace with zero QR login screen flash."
            (if (and (equal ev-spec cur-folder) (string-empty-p q))
                (progn
                  (egaf-telegram-api--apply-chats-snapshot app data)
-                 (when (and (eq (egaf-untracked (egaf-get app :auth-state)) 'ready)
-                            (null (egaf-untracked (egaf-get app :active-chat-id)))
-                            (consp (plist-get data :chats)))
-                   (egaf-telegram-api-select-chat
-                    client app (plist-get (car (plist-get data :chats)) :id))))
+                 (egaf-telegram-api-ensure-gui-chat client app)
+                 (egaf-telegram-api--sync-siblings client app))
              (when (string-empty-p q)
                (egaf-telegram-api-load-chats client app cur-folder)))))
         ("new_message"
@@ -2354,6 +2589,7 @@ conversation workspace with zero QR login screen flash."
                      (cid (plist-get msg :chat_id)))
            (let ((active-cid (egaf-untracked (egaf-get app :active-chat-id)))
                  (active-tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0))
+                 (in-slice (egaf-untracked (egaf-get app :viewing-history-slice)))
                  (mid (plist-get msg :id))
                  (mtid (or (plist-get msg :topic_id) 0)))
              (egaf-telegram-api--patch-cached-chat
@@ -2366,15 +2602,18 @@ conversation workspace with zero QR login screen flash."
                     (append old-msgs (list msg))
                   old-msgs)))
              (when (and (eql cid active-cid)
+                        (not in-slice)
                         (or (= active-tid 0)
                             (eql mtid active-tid)))
                (let* ((cur (egaf-untracked (egaf-get app :messages)))
                       (exists (cl-find mid cur :key (lambda (m) (plist-get m :id)) :test #'eql)))
                  (unless exists
                    (egaf-set app :messages (append cur (list msg)))
+                   (egaf-telegram-api--sync-siblings client app '(:messages))
                    (unless (egaf-untracked (egaf-get app :scrolled-up))
                      (egaf-telegram-api-scroll-bottom app))
                    (when (and (egaf-untracked (egaf-get app :auto-read))
+                              (cl-some #'egaf-has-view-p (egaf-telegram-api--live-apps client))
                               (not (egaf-untracked (egaf-get app :scrolled-up)))
                               (not (egaf-telegram-api--json-bool (plist-get msg :is_outgoing))))
                      (egaf-telegram-api-call
@@ -2383,21 +2622,69 @@ conversation workspace with zero QR login screen flash."
              (unless (egaf-telegram-api--json-bool (plist-get msg :is_outgoing))
                (egaf-telegram-api--maybe-notify-incoming app msg)
                (run-hook-with-args 'egaf-telegram-new-message-hook msg)))))
+        ("album_coalesced"
+         (when-let* ((msg (plist-get data :message))
+                     (cid (or (plist-get data :chat_id) (plist-get msg :chat_id))))
+           (let ((mids (plist-get data :member_ids))
+                 (old-id (plist-get data :old_id))
+                 (in-slice (egaf-untracked (egaf-get app :viewing-history-slice))))
+             (when (and old-id (> old-id 0))
+               (puthash (cons cid old-id) msg (egaf-telegram-client-replaced-ids client)))
+             (egaf-telegram-api--patch-cached-chat
+              client cid
+              (lambda (old-msgs _tid)
+                (egaf-telegram-api--merge-album-into-list old-msgs msg mids old-id)))
+             (when (and (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
+                        (not in-slice))
+               (egaf-set app :messages
+                         (egaf-telegram-api--merge-album-into-list
+                          (egaf-untracked (egaf-get app :messages)) msg mids old-id))
+               (egaf-telegram-api--sync-siblings client app '(:messages))))))
         ("message_replaced"
          (let ((cid (plist-get data :chat_id))
                (old-id (plist-get data :old_id))
                (msg (plist-get data :message)))
            (when msg
+             (when (and cid old-id (> old-id 0))
+               (when (> (hash-table-count (egaf-telegram-client-replaced-ids client)) 256)
+                 (clrhash (egaf-telegram-client-replaced-ids client)))
+               (puthash (cons cid old-id) msg (egaf-telegram-client-replaced-ids client)))
              (egaf-telegram-api--patch-cached-chat
               client cid
               (lambda (old-msgs _tid)
                 (mapcar (lambda (m) (if (eql (plist-get m :id) old-id) msg m)) old-msgs))))
            (when (and msg (eql cid (egaf-untracked (egaf-get app :active-chat-id))))
-             (let ((cur (egaf-untracked (egaf-get app :messages))))
+             (let* ((cur (egaf-untracked (egaf-get app :messages)))
+                    (mid (plist-get msg :id))
+                    (has-new (cl-find mid cur :key (lambda (m) (plist-get m :id)) :test #'eql))
+                    (next (if has-new
+                              (cl-remove-if (lambda (m) (eql (plist-get m :id) old-id))
+                                            (mapcar (lambda (m) (if (eql (plist-get m :id) mid) msg m)) cur))
+                            (mapcar (lambda (m) (if (eql (plist-get m :id) old-id) msg m)) cur))))
+               (egaf-set app :messages next)
+               (egaf-telegram-api--sync-siblings client app '(:messages))))))
+        ("message_send_failed"
+         (let ((cid (plist-get data :chat_id))
+               (old-id (plist-get data :old_id))
+               (err (plist-get data :error))
+               (msg (plist-get data :message)))
+           (when msg
+             (when (and cid old-id (> old-id 0))
+               (puthash (cons cid old-id) msg (egaf-telegram-client-replaced-ids client)))
+             (egaf-telegram-api--patch-cached-chat
+              client cid
+              (lambda (old-msgs _tid)
+                (mapcar (lambda (m) (if (eql (plist-get m :id) old-id) msg m)) old-msgs)))
+             (when (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
                (egaf-set app :messages
                          (mapcar (lambda (m)
-                                   (if (eql (plist-get m :id) old-id) msg m))
-                                 cur))))))
+                                   (if (or (eql (plist-get m :id) old-id)
+                                           (eql (plist-get m :id) (plist-get msg :id)))
+                                       msg
+                                     m))
+                                 (egaf-untracked (egaf-get app :messages))))
+               (egaf-telegram-api--sync-siblings client app '(:messages))))
+           (egaf-telegram-api-notify app (format "消息发送失败: %s" (or err "error")) 'danger 2.6)))
         ("message_updated"
          (when-let* ((msg (plist-get data :message))
                      (cid (plist-get msg :chat_id))
@@ -2411,18 +2698,41 @@ conversation workspace with zero QR login screen flash."
                (egaf-set app :messages
                          (mapcar (lambda (m)
                                    (if (eql (plist-get m :id) mid) msg m))
-                                 cur))))))
+                                 cur))
+               (egaf-telegram-api--sync-siblings client app '(:messages))))))
         ("messages_deleted"
          (let ((cid (plist-get data :chat_id))
                (mids (plist-get data :message_ids)))
-           (egaf-telegram-api--patch-cached-chat
-            client cid
-            (lambda (old-msgs _tid)
-              (cl-remove-if (lambda (m) (memql (plist-get m :id) mids)) old-msgs)))
-           (when (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
-             (let ((cur (egaf-untracked (egaf-get app :messages))))
+           (let ((prune-fn
+                  (lambda (old-msgs)
+                    (let ((acc nil))
+                      (dolist (m old-msgs (nreverse acc))
+                        (if (memql (plist-get m :id) mids)
+                            nil
+                          (let* ((cnt (plist-get m :content))
+                                 (items (and (equal (plist-get cnt :kind) "album")
+                                             (plist-get cnt :items))))
+                            (if (not items)
+                                (push m acc)
+                              (let ((kept (cl-remove-if
+                                           (lambda (it) (memql (plist-get it :message_id) mids))
+                                           items)))
+                                (when (consp kept)
+                                  (if (= (length kept) (length items))
+                                      (push m acc)
+                                    (let ((ncnt (copy-sequence cnt))
+                                          (nmsg (copy-sequence m)))
+                                      (plist-put ncnt :items kept)
+                                      (plist-put nmsg :id (or (plist-get (car kept) :message_id)
+                                                              (plist-get m :id)))
+                                      (plist-put nmsg :content ncnt)
+                                      (push nmsg acc)))))))))))))
+             (egaf-telegram-api--patch-cached-chat
+              client cid (lambda (old-msgs _tid) (funcall prune-fn old-msgs)))
+             (when (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
                (egaf-set app :messages
-                         (cl-remove-if (lambda (m) (memql (plist-get m :id) mids)) cur))))))
+                         (funcall prune-fn (egaf-untracked (egaf-get app :messages))))
+               (egaf-telegram-api--sync-siblings client app '(:messages))))))
         ("chat_read_outbox"
          (let ((cid (plist-get data :chat_id))
                (max-id (or (plist-get data :last_read_outbox_message_id) 0)))
@@ -2441,7 +2751,8 @@ conversation workspace with zero QR login screen flash."
                                   m))
                               cur)))
                  (when any
-                   (egaf-set app :messages next)))))))
+                   (egaf-set app :messages next)
+                   (egaf-telegram-api--sync-siblings client app '(:messages))))))))
         ("chat_synced"
          (let* ((cid (plist-get data :chat_id))
                 (tid (or (plist-get data :topic_id) 0))
@@ -2451,7 +2762,8 @@ conversation workspace with zero QR login screen flash."
                 (topics (plist-get data :topics))
                 (active-p (and (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
                                (= tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0))))
-                (cur-msgs (if active-p
+                (in-slice (and active-p (egaf-untracked (egaf-get app :viewing-history-slice))))
+                (cur-msgs (if (and active-p (not in-slice))
                               (egaf-untracked (egaf-get app :messages))
                             (plist-get (gethash (cons cid tid)
                                                 (egaf-telegram-client-chat-cache client))
@@ -2469,30 +2781,38 @@ conversation workspace with zero QR login screen flash."
                          msgs))
                    (or msgs cur-msgs))))
            (when cid
-             (puthash (cons cid tid)
-                      (list :messages merged-msgs
-                            :has-older (or has-older (> (length merged-msgs) (length msgs)))
-                            :pinned-message pinned
-                            :topics topics)
-                      (egaf-telegram-client-chat-cache client)))
+             (egaf-telegram-api--put-chat-cache
+              client (cons cid tid)
+              (list :messages merged-msgs
+                    :has-older (or has-older (> (length merged-msgs) (length msgs)))
+                    :pinned-message pinned
+                    :topics topics)))
            (when active-p
-             (let ((prev-len (length cur-msgs))
-                   (is-up (egaf-untracked (egaf-get app :scrolled-up))))
-               (when (and is-up (> (length merged-msgs) prev-len))
-                 (egaf-preserve-scroll-anchor app 'tg-msg-scroll))
-               (egaf-batch
-                 (when merged-msgs (egaf-set app :messages merged-msgs))
-                 (egaf-set app :has-older
-                           (or has-older (> (length merged-msgs) (length msgs))))
-                 (egaf-set app :pinned-message pinned)
-                 (egaf-set app :topics topics))
-               (when (and (not is-up) (> (length merged-msgs) prev-len))
-                 (egaf-telegram-api-scroll-bottom app))
-               (egaf-telegram-api-schedule-ui-cache-save client app)))))
+             (if in-slice
+                 (egaf-batch
+                   (egaf-set app :pinned-message pinned)
+                   (egaf-set app :topics topics))
+               (let ((prev-len (length cur-msgs))
+                     (is-up (egaf-untracked (egaf-get app :scrolled-up))))
+                 (when (and is-up (> (length merged-msgs) prev-len))
+                   (egaf-preserve-scroll-anchor app 'tg-msg-scroll))
+                 (egaf-batch
+                   (when merged-msgs (egaf-set app :messages merged-msgs))
+                   (egaf-set app :has-older
+                             (or has-older (> (length merged-msgs) (length msgs))))
+                   (egaf-set app :pinned-message pinned)
+                   (egaf-set app :topics topics))
+                 (egaf-telegram-api--sync-siblings
+                  client app '(:messages :has-older :pinned-message :topics))
+                 (when (and (not is-up) (> (length merged-msgs) prev-len))
+                   (egaf-telegram-api-scroll-bottom app))
+                 (egaf-telegram-api-schedule-ui-cache-save client app))))))
         ("files_batch_updated"
-         (egaf-telegram-api--apply-file-updates client app (plist-get data :files)))
+         (dolist (target (egaf-telegram-api--live-apps client))
+           (egaf-telegram-api--apply-file-updates client target (plist-get data :files))))
         ("file_updated"
-         (egaf-telegram-api--apply-file-updates client app (list data)))))))
+         (dolist (target (egaf-telegram-api--live-apps client))
+           (egaf-telegram-api--apply-file-updates client target (list data))))))))
 
 (defun egaf-telegram-api--ensure-worker (client)
   "Ensure `egaf-worker' exists on CLIENT."
@@ -2542,30 +2862,35 @@ conversation workspace with zero QR login screen flash."
 (defun egaf-telegram-api-stop (client)
   "Terminate TDLib worker, video streamer, and `mpv' voice player on CLIENT."
   (when (egaf-telegram-client-p client)
-    (when (timerp (egaf-telegram-client-ui-cache-timer client))
-      (ignore-errors (cancel-timer (egaf-telegram-client-ui-cache-timer client)))
-      (setf (egaf-telegram-client-ui-cache-timer client) nil))
+    (setf (egaf-telegram-client-bootstrapped-worker client) nil
+          (egaf-telegram-client-bootstrapped-chat client) nil)
+    (dolist (tm-slot (list (egaf-telegram-client-ui-cache-timer client)
+                           (egaf-telegram-client-settings-timer client)
+                           (egaf-telegram-client-search-timer client)
+                           (egaf-telegram-client-comp-timer client)
+                           (egaf-telegram-client-scroll-watch-timer client)
+                           (egaf-telegram-client-draft-timer client)
+                           (egaf-telegram-client-dnd-timer client)
+                           (egaf-telegram-client-record-timer client)))
+      (when (timerp tm-slot)
+        (ignore-errors (cancel-timer tm-slot))))
+    (setf (egaf-telegram-client-ui-cache-timer client) nil
+          (egaf-telegram-client-settings-timer client) nil
+          (egaf-telegram-client-search-timer client) nil
+          (egaf-telegram-client-comp-timer client) nil
+          (egaf-telegram-client-scroll-watch-timer client) nil
+          (egaf-telegram-client-draft-timer client) nil
+          (egaf-telegram-client-dnd-timer client) nil
+          (egaf-telegram-client-record-timer client) nil)
     (when-let* ((app (egaf-telegram-client-app client)))
-      (when (egaf-live-p app)
-        (egaf-telegram-api-save-ui-cache app)))
-    (when (timerp (egaf-telegram-client-scroll-watch-timer client))
-      (ignore-errors (cancel-timer (egaf-telegram-client-scroll-watch-timer client)))
-      (setf (egaf-telegram-client-scroll-watch-timer client) nil))
+      (egaf-telegram-api--write-settings-sync app)
+      (egaf-telegram-api-save-ui-cache app t))
     (when-let* ((smeta (gethash client egaf-telegram-api--scroll-meta))
                 (stm (plist-get smeta :timer)))
       (when (timerp stm)
         (ignore-errors (cancel-timer stm)))
       (plist-put smeta :timer nil))
-    (when (timerp (egaf-telegram-client-draft-timer client))
-      (ignore-errors (cancel-timer (egaf-telegram-client-draft-timer client)))
-      (setf (egaf-telegram-client-draft-timer client) nil))
-    (when (timerp (egaf-telegram-client-dnd-timer client))
-      (ignore-errors (cancel-timer (egaf-telegram-client-dnd-timer client)))
-      (setf (egaf-telegram-client-dnd-timer client) nil))
     (setf (egaf-telegram-client-dnd-queue client) nil)
-    (when (timerp (egaf-telegram-client-record-timer client))
-      (ignore-errors (cancel-timer (egaf-telegram-client-record-timer client)))
-      (setf (egaf-telegram-client-record-timer client) nil))
     (when (process-live-p (egaf-telegram-client-record-proc client))
       (ignore-errors (delete-process (egaf-telegram-client-record-proc client))))
     (setf (egaf-telegram-client-record-proc client) nil)
@@ -2621,36 +2946,38 @@ conversation workspace with zero QR login screen flash."
                  (not (egaf-untracked (egaf-get app :older-loading))))
         (egaf-telegram-api-load-older client app t)))))
 
-(defun egaf-telegram-api--start-scroll-watcher (client app)
-  "Lightweight idle safety watcher synchronizing `:scrolled-up' after resizes."
-  (unless (or noninteractive
-              (eq egfx-default-backend 'mock)
-              (timerp (egaf-telegram-client-scroll-watch-timer client)))
-    (setf (egaf-telegram-client-scroll-watch-timer client)
-          (run-at-time
-           0.60 0.60
-           (lambda ()
-             (if (not (egaf-live-p app))
-                 (when (timerp (egaf-telegram-client-scroll-watch-timer client))
-                   (ignore-errors (cancel-timer (egaf-telegram-client-scroll-watch-timer client)))
-                   (setf (egaf-telegram-client-scroll-watch-timer client) nil))
-               (let ((buf (egaf-app-buffer app)))
-                 (when (and (not (egaf-untracked (egaf-get app :media-open)))
-                            (buffer-live-p buf)
-                            (get-buffer-window buf t))
-                   (when-let* ((metrics (egaf-scroll-metrics app 'tg-msg-scroll)))
-                     (let* ((sy (plist-get metrics :scroll-y))
-                            (max-sy (plist-get metrics :max-scroll-y))
-                            (is-up (> (- max-sy sy) 220.0)))
-                       (unless (eq is-up (egaf-untracked (egaf-get app :scrolled-up)))
-                         (egaf-set app :scrolled-up is-up))))))))))))
+(defun egaf-telegram-api-on-chat-list-scroll (client app sy)
+  "Trigger `load_more_chats' pagination when scrolling near chat-list bottom."
+  (when (and (egaf-telegram-client-p client)
+             (egaf-live-p app)
+             (not (egaf-telegram-client-loading-more-chats client))
+             (string-empty-p (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
+    (when-let* ((metrics (egaf-scroll-metrics app 'tg-chat-scroll)))
+      (let* ((max-sy (float (or (plist-get metrics :max-scroll-y) 0.0)))
+             (f-sy (float (or sy 0.0)))
+             (cur-n (length (egaf-untracked (egaf-get app :chats)))))
+        (when (and (> max-sy 120.0)
+                   (>= cur-n 40)
+                   (< cur-n 160)
+                   (<= (- max-sy f-sy) 200.0))
+          (setf (egaf-telegram-client-loading-more-chats client) t)
+          (let ((spec (or (egaf-untracked (egaf-get app :active-folder)) "main")))
+            (egaf-telegram-api-call
+             client "load_more_chats"
+             (list :list_spec spec :limit (min 160 (+ cur-n 50)))
+             (lambda (ok data _e)
+               (setf (egaf-telegram-client-loading-more-chats client) nil)
+               (when (and ok (egaf-live-p app)
+                          (equal spec (or (egaf-untracked (egaf-get app :active-folder)) "main")))
+                 (egaf-telegram-api--apply-chats-snapshot app data)
+                 (egaf-telegram-api--sync-siblings client app))))))))))
 
 ;;;; Bootstrap, Chats, Search, Contacts, Calls & Groups
 
 (defun egaf-telegram-api-bootstrap (client app)
   "Initialize TDLib worker (or mock fixture state) for APP."
-  (setf (egaf-telegram-client-app client) app)
-  (egaf-telegram-api--start-scroll-watcher client app)
+  (setf (egaf-telegram-client-app client) app
+        (egaf-telegram-client-bootstrapped-worker client) t)
   (egaf-telegram-api-call
    client "bootstrap"
    (list :list_spec (or (egaf-untracked (egaf-get app :active-folder)) "main")
@@ -2671,14 +2998,27 @@ conversation workspace with zero QR login screen flash."
 
 (defun egaf-telegram-api-enter-demo (client app)
   "Switch APP into interactive Demo Workspace preview without modifying TDLib."
-  (setf (egaf-telegram-client-demo-p client) t)
-  (egaf-set app :demo-mode t)
+  (when-let* ((w (egaf-telegram-client-worker client)))
+    (setf (egaf-telegram-client-worker client) nil)
+    (if (or noninteractive (eq egfx-default-backend 'mock))
+        (egaf-worker-stop w)
+      (run-at-time 0 nil (lambda () (ignore-errors (egaf-worker-stop w))))))
+  (clrhash (egaf-telegram-client-chat-cache client))
+  (setf (egaf-telegram-client-demo-p client) t
+        (egaf-telegram-client-bootstrapped-chat client) nil)
+  (egaf-batch
+    (egaf-set app :demo-mode t)
+    (egaf-set app :connection-state 'ready)
+    (egaf-set app :active-chat-id nil))
   (egaf-telegram-api-bootstrap client app)
+  (egaf-telegram-api--sync-siblings client app)
   (egaf-telegram-api-notify app "已进入演示工作区（可在设置中切回真实 TDLib 会话）" 'info 2.6))
 
 (defun egaf-telegram-api-exit-demo (client app)
   "Exit Demo Workspace back to live TDLib authentication."
-  (setf (egaf-telegram-client-demo-p client) nil)
+  (clrhash (egaf-telegram-client-chat-cache client))
+  (setf (egaf-telegram-client-demo-p client) nil
+        (egaf-telegram-client-bootstrapped-chat client) nil)
   (egaf-batch
     (egaf-set app :demo-mode nil)
     (egaf-set app :active-chat-id nil)
@@ -2686,7 +3026,8 @@ conversation workspace with zero QR login screen flash."
     (egaf-set app :messages nil)
     (egaf-set app :settings-modal-open nil)
     (egaf-set app :tab 'chats))
-  (egaf-telegram-api-bootstrap client app))
+  (egaf-telegram-api-bootstrap client app)
+  (egaf-telegram-api--sync-siblings client app))
 
 (defun egaf-telegram-api-load-chats (client app &optional folder-spec)
   "Load chat list for FOLDER-SPEC (`main', `unread', `archive', `folder:N')."
@@ -2723,20 +3064,35 @@ conversation workspace with zero QR login screen flash."
   "Search chats locally & globally (including global message hits) for QUERY."
   (let ((q (string-trim (or query ""))))
     (egaf-set app :chat-search query)
+    (when (timerp (egaf-telegram-client-search-timer client))
+      (ignore-errors (cancel-timer (egaf-telegram-client-search-timer client)))
+      (setf (egaf-telegram-client-search-timer client) nil))
     (if (string-empty-p q)
         (progn
           (egaf-set app :global-msg-hits nil)
           (egaf-telegram-api-load-chats client app))
-      (egaf-telegram-api-call
-       client "search_chats" (list :query q)
-       (lambda (ok data _err)
-         (when (and ok (egaf-live-p app))
-           (egaf-set app :chats (plist-get data :chats)))))
-      (egaf-telegram-api-call
-       client "search_global_messages" (list :query q :limit 25)
-       (lambda (ok data _err)
-         (when (and ok (egaf-live-p app))
-           (egaf-set app :global-msg-hits (plist-get data :messages))))))))
+      (let ((run-search
+             (lambda ()
+               (setf (egaf-telegram-client-search-timer client) nil)
+               (when (and (egaf-live-p app)
+                          (equal q (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
+                 (egaf-telegram-api-call
+                  client "search_chats" (list :query q)
+                  (lambda (ok data _err)
+                    (when (and ok (egaf-live-p app)
+                               (equal q (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
+                      (egaf-set app :chats (plist-get data :chats)))))
+                 (egaf-telegram-api-call
+                  client "search_global_messages" (list :query q :limit 25)
+                  (lambda (ok data _err)
+                    (when (and ok (egaf-live-p app)
+                               (equal q (string-trim (or (egaf-untracked (egaf-get app :chat-search)) ""))))
+                      (egaf-set app :global-msg-hits (plist-get data :messages)))))))))
+        (if (or noninteractive
+                (eq egfx-default-backend 'mock))
+            (funcall run-search)
+          (setf (egaf-telegram-client-search-timer client)
+                (run-at-time 0.12 nil run-search)))))))
 
 (defun egaf-telegram-api-load-contacts (client app)
   "Open centered Contacts floating modal and fetch TDLib contacts."
@@ -3223,11 +3579,15 @@ keystrokes remain sub-millisecond isolated; syncs `:chats' on pause or switch."
                     (if (> (or (plist-get cached-chat :unread_count) 0) 0)
                         (or (plist-get cached-chat :last_read_inbox_id) 0)
                       0)))
-        (when mem-entry
-          (egaf-set app :messages (plist-get mem-entry :messages))
-          (egaf-set app :has-older (plist-get mem-entry :has-older))
-          (egaf-set app :pinned-message (plist-get mem-entry :pinned-message))
-          (egaf-set app :topics (plist-get mem-entry :topics)))
+        (if mem-entry
+            (progn
+              (egaf-set app :messages (plist-get mem-entry :messages))
+              (egaf-set app :has-older (plist-get mem-entry :has-older))
+              (egaf-set app :pinned-message (plist-get mem-entry :pinned-message))
+              (egaf-set app :topics (plist-get mem-entry :topics)))
+          (when switched-p
+            (egaf-set app :pinned-message nil)
+            (egaf-set app :topics nil)))
         (egaf-set app :mobile-pane 'conversation)
         (egaf-set app :reply-to nil)
         (egaf-set app :editing-msg nil)
@@ -3255,14 +3615,14 @@ keystrokes remain sub-millisecond isolated; syncs `:chats' on pause or switch."
              (let ((chat (plist-get data :chat))
                    (msgs (plist-get data :messages))
                    (lread (plist-get data :last_read_inbox_id)))
-               (puthash (cons chat-id tid)
-                        (list :messages msgs
-                              :has-older (egaf-telegram-api--json-bool (plist-get data :has_older))
-                              :pinned-message (or (plist-get data :pinned_message)
-                                                  (plist-get mem-entry :pinned-message))
-                              :topics (or (plist-get data :topics)
-                                          (plist-get mem-entry :topics)))
-                        (egaf-telegram-client-chat-cache client))
+               (egaf-telegram-api--put-chat-cache
+                client (cons chat-id tid)
+                (list :messages msgs
+                      :has-older (egaf-telegram-api--json-bool (plist-get data :has_older))
+                      :pinned-message (or (plist-get data :pinned_message)
+                                          (plist-get mem-entry :pinned-message))
+                      :topics (or (plist-get data :topics)
+                                  (plist-get mem-entry :topics))))
                (when (and (eql chat-id (egaf-untracked (egaf-get app :active-chat-id)))
                           (= tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0)))
                  (egaf-batch
@@ -3285,11 +3645,14 @@ keystrokes remain sub-millisecond isolated; syncs `:chats' on pause or switch."
                    (when (or msgs (null mem-entry))
                      (egaf-set app :messages msgs))
                    (egaf-set app :has-older (egaf-telegram-api--json-bool (plist-get data :has_older)))
-                   (when (plist-get data :pinned_message)
-                     (egaf-set app :pinned-message (plist-get data :pinned_message)))
+                   (egaf-set app :pinned-message
+                             (or (plist-get data :pinned_message)
+                                 (plist-get mem-entry :pinned-message)))
                    (egaf-set app :pinned-hidden nil)
-                   (when (plist-get data :topics)
-                     (egaf-set app :topics (plist-get data :topics))))
+                   (egaf-set app :topics
+                             (or (plist-get data :topics)
+                                 (plist-get mem-entry :topics))))
+                 (egaf-telegram-api--sync-siblings client app)
                  (egaf-telegram-api-scroll-bottom app)
                  (egaf-telegram-api-schedule-ui-cache-save client app)
                  (when (egaf-untracked (egaf-get app :info-open))
@@ -3372,10 +3735,17 @@ re-renders and atomically preserves the exact pixel scroll anchor."
 
 (defun egaf-telegram-api--append-sent-msg (client app sent)
   "Append newly sent message plist SENT onto APP `:messages' and scroll bottom."
-  (when-let* ((mid (and (consp sent) (plist-get sent :id))))
-    (let ((cur (egaf-untracked (egaf-get app :messages))))
+  (when-let* ((raw-mid (and (consp sent) (plist-get sent :id))))
+    (let* ((cid (or (plist-get sent :chat_id)
+                    (egaf-untracked (egaf-get app :active-chat-id))))
+           (eff-msg (or (and cid (gethash (cons cid raw-mid)
+                                          (egaf-telegram-client-replaced-ids client)))
+                        sent))
+           (mid (plist-get eff-msg :id))
+           (cur (egaf-untracked (egaf-get app :messages))))
       (unless (cl-find mid cur :key (lambda (m) (plist-get m :id)) :test #'eql)
-        (egaf-set app :messages (append cur (list sent)))))
+        (egaf-set app :messages (append cur (list eff-msg)))
+        (egaf-telegram-api--sync-siblings client app '(:messages))))
     (when (or (egaf-telegram-client-mock-p client)
               (egaf-telegram-client-demo-p client))
       (egaf-telegram-api-load-chats client app))
@@ -3392,14 +3762,17 @@ re-renders and atomically preserves the exact pixel scroll anchor."
          (sched (or schedule-date 0)))
     (when (and cid (not (string-empty-p txt)))
       (if edit-msg
-          (let ((mid (plist-get edit-msg :id)))
+          (let* ((mid (plist-get edit-msg :id))
+                 (ekind (plist-get (plist-get edit-msg :content) :kind))
+                 (is-cap (and ekind (not (equal ekind "text")))))
             (egaf-batch
               (egaf-set app :draft "")
               (egaf-set app :editing-msg nil)
               (egaf-set app :emoji-open nil))
             (egaf-telegram-api-call
              client "edit_message"
-             (list :chat_id cid :message_id mid :text txt)
+             (list :chat_id cid :message_id mid :text txt
+                   :is_caption (if is-cap t :false))
              (lambda (ok data err)
                (when (egaf-live-p app)
                  (if (not ok)
@@ -3614,50 +3987,56 @@ re-renders and atomically preserves the exact pixel scroll anchor."
          :schedule-date (or schedule-date 0))))))
 
 (defun egaf-telegram-api-paste-clipboard-image (_client app)
-  "Extract PNG image from OS clipboard (macOS/Linux/Windows) and send as photo."
-  (let* ((tmp-png (make-temp-file "egaf-tg-clip-" nil ".png"))
-         (ok nil))
-    (unwind-protect
-        (progn
-          (cond
-           ((eq system-type 'darwin)
-            (if-let* ((pp (egaf-telegram-api--find-executable "pngpaste")))
-                (setq ok (zerop (call-process pp nil nil nil tmp-png)))
-              (setq ok
-                    (zerop
-                     (call-process
-                      "osascript" nil nil nil
+  "Extract PNG image from OS clipboard asynchronously for Attachment Preview."
+  (if (or noninteractive (eq egfx-default-backend 'mock))
+      (egaf-telegram-api-notify app "No image found in system clipboard" 'warning 1.8)
+    (let* ((tmp-png (make-temp-file "egaf-tg-clip-" nil ".png"))
+           (cmd
+            (cond
+             ((eq system-type 'darwin)
+              (if-let* ((pp (egaf-telegram-api--find-executable "pngpaste")))
+                  (list pp tmp-png)
+                (list "osascript"
                       "-e" "set png_data to (the clipboard as «class PNGf»)"
                       "-e" (format "set fp to open for access POSIX file %S with write permission" tmp-png)
                       "-e" "set eof fp to 0"
                       "-e" "write png_data to fp"
-                      "-e" "close access fp")))))
-           ((eq system-type 'windows-nt)
-            (setq ok
-                  (zerop
-                   (call-process
-                    "powershell.exe" nil nil nil "-NoProfile" "-Command"
+                      "-e" "close access fp")))
+             ((eq system-type 'windows-nt)
+              (list "powershell.exe" "-NoProfile" "-Command"
                     (format "$img = Get-Clipboard -Format Image; if ($img) { $img.Save(%S, [System.Drawing.Imaging.ImageFormat]::Png); exit 0 } else { exit 1 }"
-                            tmp-png)))))
-           (t
-            (cond
+                            tmp-png)))
              ((egaf-telegram-api--find-executable "wl-paste")
-              (setq ok (zerop (call-process "sh" nil nil nil "-c"
-                                            (format "wl-paste --type image/png > %s"
-                                                    (shell-quote-argument tmp-png))))))
+              (list "sh" "-c"
+                    (format "wl-paste --type image/png > %s"
+                            (shell-quote-argument tmp-png))))
              ((egaf-telegram-api--find-executable "xclip")
-              (setq ok (zerop (call-process "sh" nil nil nil "-c"
-                                            (format "xclip -selection clipboard -t image/png -o > %s"
-                                                    (shell-quote-argument tmp-png)))))))))
-          (if (and ok (file-exists-p tmp-png) (> (file-attribute-size (file-attributes tmp-png)) 32))
-              (let ((keep-copy (expand-file-name
-                                (format "clipboard-%d.png" (round (float-time)))
-                                (expand-file-name "uploads" (egaf-telegram-api-local-dir)))))
-                (make-directory (file-name-directory keep-copy) t)
-                (copy-file tmp-png keep-copy t)
-                (egaf-telegram-api-open-attach-preview app keep-copy t))
-            (egaf-telegram-api-notify app "No image found in system clipboard" 'warning 1.8)))
-      (ignore-errors (when (file-exists-p tmp-png) (delete-file tmp-png))))))
+              (list "sh" "-c"
+                    (format "xclip -selection clipboard -t image/png -o > %s"
+                            (shell-quote-argument tmp-png)))))))
+      (if (null cmd)
+          (progn
+            (ignore-errors (delete-file tmp-png))
+            (egaf-telegram-api-notify app "No clipboard image helper found" 'warning 1.8))
+        (egaf-process-run
+         cmd
+         :name "egaf-tg-clip-paste"
+         :timeout 4.0
+         :callback
+         (lambda (res)
+           (unwind-protect
+               (when (egaf-live-p app)
+                 (if (and (eql (plist-get res :exit) 0)
+                          (file-exists-p tmp-png)
+                          (> (or (file-attribute-size (file-attributes tmp-png)) 0) 32))
+                     (let ((keep-copy (expand-file-name
+                                       (format "clipboard-%d.png" (round (* (float-time) 1000)))
+                                       (expand-file-name "uploads" (egaf-telegram-api-local-dir)))))
+                       (make-directory (file-name-directory keep-copy) t)
+                       (copy-file tmp-png keep-copy t)
+                       (egaf-telegram-api-open-attach-preview app keep-copy t))
+                   (egaf-telegram-api-notify app "No image found in system clipboard" 'warning 1.8)))
+             (ignore-errors (when (file-exists-p tmp-png) (delete-file tmp-png))))))))))
 
 (defun egaf-telegram-api-load-picker-media (client app)
   "Hydrate recent/installed Stickers and Saved GIFs into composer picker."
@@ -3911,8 +4290,8 @@ re-renders and atomically preserves the exact pixel scroll anchor."
          (from-cid (or (and msg (plist-get msg :chat_id))
                        (egaf-untracked (egaf-get app :active-chat-id))))
          (marked (egaf-untracked (egaf-get app :marked-msg-ids)))
-         (mids (cond (msg (list (plist-get msg :id)))
-                     (marked marked)
+         (mids (cond (msg (egaf-telegram-api--msg-all-ids msg))
+                     (marked (egaf-telegram-api--expand-marked-ids app marked))
                      (t nil))))
     (if (not (and saved-cid from-cid mids))
         (egaf-telegram-api-notify app "Select a message to save" 'warning 1.5)
@@ -3950,12 +4329,13 @@ re-renders and atomically preserves the exact pixel scroll anchor."
 
 (defun egaf-telegram-api-batch-delete-marked (client app)
   "Delete all `:marked-msg-ids' in active conversation."
-  (let ((cid (egaf-untracked (egaf-get app :active-chat-id)))
-        (marked (egaf-untracked (egaf-get app :marked-msg-ids))))
-    (when (and cid marked)
+  (let* ((cid (egaf-untracked (egaf-get app :active-chat-id)))
+         (marked (egaf-untracked (egaf-get app :marked-msg-ids)))
+         (all-mids (egaf-telegram-api--expand-marked-ids app marked)))
+    (when (and cid all-mids)
       (egaf-telegram-api-call
        client "delete_messages"
-       (list :chat_id cid :message_ids (vconcat marked) :revoke t)
+       (list :chat_id cid :message_ids (vconcat all-mids) :revoke t)
        (lambda (ok _d err)
          (when (egaf-live-p app)
            (if (not ok)
@@ -3965,6 +4345,7 @@ re-renders and atomically preserves the exact pixel scroll anchor."
                          (cl-remove-if (lambda (m) (memql (plist-get m :id) marked))
                                        (egaf-untracked (egaf-get app :messages))))
                (egaf-set app :marked-msg-ids nil))
+             (egaf-telegram-api--sync-siblings client app '(:messages))
              (egaf-telegram-api-notify
               app (format "Deleted %d messages" (length marked)) 'info 1.6))))))))
 
@@ -4032,19 +4413,23 @@ re-renders and atomically preserves the exact pixel scroll anchor."
               client app cid (egaf-untracked (egaf-get app :active-topic-id))))))))))
 
 (defun egaf-telegram-api-delete-message (client app msg)
-  "Delete message plist MSG from active chat."
+  "Delete message plist MSG (and all items if MSG is an album) from active chat."
   (let ((cid (plist-get msg :chat_id))
-        (mid (plist-get msg :id)))
+        (mid (plist-get msg :id))
+        (all-mids (egaf-telegram-api--msg-all-ids msg)))
     (egaf-telegram-api-call
      client "delete_messages"
-     (list :chat_id cid :message_ids (vector mid) :revoke t)
+     (list :chat_id cid :message_ids (vconcat all-mids) :revoke t)
      (lambda (ok _data err)
        (when (egaf-live-p app)
          (if (not ok)
              (egaf-telegram-api-notify app (or err "删除失败") 'danger)
            (egaf-set app :messages
-                     (cl-remove-if (lambda (m) (eql (plist-get m :id) mid))
+                     (cl-remove-if (lambda (m)
+                                     (or (eql (plist-get m :id) mid)
+                                         (memql (plist-get m :id) all-mids)))
                                    (egaf-untracked (egaf-get app :messages))))
+           (egaf-telegram-api--sync-siblings client app '(:messages))
            (egaf-telegram-api-notify app "消息已删除" 'info 1.6)))))))
 
 (defun egaf-telegram-api-pin-message (client app msg &optional unpin)
@@ -4101,8 +4486,9 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                        (egaf-untracked (egaf-get app :active-chat-id))
                      (plist-get msg :chat_id)))
          (mids (if batch-p
-                   (egaf-untracked (egaf-get app :marked-msg-ids))
-                 (list (plist-get msg :id)))))
+                   (egaf-telegram-api--expand-marked-ids
+                    app (egaf-untracked (egaf-get app :marked-msg-ids)))
+                 (egaf-telegram-api--msg-all-ids msg))))
     (when (and from-cid mids)
       (egaf-telegram-api-call
        client "forward_messages"
@@ -4262,7 +4648,8 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
 
 (defun egaf-telegram-api-start-voice-recording (client app)
   "Start recording a 48kHz Opus `.ogg' voice note via `ffmpeg' on APP."
-  (let ((cid (egaf-untracked (egaf-get app :active-chat-id))))
+  (let ((cid (egaf-untracked (egaf-get app :active-chat-id)))
+        (tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0)))
     (when (and cid (not (egaf-untracked (egaf-get app :recording-voice))))
       (egaf-telegram-api-stop-voice client app)
       (let* ((up-dir (expand-file-name "uploads" (egaf-telegram-api-local-dir)))
@@ -4277,6 +4664,9 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
         (make-directory up-dir t)
         (if (and (not mock-p) (null ffmpeg))
             (egaf-telegram-api-notify app "ffmpeg not found for voice recording" 'warning 2.2)
+          (setf (egaf-telegram-client-record-file client) out-ogg
+                (egaf-telegram-client-record-target client) (cons cid tid)
+                (egaf-telegram-client-record-start-time client) (float-time))
           (when (not mock-p)
             (let* ((in-args (cond
                              ((eq system-type 'darwin) '("-f" "avfoundation" "-i" ":0"))
@@ -4293,9 +4683,21 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                      :noquery t
                      :connection-type 'pipe
                      :command cmd
-                     :sentinel #'ignore))))
-          (setf (egaf-telegram-client-record-file client) out-ogg
-                (egaf-telegram-client-record-start-time client) (float-time))
+                     :sentinel
+                     (lambda (p _ev)
+                       (when (and (eq p (egaf-telegram-client-record-proc client))
+                                  (memq (process-status p) '(exit signal failed)))
+                         (setf (egaf-telegram-client-record-proc client) nil)
+                         (when (timerp (egaf-telegram-client-record-timer client))
+                           (ignore-errors (cancel-timer (egaf-telegram-client-record-timer client)))
+                           (setf (egaf-telegram-client-record-timer client) nil))
+                         (when (egaf-live-p app)
+                           (egaf-batch
+                             (egaf-set app :recording-voice nil)
+                             (egaf-set app :recording-sec 0.0))
+                           (egaf-telegram-api-notify
+                            app "Microphone recording failed (check audio input permissions)"
+                            'danger 2.6))))))))
           (egaf-batch
             (egaf-set app :recording-voice t)
             (egaf-set app :recording-sec 0.0))
@@ -4313,52 +4715,83 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                                  (- (float-time)
                                     (egaf-telegram-client-record-start-time client)))))))))))))
 
+(defun egaf-telegram-api--dispatch-recorded-voice (client app fpath dur target rep-id silent)
+  "Send recorded voice note FPATH to TARGET `(CID . TID)' and clean up file."
+  (let ((cid (or (car-safe target) (egaf-untracked (egaf-get app :active-chat-id))))
+        (tid (or (cdr-safe target) (egaf-untracked (egaf-get app :active-topic-id)) 0)))
+    (if (null cid)
+        (when (and (stringp fpath) (file-exists-p fpath))
+          (ignore-errors (delete-file fpath)))
+      (egaf-telegram-api-call
+       client "send_voice"
+       (list :chat_id cid :path (or fpath "") :duration dur
+             :topic_id tid :reply_to_message_id rep-id
+             :disable_notification (if silent t :false))
+       (lambda (ok data err)
+         (when (and (stringp fpath)
+                    (not (egaf-telegram-client-mock-p client))
+                    (not (egaf-telegram-client-demo-p client))
+                    (file-exists-p fpath))
+           (ignore-errors (delete-file fpath)))
+         (when (egaf-live-p app)
+           (if (not ok)
+               (egaf-telegram-api-notify app (or err "Voice send failed") 'danger)
+             (when (eql cid (egaf-untracked (egaf-get app :active-chat-id)))
+               (egaf-set app :reply-to nil)
+               (egaf-telegram-api--append-sent-msg client app (plist-get data :message)))
+             (egaf-telegram-api-notify app "Voice message sent" 'success 1.5))))))))
+
 (defun egaf-telegram-api-stop-voice-recording (client app &optional send-p)
-  "Stop active voice recording on CLIENT; send voice note when SEND-P is t."
+  "Stop active voice recording on CLIENT asynchronously; send when SEND-P is t."
   (when (timerp (egaf-telegram-client-record-timer client))
     (ignore-errors (cancel-timer (egaf-telegram-client-record-timer client)))
     (setf (egaf-telegram-client-record-timer client) nil))
   (let* ((proc (egaf-telegram-client-record-proc client))
          (fpath (egaf-telegram-client-record-file client))
+         (target (egaf-telegram-client-record-target client))
          (t0 (egaf-telegram-client-record-start-time client))
-         (dur (max 1 (round (- (float-time) (if (> t0 0) t0 (float-time)))))))
+         (dur (max 1 (round (- (float-time) (if (> t0 0) t0 (float-time))))))
+         (rep (and (egaf-live-p app) (egaf-untracked (egaf-get app :reply-to))))
+         (rep-id (or (and rep (plist-get rep :id)) 0))
+         (silent (and (egaf-live-p app) (egaf-untracked (egaf-get app :silent-send)))))
     (setf (egaf-telegram-client-record-proc client) nil
-          (egaf-telegram-client-record-file client) nil)
-    (when (process-live-p proc)
-      (ignore-errors (interrupt-process proc))
-      (let ((dl (+ (float-time) 0.45)))
-        (while (and (process-live-p proc) (< (float-time) dl))
-          (accept-process-output proc 0.05)))
-      (when (process-live-p proc)
-        (ignore-errors (delete-process proc))))
+          (egaf-telegram-client-record-file client) nil
+          (egaf-telegram-client-record-target client) nil)
     (when (egaf-live-p app)
       (egaf-batch
         (egaf-set app :recording-voice nil)
         (egaf-set app :recording-sec 0.0)))
     (if (not send-p)
         (progn
+          (when (process-live-p proc)
+            (set-process-sentinel proc #'ignore)
+            (ignore-errors (delete-process proc)))
           (when (and (stringp fpath) (file-exists-p fpath))
             (ignore-errors (delete-file fpath)))
           (when (egaf-live-p app)
             (egaf-telegram-api-notify app "Voice recording cancelled" 'info 1.4)))
-      (let* ((cid (egaf-untracked (egaf-get app :active-chat-id)))
-             (tid (or (egaf-untracked (egaf-get app :active-topic-id)) 0))
-             (rep (egaf-untracked (egaf-get app :reply-to)))
-             (rep-id (or (and rep (plist-get rep :id)) 0))
-             (silent (egaf-untracked (egaf-get app :silent-send))))
-        (when cid
-          (egaf-telegram-api-call
-           client "send_voice"
-           (list :chat_id cid :path (or fpath "") :duration dur
-                 :topic_id tid :reply_to_message_id rep-id
-                 :disable_notification (if silent t :false))
-           (lambda (ok data err)
-             (when (egaf-live-p app)
-               (if (not ok)
-                   (egaf-telegram-api-notify app (or err "Voice send failed") 'danger)
-                 (egaf-set app :reply-to nil)
-                 (egaf-telegram-api--append-sent-msg client app (plist-get data :message))
-                 (egaf-telegram-api-notify app "Voice message sent" 'success 1.5))))))))))
+      (if (not (process-live-p proc))
+          (egaf-telegram-api--dispatch-recorded-voice
+           client app fpath dur target rep-id silent)
+        (let ((dispatched nil))
+          (set-process-sentinel
+           proc
+           (lambda (p _ev)
+             (when (and (not dispatched)
+                        (memq (process-status p) '(exit signal failed)))
+               (setq dispatched t)
+               (egaf-telegram-api--dispatch-recorded-voice
+                client app fpath dur target rep-id silent))))
+          (ignore-errors (interrupt-process proc))
+          (run-at-time
+           0.55 nil
+           (lambda ()
+             (when (process-live-p proc)
+               (ignore-errors (delete-process proc)))
+             (unless dispatched
+               (setq dispatched t)
+               (egaf-telegram-api--dispatch-recorded-voice
+                client app fpath dur target rep-id silent)))))))))
 
 (defun egaf-telegram-api-on-composer-change (client app txt)
   "Handle composer text change TXT: draft save, typing action, and completion."
@@ -4431,7 +4864,8 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
           (egaf-set app :completion-open nil)
           (egaf-set app :completion-items nil)
           (egaf-set app :completion-idx 0))
-        (egaf-focus app 'tg-composer-input)))))
+        (egaf-focus app 'tg-composer-input)
+        (egaf-dispatch-key app "C-e")))))
 
 (defun egaf-telegram-api-open-scheduled-queue (client app)
   "Open Scheduled Messages Queue modal for active conversation."
@@ -4560,7 +4994,9 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                 (cons (cons mid (list :loading t)) (assq-delete-all mid cur)))
       (egaf-telegram-api-call
        client "translate_text"
-       (append (list :chat_id cid :message_id mid :text txt)
+       (append (list :chat_id cid :message_id mid :text txt
+                     :allow_external_fallback
+                     (if (egaf-untracked (egaf-get app :external-translate)) t :false))
                (when to-lang (list :to_lang to-lang)))
        (lambda (ok data err)
          (when (egaf-live-p app)
@@ -4757,14 +5193,22 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
        (egaf-set app :storage-stats data)))))
 
 (defun egaf-telegram-api-clear-media-cache (client app)
-  "Run TDLib `optimizeStorage' to clear cached media files."
+  "Run TDLib `optimizeStorage' and clear local Elisp media caches."
   (egaf-telegram-api-call
    client "optimize_storage" nil
    (lambda (ok data err)
      (when (egaf-live-p app)
        (if (not ok)
            (egaf-telegram-api-notify app (or err "Storage cleanup failed") 'danger)
+         (clrhash egaf-telegram-api--file-cache)
+         (dolist (a (egaf-telegram-api--live-apps client))
+           (when (hash-table-p (egaf-app-file-cache a))
+             (clrhash (egaf-app-file-cache a))))
+         (clrhash (egaf-telegram-client-chat-cache client))
          (egaf-set app :storage-stats data)
+         (when-let* ((cid (egaf-untracked (egaf-get app :active-chat-id))))
+           (egaf-telegram-api-select-chat
+            client app cid (egaf-untracked (egaf-get app :active-topic-id))))
          (egaf-telegram-api-notify
           app (format "Cleared media cache (remaining: %s)"
                       (egaf-telegram-api-format-bytes (plist-get data :files_size)))
@@ -4973,7 +5417,14 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                             (let ((pos (string-to-number (match-string 1 latest-frame)))
                                   (fw (string-to-number (match-string 2 latest-frame)))
                                   (fh (string-to-number (match-string 3 latest-frame)))
-                                  (fpath (match-string 4 latest-frame)))
+                                  (fpath (match-string 4 latest-frame))
+                                  (prev-f (egaf-untracked (egaf-get app :media-video-frame))))
+                              (when (and (stringp prev-f)
+                                         (not (string-empty-p prev-f))
+                                         (not (equal prev-f fpath)))
+                                (remhash prev-f egaf-telegram-api--file-cache)
+                                (when (hash-table-p (egaf-app-file-cache app))
+                                  (remhash prev-f (egaf-app-file-cache app))))
                               (puthash fpath t egaf-telegram-api--file-cache)
                               (when (hash-table-p (egaf-app-file-cache app))
                                 (puthash fpath t (egaf-app-file-cache app)))
@@ -4989,8 +5440,8 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                                (egaf-live-p app))
                       (egaf-set app :media-video-playing nil))))))
             (setf (egaf-telegram-client-video-proc client) vproc))
-          ;; 2. Spawn synchronized audio companion (unless muted)
-          (unless mute-p
+          ;; 2. Spawn synchronized audio companion (unless muted or globally muted)
+          (unless (or mute-p (bound-and-true-p egfx-audio-muted))
             (cond
              ((egaf-telegram-api--mpv-executable)
               (let ((mpv (egaf-telegram-api--mpv-executable)))
@@ -5014,6 +5465,8 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                        :noquery t
                        :command (append (list ffplay "-nodisp" "-autoexit" "-loglevel" "quiet"
                                               "-ss" (format "%.3f" (float start)))
+                                        (when (> (abs (- spd 1.0)) 0.02)
+                                          (list "-af" (format "atempo=%.3f" spd)))
                                         (when loop-p (list "-loop" "0"))
                                         (list (expand-file-name file-path)))
                        :sentinel #'ignore)))))))))))
@@ -5063,6 +5516,11 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
 
 (defun egaf-telegram-api-open-media-viewer (client app msg &optional album-idx)
   "Open Full-Viewport Cinema Media Gallery at MSG (and optional ALBUM-IDX)."
+  (when (and msg (equal (plist-get (plist-get msg :content) :kind) "video_note"))
+    (egaf-telegram-api-call
+     client "open_message_content"
+     (list :chat_id (plist-get msg :chat_id) :message_id (plist-get msg :id))
+     nil))
   (let* ((aidx (or album-idx 0))
          (local-entries (egaf-telegram-api-collect-media-entries
                          (or (egaf-untracked (egaf-get app :messages)) (list msg))))
@@ -5264,18 +5722,23 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
         (egaf-telegram-api-notify app (format "Saved to %s" dst) 'success 2.4)))))
 
 (defun egaf-telegram-api-media-copy (app)
-  "Copy currently viewed image or media path to clipboard / `kill-ring'."
+  "Copy currently viewed image or media path to clipboard asynchronously."
   (let ((src (egaf-telegram-api--current-media-path app)))
     (if (not (and (stringp src) (file-exists-p src)))
         (egaf-telegram-api-notify app "Media is still downloading…" 'info 1.6)
       (kill-new src)
-      (when (and (eq system-type 'darwin)
-                 (member (downcase (or (file-name-extension src) ""))
-                         '("jpg" "jpeg" "png" "webp")))
-        (ignore-errors
-          (call-process "osascript" nil nil nil "-e"
-                        (format "set the clipboard to (read (POSIX file %S) as JPEG picture)"
-                                (expand-file-name src)))))
+      (let ((ext (downcase (or (file-name-extension src) ""))))
+        (when (and (not noninteractive)
+                   (not (eq egfx-default-backend 'mock))
+                   (eq system-type 'darwin)
+                   (member ext '("jpg" "jpeg" "png")))
+          (let ((cls (if (equal ext "png") "«class PNGf»" "JPEG picture")))
+            (egaf-process-run
+             (list "osascript" "-e"
+                   (format "set the clipboard to (read (POSIX file %S) as %s)"
+                           (expand-file-name src) cls))
+             :name "egaf-tg-clip-copy"
+             :timeout 3.0))))
       (egaf-telegram-api-notify app "Copied media to clipboard" 'success 1.6))))
 
 (defun egaf-telegram-api-media-open-external (client app)
@@ -5459,7 +5922,7 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
                    (egaf-set app :voice-pos pos)))))))))
 
 (defun egaf-telegram-api-toggle-voice (client app msg)
-  "Play or pause Telegram voice/audio message MSG on APP."
+  "Play or pause Telegram voice/audio message MSG on APP (`mpv' or `ffplay')."
   (let* ((cur (egaf-untracked (egaf-get app :voice-msg)))
          (same-p (and cur (eql (plist-get cur :id) (plist-get msg :id))))
          (playing-p (egaf-untracked (egaf-get app :voice-playing)))
@@ -5468,40 +5931,95 @@ When SEND-COPY (or `:forward-no-quote' on APP) is non-nil, hides sender quote."
          (fobj (plist-get cnt :file))
          (fpath (and (consp fobj) (plist-get fobj :path)))
          (spd (float (or (egaf-untracked (egaf-get app :voice-speed)) 1.0)))
-         (mute-p (egaf-untracked (egaf-get app :media-video-muted))))
+         (global-mute-p (bound-and-true-p egfx-audio-muted)))
     (cond
      ((and same-p playing-p)
       (when (process-live-p (egaf-telegram-client-mpv-proc client))
+        (set-process-sentinel (egaf-telegram-client-mpv-proc client) #'ignore)
         (ignore-errors (delete-process (egaf-telegram-client-mpv-proc client))))
-      (egaf-set app :voice-playing nil))
+      (setf (egaf-telegram-client-mpv-proc client) nil)
+      (egaf-set app :voice-playing nil)
+      (egaf-telegram-api--sync-siblings client app '(:voice-playing)))
      (t
       (when (process-live-p (egaf-telegram-client-mpv-proc client))
+        (set-process-sentinel (egaf-telegram-client-mpv-proc client) #'ignore)
         (ignore-errors (delete-process (egaf-telegram-client-mpv-proc client))))
-      (let ((start-pos (if same-p (float (or (egaf-untracked (egaf-get app :voice-pos)) 0.0)) 0.0)))
-        (when (and (not mute-p)
-                   (stringp fpath) (not (string-empty-p fpath)) (file-exists-p fpath)
-                   (not noninteractive) (not (eq egfx-default-backend 'mock)))
-          (when-let* ((mpv (egaf-telegram-api--mpv-executable)))
-            (setf (egaf-telegram-client-mpv-proc client)
-                  (make-process
-                   :name "egaf-tg-voice"
-                   :buffer nil
-                   :noquery t
-                   :command (list mpv "--no-video" "--really-quiet"
-                                  (format "--start=%.2f" start-pos)
-                                  (format "--speed=%.2f" spd)
-                                  fpath)
-                   :sentinel (lambda (p _ev)
-                               (when (and (eq p (egaf-telegram-client-mpv-proc client))
-                                          (memq (process-status p) '(exit signal failed))
-                                          (egaf-live-p app))
-                                 (egaf-set app :voice-playing nil)))))))
-        (egaf-batch
-          (egaf-set app :voice-msg msg)
-          (egaf-set app :voice-dur (float dur))
-          (egaf-set app :voice-pos start-pos)
-          (egaf-set app :voice-playing t))
-        (egaf-telegram-api--start-voice-clock client app dur))))))
+      (setf (egaf-telegram-client-mpv-proc client) nil)
+      (let* ((raw-pos (if same-p (float (or (egaf-untracked (egaf-get app :voice-pos)) 0.0)) 0.0))
+             (start-pos (if (>= raw-pos (max 0.2 (- (float dur) 0.35))) 0.0 raw-pos))
+             (mpv (egaf-telegram-api--mpv-executable))
+             (ffplay (unless mpv (egaf-telegram-api--ffplay-executable)))
+             (real-audio-p (and (not noninteractive)
+                                (not (eq egfx-default-backend 'mock))
+                                (stringp fpath)
+                                (not (string-empty-p fpath))
+                                (file-exists-p fpath))))
+        (if (and real-audio-p (not global-mute-p) (null mpv) (null ffplay))
+            (egaf-telegram-api-notify
+             app "Audio player not found (install mpv or ffmpeg/ffplay)" 'warning 2.4)
+          (when (and (plist-get msg :chat_id) (plist-get msg :id))
+            (egaf-telegram-api-call
+             client "open_message_content"
+             (list :chat_id (plist-get msg :chat_id) :message_id (plist-get msg :id))
+             nil))
+          (when (and real-audio-p (not global-mute-p) (or mpv ffplay))
+            (let ((cmd (if mpv
+                           (list mpv "--no-video" "--really-quiet"
+                                 (format "--start=%.2f" start-pos)
+                                 (format "--speed=%.2f" spd)
+                                 fpath)
+                         (append (list ffplay "-nodisp" "-autoexit" "-loglevel" "quiet"
+                                       "-ss" (format "%.2f" start-pos))
+                                 (when (> (abs (- spd 1.0)) 0.02)
+                                   (list "-af" (format "atempo=%.3f" spd)))
+                                 (list fpath)))))
+              (setf (egaf-telegram-client-mpv-proc client)
+                    (make-process
+                     :name "egaf-tg-voice"
+                     :buffer nil
+                     :noquery t
+                     :command cmd
+                     :sentinel (lambda (p _ev)
+                                 (when (and (eq p (egaf-telegram-client-mpv-proc client))
+                                            (memq (process-status p) '(exit signal failed)))
+                                   (setf (egaf-telegram-client-mpv-proc client) nil)
+                                   (when (egaf-live-p app)
+                                     (egaf-batch
+                                       (egaf-set app :voice-playing nil)
+                                       (egaf-set app :voice-pos 0.0))
+                                     (egaf-telegram-api--sync-siblings
+                                      client app '(:voice-playing :voice-pos)))))))))
+          (egaf-batch
+            (egaf-set app :voice-msg msg)
+            (egaf-set app :voice-dur (float dur))
+            (egaf-set app :voice-pos start-pos)
+            (egaf-set app :voice-playing t))
+          (egaf-telegram-api--sync-siblings
+           client app '(:voice-msg :voice-dur :voice-pos :voice-playing))
+          (egaf-telegram-api--start-voice-clock client app dur)))))))
+
+(defun egaf-telegram-api--on-global-mute (&optional muted)
+  "Silence active voice notes and video audio when `egfx-audio-mute-hook' fires."
+  (when (or muted (bound-and-true-p egfx-audio-muted))
+    (maphash
+     (lambda (_k cl)
+       (when (egaf-telegram-client-p cl)
+         (when (process-live-p (egaf-telegram-client-video-audio-proc cl))
+           (ignore-errors (delete-process (egaf-telegram-client-video-audio-proc cl)))
+           (setf (egaf-telegram-client-video-audio-proc cl) nil))
+         (when (process-live-p (egaf-telegram-client-mpv-proc cl))
+           (set-process-sentinel (egaf-telegram-client-mpv-proc cl) #'ignore)
+           (ignore-errors (delete-process (egaf-telegram-client-mpv-proc cl)))
+           (setf (egaf-telegram-client-mpv-proc cl) nil))
+         (dolist (a (egaf-telegram-api--live-apps cl))
+           (egaf-batch
+             (when (egaf-untracked (egaf-get a :voice-playing))
+               (egaf-set a :voice-playing nil))
+             (when (egaf-untracked (egaf-get a :media-open))
+               (egaf-set a :media-video-muted t))))))
+     egaf-telegram-api--shared-clients)))
+
+(add-hook 'egfx-audio-mute-hook #'egaf-telegram-api--on-global-mute)
 
 (defun egaf-telegram-api-seek-voice (client app ratio)
   "Seek active voice message to normalized RATIO (`0.0..1.0') on APP."

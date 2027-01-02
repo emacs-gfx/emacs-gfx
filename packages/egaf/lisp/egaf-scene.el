@@ -1691,7 +1691,7 @@ and legacy `(:dir v|h :from C1 :to C2)'."
      (ash (aref s (+ i 2)) 8)
      (aref s (+ i 3))))
 
-(defun egaf--image-natural-size (file)
+(defun egaf-image-natural-size (file)
   "Return `(WIDTH . HEIGHT)' in pixels for PNG/JPEG/GIF/WebP FILE, or nil."
   (when (and (stringp file) (not (string-empty-p file)))
     (let ((hit (gethash file egaf--image-size-cache 'miss)))
@@ -1766,6 +1766,8 @@ and legacy `(:dir v|h :from C1 :to C2)'."
             (puthash file :unknown egaf--image-size-cache)
             nil)
            (t nil)))))))
+
+(defalias 'egaf--image-natural-size #'egaf-image-natural-size)
 
 (defun egaf--image-fit-geometry (fit lx ly w h nat-size rad)
   "Compute `(DX DY DW DH EFF-RAD CLIP)' preserving image aspect ratio per FIT.

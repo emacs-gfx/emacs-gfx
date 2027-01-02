@@ -17,12 +17,66 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+
+_ACTIVE_PROC_LOCK = threading.Lock()
+_ACTIVE_PROC: Optional[subprocess.Popen] = None
+
+
+def _terminate_active_proc_and_exit(*_args: object) -> None:
+    with _ACTIVE_PROC_LOCK:
+        proc = _ACTIVE_PROC
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    os._exit(0)
+
+
+def _start_parent_watchdog() -> None:
+    """Exit and reap child `ffmpeg` immediately if parent closes stdin pipe or dies."""
+    initial_ppid = os.getppid() if hasattr(os, "getppid") else None
+    stdin_is_pipe = False
+    try:
+        st_mode = os.fstat(sys.stdin.fileno()).st_mode
+        stdin_is_pipe = stat.S_ISFIFO(st_mode) or stat.S_ISSOCK(st_mode)
+    except Exception:
+        stdin_is_pipe = False
+
+    if stdin_is_pipe:
+        def _watch_stdin() -> None:
+            try:
+                while True:
+                    data = sys.stdin.buffer.read(4096)
+                    if not data:
+                        break
+            except Exception:
+                pass
+            _terminate_active_proc_and_exit()
+
+        threading.Thread(target=_watch_stdin, daemon=True).start()
+
+    if initial_ppid is not None and platform.system().lower() != "windows":
+        def _watch_ppid() -> None:
+            while True:
+                time.sleep(1.0)
+                try:
+                    cur = os.getppid()
+                    if cur == 1 or cur != initial_ppid:
+                        _terminate_active_proc_and_exit()
+                except Exception:
+                    return
+
+        threading.Thread(target=_watch_ppid, daemon=True).start()
 
 
 def _find_tool(name: str) -> Optional[str]:
@@ -167,7 +221,8 @@ def stream_once(
     ring_keep: int = 10,
 ) -> Tuple[int, bool]:
     """Run one playback pass from `start_sec`; return `(next_seq, produced_any)`."""
-    vf = "setpts=PTS/{spd:.4f},fps={fps:.2f},scale='min({mw},iw)':-2".format(
+    global _ACTIVE_PROC
+    vf = "setpts=(PTS-STARTPTS)/{spd:.4f},fps={fps:.2f},scale='min({mw},iw)':-2".format(
         spd=max(0.25, min(4.0, speed)),
         fps=max(6.0, min(30.0, fps)),
         mw=max(160, max_w),
@@ -204,16 +259,13 @@ def stream_once(
         stderr=subprocess.DEVNULL,
         bufsize=0,
     )
+    with _ACTIVE_PROC_LOCK:
+        _ACTIVE_PROC = proc
 
-    def _kill_child(*_args: object) -> None:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, _kill_child)
-    signal.signal(signal.SIGINT, _kill_child)
+    signal.signal(signal.SIGTERM, _terminate_active_proc_and_exit)
+    signal.signal(signal.SIGINT, _terminate_active_proc_and_exit)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _terminate_active_proc_and_exit)
 
     buf = bytearray()
     seq = seq_start
@@ -277,6 +329,9 @@ def stream_once(
                     )
                 )
     finally:
+        with _ACTIVE_PROC_LOCK:
+            if _ACTIVE_PROC is proc:
+                _ACTIVE_PROC = None
         try:
             if proc.poll() is None:
                 proc.kill()
@@ -309,6 +364,7 @@ def main() -> int:
     ffprobe_bin = _find_tool("ffprobe")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    _start_parent_watchdog()
 
     dur, orig_w, orig_h = _probe_video(ffmpeg_bin, ffprobe_bin, args.input)
     _emit("META {:.3f} {} {}".format(dur, orig_w, orig_h))

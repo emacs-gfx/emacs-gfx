@@ -282,6 +282,10 @@
 ;; Clear in-memory remote image cache tables.
 ;;;###autoload (autoload 'egaf-image-cache-clear "egaf" nil t)
 ;;
+;; Function: egaf-image-natural-size (file)
+;; Return `(WIDTH . HEIGHT)' in pixels for PNG/JPEG/GIF/WebP FILE, or nil.
+;;;###autoload (autoload 'egaf-image-natural-size "egaf" nil nil)
+;;
 ;; Function: egaf-encode-cursor (value)
 ;; Encode heterogeneous pagination cursor VALUE as an opaque string token.
 ;;;###autoload (autoload 'egaf-encode-cursor "egaf" nil nil)

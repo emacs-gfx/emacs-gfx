@@ -34,7 +34,7 @@
 ;; Alist of CJK x Latin typography combinations available in `egaf-telegram'.
 ;;
 ;; Variable: egaf-telegram-default-font
-;; Default typography preset symbol (`wenkai', `modern-kai', `sarasa-geek', etc.).
+;; Default typography preset symbol (`wenkai', `source-sans', `source-serif', `sarasa', `emacs', or `system').
 ;;
 ;; Variable: egaf-telegram-ret-behavior
 ;; Composer `RET' key behavior (`send' directly or `newline').
@@ -46,7 +46,7 @@
 ;; Non-nil shows notifications on incoming unmuted messages and mentions.
 ;;
 ;; Variable: egaf-telegram-sidebar-columns
-;; Side-window width in character columns for `egaf-telegram-sidebar' (default 42).
+;; Side-window width spec (`auto' or columns/dp/ratio via `egaf-resolve-dim') for `egaf-telegram-sidebar'.
 ;;
 ;; Variable: egaf-telegram-state-dir
 ;; Isolated directory storing TDLib database, downloaded media, and `0600' settings.
@@ -188,48 +188,10 @@ official Telegram Desktop `tg-night' and `tg-day' palettes."
                  (const :tag "浅色（Telegram 亮色）" tg-day))
   :group 'egaf-telegram)
 
-(defcustom egaf-telegram-font-presets
-  '((wenkai
-     :label "霞鹜文楷"
-     :desc "PragmataPro × 霞鹜文楷"
-     :sans "PragmataPro, Avenir Next, Segoe UI, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "PragmataPro, JetBrains Mono, Consolas, LXGW WenKai Mono@1.04, 霞鹜文楷等宽@1.04, PingFang SC"
-     :mono "PragmataPro, LXGW WenKai Mono, 霞鹜文楷等宽, JetBrains Mono, Menlo, Consolas, DejaVu Sans Mono")
-    (source-sans
-     :label "思源黑体"
-     :desc "Inter × 思源黑体"
-     :sans "Inter, SF Pro Text, Segoe UI Variable, Source Han Sans SC VF, Source Han Sans SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "Inter, SF Pro Text, Source Han Sans SC VF, PingFang SC"
-     :mono "JetBrains Mono, PragmataPro, SF Mono, Menlo, Consolas")
-    (source-serif
-     :label "思源宋体"
-     :desc "Charter × 思源宋体"
-     :sans "Charter, Bookerly, Source Serif 4, Georgia, Source Han Serif SC@1.02, Noto Serif CJK SC@1.02, PingFang SC"
-     :num "Charter, Bookerly, JetBrains Mono, Source Han Serif SC@1.02, PingFang SC"
-     :mono "PragmataPro, JetBrains Mono, Menlo, Consolas")
-    (sarasa
-     :label "更纱黑体"
-     :desc "JetBrains Mono × 更纱黑体"
-     :sans "JetBrains Mono, PragmataPro, Consolas, Sarasa UI SC, Sarasa Gothic SC, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "JetBrains Mono, PragmataPro, Consolas, Sarasa Mono SC, PingFang SC"
-     :mono "JetBrains Mono, Sarasa Mono SC, PragmataPro, Menlo, Consolas, DejaVu Sans Mono")
-    (modern-kai
-     :label "几何文楷"
-     :desc "Avenir Next × 霞鹜文楷"
-     :sans "Avenir Next, Segoe UI, Inter, LXGW WenKai@1.05, 霞鹜文楷@1.05, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "Avenir Next, Segoe UI, Inter, LXGW WenKai@1.04, PingFang SC"
-     :mono "PragmataPro, LXGW WenKai Mono, JetBrains Mono, Menlo, Consolas")
-    (emacs
-     :label "跟随 Emacs"
-     :desc "同步当前 Frame 字体"
-     :dynamic emacs)
-    (system
-     :label "系统原生"
-     :desc "SF Pro × 苹方"
-     :sans "SF Pro Text, -apple-system, Segoe UI, Inter, PingFang SC, Microsoft YaHei UI, Noto Sans CJK SC"
-     :num "tabular"
-     :mono "SF Mono, JetBrains Mono, PragmataPro, Menlo, Consolas"))
-  "Curated CJK × Latin typography stacks for `egaf-telegram'."
+(defcustom egaf-telegram-font-presets egaf-typography-presets
+  "Curated CJK x Latin typography presets available in `egaf-telegram'.
+Defaults to `egaf-typography-presets' so all EGAF applications share a unified
+optically balanced font matrix."
   :type '(alist :key-type symbol :value-type plist)
   :group 'egaf-telegram)
 
@@ -239,7 +201,6 @@ official Telegram Desktop `tg-night' and `tg-day' palettes."
                  (const :tag "思源黑体 (Inter × 思源黑体)" source-sans)
                  (const :tag "思源宋体 (Charter × 思源宋体)" source-serif)
                  (const :tag "更纱黑体 (JetBrains Mono × 更纱黑体)" sarasa)
-                 (const :tag "几何文楷 (Avenir Next × 霞鹜文楷)" modern-kai)
                  (const :tag "跟随 Emacs (同步当前 Frame 字体)" emacs)
                  (const :tag "系统原生 (SF Pro × 苹方)" system)
                  symbol
@@ -267,9 +228,14 @@ messages as read until pressing `R'."
   :type 'boolean
   :group 'egaf-telegram)
 
-(defcustom egaf-telegram-sidebar-columns 42
-  "Side-window width in character columns for `egaf-telegram-sidebar'."
-  :type 'integer
+(defcustom egaf-telegram-sidebar-columns 'auto
+  "Side-window width specification for `egaf-telegram-sidebar'.
+Supports `'auto' (default ~356 dp), character column integers (e.g. `42'),
+frame ratios (`0.28'), or `(dp . N)' / `(px . N)' via `egaf-resolve-dim'."
+  :type '(choice (const :tag "Auto (~356 dp)" auto)
+                 (integer :tag "Character columns")
+                 (float :tag "Frame ratio or em")
+                 sexp)
   :group 'egaf-telegram)
 
 (defcustom egaf-telegram-state-dir (locate-user-emacs-file "egaf-telegram")
@@ -308,37 +274,70 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
       (not (memq (plist-get saved key) '(nil :false)))
     default))
 
+(defun egaf-telegram--resolve-sidebar-columns ()
+  "Resolve `egaf-telegram-sidebar-columns' into Emacs side-window column count."
+  (let ((spec egaf-telegram-sidebar-columns))
+    (cond
+     ((and (integerp spec) (> spec 0)) spec)
+     ((and (floatp spec) (> spec 0.0) (< spec 1.0)) spec)
+     (t
+      (let* ((dp (egaf-resolve-dim spec :axis 'x :default-dp 356.0
+                                   :min-dp 260.0 :max-dp 640.0))
+             (cw (max 6.0 (float (or (and (not noninteractive) (frame-char-width)) 8)))))
+        (max 28 (round (/ dp cw))))))))
+
+(defun egaf-telegram--effective-theme (saved)
+  "Resolve startup theme from SAVED settings, global appearance, or default."
+  (let* ((s-th (and (stringp (plist-get saved :theme))
+                    (intern (plist-get saved :theme))))
+         (g-prefs (and (null s-th)
+                       (not noninteractive)
+                       (not (eq egfx-default-backend 'mock))
+                       (fboundp 'egaf-load-global-appearance)
+                       (egaf-load-global-appearance)))
+         (g-th (plist-get g-prefs :palette)))
+    (cond
+     ((memq s-th '(emacs tg-night tg-day)) s-th)
+     ((memq g-th '(emacs tg-night tg-day)) g-th)
+     ((eq g-th 'daylight) 'tg-day)
+     ((memq g-th '(cosmos night dark)) 'tg-night)
+     (t egaf-telegram-default-theme))))
+
 (defun egaf-telegram--startup-palette ()
   "Resolve persisted or default palette before Frame 0 mounts."
-  (let* ((saved (egaf-telegram-api-load-settings))
-         (s-th (and (stringp (plist-get saved :theme))
-                    (intern (plist-get saved :theme))))
-         (th (if (memq s-th '(emacs tg-night tg-day))
-                 s-th
-               egaf-telegram-default-theme)))
-    (egaf-telegram-ui-palette th)))
+  (egaf-telegram-ui-palette
+   (egaf-telegram--effective-theme (egaf-telegram-api-load-settings))))
 
-(defun egaf-telegram--parse-saved-font (raw)
+(defun egaf-telegram--parse-saved-font (raw &optional global-fallback)
   "Resolve persisted RAW font string (`\"pair:L|C\"' or symbol) into preset spec."
-  (cond
-   ((and (stringp raw) (string-prefix-p "pair:" raw))
-    (let ((parts (split-string (substring raw 5) "|")))
-      (egaf-typography-pair (or (nth 0 parts) "PragmataPro")
-                            (or (nth 1 parts) "LXGW WenKai"))))
-   ((stringp raw)
-    (let* ((sym (intern raw))
-           (norm (if (assq sym egaf-telegram-font-presets)
-                     sym
-                   (egaf-normalize-typography-id sym))))
-      (if (assq norm egaf-telegram-font-presets)
-          norm
-        egaf-telegram-default-font)))
-   (t egaf-telegram-default-font)))
+  (let ((presets (or egaf-telegram-font-presets egaf-typography-presets)))
+    (cond
+     ((and (stringp raw) (string-prefix-p "pair:" raw))
+      (let ((parts (split-string (substring raw 5) "|")))
+        (egaf-typography-pair (or (nth 0 parts) "PragmataPro")
+                              (or (nth 1 parts) "LXGW WenKai"))))
+     ((stringp raw)
+      (let* ((sym (intern raw))
+             (norm (if (assq sym presets) sym (egaf-normalize-typography-id sym))))
+        (if (assq norm presets) norm (egaf-normalize-typography-id egaf-telegram-default-font))))
+     ((and (consp global-fallback) (keywordp (car global-fallback)))
+      global-fallback)
+     ((and (symbolp global-fallback)
+           (assq (egaf-normalize-typography-id global-fallback) presets))
+      (egaf-normalize-typography-id global-fallback))
+     (t (egaf-normalize-typography-id egaf-telegram-default-font)))))
 
 (defun egaf-telegram--startup-typography ()
   "Resolve persisted or default typography before Frame 0 mounts."
   (let* ((saved (egaf-telegram-api-load-settings))
-         (fp (egaf-telegram--parse-saved-font (plist-get saved :font_preset))))
+         (g-prefs (and (not (plist-get saved :font_preset))
+                       (not noninteractive)
+                       (not (eq egfx-default-backend 'mock))
+                       (fboundp 'egaf-load-global-appearance)
+                       (egaf-load-global-appearance)))
+         (fp (egaf-telegram--parse-saved-font
+              (plist-get saved :font_preset)
+              (plist-get g-prefs :typography))))
     (egaf-telegram-ui-typography-spec fp)))
 
 (defun egaf-telegram--initial-state ()
@@ -359,22 +358,28 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
          (c-pinned (plist-get ui-cache :pinned-message))
          (c-topics (plist-get ui-cache :topics))
          (saved (egaf-telegram-api-load-settings))
-         (s-th (and (stringp (plist-get saved :theme))
-                    (intern (plist-get saved :theme))))
-         (th (if (memq s-th '(emacs tg-night tg-day))
-                 s-th
-               egaf-telegram-default-theme))
-         (fp (egaf-telegram--parse-saved-font (plist-get saved :font_preset)))
+         (g-prefs (and (not noninteractive)
+                       (not (eq egfx-default-backend 'mock))
+                       (fboundp 'egaf-load-global-appearance)
+                       (egaf-load-global-appearance)))
+         (th (egaf-telegram--effective-theme saved))
+         (fp (egaf-telegram--parse-saved-font
+              (plist-get saved :font_preset)
+              (plist-get g-prefs :typography)))
          (s-ret (and (stringp (plist-get saved :ret_behavior))
                      (intern (plist-get saved :ret_behavior))))
          (ret-b (if (memq s-ret '(send newline)) s-ret egaf-telegram-ret-behavior))
          (auto-r (egaf-telegram--saved-bool saved :auto_read egaf-telegram-auto-read))
+         (ext-tr (egaf-telegram--saved-bool saved :external_translate nil))
          (rail-open (egaf-telegram--saved-bool saved :folder_rail_open t))
          (win-w (or (and (not noninteractive)
                          (window-live-p (selected-window))
                          (window-pixel-width (selected-window)))
                     (frame-pixel-width)))
-         (info-open (and (>= (or win-w 0) 1060)
+         (eff-sc (max 0.5 (float (if (and (boundp 'egaf-scale) (numberp egaf-scale))
+                                     egaf-scale
+                                   1.0))))
+         (info-open (and (>= (/ (float (or win-w 0)) eff-sc) 1060.0)
                          (egaf-telegram--saved-bool saved :info_open nil)))
          (notify-m (egaf-telegram--saved-bool saved :notify_mentions egaf-telegram-notify-mentions))
          (pmode (or (plist-get saved :proxy_mode) "direct"))
@@ -383,7 +388,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
          (puser (or (plist-get saved :proxy_username) ""))
          (ppass (or (plist-get saved :proxy_password) ""))
          (psec  (or (plist-get saved :proxy_secret) ""))
-         (client (egaf-telegram-client-create :mock-p mock-p)))
+         (client (egaf-telegram-api-shared-client mock-p)))
     (when (and c-cid c-msgs)
       (puthash (cons c-cid c-tid)
                (list :messages c-msgs
@@ -396,6 +401,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :font-preset fp
           :ret-behavior ret-b
           :auto-read auto-r
+          :external-translate ext-tr
           :folder-rail-open rail-open
           :info-open info-open
           :info-tab 'media
@@ -580,25 +586,61 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
           :voice-speed 1.0
           :loading (not (consp c-chats)))))
 
+(defun egaf-telegram--ensure-gui-on-attach (app)
+  "Select initial conversation when headless `egaf-telegram' attaches a GUI view."
+  (when (and (egaf-live-p app)
+             (memq (egaf-app-name app) '(egaf-telegram egaf-telegram-sidebar))
+             (egaf-has-view-p app))
+    (when-let* ((cl (egaf-untracked (egaf-get app :client))))
+      (egaf-telegram-api-ensure-gui-chat cl app))))
+
+(add-hook 'egaf-app-mount-hook #'egaf-telegram--ensure-gui-on-attach)
+
 (defun egaf-telegram--on-mount (app)
-  "Ensure configured palette/typography and bootstrap TDLib worker for APP."
-  (let ((th (egaf-untracked (egaf-get app :theme)))
-        (fp (egaf-untracked (egaf-get app :font-preset))))
-    (unless (eq (egaf-style-get (egaf-style app) :typography) fp)
-      (egaf-telegram-ui-apply-style app th fp)))
-  (egaf-telegram--setup-dnd app)
-  (when (consp (egaf-untracked (egaf-get app :messages)))
-    (egaf-telegram-api-scroll-bottom app))
-  (egaf-telegram-api-bootstrap (egaf-untracked (egaf-get app :client)) app))
+  "Attach APP to shared TDLib client, sync sibling state, or bootstrap worker."
+  (let* ((th (egaf-untracked (egaf-get app :theme)))
+         (fp (egaf-untracked (egaf-get app :font-preset)))
+         (cl (egaf-untracked (egaf-get app :client)))
+         (already-live (egaf-telegram-api-attach-app cl app)))
+    (egaf-telegram-ui-apply-style app th fp)
+    (egaf-telegram--setup-dnd app)
+    (if already-live
+        (progn
+          (egaf-telegram-api-mirror-from-sibling cl app)
+          (when (egaf-has-view-p app)
+            (egaf-telegram-api-ensure-gui-chat cl app)
+            (when (consp (egaf-untracked (egaf-get app :messages)))
+              (egaf-telegram-api-scroll-bottom app))))
+      (when (and (egaf-has-view-p app)
+                 (consp (egaf-untracked (egaf-get app :messages))))
+        (egaf-telegram-api-scroll-bottom app))
+      (egaf-telegram-api-bootstrap cl app))))
 
 (defun egaf-telegram--on-unmount (app)
-  "Cleanly shut down TDLib worker and `mpv' when last instance unmounts."
+  "Flush settings/cache and shut down TDLib worker when last instance unmounts."
   (let ((cl (egaf-untracked (egaf-get app :client))))
+    (egaf-telegram-api-flush-settings app)
+    (egaf-telegram-api-save-ui-cache app t)
+    (egaf-telegram-api-detach-app cl app)
     (when (and (not (bound-and-true-p egaf-telegram--quitting))
                (not (bound-and-true-p egaf-telegram-mode-line-mode))
                (null (egaf-app-find 'egaf-telegram))
                (null (egaf-app-find 'egaf-telegram-sidebar)))
       (egaf-telegram-api-stop cl))))
+
+(defun egaf-telegram--kill-emacs-cleanup ()
+  "Flush UI caches/settings and stop TDLib worker cleanly when Emacs exits."
+  (let ((stopped nil))
+    (dolist (sym '(egaf-telegram egaf-telegram-sidebar))
+      (when-let* ((a (egaf-app-find sym))
+                  (cl (egaf-untracked (egaf-get a :client))))
+        (egaf-telegram-api-flush-settings a)
+        (egaf-telegram-api-save-ui-cache a t)
+        (unless stopped
+          (egaf-telegram-api-stop cl)
+          (setq stopped t))))))
+
+(add-hook 'kill-emacs-hook #'egaf-telegram--kill-emacs-cleanup)
 
 (defun egaf-telegram--on-escape (app)
   "Dismiss topmost Telegram overlay, fullscreen viewer, modal, or compose."
@@ -766,7 +808,7 @@ When nil, automatically discovers `~/td/tdlib/lib', Homebrew, and system paths."
   :doc "Toggle the compact docked Telegram side-window client beside code buffers."
   :buffer "*egaf-telegram-sidebar*"
   :side 'right
-  :side-width egaf-telegram-sidebar-columns
+  :side-width (egaf-telegram--resolve-sidebar-columns)
   :toggle t
   :palette (egaf-telegram--startup-palette)
   :typography (egaf-telegram--startup-typography)

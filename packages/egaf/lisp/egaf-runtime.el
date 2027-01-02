@@ -628,7 +628,9 @@ Skipped for inline widgets (`egaf-mount-inline') sharing a host prose buffer."
       (when (egfx-live-p cv)
         (egfx-configure cv :background bg)))
     (when (egaf--app-has-views-p app)
-      (egaf-refresh app))
+      (if (or egaf--draining (> egaf--batch-depth 0))
+          (egaf--enqueue-app-commit app t)
+        (egaf-refresh app)))
     resolved))
 
 (defun egaf-set-palette (app palette)
