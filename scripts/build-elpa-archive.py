@@ -34,7 +34,23 @@ ORG_SLUG = "emacs-gfx"
 ORG_URL = f"{FORGE_URL}/{ORG_SLUG}"
 MONOREPO_SLUG = f"{ORG_SLUG}/emacs-gfx"
 MONOREPO_URL = f"{FORGE_URL}/{MONOREPO_SLUG}"
-OG_IMAGE_URL = f"{SITE_URL}/og/landing.png"
+OG_META_PATH = ROOT / "site" / "src" / "data" / "og-meta.json"
+
+
+def resolve_og_image_url(docs_url: str | None = None) -> str:
+    base = (docs_url or SITE_URL).rstrip("/")
+    url = f"{base}/og/landing.png"
+    try:
+        meta = json.loads(OG_META_PATH.read_text(encoding="utf-8"))
+        version = str(meta.get("en") or "").strip()
+        if version:
+            return f"{url}?v={version}"
+    except (OSError, ValueError):
+        pass
+    return url
+
+
+OG_IMAGE_URL = resolve_og_image_url()
 
 INLINE_FAVICON_DATA_URI = (
     "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E"
@@ -928,7 +944,7 @@ def write_package_detail_page(
     group_label = dict(GROUPS).get(rec.get("group", "other"), "Other")
     docs_prefix = docs_url.rstrip("/") if standalone and docs_url else ""
     bootstrap_snippet = make_bootstrap_snippet(archive_url)
-    og_image_url = f"{(docs_url or SITE_URL).rstrip('/')}/og/landing.png"
+    og_image_url = resolve_og_image_url(docs_url)
 
     when_html = ""
     if stamp:
@@ -1114,7 +1130,7 @@ def write_archive_pages(
     docs_prefix = docs_url.rstrip("/") if standalone and docs_url else ""
     norm_archive = archive_url.rstrip("/") + "/"
     bootstrap_snippet = make_bootstrap_snippet(norm_archive)
-    og_image_url = f"{(docs_url or SITE_URL).rstrip('/')}/og/landing.png"
+    og_image_url = resolve_og_image_url(docs_url)
 
     latest_stamp = ""
     latest_dt: datetime | None = None
