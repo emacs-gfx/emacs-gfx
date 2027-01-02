@@ -194,9 +194,14 @@
   :group 'egaf-market)
 
 (defcustom egaf-market-auto-overlay nil
-  "Auto-overlay benchmark when switching symbols (`nil' off or `industry')."
+  "Auto-overlay benchmark when switching symbols.
+`nil' disables automatic overlay; `industry' overlays the stock's primary
+industry board (`BKxxxx'); `leader' overlays the top same-sector hot leader
+stock; `both' overlays both the primary industry board and sector leader."
   :type '(choice (const :tag "Off (Default)" nil)
-                 (const :tag "Primary Industry Board" industry))
+                 (const :tag "Primary Industry Board" industry)
+                 (const :tag "Same-Sector Hot Leader Stock" leader)
+                 (const :tag "Industry Board + Hot Leader Stock" both))
   :group 'egaf-market)
 
 (defcustom egaf-market-overlay-align 'locked
@@ -1053,7 +1058,8 @@ Returns a hash-table mapping `symbol -> quote-plist', or nil."
                                chg_3d, chg_5d, chg_10d, chg_20d, chg_60d, chg_120d, chg_1y,
                                chg_ytd, high_52w, low_52w, hist_high, hist_low,
                                zt_count_1y, zb_count_1y, max_streak_1y, cur_streak,
-                               weibi_pct, weicha, outer_vol, inner_vol, avg_price
+                               weibi_pct, weicha, outer_vol, inner_vol, avg_price,
+                               speed_pct, chg_mtd, dd_52w_pct, amp_1y_pct
                         FROM v_security_overview WHERE symbol IN (%s)"
                        ph))
                  (rows (egaf-db-query db sql uniq))
@@ -1085,10 +1091,12 @@ Returns a hash-table mapping `symbol -> quote-plist', or nil."
                          :vol_ratio (nth 17 r)
                          :pe (nth 18 r)
                          :pe_ttm (nth 18 r)
-                         :pe_dyn (nth 19 r)
+                         :pe_dyn (or (nth 19 r) (nth 18 r))
                          :pe_static (nth 20 r)
                          :pb (nth 21 r)
+                         :roe (nth 22 r)
                          :roe_pct (nth 22 r)
+                         :div_yield (nth 23 r)
                          :dividend_pct (nth 23 r)
                          :total_cap (nth 24 r)
                          :float_cap (nth 25 r)
@@ -1113,6 +1121,7 @@ Returns a hash-table mapping `symbol -> quote-plist', or nil."
                          :hist_high (nth 43 r)
                          :hist_low (nth 44 r)
                          :zt_count_1y (nth 45 r)
+                         :zt_days_1y (nth 45 r)
                          :zb_count_1y (nth 46 r)
                          :max_streak_1y (nth 47 r)
                          :cur_streak (nth 48 r)
@@ -1120,7 +1129,11 @@ Returns a hash-table mapping `symbol -> quote-plist', or nil."
                          :weicha (nth 50 r)
                          :outer_vol (nth 51 r)
                          :inner_vol (nth 52 r)
-                         :avg_price (nth 53 r))
+                         :avg_price (nth 53 r)
+                         :speed_pct (nth 54 r)
+                         :chg_mtd (nth 55 r)
+                         :dd_52w_pct (nth 56 r)
+                         :amp_1y_pct (nth 57 r))
                    tbl))))
             tbl)
         (error nil)))))
@@ -1614,7 +1627,8 @@ over `sync-config.json', falling back to `egaf-market-api--state-dir'."
                         egaf-market-scroll-wrap)
           :float-persist (not (null egaf-market-float-persist))
           :sidebar-layout (or egaf-market-sidebar-layout 'inherit)
-          :auto-overlay (when (eq egaf-market-auto-overlay 'industry) 'industry)
+          :auto-overlay (egaf-market-api--normalize-auto-overlay
+                         egaf-market-auto-overlay)
           :overlay-align (if (memq egaf-market-overlay-align
                                    '(locked latest visible-start))
                              egaf-market-overlay-align
@@ -1722,7 +1736,8 @@ with zero `settings.json' file writes."
       (set 'egaf-market-sidebar-layout
            (or (egaf-untracked (egaf-get app :sidebar-layout)) 'inherit))
       (set 'egaf-market-auto-overlay
-           (when (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry) 'industry))
+           (egaf-market-api--normalize-auto-overlay
+            (egaf-untracked (egaf-get app :auto-overlay))))
       (set 'egaf-market-overlay-align
            (let ((oa (egaf-untracked (egaf-get app :overlay-align))))
              (if (memq oa '(locked latest visible-start)) oa 'locked)))
@@ -2468,6 +2483,8 @@ Returns canonical prefixed symbol when RAW is a code, or trimmed RAW for names."
                 :limit_up 80 :limit_down 28 :broken_count 19 :seal_rate_text "80.0%"
                 :market_degree 79 :emotion_score 68 :emotion_label "升温"
                 :avg_rise_pct 1.42 :profit_ratio "68%"
+                :main_net_inflow_yi -165.31
+                :prev_zt_pct 2.21 :prev_zt_text "+2.21%"
                 :buckets ((:id "zt"   :label "涨停"    :short "涨停"    :count 80   :dir "up"   :extreme t)
                           (:id "u5p"  :label "涨停-5%" :short "涨停-5%" :count 450  :dir "up")
                           (:id "u1_5" :label "5-1%"    :short "5-1%"    :count 3216 :dir "up")
@@ -4493,7 +4510,7 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
       wl)))
 
 (defun egaf-market-api-ingest-quotes-tick (app data)
-  "Apply featherweight 1.5s `quotes_tick' DATA (watchlist, benchmarks, breadth)."
+  "Apply featherweight 1.5s `quotes_tick' DATA without wiping SQLite columns."
   (when (and (egaf-live-p app)
              (consp data)
              (not (egaf-untracked (egaf-get app :paused)))
@@ -4502,20 +4519,47 @@ extended valuation, share-capital, stage-return, and 4-tier capital flow."
            (bms (plist-get data :benchmarks))
            (wl (plist-get data :watchlist))
            (br (plist-get data :breadth))
-           (merged-wl (and wl (egaf-market-api--merge-active-quote-into-wl app wl))))
-          (if (egaf-market-api--bg-hidden-p app)
-              (progn
-                (when bms (egaf-market-api--bg-stash client :benchmarks bms))
-                (when merged-wl (egaf-market-api--bg-stash client :watchlist merged-wl))
-                (when br (egaf-market-api--bg-stash client :breadth br)))
-            (let ((old-wl (egaf-untracked (egaf-get app :watchlist))))
-              (egaf-batch
-                (when bms (egaf-set app :benchmarks bms))
-                (when merged-wl
-                  (egaf-market-api--record-watch-flashes app old-wl merged-wl)
-                  (egaf-set app :watchlist merged-wl))
-                (when br (egaf-set app :breadth br)))))
-          (run-hook-with-args 'egaf-market-data-hook app))))
+           (old-wl (egaf-untracked (egaf-get app :watchlist)))
+           (old-map (let ((tbl (make-hash-table :test #'equal)))
+                      (dolist (r old-wl tbl)
+                        (when-let* ((s (and (consp r) (plist-get r :symbol))))
+                          (puthash s r tbl)))))
+           (need-ov (and wl
+                         (cl-loop for r in wl
+                                  for s = (and (consp r) (plist-get r :symbol))
+                                  for prev = (and s (gethash s old-map))
+                                  when (and s (or (null prev)
+                                                  (null (plist-get prev :chg_10d))))
+                                  collect s)))
+           (ov-map (and need-ov (egaf-market-api--read-local-overview-map need-ov)))
+           (rich-wl (and wl
+                         (mapcar
+                          (lambda (r)
+                            (let* ((s (and (consp r) (plist-get r :symbol)))
+                                   (ov (and s ov-map (gethash s ov-map)))
+                                   (prev (and s (gethash s old-map)))
+                                   (base (cond ((and ov prev)
+                                                (egaf-market-api--merge-fresh-quote ov prev))
+                                               (prev prev)
+                                               (ov ov))))
+                              (if base
+                                  (egaf-market-api--merge-fresh-quote base r)
+                                r)))
+                          wl)))
+           (merged-wl (and rich-wl
+                           (egaf-market-api--merge-active-quote-into-wl app rich-wl))))
+      (if (egaf-market-api--bg-hidden-p app)
+          (progn
+            (when bms (egaf-market-api--bg-stash client :benchmarks bms))
+            (when merged-wl (egaf-market-api--bg-stash client :watchlist merged-wl))
+            (when br (egaf-market-api--bg-stash client :breadth br)))
+        (egaf-batch
+          (when bms (egaf-set app :benchmarks bms))
+          (when merged-wl
+            (egaf-market-api--record-watch-flashes app old-wl merged-wl)
+            (egaf-set app :watchlist merged-wl))
+          (when br (egaf-set app :breadth br))))
+      (run-hook-with-args 'egaf-market-data-hook app))))
 
 (defun egaf-market-api--handle-push-event (client msg)
   "Route asynchronous push event MSG from worker onto CLIENT's mounted app."
@@ -5352,10 +5396,16 @@ Accounts for weekends, statutory CN holidays, and `exchange_sessions'."
    (t
     (let ((out (copy-sequence base-q)))
       (dolist (k '(:name :market :decimals :last :prev_close :open :high :low
-                   :change :change_pct :volume :amount :avg_price :trade_date :time))
+                   :change :change_pct :speed_pct :volume :amount :avg_price
+                   :turnover_pct :amplitude_pct :vol_ratio :main_inflow
+                   :pe_ttm :pe_dyn :pb :roe :float_cap :total_cap :mcap_yi
+                   :industry :trade_date :time))
         (let ((v (plist-get fresh-q k)))
-          (when (and v (not (and (eq k :name)
-                                 (equal v (plist-get fresh-q :symbol)))))
+          (when (and v
+                     (not (and (eq k :name)
+                               (equal v (plist-get fresh-q :symbol))))
+                     (not (and (eq k :industry)
+                               (member v '("" "—" "CN" "HK" "US")))))
             (setq out (plist-put out k v)))))
       out))))
 
@@ -8116,6 +8166,7 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                                  (cdr (egaf-market-api--read-local-dataset
                                        (format "brief:%s" symbol) 120.0)))))
                   (egaf-set app :stock-brief local-br)
+                  (egaf-market-api--maybe-auto-overlay app symbol local-br)
                   (egaf-market-api-load-stock-brief app symbol))
                 (when (or (eq (egaf-untracked (egaf-get app :tab)) 'f9)
                           (memq (egaf-untracked (egaf-get app :f5-sub))
@@ -8213,30 +8264,142 @@ stale historical bars are NEVER painted onto screen (First-Frame Truth)."
                            (egaf-ui-notify app (format "行情暂未就绪: %s" err)
                                         :variant 'warning :placement 'top-center)))))))))))))))
 
-(defun egaf-market-api--maybe-auto-overlay (app sym brief-pl)
-  "Auto-overlay primary industry board from BRIEF-PL onto APP when configured.
-Preserves any manual benchmark/sector/stock overlays pinned by the user."
+(defun egaf-market-api--normalize-auto-overlay (val)
+  "Normalize `egaf-market-auto-overlay' VAL into `nil'/`industry'/`leader'/`both'."
+  (cond ((memq val '(industry leader both)) val)
+        (val 'industry)
+        (t nil)))
+
+(defun egaf-market-api--resolve-local-auto-targets (sym &optional brief-pl)
+  "Resolve `(:industry (SYM . LABEL) :leader (SYM . LABEL))' for SYM in `< 1 ms'.
+Uses BRIEF-PL when available and falls back directly to local `market.sqlite'."
+  (let ((ind-pair nil)
+        (ldr-pair nil))
+    (when (consp brief-pl)
+      (let* ((bds (or (plist-get brief-pl :industry_boards)
+                      (cl-remove-if-not
+                       (lambda (b) (equal (plist-get b :kind) "industry"))
+                       (plist-get brief-pl :boards))))
+             (bd (cl-find-if
+                  (lambda (b)
+                    (let ((c (plist-get b :code)))
+                      (and (stringp c) (string-match-p "\\`[Bb][Kk][0-9]+\\'" c))))
+                  bds))
+             (lp (plist-get brief-pl :leader_peer))
+             (lsym (and (consp lp) (plist-get lp :symbol))))
+        (when bd
+          (let ((bc (plist-get bd :code)))
+            (setq ind-pair (cons (downcase bc) (or (plist-get bd :name) bc)))))
+        (when (and (stringp lsym) (not (string-empty-p lsym))
+                   (not (equal lsym sym)))
+          (setq ldr-pair (cons lsym (or (plist-get lp :name) lsym))))))
+    (when (or (null ind-pair) (null ldr-pair))
+      (let ((db (egaf-market-api--open-local-db)))
+        (when (and (egaf-db-live-p db)
+                   (>= (egaf-market-api--db-schema-version db) 13))
+          (unless ind-pair
+            (let ((row (or (car (ignore-errors
+                                  (egaf-db-query
+                                   db
+                                   "SELECT board_code, board_name FROM v_security_boards
+                                    WHERE symbol = ? AND board_kind = 'industry'
+                                      AND board_code GLOB 'BK[0-9]*'
+                                    ORDER BY is_primary DESC LIMIT 1"
+                                   (list sym))))
+                           (car (ignore-errors
+                                  (egaf-db-query
+                                   db
+                                   "SELECT b.board_code, b.name
+                                    FROM v_security_overview v
+                                    JOIN boards b ON b.name = v.industry_name AND b.kind = 'industry'
+                                    WHERE v.symbol = ? AND b.board_code GLOB 'BK[0-9]*'
+                                    LIMIT 1"
+                                   (list sym)))))))
+              (when (and (stringp (nth 0 row)) (not (string-empty-p (nth 0 row))))
+                (setq ind-pair (cons (downcase (nth 0 row))
+                                     (or (nth 1 row) (nth 0 row)))))))
+          (unless ldr-pair
+            (let ((prow (or (car (ignore-errors
+                                   (egaf-db-query
+                                    db
+                                    "SELECT p.symbol, p.name FROM v_security_overview p
+                                     WHERE p.market = 'CN' AND p.asset_type = 'equity'
+                                       AND p.industry_name = (SELECT industry_name FROM v_security_overview WHERE symbol = ? LIMIT 1)
+                                       AND p.industry_name != ''
+                                       AND p.symbol != ? AND p.last > 0
+                                     ORDER BY p.change_pct DESC, p.amount DESC LIMIT 1"
+                                    (list sym sym))))
+                            (and ind-pair
+                                 (car (ignore-errors
+                                        (egaf-db-query
+                                         db
+                                         "SELECT q.symbol, s.name
+                                          FROM board_members bm
+                                          JOIN security_quotes q ON q.symbol = bm.symbol
+                                          JOIN securities s ON s.symbol = bm.symbol
+                                          WHERE bm.board_code = ? AND bm.symbol != ? AND q.last > 0
+                                          ORDER BY q.change_pct DESC, q.amount DESC LIMIT 1"
+                                         (list (upcase (car ind-pair)) sym))))))))
+              (when (and (stringp (nth 0 prow)) (not (string-empty-p (nth 0 prow))))
+                (setq ldr-pair (cons (nth 0 prow)
+                                     (or (nth 1 prow) (nth 0 prow))))))))))
+    ;; Mock backend deterministic fallback when SQLite is inactive
+    (when (and (null ind-pair) (eq egfx-default-backend 'mock))
+      (setq ind-pair (cons "bk0478" "有色金属")))
+    (when (and (null ldr-pair) (eq egfx-default-backend 'mock)
+               (not (equal sym "sh600547")))
+      (setq ldr-pair (cons "sh600547" "山东黄金")))
+    (list :industry ind-pair :leader ldr-pair)))
+
+(defun egaf-market-api--maybe-auto-overlay (app sym &optional brief-pl)
+  "Reconcile automatic industry/leader comparison overlays for SYM onto APP.
+Supports `'industry', `'leader', and `'both' while preserving manual overlays."
   (when (and (egaf-live-p app)
-             (equal (egaf-untracked (egaf-get app :selected-symbol)) sym)
-             (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry))
-    (let* ((bds (or (plist-get brief-pl :industry_boards)
-                    (cl-remove-if-not
-                     (lambda (b) (equal (plist-get b :kind) "industry"))
-                     (plist-get brief-pl :boards))))
-           (bd (cl-find-if
-                (lambda (b)
-                  (let ((c (plist-get b :code)))
-                    (and (stringp c) (string-match-p "\\`BK[0-9]+\\'" c))))
-                bds))
-           (cur-ovls (egaf-untracked (egaf-get app :overlays)))
-           (cur-auto (cl-find-if (lambda (o) (plist-get o :auto-p)) cur-ovls)))
-      (if bd
-          (let* ((bcode (plist-get bd :code))
-                 (ovl-sym (downcase bcode)))
-            (unless (equal (plist-get cur-auto :symbol) ovl-sym)
-              (egaf-market-api-load-overlay app ovl-sym (or (plist-get bd :name) bcode) t)))
-        (when cur-auto
-          (egaf-market-api-remove-overlay app (plist-get cur-auto :symbol)))))))
+             (stringp sym) (not (string-empty-p sym))
+             (equal (egaf-untracked (egaf-get app :selected-symbol)) sym))
+    (let* ((mode (egaf-market-api--normalize-auto-overlay
+                  (egaf-untracked (egaf-get app :auto-overlay))))
+           (ov-owner (egaf-untracked (egaf-get app :overlays-owner)))
+           (cur0 (and (or (null ov-owner) (equal ov-owner sym))
+                      (egaf-untracked (egaf-get app :overlays))))
+           (manual (cl-remove-if (lambda (o) (plist-get o :auto-p)) cur0)))
+      (if (null mode)
+          (when (/= (length manual) (length cur0))
+            (egaf-market-api--commit-overlays app manual sym))
+        (let* ((targets (egaf-market-api--resolve-local-auto-targets sym brief-pl))
+               (ind-p (plist-get targets :industry))
+               (ldr-p (plist-get targets :leader))
+               (wanted nil))
+          (when (and (memq mode '(industry both)) ind-p)
+            (push (cons (car ind-p) (cdr ind-p)) wanted))
+          (when (and (memq mode '(leader both)) ldr-p
+                     (not (assoc (car ldr-p) wanted)))
+            (push (cons (car ldr-p) (cdr ldr-p)) wanted))
+          (setq wanted (nreverse wanted))
+          (let ((per (or (egaf-untracked (egaf-get app :period)) "1D"))
+                (built (copy-sequence manual))
+                (to-fetch nil))
+            (dolist (pair wanted)
+              (let* ((osym (car pair))
+                     (olbl (cdr pair))
+                     (prev-o (cl-find osym cur0 :test #'equal
+                                      :key (lambda (o) (plist-get o :symbol))))
+                     (on-man (cl-find osym built :test #'equal
+                                      :key (lambda (o) (plist-get o :symbol)))))
+                (unless on-man
+                  (let* ((col (or (plist-get prev-o :color)
+                                  (egaf-market-api--pick-overlay-color built)))
+                         (kl (plist-get prev-o :kline))
+                         (ent (list :symbol osym :label olbl :color col
+                                    :auto-p t :kline kl)))
+                    (setq built (append built (list ent)))
+                    (unless (and (consp kl) (consp (plist-get kl :bars)))
+                      (push osym to-fetch))))))
+            (unless (equal (mapcar (lambda (o) (plist-get o :symbol)) built)
+                           (mapcar (lambda (o) (plist-get o :symbol)) cur0))
+              (egaf-market-api--commit-overlays app built sym))
+            (dolist (fsym (nreverse to-fetch))
+              (egaf-market-api--fetch-overlay-entry app fsym per sym))))))))
 
 (defun egaf-market-api-load-stock-brief (app &optional symbol)
   "Hydrate and refresh Eastmoney-style deep stock brief & intraday flow on APP."

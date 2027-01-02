@@ -82,7 +82,7 @@
 ;; Composable module layout for `egaf-market-sidebar' (`inherit' or `:vstack'/`:hstack' tree).
 ;;
 ;; Variable: egaf-market-auto-overlay
-;; Auto-overlay benchmark when switching symbols (`nil' off or `industry' primary board).
+;; Auto-overlay mode on symbol switch (`nil', `industry', `leader', or `both').
 ;;
 ;; Variable: egaf-market-overlay-align
 ;; K-line comparison overlay alignment (`locked', `latest', or `visible-start').

@@ -1666,9 +1666,206 @@ export function marketDbPath(stateDir) {
   return path.join(path.resolve(stateDir), 'market.sqlite');
 }
 
+const SECURITY_OVERVIEW_VIEW_REV = 2;
+const ensuredOverviewDbs = new WeakSet();
+
+function ensureSecurityOverviewView(db) {
+  if (!db || ensuredOverviewDbs.has(db)) return;
+  ensuredOverviewDbs.add(db);
+  try {
+    const rev = Number(egafGetMeta(db, 'overview_view_rev', 0)) || 0;
+    if (rev >= SECURITY_OVERVIEW_VIEW_REV) return;
+    db.exec(`
+      DROP VIEW IF EXISTS v_security_overview;
+      CREATE VIEW v_security_overview AS
+      SELECT
+        s.symbol,
+        s.code,
+        s.display_code,
+        s.name,
+        s.pinyin,
+        s.market,
+        s.asset_type,
+        s.decimals,
+        s.lot_size,
+        s.limit_pct,
+        s.list_date,
+        COALESCE(
+          NULLIF(s.industry_code, ''),
+          (SELECT bm.board_code FROM board_members bm JOIN boards b ON b.board_code = bm.board_code
+           WHERE bm.symbol = s.symbol AND b.kind = 'industry' AND bm.board_code GLOB 'BK[0-9]*'
+           ORDER BY bm.is_primary DESC LIMIT 1)
+        ) AS industry_code,
+        COALESCE(
+          NULLIF(s.industry_name, ''),
+          (SELECT b.name FROM board_members bm JOIN boards b ON b.board_code = bm.board_code
+           WHERE bm.symbol = s.symbol AND b.kind = 'industry'
+           ORDER BY bm.is_primary DESC LIMIT 1)
+        ) AS industry_name,
+        s.sector_l1,
+        s.sector_l2,
+        s.region,
+        s.hk_peer_symbol,
+        q.trade_date,
+        q.quote_time,
+        q.last,
+        q.prev_close,
+        q.open,
+        q.high,
+        q.low,
+        q.change_amt,
+        q.change_pct,
+        COALESCE(q.speed_pct, CASE WHEN q.last > 0 THEN 0.0 ELSE NULL END) AS speed_pct,
+        q.volume,
+        q.amount,
+        ROUND(COALESCE(q.amount, 0) / 100000000.0, 2) AS amount_yi,
+        q.avg_price,
+        q.turnover_pct,
+        q.amplitude_pct,
+        q.vol_ratio,
+        q.outer_vol,
+        q.inner_vol,
+        q.bid1,
+        q.bid1_vol,
+        q.ask1,
+        q.ask1_vol,
+        q.weibi_pct,
+        q.weicha,
+        q.limit_up,
+        q.limit_down,
+        q.main_in,
+        q.main_out,
+        q.main_inflow,
+        CASE WHEN q.main_inflow IS NOT NULL THEN ROUND(q.main_inflow / 10000.0, 0) ELSE NULL END AS inflow_wan,
+        COALESCE(
+          q.main_net_pct,
+          CASE WHEN q.main_inflow IS NOT NULL AND q.amount > 0
+               THEN ROUND((q.main_inflow / q.amount) * 100.0, 2)
+               ELSE NULL END
+        ) AS main_net_pct,
+        q.super_inflow,
+        q.large_inflow,
+        q.med_inflow,
+        q.small_inflow,
+        q.net_5d,
+        q.net_20d,
+        f.report_period,
+        f.report_date,
+        f.pe_ttm,
+        COALESCE(f.pe_dyn, f.pe_ttm) AS pe_dyn,
+        f.pe_static,
+        f.pb,
+        COALESCE(
+          f.ps_ttm,
+          CASE WHEN f.total_cap > 0 AND f.revenue_yi > 0
+               THEN ROUND((f.total_cap / 100000000.0) / f.revenue_yi, 2)
+               ELSE NULL END
+        ) AS ps_ttm,
+        f.div_yield,
+        COALESCE(
+          f.roe,
+          CASE WHEN f.pe_ttm IS NOT NULL AND ABS(f.pe_ttm) > 0.05 AND f.pb > 0
+               THEN ROUND((f.pb / f.pe_ttm) * 100.0, 2)
+               ELSE NULL END
+        ) AS roe,
+        f.roa,
+        f.gross_margin,
+        COALESCE(
+          f.net_margin,
+          CASE WHEN f.revenue_yi IS NOT NULL AND ABS(f.revenue_yi) > 0.001 AND f.profit_yi IS NOT NULL
+               THEN ROUND((f.profit_yi / f.revenue_yi) * 100.0, 2)
+               ELSE NULL END
+        ) AS net_margin,
+        f.debt_ratio,
+        f.eps_ttm,
+        f.bps,
+        f.ocf_ps,
+        f.revenue_yi,
+        f.revenue_yoy,
+        f.profit_yi,
+        f.profit_yoy,
+        f.ded_profit_yi,
+        f.ded_profit_yoy,
+        COALESCE(
+          f.total_shares,
+          CASE WHEN f.total_cap > 0 AND q.last > 0 THEN ROUND(f.total_cap / q.last, 0) ELSE NULL END
+        ) AS total_shares,
+        COALESCE(
+          f.float_shares,
+          CASE WHEN f.float_cap > 0 AND q.last > 0 THEN ROUND(f.float_cap / q.last, 0) ELSE NULL END
+        ) AS float_shares,
+        f.free_float_shares,
+        f.total_cap,
+        CASE WHEN f.total_cap > 0 THEN ROUND(f.total_cap / 100000000.0, 2) ELSE NULL END AS mcap_yi,
+        f.float_cap,
+        CASE WHEN f.float_cap > 0 THEN ROUND(f.float_cap / 100000000.0, 2) ELSE NULL END AS float_cap_yi,
+        f.free_float_cap,
+        f.pe_p20,
+        f.pe_median,
+        f.pe_p80,
+        f.pe_percentile,
+        f.pb_p20,
+        f.pb_median,
+        f.pb_p80,
+        f.pb_percentile,
+        t.bars_count,
+        t.first_trade_date,
+        t.chg_3d,
+        t.chg_5d,
+        t.chg_10d,
+        t.chg_20d,
+        t.chg_60d,
+        t.chg_120d,
+        t.chg_mtd,
+        t.chg_ytd,
+        t.chg_ytd AS ytd_pct,
+        t.chg_1y,
+        t.high_52w,
+        t.low_52w,
+        t.dd_52w_pct,
+        t.hist_high,
+        t.hist_low,
+        t.amp_20d_pct,
+        t.amp_1y_pct,
+        t.ma5,
+        t.ma10,
+        t.ma20,
+        t.ma60,
+        t.vol_ma10,
+        t.ma5_prev,
+        t.ma20_prev8,
+        t.macd_hist,
+        t.high_22d_prev,
+        t.low_22d_prev,
+        t.high_35d_prev,
+        t.low_35d_prev,
+        t.high_64d_prev,
+        t.low_64d_prev,
+        t.zt_count_1y,
+        t.zb_count_1y,
+        t.max_streak_1y,
+        t.cur_streak,
+        t.last_zt_date,
+        MAX(
+          COALESCE(s.updated_at, 0),
+          COALESCE(q.updated_at, 0),
+          COALESCE(f.updated_at, 0),
+          COALESCE(t.updated_at, 0)
+        ) AS updated_at
+      FROM securities s
+      LEFT JOIN security_quotes q ON q.symbol = s.symbol
+      LEFT JOIN security_fundamentals f ON f.symbol = s.symbol
+      LEFT JOIN security_technicals t ON t.symbol = s.symbol;
+    `);
+    egafPutMeta(db, 'overview_view_rev', SECURITY_OVERVIEW_VIEW_REV);
+  } catch { /* read-only or partial schema */ }
+}
+
 export function openMarketDb(stateDir) {
   if (!isSqliteAvailable() || !stateDir) return null;
-  return openEgafDb(marketDbPath(stateDir), { migrations: MARKET_MIGRATIONS });
+  const db = openEgafDb(marketDbPath(stateDir), { migrations: MARKET_MIGRATIONS });
+  ensureSecurityOverviewView(db);
+  return db;
 }
 
 export function closeAllDbs() {
@@ -4622,6 +4819,77 @@ export function upsertSecurityQuotes(stateDir, quotesOrMap, fallbackTradeDate = 
       });
     }
     return cnt;
+  });
+}
+
+export function countCnFundamentalsCoverage(stateDir) {
+  const db = openMarketDb(stateDir);
+  if (!db) return 0;
+  try {
+    const r = db
+      .prepare(
+        `SELECT COUNT(*) AS c
+         FROM security_fundamentals f
+         JOIN securities s ON s.symbol = f.symbol
+         WHERE s.market = 'CN' AND s.asset_type = 'equity' AND f.revenue_yi IS NOT NULL`
+      )
+      .get();
+    return Number(r?.c) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function bulkUpsertCnFundamentals(stateDir, items = []) {
+  if (!Array.isArray(items) || !items.length) return 0;
+  const db = openMarketDb(stateDir);
+  if (!db) return 0;
+  return withTransaction(db, () => {
+    const now = Date.now();
+    const stmt = db.prepare(
+      `INSERT INTO security_fundamentals
+         (symbol, report_period, report_date, roe, div_yield, eps_ttm, bps, ocf_ps,
+          revenue_yi, revenue_yoy, profit_yi, profit_yoy, gross_margin, net_margin, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(symbol) DO UPDATE SET
+         report_period = COALESCE(NULLIF(excluded.report_period, ''), security_fundamentals.report_period),
+         report_date = COALESCE(NULLIF(excluded.report_date, ''), security_fundamentals.report_date),
+         roe = COALESCE(excluded.roe, security_fundamentals.roe),
+         div_yield = COALESCE(excluded.div_yield, security_fundamentals.div_yield),
+         eps_ttm = COALESCE(excluded.eps_ttm, security_fundamentals.eps_ttm),
+         bps = COALESCE(excluded.bps, security_fundamentals.bps),
+         ocf_ps = COALESCE(excluded.ocf_ps, security_fundamentals.ocf_ps),
+         revenue_yi = COALESCE(excluded.revenue_yi, security_fundamentals.revenue_yi),
+         revenue_yoy = COALESCE(excluded.revenue_yoy, security_fundamentals.revenue_yoy),
+         profit_yi = COALESCE(excluded.profit_yi, security_fundamentals.profit_yi),
+         profit_yoy = COALESCE(excluded.profit_yoy, security_fundamentals.profit_yoy),
+         gross_margin = COALESCE(excluded.gross_margin, security_fundamentals.gross_margin),
+         net_margin = COALESCE(excluded.net_margin, security_fundamentals.net_margin),
+         updated_at = excluded.updated_at`
+    );
+    let n = 0;
+    for (const it of items) {
+      if (!it?.symbol) continue;
+      stmt.run(
+        it.symbol,
+        String(it.report_period || ''),
+        String(it.report_date || ''),
+        finNum(it.roe),
+        finNum(it.div_yield),
+        finNum(it.eps_ttm),
+        finNum(it.bps),
+        finNum(it.ocf_ps),
+        finNum(it.revenue_yi),
+        finNum(it.revenue_yoy),
+        finNum(it.profit_yi),
+        finNum(it.profit_yoy),
+        finNum(it.gross_margin),
+        finNum(it.net_margin),
+        now
+      );
+      n += 1;
+    }
+    return n;
   });
 }
 

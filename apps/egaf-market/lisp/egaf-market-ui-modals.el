@@ -2582,23 +2582,32 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
              :style st))
           (let ((auto-ovl (egaf-get app :auto-overlay nil)))
             (egaf-ui-settings-row
-             "切股自动叠加所属行业与持仓成本线"
-             (egaf-hstack :gap 10.0 :align 'center :wrap t
-               (egaf-market-ui--chip
-                (if (eq auto-ovl 'industry) "✓ 自动叠加一级行业" "自动叠加一级行业")
-                :id 'mkt-set-auto-overlay :st st
-                :active (eq auto-ovl 'industry) :filled-idle t
-                :height 25.0 :pad-x 9.5 :radius 5.0 :font-size 10.8
-                :on-click (lambda (_e)
-                            (let ((nxt (unless (eq auto-ovl 'industry) 'industry)))
-                              (egaf-set app :auto-overlay nxt)
-                              (egaf-market-api-save-settings app)
-                              (if nxt
-                                  (egaf-market-api--maybe-auto-overlay
-                                   app (egaf-untracked (egaf-get app :selected-symbol))
-                                   (egaf-untracked (egaf-get app :stock-brief)))
-                                (when (egaf-untracked (egaf-get app :overlay-auto-p))
-                                  (egaf-market-api-load-overlay app nil))))))
+             "切股自动叠加对比与持仓成本线"
+             (egaf-hstack :gap 6.0 :align 'center :wrap t
+               (mapcar
+                (lambda (opt)
+                  (let* ((val (car opt))
+                         (lbl (cdr opt))
+                         (act (eq auto-ovl val))
+                         (cid (pcase val
+                                ('nil      'mkt-set-auto-ovl-off)
+                                ('industry 'mkt-set-auto-overlay)
+                                ('leader   'mkt-set-auto-ovl-leader)
+                                ('both     'mkt-set-auto-ovl-both))))
+                    (egaf-market-ui--chip
+                     lbl :id cid :st st
+                     :active act :filled-idle t
+                     :height 25.0 :pad-x 8.5 :radius 5.0 :font-size 10.6
+                     :on-click (lambda (_e)
+                                 (egaf-set app :auto-overlay val)
+                                 (egaf-market-api-save-settings app)
+                                 (egaf-market-api--maybe-auto-overlay
+                                  app (egaf-untracked (egaf-get app :selected-symbol))
+                                  (egaf-untracked (egaf-get app :stock-brief)))))))
+                '((nil      . "关闭")
+                  (industry . "所属行业指数")
+                  (leader   . "同板块领涨热股")
+                  (both     . "行业+领涨双叠")))
                (egaf-market-ui--meta-sep st 12.0)
                (egaf-text "主图投射持仓成本线" :size 11.0
                           :color (egaf-style-get st :text-secondary))
@@ -2606,7 +2615,7 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                 :bind :show-cost-line :id 'mkt-set-cost-line :style st
                 :on-change (lambda (_v)
                              (egaf-market-api-save-settings app))))
-             :description "看盘顶栏 [+对比] 亦可一键叠加一二三级行业、同板块领涨龙头；实盘与模拟持仓标的自动在主图绘制成本水平线"
+             :description "开启后切股毫秒级自动从本地库叠加所属行业指数或同板块热门领涨股走势（对应 egaf-market-auto-overlay）"
              :style st))
           (egaf-ui-settings-row
            "均线与布林参数预设"
@@ -3210,21 +3219,21 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
          (push (list :text :x pad-x :y lbl-y
                      :text (if compact-p
                                (format "↑ 涨%d家" up-n)
-                             (format "↑ 涨 %d家 (%.1f%%)" up-n (* 100.0 (/ (float up-n) tot))))
+                             (format "涨 %d家" up-n))
                      :size fsz :font nfont :weight 'bold :color up-col
                      :align 'left :valign 'middle)
                cmds)
          (push (list :text :x (* 0.5 w) :y lbl-y
                      :text (if compact-p
                                (format "平%d家" fl-n)
-                             (format "平盘 %d家 (%.1f%%)" fl-n (* 100.0 (/ (float fl-n) tot))))
+                             (format "平盘 %d家" fl-n))
                      :size (if compact-p 8.4 9.6) :font nfont :weight 'medium :color sec-col
                      :align 'center :valign 'middle)
                cmds)
          (push (list :text :x (- w pad-x) :y lbl-y
                      :text (if compact-p
                                (format "跌%d家 ↓" dn-n)
-                             (format "跌 %d家 (%.1f%%) ↓" dn-n (* 100.0 (/ (float dn-n) tot))))
+                             (format "跌 %d家" dn-n))
                      :size fsz :font nfont :weight 'bold :color dn-col
                      :align 'right :valign 'middle)
                cmds)
@@ -3253,8 +3262,8 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
        :style-overrides ovr
        :backend (when (or mock-p (egaf-market-ui--mock-backend-p app)) 'mock)
        :placement 'center
-       :width 688
-       :height 468
+       :width 636
+       :height 412
        :state (list :opened t)
        :keymap
        (lambda (_papp popup)
@@ -3284,22 +3293,9 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                 (prev-txt (or (plist-get br :preview_turnover_text) ""))
                 (avg60-yi (plist-get br :avg_60d_turnover_yi))
                 (avg60-pct (plist-get br :avg_60d_delta_pct))
-                (lu (plist-get br :limit_up))
-                (ld (plist-get br :limit_down))
-                (brk (plist-get br :broken_count))
-                (seal (or (plist-get br :seal_rate_text) ""))
-                (avg-r (plist-get br :avg_rise_pct))
-                (em-score (or (plist-get br :emotion_score)
-                              (plist-get br :market_degree)))
-                (em-lbl (or (and (stringp (plist-get br :emotion_label))
-                                 (not (string-empty-p (plist-get br :emotion_label)))
-                                 (plist-get br :emotion_label))
-                            (and (numberp em-score)
-                                 (cond ((>= em-score 80) "沸腾")
-                                       ((>= em-score 60) "升温")
-                                       ((>= em-score 40) "平稳")
-                                       ((>= em-score 20) "降温")
-                                       (t "冰点")))))
+                (flow-yi (plist-get br :main_net_inflow_yi))
+                (prev-zt-pct (plist-get br :prev_zt_pct))
+                (prev-zt-txt (or (plist-get br :prev_zt_text) ""))
                 (buckets (plist-get br :buckets))
                 (d-col (cond ((and (numberp d-yi) (> d-yi 0.01)) up-col)
                              ((and (numberp d-yi) (< d-yi -0.01)) dn-col)
@@ -3307,134 +3303,91 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                 (avg60-col (cond ((and (numberp avg60-pct) (> avg60-pct 0.01)) up-col)
                                  ((and (numberp avg60-pct) (< avg60-pct -0.01)) dn-col)
                                  (t (egaf-style-get st :text-secondary))))
+                (flow-col (cond ((and (numberp flow-yi) (> flow-yi 0.005)) up-col)
+                                ((and (numberp flow-yi) (< flow-yi -0.005)) dn-col)
+                                (t (egaf-style-get st :text-secondary))))
+                (pzt-col (cond ((and (numberp prev-zt-pct) (> prev-zt-pct 0.005)) up-col)
+                               ((and (numberp prev-zt-pct) (< prev-zt-pct -0.005)) dn-col)
+                               ((and (not (string-empty-p prev-zt-txt))
+                                     (not (string-prefix-p "-" prev-zt-txt)))
+                                up-col)
+                               ((string-prefix-p "-" prev-zt-txt) dn-col)
+                               (t (egaf-style-get st :text-secondary))))
                 (vol-verb (cond ((and (numberp d-yi) (> d-yi 0.01))
-                                 (format "放量 %d亿%s"
-                                         (round (abs d-yi))
-                                         (if (numberp d-pct)
-                                             (format " %.2f%%" (abs d-pct))
-                                           "")))
+                                 (format "放量%d亿" (round (abs d-yi))))
                                 ((and (numberp d-yi) (< d-yi -0.01))
-                                 (format "缩量 %d亿%s"
-                                         (round (abs d-yi))
-                                         (if (numberp d-pct)
-                                             (format " %.2f%%" (abs d-pct))
-                                           "")))
+                                 (format "缩量%d亿" (round (abs d-yi))))
                                 (t "持平"))))
            (egaf-vstack :width 'fill :height 'fill
                         :bg (egaf-style-get st :surface)
                         :border (list 1.0 (egaf-style-get st :border-strong))
                         :radius 8.0 :overflow 'hidden
-             ;; Header
-             (egaf-hstack :width 'fill :height 40.0 :padding '(0 14) :justify 'between :align 'center
+             ;; Header: clean EastMoney `市场概况` title
+             (egaf-hstack :width 'fill :height 38.0 :padding '(0 14) :justify 'between :align 'center
                           :bg (egaf-style-get st :surface-chrome)
                           :border-bottom (list 1.0 (egaf-style-get st :border))
+               (egaf-text "市场概况" :size 13.0 :weight 'bold
+                          :color (egaf-style-get st :text))
                (egaf-hstack :gap 8.0 :align 'center
-                 (egaf-text "沪深京三市市场概况与涨跌分布" :size 13.0 :weight 'bold
-                            :color (egaf-style-get st :text))
-                 (when (numberp avg-r)
-                   (list
-                    (egaf-market-ui--meta-sep st 11.0)
-                    (egaf-text (format "全市场均值 %s" (egaf-market-ui--fmt-pct avg-r))
-                               :size 10.5 :font nfont :weight 'medium
-                               :color (egaf-market-ui--delta-color app st avg-r)))))
-               (egaf-hstack :gap 8.0 :align 'center
-                 (egaf-text (format "%s · %s"
-                                    (if closed-p "休市定格" "实时同步")
-                                    upd-str)
-                            :size 10.0 :font nfont :color (egaf-style-get st :text-muted))
+                 (egaf-text upd-str :size 10.0 :font nfont
+                            :color (egaf-style-get st :text-muted))
+                 (egaf-ui-button "板块热力 ›" :id 'mkt-breadth-go-boards :variant 'secondary :size 'xs
+                              :on-click (lambda (_e)
+                                          (when-let* ((p (egaf-popup-active)))
+                                            (egaf-popup-close p))
+                                          (egaf-market-ui-switch-tab app 'boards)))
                  (egaf-ui-button "关闭 ESC" :id 'mkt-breadth-close :variant 'ghost :size 'xs
                               :on-click (lambda (_e)
                                           (when-let* ((p (egaf-popup-active)))
                                             (egaf-popup-close p))))))
-             ;; Body
+             ;; Body: Exact EastMoney 3-part layout:
+             ;;   1) Top 3 summary cards: 涨跌分布 | 主力净流入 | 昨日涨停表现
+             ;;   2) 9-Bucket Rise/Fall Histogram + 3-color Rise/Flat/Fall bar
+             ;;   3) Bottom 2-column turnover strip: 三市成交总额 (较前一日同期) | 预测成交总额 (近60日平均)
              (egaf-vstack :width 'fill :flex 1.0 :padding '(12 14) :gap 10.0
-               ;; 4 EastMoney-Parity KPI Summary Cards: 涨跌分布 | 三市成交总额 | 近60日平均 | 市场情绪与涨跌停
-               (egaf-grid :cols '((:fr 1.08) (:fr 1.12) (:fr 1.12) (:fr 1.12)) :gap 8.0 :width 'fill
+               ;; 1. Top 3 EastMoney Summary Cards (zero redundant 3rd-line clutter)
+               (egaf-grid :cols '((:fr 1.15) (:fr 1.0) (:fr 1.0)) :gap 8.0 :width 'fill
                  ;; Card 1: 涨跌分布 4759:110:711
-                 (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
+                 (egaf-vstack :padding '(8 12) :gap 4.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
-                              :border (list 1.0 (egaf-style-get st :border-subtle))
-                   (egaf-text "涨跌分布" :size 10.0 :color (egaf-style-get st :text-muted))
+                              :border (list 1.0 (egaf-style-get st :border))
+                   (egaf-text "涨跌分布" :size 10.5 :weight 'medium
+                              :color (egaf-style-get st :text))
                    (egaf-hstack :id 'mkt-breadth-ud-ratio :gap 1.5 :align 'baseline
-                     (egaf-text (format "%d" up-n) :size 14.5 :font nfont :weight 'bold :color up-col)
-                     (egaf-text ":" :size 12.5 :font nfont :color (egaf-style-get st :text-muted))
-                     (egaf-text (format "%d" fl-n) :size 14.5 :font nfont :weight 'bold
+                     (egaf-text (format "%d" up-n) :size 15.0 :font nfont :weight 'bold :color up-col)
+                     (egaf-text ":" :size 13.0 :font nfont :color (egaf-style-get st :text-muted))
+                     (egaf-text (format "%d" fl-n) :size 15.0 :font nfont :weight 'bold
                                 :color (egaf-style-get st :text-secondary))
-                     (egaf-text ":" :size 12.5 :font nfont :color (egaf-style-get st :text-muted))
-                     (egaf-text (format "%d" dn-n) :size 14.5 :font nfont :weight 'bold :color dn-col))
-                   (egaf-text (format "沪深京 A 股 %d 家 (含 ST)" tot)
-                              :size 9.5 :font nfont :color (egaf-style-get st :text-muted)))
-                 ;; Card 2: 三市成交总额 & 较前一日同期 放量 608亿 4.83%
-                 (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
+                     (egaf-text ":" :size 13.0 :font nfont :color (egaf-style-get st :text-muted))
+                     (egaf-text (format "%d" dn-n) :size 15.0 :font nfont :weight 'bold :color dn-col)))
+                 ;; Card 2: 主力净流入
+                 (egaf-vstack :padding '(8 12) :gap 4.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
                               :border (list 1.0 (egaf-style-get st :border-subtle))
-                   (egaf-text "三市成交总额" :size 10.0 :color (egaf-style-get st :text-muted))
-                   (egaf-text (if (> turn-yi 0) (format "%d亿" (round turn-yi)) "—")
-                              :size 15.0 :font nfont :weight 'bold
-                              :color (egaf-style-get st :text))
-                   (egaf-text (format "较前一日同期 %s" vol-verb)
-                              :size 9.5 :font nfont :weight 'medium :color d-col :ellipsis t))
-                 ;; Card 3: 预测成交总额 & 近60日平均 15773亿 -16.40%
-                 (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
+                   (egaf-text "主力净流入" :size 10.5 :color (egaf-style-get st :text-muted))
+                   (egaf-text (if (numberp flow-yi)
+                                  (format "%+.2f亿" flow-yi)
+                                "—")
+                              :size 15.0 :font nfont :weight 'bold :color flow-col))
+                 ;; Card 3: 昨日涨停表现
+                 (egaf-vstack :padding '(8 12) :gap 4.0 :radius 5.0
                               :bg (egaf-style-get st :bg-subtle)
                               :border (list 1.0 (egaf-style-get st :border-subtle))
-                   (egaf-text "近 60 日平均成交" :size 10.0 :color (egaf-style-get st :text-muted))
-                   (egaf-hstack :gap 5.0 :align 'baseline
-                     (egaf-text (if (and (numberp avg60-yi) (> avg60-yi 0))
-                                    (format "%d亿" (round avg60-yi))
-                                  (cond ((and (numberp pred-yi) (> pred-yi 0))
-                                         (format "%d亿" (round pred-yi)))
-                                        ((not (string-empty-p prev-txt)) prev-txt)
-                                        (t "—")))
-                                :size 15.0 :font nfont :weight 'bold
-                                :color (egaf-style-get st :text))
-                     (when (numberp avg60-pct)
-                       (egaf-text (format "%+.2f%%" avg60-pct)
-                                  :size 10.5 :font nfont :weight 'bold :color avg60-col)))
-                   (egaf-text (format "预测成交总额 %s"
-                                      (cond ((and closed-p (> turn-yi 0))
-                                             (format "%d亿" (round turn-yi)))
-                                            ((and (numberp pred-yi) (> pred-yi 0))
-                                             (format "%d亿" (round pred-yi)))
-                                            ((not (string-empty-p prev-txt)) prev-txt)
-                                            (t "—")))
-                              :size 9.5 :font nfont :color (egaf-style-get st :text-muted) :ellipsis t))
-                 ;; Card 4: 市场情绪 68 升温 & 涨停 80 / 跌停 28
-                 (egaf-vstack :padding '(8 10) :gap 3.0 :radius 5.0
-                              :bg (egaf-style-get st :bg-subtle)
-                              :border (list 1.0 (egaf-style-get st :border-subtle))
-                   (egaf-hstack :justify 'between :align 'center :width 'fill
-                     (egaf-text "市场情绪" :size 10.0 :color (egaf-style-get st :text-muted))
-                     (when (numberp em-score)
-                       (egaf-text (format "%d %s" (round em-score) (or em-lbl ""))
-                                  :size 11.0 :font nfont :weight 'bold
-                                  :color (cond ((>= em-score 60) up-col)
-                                               ((<= em-score 35) dn-col)
-                                               (t (egaf-style-get st :text-secondary))))))
-                   (egaf-hstack :gap 8.0 :align 'center
-                     (egaf-text (if (numberp lu) (format "涨停 %d" lu) "涨停 —")
-                                :size 12.5 :font nfont :weight 'bold :color up-col)
-                     (egaf-text (format "跌停 %s" (if (numberp ld) (number-to-string ld) "—"))
-                                :size 12.5 :font nfont :weight 'bold :color dn-col))
-                   (egaf-text (format "封板 %s%s"
-                                      (if (not (string-empty-p seal)) seal "—")
-                                      (if (numberp brk) (format " · 炸板 %d" brk) ""))
-                              :size 9.5 :font nfont :color (egaf-style-get st :text-muted))))
-               ;; 9-Bucket Distribution Histogram + EastMoney 3-Segment Rise/Flat/Fall Bar
-               (egaf-vstack :width 'fill :flex 1.0 :padding '(8 10 8 10) :gap 6.0 :radius 5.0
+                   (egaf-text "昨日涨停表现" :size 10.5 :color (egaf-style-get st :text-muted))
+                   (egaf-text (cond ((numberp prev-zt-pct)
+                                     (egaf-market-ui--fmt-pct prev-zt-pct))
+                                    ((not (string-empty-p prev-zt-txt)) prev-zt-txt)
+                                    (t "—"))
+                              :size 15.0 :font nfont :weight 'bold :color pzt-col)))
+               ;; 2. 9-Bucket Distribution Histogram + EastMoney 3-Segment Rise/Flat/Fall Bar
+               (egaf-vstack :width 'fill :flex 1.0 :padding '(8 10 6 10) :gap 4.0 :radius 5.0
                             :bg (egaf-style-get st :bg)
-                            :border (list 1.0 (egaf-style-get st :border))
-                 (egaf-hstack :width 'fill :justify 'between :align 'center
-                   (egaf-text "沪深京三市涨跌幅分布 · 点击任意柱体直达选股查看该区间全部 A 股"
-                              :size 11.0 :weight 'bold
-                              :color (egaf-style-get st :text))
-                   (egaf-text "东方财富沪深京全口径"
-                              :size 9.8 :color (egaf-style-get st :text-muted)))
+                            :border (list 1.0 (egaf-style-get st :border-subtle))
                  (if (consp buckets)
                      (list
                       (egaf-market-breadth-hist-chart
                        :key 'mkt-breadth-hist :buckets buckets :total tot
-                       :up-color up-col :down-color dn-col :height 180.0
+                       :up-color up-col :down-color dn-col :height 186.0
                        :on-pick
                        (lambda (bkt)
                          (when-let* ((bid (plist-get bkt :id)))
@@ -3450,26 +3403,51 @@ Returns `'auto', `'(:fixed . RATIO)' clamped to `[0.5, 3.0]', or nil if invalid.
                        st up-n fl-n dn-n up-col dn-col nil 'mkt-breadth-ratio-bar))
                    (egaf-box :width 'fill :flex 1.0 :align 'center :justify 'center
                      (egaf-text "正在同步全市场涨跌分布数据…" :size 11.0
-                                :color (egaf-style-get st :text-muted))))))
-             ;; Footer quick jump links
-             (egaf-hstack :width 'fill :height 38.0 :padding '(0 14) :justify 'between :align 'center
-                          :bg (egaf-style-get st :bg-subtle)
-                          :border-top (list 1.0 (egaf-style-get st :border))
-               (egaf-text "按 ESC 或点击空白处关闭 · 盘中随行情自动刷新"
-                          :size 10.0 :color (egaf-style-get st :text-muted))
-               (egaf-hstack :gap 8.0 :align 'center
-                 (egaf-ui-button "行业板块热力图 ›" :id 'mkt-breadth-go-boards :variant 'secondary :size 'xs
-                              :on-click (lambda (_e)
-                                          (when-let* ((p (egaf-popup-active)))
-                                            (egaf-popup-close p))
-                                          (egaf-market-ui-switch-tab app 'boards)))
-                 (egaf-ui-button "涨停连板复盘 ›" :id 'mkt-breadth-go-limitup :variant 'secondary :size 'xs
-                              :on-click (lambda (_e)
-                                          (when-let* ((p (egaf-popup-active)))
-                                            (egaf-popup-close p))
-                                          (egaf-set app :review-sub 'limitup)
-                                          (egaf-market-ui-switch-tab app 'review)
-                                          (egaf-market-api-load-review app "limitup"))))))))))))
+                                :color (egaf-style-get st :text-muted)))))
+               ;; 3. Bottom 2-Column EastMoney Turnover Comparison Strip:
+               ;;    Left:  三市成交总额 13186亿  / 较前一日同期 放量608亿 +4.83%
+               ;;    Right: 预测成交总额 13186亿  / 近60日平均   15773亿   -16.40%
+               (egaf-grid :cols '((:fr 1.0) (:fr 1.0)) :gap 12.0 :width 'fill
+                 (egaf-vstack :padding '(7 12) :gap 3.0 :radius 5.0
+                              :bg (egaf-style-get st :bg-subtle)
+                              :border (list 1.0 (egaf-style-get st :border-subtle))
+                   (egaf-hstack :width 'fill :justify 'between :align 'baseline
+                     (egaf-text "三市成交总额" :size 10.5 :color (egaf-style-get st :text-secondary))
+                     (egaf-text (if (> turn-yi 0) (format "%d亿" (round turn-yi)) "—")
+                                :size 13.5 :font nfont :weight 'bold
+                                :color (egaf-style-get st :text)))
+                   (egaf-hstack :width 'fill :justify 'between :align 'baseline
+                     (egaf-text "较前一日同期" :size 10.0 :color (egaf-style-get st :text-muted))
+                     (egaf-hstack :gap 6.0 :align 'baseline
+                       (egaf-text vol-verb :size 10.5 :font nfont :weight 'medium :color d-col)
+                       (when (numberp d-pct)
+                         (egaf-text (format "%+.2f%%" d-pct)
+                                    :size 10.5 :font nfont :weight 'bold :color d-col)))))
+                 (egaf-vstack :padding '(7 12) :gap 3.0 :radius 5.0
+                              :bg (egaf-style-get st :bg-subtle)
+                              :border (list 1.0 (egaf-style-get st :border-subtle))
+                   (egaf-hstack :width 'fill :justify 'between :align 'baseline
+                     (egaf-text "预测成交总额" :size 10.5 :color (egaf-style-get st :text-secondary))
+                     (egaf-text (cond ((and closed-p (> turn-yi 0))
+                                       (format "%d亿" (round turn-yi)))
+                                      ((and (numberp pred-yi) (> pred-yi 0))
+                                       (format "%d亿" (round pred-yi)))
+                                      ((not (string-empty-p prev-txt)) prev-txt)
+                                      ((> turn-yi 0) (format "%d亿" (round turn-yi)))
+                                      (t "—"))
+                                :size 13.5 :font nfont :weight 'bold
+                                :color (egaf-style-get st :text)))
+                   (egaf-hstack :width 'fill :justify 'between :align 'baseline
+                     (egaf-text "近60日平均" :size 10.0 :color (egaf-style-get st :text-muted))
+                     (egaf-hstack :gap 6.0 :align 'baseline
+                       (egaf-text (if (and (numberp avg60-yi) (> avg60-yi 0))
+                                      (format "%d亿" (round avg60-yi))
+                                    "—")
+                                  :size 10.5 :font nfont :weight 'medium
+                                  :color (egaf-style-get st :text-secondary))
+                       (when (numberp avg60-pct)
+                         (egaf-text (format "%+.2f%%" avg60-pct)
+                                    :size 10.5 :font nfont :weight 'bold :color avg60-col))))))))))))))
 
 
 ;;;; Full-Day Intraday `F1 成交明细' & `F2 分价表' Virtualized GPU Modal

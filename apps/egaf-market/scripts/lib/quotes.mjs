@@ -1323,7 +1323,7 @@ async function enrichBatchQuoteMetrics(out, symbols) {
             if (turn !== null) ext.turnover_pct = turn;
             if (pe !== null) ext.pe_dyn = pe;
             if (pb !== null) ext.pb = pb;
-            if (pe !== null && pe > 0 && pb !== null && pb > 0) {
+            if (pe !== null && Math.abs(pe) > 0.05 && pb !== null && pb > 0) {
               ext.roe = roundN((pb / pe) * 100, 1);
             }
             if (amp !== null) ext.amplitude_pct = amp;

@@ -9,7 +9,7 @@ import {
 import {
   getDbStats, getCachedF9, getCachedDataset, pruneBarsCache, listAlertHistory, clearAlertHistory,
   listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, listAiAnalysisHistory, clearAiAnalyses, closeAllDbs,
-  resolveSettledTradeDate, listAvailableIntradayDates, backfillMissingTechnicals,
+  resolveSettledTradeDate, listAvailableIntradayDates, backfillMissingTechnicals, countCnFundamentalsCoverage,
   queryScreenerView, queryConvertibleBondsView,
 } from './lib/storage.mjs';
 import { runBacktestOnBars } from './lib/indicators.mjs';
@@ -37,7 +37,7 @@ import { fetchOptionChainDispatch, fetchOptionContractKline } from './lib/option
 import { readBrokerCredentials } from './lib/broker-adapter.mjs';
 import {
   fetchBreadthSnapshot, fetchSectorsAndBreadth, fetchScreener, fetchAnnouncementDetail,
-  fetchStockDeepBrief, fetchF9Profile,
+  fetchStockDeepBrief, fetchF9Profile, syncAllCnBulkFundamentals,
   fetchReviewDispatch, fetchMarketRadar, fetchMultiStockPk, probeSourceHealth,
 } from './lib/research.mjs';
 import {
@@ -82,6 +82,20 @@ function scheduleBackgroundTechnicalsBackfill(delayMs = 250) {
   if (typeof timer?.unref === 'function') timer.unref();
 }
 scheduleBackgroundTechnicalsBackfill();
+
+function scheduleBackgroundFundamentalsBackfill(delayMs = 1200) {
+  const timer = setTimeout(async () => {
+    try {
+      const sd = getDefaultStateDir();
+      if (!sd || process.env.EGAF_TEST_OFFLINE === '1') return;
+      if (countCnFundamentalsCoverage(sd) < 4800) {
+        await syncAllCnBulkFundamentals(sd, { force: false });
+      }
+    } catch { /* non-fatal */ }
+  }, delayMs);
+  if (typeof timer?.unref === 'function') timer.unref();
+}
+scheduleBackgroundFundamentalsBackfill();
 
 const BENCHMARK_INDICES = ['sh000001', 'sh000300', 'sz399006', 'hkHSTECH', 'yh_^IXIC', 'hf_GC', 'yh_USDCNH=X'];
 let alertIdSeq = 0;
@@ -676,6 +690,10 @@ async function dispatchRpc(msg) {
         days: Number(p.days) || null,
         force: Boolean(p.force),
         extraHooks: {
+          syncBulkF9: async ({ force } = {}) => {
+            const r = await syncAllCnBulkFundamentals(stateDir, { force: Boolean(force) });
+            return { skipped: Boolean(r?.skipped), updated: Number(r?.updated) > 0 };
+          },
           syncF9Symbol: async (sym, { force } = {}) => {
             if (!force) {
               const hit = getCachedF9(stateDir, sym, 14 * 86400 * 1000);
@@ -709,6 +727,7 @@ async function dispatchRpc(msg) {
               fetchScreener(stateDir, { preset: 'hk_hot', force_network: true }),
               fetchScreener(stateDir, { preset: 'us_hot', force_network: true }),
               fetchScreener(stateDir, { preset: 'cbond', force_network: true }),
+              syncAllCnBulkFundamentals(stateDir, { force: Boolean(force) }),
             ]);
             return { updated: jobs.filter((j) => j.status === 'fulfilled').length };
           },

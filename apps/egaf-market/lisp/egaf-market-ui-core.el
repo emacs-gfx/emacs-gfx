@@ -1523,25 +1523,28 @@ ROW-CTX plist supports `:on-select-fn', `:allow-unshifted', `:anchor-id',
              ,(lambda (_e) (egaf-market-api-load-overlay app nil))
              :icon close :danger t)
             separator))))
-     (when board-items
+     (let* ((cur-auto (egaf-untracked (egaf-get app :auto-overlay)))
+            (set-auto
+             (lambda (target-mode)
+               (let ((nxt (unless (eq (egaf-untracked (egaf-get app :auto-overlay))
+                                      target-mode)
+                            target-mode)))
+                 (egaf-set app :auto-overlay nxt)
+                 (egaf-market-api-save-settings app)
+                 (egaf-market-api--maybe-auto-overlay
+                  app (egaf-untracked (egaf-get app :selected-symbol))
+                  (egaf-untracked (egaf-get app :stock-brief)))))))
        (append board-items
-               `((,(format "%s切股时自动叠加所属行业"
-                           (if (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry)
-                               "✓ " "  "))
-                  ,(lambda (_e)
-                     (let ((nxt (unless (eq (egaf-untracked (egaf-get app :auto-overlay)) 'industry)
-                                  'industry)))
-                       (egaf-set app :auto-overlay nxt)
-                       (egaf-market-api-save-settings app)
-                       (if nxt
-                           (egaf-market-api--maybe-auto-overlay
-                            app (egaf-untracked (egaf-get app :selected-symbol))
-                            (egaf-untracked (egaf-get app :stock-brief)))
-                         (let ((auto-o (cl-find-if (lambda (o) (plist-get o :auto-p))
-                                                   (egaf-untracked (egaf-get app :overlays)))))
-                           (when auto-o
-                             (egaf-market-api-remove-overlay
-                              app (plist-get auto-o :symbol))))))))
+               (when board-items '(separator))
+               `((,(format "%s切股自动叠加：所属行业指数"
+                           (if (eq cur-auto 'industry) "✓ " "  "))
+                  ,(lambda (_e) (funcall set-auto 'industry)))
+                 (,(format "%s切股自动叠加：同板块领涨热股"
+                           (if (eq cur-auto 'leader) "✓ " "  "))
+                  ,(lambda (_e) (funcall set-auto 'leader)))
+                 (,(format "%s切股自动叠加：行业指数 + 领涨热股"
+                           (if (eq cur-auto 'both) "✓ " "  "))
+                  ,(lambda (_e) (funcall set-auto 'both)))
                  separator)))
      (mapcar
       (lambda (spec)

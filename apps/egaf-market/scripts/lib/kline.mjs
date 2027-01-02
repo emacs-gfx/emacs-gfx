@@ -2478,11 +2478,16 @@ async function syncMarketDataWarehouse(
           tasks.push({ kind: 'min1_intra', label: '1分钟与5日分时', sym, periods: ['1m'] });
         }
       }
-      if (effDatasets.includes('f9_finance') && typeof extraHooks?.syncF9Symbol === 'function') {
-        const fSyms = (effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms)
-          .filter((s) => !/^(sh000|sz399|bj899|nf_|hf_)/i.test(s) && !/=X|=F|\^/.test(s));
-        for (const sym of fSyms) {
-          tasks.push({ kind: 'f9_finance', label: 'F9财务与除权股本', sym });
+      if (effDatasets.includes('f9_finance')) {
+        if (typeof extraHooks?.syncBulkF9 === 'function') {
+          tasks.push({ kind: 'f9_bulk', label: '全市场财报快照', sym: '沪深京全市场财报' });
+        }
+        if (typeof extraHooks?.syncF9Symbol === 'function') {
+          const fSyms = (effScope === 'all_cn' ? uniqSyms.slice(0, Math.max(watchSyms.length, 300)) : uniqSyms)
+            .filter((s) => !/^(sh000|sz399|bj899|nf_|hf_)/i.test(s) && !/=X|=F|\^/.test(s));
+          for (const sym of fSyms) {
+            tasks.push({ kind: 'f9_finance', label: 'F9财务与除权股本', sym });
+          }
         }
       }
       if (effDatasets.includes('market_review') && typeof extraHooks?.syncMarketReview === 'function') {
@@ -2595,6 +2600,13 @@ async function syncMarketDataWarehouse(
             }
             if (!anyUpd) skippedFresh += 1;
             completedKinds.add(t.kind);
+          } else if (t.kind === 'f9_bulk') {
+            try {
+              const upd = await extraHooks.syncBulkF9({ force: Boolean(force) });
+              if (upd?.skipped) skippedFresh += 1;
+              else if (upd?.updated) seriesUpdated += 1;
+              completedKinds.add('f9_finance');
+            } catch { /* best-effort */ }
           } else if (t.kind === 'f9_finance') {
             try {
               const upd = await extraHooks.syncF9Symbol(sym, { force: Boolean(force) });

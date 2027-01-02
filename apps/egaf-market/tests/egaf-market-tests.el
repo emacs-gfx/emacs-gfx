@@ -6516,6 +6516,40 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
                     (egaf-app-click app 'mkt-set-hdelay-28)
                     (should (< (abs (- egaf-market-hover-delay 0.28)) 0.01))
                     (should (< (abs (- (egaf-market-ui--effective-hover-delay app) 0.28)) 0.01))
+                    ;; 5b. 4-mode `egaf-market-auto-overlay' (`leader' & `both') + `市场概况' EastMoney popover
+                    (should (egaf-layout-rect app 'mkt-set-auto-ovl-leader))
+                    (should (egaf-layout-rect app 'mkt-set-auto-ovl-both))
+                    (egaf-app-click app 'mkt-set-auto-ovl-both)
+                    (should (eq egaf-market-auto-overlay 'both))
+                    (let ((ov-syms (mapcar (lambda (o) (plist-get o :symbol))
+                                           (egaf-get app :overlays))))
+                      (should (member "bk0478" ov-syms))
+                      (should (member "sh600547" ov-syms)))
+                    ;; 1.5s `quotes_tick' MUST preserve rich SQLite columns (`:chg_10d', `:roe', `:industry')
+                    (egaf-set app :watchlist
+                              (list (list :symbol "sz000158" :name "常山北明" :last 16.10
+                                          :chg_10d 7.13 :roe 12.8 :industry "IT服务")))
+                    (egaf-market-api-ingest-quotes-tick
+                     app (list :watchlist (list (list :symbol "sz000158" :name "常山北明" :last 16.25 :change_pct 1.8))))
+                    (let ((w0 (car (egaf-get app :watchlist))))
+                      (should (< (abs (- (plist-get w0 :last) 16.25)) 0.01))
+                      (should (< (abs (- (plist-get w0 :chg_10d) 7.13)) 0.01))
+                      (should (< (abs (- (plist-get w0 :roe) 12.8)) 0.01))
+                      (should (equal (plist-get w0 :industry) "IT服务")))
+                    (let ((bpop (egaf-market-ui-open-breadth-popover app)))
+                      (unwind-protect
+                          (let* ((bpapp (egaf-popup-app bpop))
+                                 (_ (egaf-refresh bpapp))
+                                 (btxts (plist-get (egaf-app-stats bpapp) :texts)))
+                            (should (member "市场概况" btxts))
+                            (should (member "涨跌分布" btxts))
+                            (should (member "主力净流入" btxts))
+                            (should (member "昨日涨停表现" btxts))
+                            (should (member "三市成交总额" btxts))
+                            (should (member "预测成交总额" btxts))
+                            (should-not (member "市场情绪" btxts))
+                            (should (null (egaf-layout-audit bpapp))))
+                        (when (egaf-popup-p bpop) (egaf-popup-close bpop))))
 
                     ;; 6. Review `人气榜' dual dimension (`人气总榜' <-> `飙升榜')
                     (egaf-market-ui-switch-tab app 'review)
@@ -6562,12 +6596,12 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
                   process-environment))
                (script
                 (format
-                 "import { openMarketDb, upsertSecurityQuotes, upsertOhlcvBars, queryScreenerView, resolveSettledTradeDate, closeAllDbs } from %S;
+                 "import { openMarketDb, upsertSecurityQuotes, bulkUpsertCnFundamentals, upsertOhlcvBars, queryScreenerView, resolveSettledTradeDate, closeAllDbs } from %S;
                   import { evaluateAutoBreakoutPush } from %S;
                   const dir = %S;
                   const db = openMarketDb(dir);
                   const td = resolveSettledTradeDate(dir, 'sh000001');
-                  // Seed 3,200 CN A-shares to verify `LIMIT 6000' returns > 3,000 rows (never truncated at 260/600!)
+                  // Seed 3,200 CN A-shares (including loss-making `sh600002` with `pe_ttm: -20, pb: 2.4, roe: null`)
                   const quotes = [];
                   for (let i = 0; i < 3200; i++) {
                     const code = String(600000 + i);
@@ -6576,11 +6610,16 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
                     quotes.push({
                       symbol: sym, code, name: '测试股' + i, market: 'CN', asset_type: 'equity',
                       trade_date: td, last: 15.6, prev_close: 15.0, open: 15.1, high: 15.8, low: 14.9,
-                      change_pct: pct, change: 0.6, speed_pct: 0.42, volume: 2e6, amount: 3.1e7,
-                      turnover_pct: 2.4, amplitude_pct: 3.1, pe_ttm: 18.5, pb: 2.1, roe: 14.2
+                      change_pct: pct, change: 0.6, speed_pct: i === 2 ? null : 0.42, volume: 2e6, amount: 3.1e7,
+                      turnover_pct: 2.4, amplitude_pct: 3.1,
+                      pe_ttm: i === 2 ? -20.0 : 18.5, pb: i === 2 ? 2.4 : 2.1, roe: i === 2 ? null : 14.2
                     });
                   }
                   upsertSecurityQuotes(dir, quotes, td);
+                  bulkUpsertCnFundamentals(dir, [{
+                    symbol: 'sh600003', report_period: '2026Q3', report_date: '2026-09-30',
+                    roe: -8.65, eps_ttm: -0.42, bps: 4.85, revenue_yi: 5.2, profit_yi: -0.64, gross_margin: 28.4
+                  }]);
                   db.prepare(`INSERT OR REPLACE INTO security_technicals
                     (symbol, trade_date, bars_count, chg_5d, chg_10d, chg_20d, chg_60d, chg_mtd, chg_ytd, chg_1y, amp_1y_pct, zt_count_1y,
                      ma5, ma10, ma20, ma60, vol_ma10, high_22d_prev, low_22d_prev, high_64d_prev, low_64d_prev, updated_at)
@@ -6630,6 +6669,10 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
                    (all-rows (plist-get local-all :rows))
                    (r1 (cl-find "sh600001" all-rows :test #'equal
                                 :key (lambda (r) (plist-get r :symbol))))
+                   (r2 (cl-find "sh600002" all-rows :test #'equal
+                                :key (lambda (r) (plist-get r :symbol))))
+                   (r3 (cl-find "sh600003" all-rows :test #'equal
+                                :key (lambda (r) (plist-get r :symbol))))
                    (local-u15 (cdr (egaf-market-api--read-local-screener
                                     '(:preset "all_cn" :pct_bucket "u1_5")))))
               (should (>= (length all-rows) 3200))
@@ -6640,6 +6683,11 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
               (should (< (abs (- (plist-get r1 :amp_1y_pct) 62.8)) 0.01))
               (should (= (plist-get r1 :zt_days_1y) 4))
               (should (< (abs (- (plist-get r1 :open) 15.1)) 0.01))
+              ;; Loss-making `sh600002' (`pe=-20, pb=2.4') derives `roe = -12.0%' & `speed_pct = 0.0'
+              (should (< (abs (- (plist-get r2 :roe) -12.0)) 0.05))
+              (should (numberp (plist-get r2 :speed_pct)))
+              ;; Bulk financial statement `sh600003' (`roe = -8.65%') wins in `v_security_overview'
+              (should (< (abs (- (plist-get r3 :roe) -8.65)) 0.05))
               (should (= (length (plist-get local-u15 :rows)) 300))))))
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t))))
