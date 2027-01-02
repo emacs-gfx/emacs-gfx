@@ -3,9 +3,9 @@
 ;; Copyright (C) 2026 Kinney Zhang
 ;; Author: Kinney Zhang <vhkdzszh@gmail.com>
 ;; Maintainer: Kinney Zhang <vhkdzszh@gmail.com>
-;; Version: 0.1.7
+;; Version: 0.1.8
 ;; URL: https://github.com/emacs-gfx/egaf-telegram
-;; Package-Requires: ((emacs "29.1") (egfx "0.2.39") (egaf "0.1.37"))
+;; Package-Requires: ((emacs "29.1") (egfx "0.2.41") (egaf "0.1.41"))
 ;; Keywords: comm, chat, telegram, applications, gui, egaf
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
