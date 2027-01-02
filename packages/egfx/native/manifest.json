@@ -12,16 +12,16 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-arm64.dylib"
           ],
-          "sha256": "b4fcabe3d89e9b291f61fafac795d440ac4d1317b80ff1058f4dbcad4be39da4",
-          "size": 334112
+          "sha256": "5475cf0e9b299bbe36374bb1229ca393cc746fe8e12cfc22630f6ed12e4456cf",
+          "size": 334224
         },
         "darwin-x86_64": {
           "file": "egfx-core-v3-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx/releases/download/native-v3/egfx-core-v3-darwin-x86_64.dylib"
           ],
-          "sha256": "8c78930e3f0655b2eba15d2b8d6ba684583af6dc90ae40091b21f2268e7bafd2",
-          "size": 337432
+          "sha256": "840b3dcdaea889e4fd7565776b7d56cd66f919cd4020008f782d17e423bf4b09",
+          "size": 341600
         },
         "linux-arm64": {
           "file": "egfx-core-v3-linux-arm64.so",
