@@ -44,7 +44,7 @@
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-windows-x86_64.exe"
           ],
-          "sha256": "8280c8c7bb4bb191e6e3f336ba87b3b715593db3c5fabb672003bbb4f7a8265a",
+          "sha256": "71f0a442e3715d9071f675df905442cb3c12831c0eadcc7701959ae98b213cef",
           "size": 10130432
         }
       }

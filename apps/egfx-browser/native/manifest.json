@@ -12,16 +12,16 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-arm64.dylib"
           ],
-          "sha256": "7fea3bd539b0ba086b8bae6cf5c56db06e410f38e10585eb632148d578aa3319",
-          "size": 392104
+          "sha256": "a6e3178fb86fe440471669d01583feeccfccd16c86d261b50d251b97c2dc15eb",
+          "size": 409736
         },
         "darwin-x86_64": {
           "file": "egfx-browser-webview-v2-darwin-x86_64.dylib",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-x86_64.dylib"
           ],
-          "sha256": "c971a51e6629439e59852eb89585c0317788ea9d3b510f63ae20de52404811ef",
-          "size": 375808
+          "sha256": "9be6cd9231a96611f7c1b67eee647f0dfdc55a099f794192842c780aec93c6f1",
+          "size": 381000
         },
         "linux-arm64": {
           "file": "egfx-browser-webview-v2-linux-arm64.so",
@@ -91,7 +91,7 @@
           "urls": [
             "https://github.com/emacs-gfx/emacs-gfx/releases/download/native-v1/egfx-meshd-v1-windows-x86_64.exe"
           ],
-          "sha256": "8280c8c7bb4bb191e6e3f336ba87b3b715593db3c5fabb672003bbb4f7a8265a",
+          "sha256": "71f0a442e3715d9071f675df905442cb3c12831c0eadcc7701959ae98b213cef",
           "size": 10130432
         }
       }
@@ -106,16 +106,16 @@
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-darwin-arm64"
           ],
-          "sha256": "2807e6909eff22379e55be723ffbc1d792eb1e4940040ed04b6656097809cf3c",
-          "size": 452176
+          "sha256": "5dbd6df3e4789fdee1b7155d69a455266e4eb751dd63cdfcba44c784bd2894a9",
+          "size": 453264
         },
         "darwin-x86_64": {
           "file": "egfx-browser-host-v2-darwin-x86_64",
           "urls": [
             "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-host-v2-darwin-x86_64"
           ],
-          "sha256": "4859cf5da9be51a04d98d3cb2c170af844d913e22f3bbd4ee4540c03cfec7a44",
-          "size": 413688
+          "sha256": "aa41e6788ad8587d96e88f5b9de831addf6dfe88e0870ccb542c4c51865c3646",
+          "size": 418888
         },
         "linux-arm64": {
           "file": "egfx-browser-host-v2-linux-arm64",
