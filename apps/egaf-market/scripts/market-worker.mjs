@@ -9,7 +9,8 @@ import {
 import {
   getDbStats, getCachedF9, getCachedDataset, pruneBarsCache, listAlertHistory, clearAlertHistory,
   listRealTxns, listDailyNav, getAiAnalysis, listAiAnalyses, listAiAnalysisHistory, clearAiAnalyses, closeAllDbs,
-  resolveSettledTradeDate, listAvailableIntradayDates, backfillMissingTechnicals, queryScreenerView,
+  resolveSettledTradeDate, listAvailableIntradayDates, backfillMissingTechnicals,
+  queryScreenerView, queryConvertibleBondsView,
 } from './lib/storage.mjs';
 import { runBacktestOnBars } from './lib/indicators.mjs';
 import { liveStream, emitEvent, registerBreadthFetcher } from './lib/live-state.mjs';
@@ -69,15 +70,15 @@ registerBreadthFetcher(fetchBreadthSnapshot);
 
 // Incrementally finish backfilling 250-day `security_technicals` on migrated databases
 // in small idle slices so `v_security_overview` has 100% factor coverage without blocking RPCs.
-function scheduleBackgroundTechnicalsBackfill() {
+function scheduleBackgroundTechnicalsBackfill(delayMs = 250) {
   const timer = setTimeout(() => {
     try {
       const sd = getDefaultStateDir();
       if (!sd) return;
-      const res = backfillMissingTechnicals(sd, 450);
-      if (res.remaining > 0) scheduleBackgroundTechnicalsBackfill();
+      const res = backfillMissingTechnicals(sd, 950);
+      if (res.remaining > 0) scheduleBackgroundTechnicalsBackfill(60);
     } catch { /* non-fatal */ }
-  }, 600);
+  }, delayMs);
   if (typeof timer?.unref === 'function') timer.unref();
 }
 scheduleBackgroundTechnicalsBackfill();
@@ -240,6 +241,20 @@ async function dispatchRpc(msg) {
             String(curView?.trade_date || '') >= settledTd;
           if (!freshEnough) {
             fetchScreener(stateDir, { preset: 'all_cn' }).catch(() => { /* best-effort */ });
+          }
+          // Pre-seed ETF, HK, US, and Convertible Bond relational views once if empty
+          // so every single Screener preset button renders in `< 5 ms' on Frame 0!
+          if ((queryScreenerView(stateDir, { preset: 'etf_core', limit: 5 })?.universe_count || 0) < 15) {
+            fetchScreener(stateDir, { preset: 'etf_core', force_network: true }).catch(() => null);
+          }
+          if ((queryScreenerView(stateDir, { preset: 'hk_hot', limit: 5 })?.universe_count || 0) < 15) {
+            fetchScreener(stateDir, { preset: 'hk_hot', force_network: true }).catch(() => null);
+          }
+          if ((queryScreenerView(stateDir, { preset: 'us_hot', limit: 5 })?.universe_count || 0) < 15) {
+            fetchScreener(stateDir, { preset: 'us_hot', force_network: true }).catch(() => null);
+          }
+          if ((queryConvertibleBondsView(stateDir, 5)?.length || 0) < 5) {
+            fetchScreener(stateDir, { preset: 'cbond', force_network: true }).catch(() => null);
           }
         } catch { /* ignore */ }
       }, 450);
@@ -688,6 +703,10 @@ async function dispatchRpc(msg) {
               fetchReviewDispatch('lhb', stateDir),
               fetchMarketRadar('', { stateDir, scope: 'all', category: 'all' }),
               fetchScreener(stateDir, { preset: 'all_cn', force_network: true }),
+              fetchScreener(stateDir, { preset: 'etf_core', force_network: true }),
+              fetchScreener(stateDir, { preset: 'hk_hot', force_network: true }),
+              fetchScreener(stateDir, { preset: 'us_hot', force_network: true }),
+              fetchScreener(stateDir, { preset: 'cbond', force_network: true }),
             ]);
             return { updated: jobs.filter((j) => j.status === 'fulfilled').length };
           },

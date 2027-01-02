@@ -6324,175 +6324,577 @@ Matches code, symbol, Pinyin initials, Chinese name, and industry."
                 (cons fresh-p (list :kind eff-k :sectors sectors :breadth breadth)))))
         (error nil)))))
 
+(defun egaf-market-api--eval-local-pattern-row (preset r)
+  "Evaluate `pat_*' technical pattern metrics on SQL `v_security_overview' row R."
+  (let* ((close (float (or (nth 6 r) 0.0)))
+         (prev-c (let ((p (nth 34 r))) (if (and (numberp p) (> p 0)) (float p) close)))
+         (chg-pct (float (or (nth 8 r) 0.0)))
+         (vol (max 0.0 (float (or (nth 9 r) 0.0))))
+         (vma10 (let ((vm (nth 35 r))) (if (and (numberp vm) (> vm 0)) (float vm) (max 1.0 vol))))
+         (vol-mult (if (> vma10 0) (/ vol vma10) 1.0))
+         (ma5 (nth 36 r))
+         (ma10 (nth 37 r))
+         (ma20 (nth 38 r))
+         (ma60 (nth 39 r))
+         (ma5-prev (nth 40 r))
+         (macd-h (nth 42 r))
+         (hi22 (nth 43 r))
+         (lo22 (nth 44 r))
+         (hi35 (nth 45 r))
+         (lo35 (nth 46 r))
+         (hi64 (nth 47 r))
+         (lo64 (nth 48 r))
+         (pre-pos60 (if (and (numberp hi64) (numberp lo64) (> hi64 lo64) (> lo64 0))
+                        (max 0.0 (min 100.0 (* (/ (- prev-c lo64) (- hi64 lo64)) 100.0)))
+                      40.0))
+         (cur-pos60 (if (and (numberp hi64) (numberp lo64) (> hi64 lo64) (> lo64 0))
+                        (max 0.0 (min 100.0 (* (/ (- close lo64) (- hi64 lo64)) 100.0)))
+                      40.0))
+         (pdec (if (< close 3.0) 3 2))
+         (rnd (lambda (v d)
+                (when (numberp v)
+                  (let ((m (expt 10.0 d)))
+                    (/ (fround (* (float v) m)) m))))))
+    (pcase preset
+      ("pat_platform_breakout"
+       (when (and (numberp hi35) (numberp lo35) (> hi35 lo35) (> lo35 0))
+         (let* ((amp (* (/ (- hi35 lo35) (float lo35)) 100.0))
+                (m20 (float (or ma20 lo35)))
+                (m60 (float (or ma60 m20)))
+                (broke (and (<= amp 28.0) (>= close (* hi35 0.997))
+                            (>= chg-pct 1.4) (>= vol-mult 1.22) (>= m20 (* m60 0.97))))
+                (near (and (not broke) (<= amp 30.0) (>= close (* hi35 0.972))
+                           (>= chg-pct 0.2) (>= m20 (* m60 0.96)))))
+           (when (or broke near)
+             (let ((sc (round (max 52.0 (min 98.0
+                                             (- (+ 58.0
+                                                   (min 16.0 (* (- vol-mult 1.0) 10.0))
+                                                   (min 14.0 (max 0.0 (* (- 28.0 amp) 0.6)))
+                                                   (if (> close m60) 6.0 0.0))
+                                                (if near 11.0 0.0)))))))
+               (list :pattern_id preset
+                     :pattern_matched broke
+                     :pattern_label (if broke "长期平台突破" "平台上沿蓄势")
+                     :score sc
+                     :breakout_level (funcall rnd hi35 pdec)
+                     :stop_level (funcall rnd (max lo35 (* m20 0.98)) pdec)
+                     :vol_mult (funcall rnd vol-mult 2)
+                     :pos_60d_pct (funcall rnd cur-pos60 1)
+                     :box_amp_pct (funcall rnd amp 1)
+                     :summary (format "35日平台振幅%.1f%% · %s%s"
+                                      amp (if broke "突破颈线" "紧贴上沿")
+                                      (format (if (= pdec 3) "%.3f" "%.2f") hi35))))))))
+      ("pat_ma_convergence"
+       (when (and (numberp ma5) (numberp ma10) (numberp ma20) (> ma20 0))
+         (let* ((hi-ma (max ma5 ma10 ma20))
+                (lo-ma (min ma5 ma10 ma20))
+                (spread (* (/ (- hi-ma lo-ma) (float ma20)) 100.0))
+                (p-ma5 (float (or ma5-prev ma5)))
+                (m60 (float (or ma60 ma20)))
+                (matched (and (<= spread 2.9) (>= close hi-ma) (>= ma5 p-ma5) (>= close (* m60 0.96))))
+                (near (and (not matched) (<= spread 4.0) (>= close (* ma20 0.99)))))
+           (when (or matched near)
+             (let ((sc (round (max 52.0 (min 97.0
+                                             (- (+ 62.0
+                                                   (max 0.0 (* (- 3.2 spread) 8.0))
+                                                   (min 10.0 (max 0.0 (* (- vol-mult 1.0) 7.0))))
+                                                (if near 10.0 0.0)))))))
+               (list :pattern_id preset
+                     :pattern_matched matched
+                     :pattern_label (if matched "均线多头粘合" "均线收敛待发")
+                     :score sc
+                     :breakout_level (funcall rnd hi-ma pdec)
+                     :stop_level (funcall rnd (* lo-ma 0.975) pdec)
+                     :vol_mult (funcall rnd vol-mult 2)
+                     :pos_60d_pct (funcall rnd cur-pos60 1)
+                     :box_amp_pct (funcall rnd spread 2)
+                     :summary (format "MA5/10/20乖离仅%.2f%% · 站上多头簇%.2f" spread hi-ma)))))))
+      ("pat_pullback_support"
+       (when (and (numberp ma20) (> ma20 0))
+         (let* ((dist (* (/ (- close ma20) (float ma20)) 100.0))
+                (m5 (float (or ma5 (* close 1.02))))
+                (matched (and (>= dist -1.5) (<= dist 2.8) (<= vol-mult 0.92)))
+                (near (and (not matched) (>= dist -2.5) (<= dist 3.8) (<= vol-mult 1.08))))
+           (when (or matched near)
+             (let ((sc (round (max 52.0 (min 96.0
+                                             (- (+ 64.0
+                                                   (max 0.0 (* (- 1.0 vol-mult) 22.0))
+                                                   (max 0.0 (* (- 2.8 (abs dist)) 4.5)))
+                                                (if near 10.0 0.0)))))))
+               (list :pattern_id preset
+                     :pattern_matched matched
+                     :pattern_label (if matched "上升缩量回踩" "趋势回踩支撑")
+                     :score sc
+                     :breakout_level (funcall rnd m5 pdec)
+                     :stop_level (funcall rnd (* ma20 0.975) pdec)
+                     :vol_mult (funcall rnd vol-mult 2)
+                     :pos_60d_pct (funcall rnd cur-pos60 1)
+                     :box_amp_pct (funcall rnd (abs dist) 2)
+                     :summary (format "MA20多头上行 · 回踩偏离%+.1f%% · 缩量%.2fx" dist vol-mult)))))))
+      (_
+       (when (and (numberp hi22) (numberp lo22) (> hi22 lo22) (> lo22 0))
+         (let* ((amp (* (/ (- hi22 lo22) (float lo22)) 100.0))
+                (m20 (float (or ma20 lo22)))
+                (broke (and (>= close (* hi22 0.996)) (>= chg-pct 1.5) (>= vol-mult 1.28) (>= close m20)))
+                (near (and (not broke) (>= close (* hi22 0.965)) (>= chg-pct 0.4) (>= vol-mult 1.08) (>= close (* m20 0.985))))
+                (low-ok (or (<= pre-pos60 52.0) (and (<= amp 20.0) (<= pre-pos60 62.0)))))
+           (when (and low-ok (or broke near))
+             (let* ((sc (round (max 50.0 (min 99.0
+                                              (- (+ 56.0
+                                                    (min 18.0 (max 0.0 (* (- vol-mult 1.0) 11.0)))
+                                                    (min 14.0 (max 0.0 (* (- 55.0 pre-pos60) 0.34)))
+                                                    (min 8.0 (max 0.0 (* (- 24.0 amp) 0.45)))
+                                                    (if (and (numberp macd-h) (> macd-h 0)) 5.0 0.0))
+                                                 (if near 12.0 0.0))))))
+                    (stop-lv (max lo22 (min (* close 0.945) m20)))
+                    (dist (* (/ (- close hi22) (float hi22)) 100.0)))
+               (list :pattern_id preset
+                     :pattern_matched broke
+                     :pattern_label (if broke "底部放量突破" "底部蓄势临破")
+                     :score sc
+                     :breakout_level (funcall rnd hi22 pdec)
+                     :stop_level (funcall rnd stop-lv pdec)
+                     :vol_mult (funcall rnd vol-mult 2)
+                     :pos_60d_pct (funcall rnd cur-pos60 1)
+                     :box_amp_pct (funcall rnd amp 1)
+                     :summary (if broke
+                                  (format "放量%.1fx破22日箱顶%s · 60日低位%d%%"
+                                          vol-mult
+                                          (format (if (= pdec 3) "%.3f" "%.2f") hi22)
+                                          (round pre-pos60))
+                                (format "距箱顶%s差%.1f%% · 量比%.1fx蓄势"
+                                        (format (if (= pdec 3) "%.3f" "%.2f") hi22)
+                                        (abs dist) vol-mult)))))))))))
+
 (defun egaf-market-api--read-local-screener (preset &optional bcode bname pct-bkt mcap pe chg turn)
-  "Query relational `v_security_overview' directly via C `egaf-db' for Screener.
-Returns `(SETTLED-P . SCREENER-PLIST)' in `< 3 ms' when CN stocks are populated."
-  (when (and (not (member preset '("hk_hot" "us_hot" "cbond")))
-             (not (string-prefix-p "pat_" (or preset ""))))
-    (when-let* ((db (egaf-market-api--open-local-db)))
-      (when (>= (egaf-market-api--db-schema-version db) 13)
+  "Query local `v_security_overview' / `v_convertible_bond_overview' in `< 5 ms'."
+  (when (consp preset)
+    (let ((pl preset))
+      (setq preset (or (plist-get pl :preset) "cn_inflow")
+            bcode (plist-get pl :board_code)
+            bname (plist-get pl :board_name)
+            pct-bkt (plist-get pl :pct_bucket)
+            mcap (plist-get pl :mcap)
+            pe (plist-get pl :pe)
+            chg (plist-get pl :chg)
+            turn (plist-get pl :turn))))
+  (when-let* ((db (egaf-market-api--open-local-db)))
+    (let ((sv (egaf-market-api--db-schema-version db)))
+      (when (>= sv 13)
         (condition-case nil
-            (let ((cn-cnt (or (caar (egaf-db-query
-                                     db
-                                     "SELECT COUNT(*) FROM v_security_overview
-                                      WHERE market = 'CN' AND asset_type = 'equity' AND last > 0"
-                                     nil))
-                              0)))
-              (when (>= cn-cnt 3000)
-                (let ((wheres '("v.market = 'CN'" "v.asset_type = 'equity'" "v.last > 0"))
-                      (params nil)
-                      (join-sql "")
-                      (order-sql "v.change_pct DESC"))
-                  (cond
-                   ((and (stringp bcode) (not (string-empty-p bcode)))
-                    (setq join-sql "JOIN board_members bm ON bm.symbol = v.symbol")
-                    (push "bm.board_code = ?" wheres)
-                    (push bcode params))
-                   ((and (stringp bname) (not (string-empty-p bname)))
-                    (push "(v.industry_name = ? OR EXISTS (SELECT 1 FROM board_members bm JOIN boards b ON b.board_code = bm.board_code WHERE bm.symbol = v.symbol AND b.name = ?))"
-                          wheres)
-                    (push bname params)
-                    (push bname params)))
-                  (pcase (or mcap "all")
-                    ("mega"  (push "v.mcap_yi >= 1000" wheres))
-                    ("large" (push "v.mcap_yi >= 300 AND v.mcap_yi < 1000" wheres))
-                    ("mid"   (push "v.mcap_yi >= 100 AND v.mcap_yi < 300" wheres))
-                    ("small" (push "v.mcap_yi > 0 AND v.mcap_yi < 100" wheres)))
-                  (pcase (or pe "all")
-                    ("low15"   (push "v.pe_ttm > 0 AND v.pe_ttm <= 15" wheres))
-                    ("mid30"   (push "v.pe_ttm > 15 AND v.pe_ttm <= 30" wheres))
-                    ("growth"  (push "v.pe_ttm > 30 AND v.pe_ttm <= 80" wheres))
-                    ("high"    (push "v.pe_ttm > 80" wheres))
-                    ("loss"    (push "v.pe_ttm < 0" wheres)))
-                  (pcase (or chg "all")
-                    ("limit_up" (push "v.change_pct >= 9.6" wheres))
-                    ("up5"      (push "v.change_pct >= 5" wheres))
-                    ("up"       (push "v.change_pct > 0" wheres))
-                    ("down"     (push "v.change_pct < 0" wheres))
-                    ("dn5"      (push "v.change_pct <= -5" wheres)))
-                  (pcase (or turn "all")
-                    ("hot10" (push "v.turnover_pct >= 10" wheres))
-                    ("act5"  (push "v.turnover_pct >= 5" wheres))
-                    ("mid2"  (push "v.turnover_pct >= 2 AND v.turnover_pct < 5" wheres))
-                    ("calm"  (push "v.turnover_pct > 0 AND v.turnover_pct < 2" wheres)))
-                  (when (and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
-                    (pcase pct-bkt
-                      ("zt"    (push "v.change_pct >= 9.8" wheres))
-                      ("dt"    (push "v.change_pct <= -9.8" wheres))
-                      ("gt7"   (push "v.change_pct >= 7 AND v.change_pct < 9.8" wheres))
-                      ("5to7"  (push "v.change_pct >= 5 AND v.change_pct < 7" wheres))
-                      ("2to5"  (push "v.change_pct >= 2 AND v.change_pct < 5" wheres))
-                      ("0to2"  (push "v.change_pct > 0 AND v.change_pct < 2" wheres))
-                      ("flat"  (push "ABS(v.change_pct) < 0.001" wheres))
-                      ("n0to2" (push "v.change_pct < 0 AND v.change_pct > -2" wheres))
-                      ("n2to5" (push "v.change_pct <= -2 AND v.change_pct > -5" wheres))
-                      ("n5to7" (push "v.change_pct <= -5 AND v.change_pct > -7" wheres))
-                      ("lt7"   (push "v.change_pct <= -7 AND v.change_pct > -9.8" wheres))))
-                  (pcase preset
-                    ("cn_inflow"     (setq order-sql "COALESCE(v.main_inflow, -1e18) DESC"))
-                    ("cn_outflow"    (setq order-sql "COALESCE(v.main_inflow, 1e18) ASC"))
-                    ("cn_gainers"    (setq order-sql "v.change_pct DESC"))
-                    ("cn_losers"     (setq order-sql "v.change_pct ASC"))
-                    ("cn_active"     (setq order-sql "COALESCE(v.amount, 0) DESC"))
-                    ("cn_turnover"   (setq order-sql "COALESCE(v.turnover_pct, 0) DESC"))
-                    ("cn_value"
-                     (push "v.pe_ttm > 0 AND v.pe_ttm <= 25 AND COALESCE(v.roe, 10) >= 8" wheres)
-                     (setq order-sql "v.pe_ttm ASC"))
-                    ("cn_dividend"
-                     (push "COALESCE(v.div_yield, 0) > 1.5" wheres)
-                     (setq order-sql "v.div_yield DESC"))
-                    ("cn_roe"
-                     (push "COALESCE(v.roe, 0) >= 12" wheres)
-                     (setq order-sql "v.roe DESC"))
-                    ("cn_5d_strong"  (setq order-sql "COALESCE(v.chg_5d, -999) DESC"))
-                    ("cn_20d_strong" (setq order-sql "COALESCE(v.chg_20d, -999) DESC"))
-                    ("cn_ytd_strong" (setq order-sql "COALESCE(v.chg_ytd, -999) DESC"))
-                    ("cn_52w_high"
-                     (push "v.high_52w > 0" wheres)
-                     (setq order-sql "COALESCE(v.dd_52w_pct, -999) DESC"))
-                    ("cn_limit_gene"
-                     (push "COALESCE(v.zt_count_1y, 0) > 0" wheres)
-                     (setq order-sql "v.cur_streak DESC, v.zt_count_1y DESC"))
-                    (_ (setq order-sql "v.change_pct DESC")))
-                  (setq params (nreverse params))
-                  (let* ((where-sql (mapconcat #'identity (nreverse wheres) " AND "))
-                         (tot (or (caar (egaf-db-query
-                                         db
-                                         (format "SELECT COUNT(*) FROM v_security_overview v %s WHERE %s"
-                                                 join-sql where-sql)
-                                         params))
-                                  0))
-                         (rows (egaf-db-query
-                                db
-                                (format
-                                 "SELECT v.symbol, v.code, v.name, v.market, v.decimals,
-                                         v.trade_date, v.last, v.change_amt, v.change_pct,
-                                         v.volume, v.amount, v.turnover_pct, v.amplitude_pct,
-                                         v.vol_ratio, v.pe_ttm, v.pb, v.roe, v.div_yield,
-                                         v.total_cap, v.float_cap, v.mcap_yi, v.industry_name,
-                                         v.main_inflow, v.main_net_pct, v.chg_5d, v.chg_20d,
-                                         v.chg_60d, v.chg_ytd, v.high_52w, v.low_52w, v.dd_52w_pct,
-                                         v.zt_count_1y, v.max_streak_1y, v.cur_streak
-                                  FROM v_security_overview v %s
-                                  WHERE %s
-                                  ORDER BY %s
-                                  LIMIT 260"
-                                 join-sql where-sql order-sql)
-                                params))
-                         (exp-td (egaf-market-api--latest-cn-trade-date))
-                         (top-td (or (nth 5 (car rows)) ""))
-                         (settled-p (and (consp rows)
-                                         (not (string-empty-p top-td))
-                                         (not (string< top-td exp-td))
-                                         (egaf-market-api--cn-post-close-p top-td 0)))
-                         (mapped
-                          (mapcar
-                           (lambda (r)
-                             (list :symbol (nth 0 r)
-                                   :code (or (nth 1 r) (nth 0 r))
-                                   :name (or (nth 2 r) (nth 0 r))
-                                   :market (or (nth 3 r) "CN")
-                                   :decimals (nth 4 r)
-                                   :trade_date (or (nth 5 r) "")
-                                   :last (nth 6 r)
-                                   :change (nth 7 r)
-                                   :change_pct (nth 8 r)
-                                   :volume (nth 9 r)
-                                   :amount (nth 10 r)
-                                   :turnover_pct (nth 11 r)
-                                   :amplitude_pct (nth 12 r)
-                                   :vol_ratio (nth 13 r)
-                                   :pe (nth 14 r)
-                                   :pe_ttm (nth 14 r)
-                                   :pb (nth 15 r)
-                                   :roe_pct (nth 16 r)
-                                   :dividend_pct (nth 17 r)
-                                   :total_cap (nth 18 r)
-                                   :float_cap (nth 19 r)
-                                   :mcap_yi (nth 20 r)
-                                   :industry (or (nth 21 r) "")
-                                   :main_inflow (nth 22 r)
-                                   :main_net_pct (nth 23 r)
-                                   :chg_5d (nth 24 r)
-                                   :chg_20d (nth 25 r)
-                                   :chg_60d (nth 26 r)
-                                   :ytd_pct (nth 27 r)
-                                   :chg_ytd (nth 27 r)
-                                   :high_52w (nth 28 r)
-                                   :low_52w (nth 29 r)
-                                   :dd_52w_pct (nth 30 r)
-                                   :zt_count_1y (nth 31 r)
-                                   :max_streak_1y (nth 32 r)
-                                   :cur_streak (nth 33 r)))
-                           rows)))
-                    (when (consp mapped)
+            (cond
+             ;; 1. Convertible Bond Double-Low (`v_convertible_bond_overview' in Schema v15+)
+             ((and (equal preset "cbond")
+                   (string-empty-p (or bcode ""))
+                   (string-empty-p (or bname "")))
+              (when (>= sv 15)
+                (let ((cb-rows
+                       (egaf-db-query
+                        db
+                        "SELECT symbol, code, name, decimals, trade_date, last,
+                                change_amt, change_pct, amount_yi, underlying_symbol,
+                                underlying_name, underlying_change_pct, transfer_price,
+                                rating, conv_value, premium_pct, double_low
+                         FROM v_convertible_bond_overview
+                         WHERE last > 0
+                         ORDER BY
+                           CASE WHEN conv_value IS NOT NULL AND last >= 75 THEN 0 ELSE 1 END ASC,
+                           COALESCE(double_low, 999) ASC
+                         LIMIT 80"
+                        nil)))
+                  (when (>= (length cb-rows) 10)
+                    (let* ((exp-td (egaf-market-api--latest-cn-trade-date))
+                           (max-td (cl-loop for r in cb-rows
+                                            for td = (or (nth 4 r) "")
+                                            when (not (string-empty-p td))
+                                            collect td into tds
+                                            finally return (car (sort tds #'string>))))
+                           (settled-p (and (not (string-empty-p (or max-td "")))
+                                           (not (string< max-td exp-td))
+                                           (egaf-market-api--cn-post-close-p max-td 0)))
+                           (mapped
+                            (mapcar
+                             (lambda (r)
+                               (let* ((uname (or (nth 10 r) ""))
+                                      (upct (nth 11 r))
+                                      (ind (if (and (stringp uname) (not (string-empty-p uname)))
+                                               (if (numberp upct)
+                                                   (format "%s (%+.1f%%)" uname upct)
+                                                 uname)
+                                             "可转债")))
+                                 (list :symbol (nth 0 r)
+                                       :code (or (nth 1 r) (nth 0 r))
+                                       :name (or (nth 2 r) (nth 0 r))
+                                       :market "CBOND"
+                                       :decimals (or (nth 3 r) 3)
+                                       :trade_date (or (nth 4 r) "")
+                                       :last (nth 5 r)
+                                       :change (or (nth 6 r) 0)
+                                       :change_pct (or (nth 7 r) 0)
+                                       :amount_yi (nth 8 r)
+                                       :industry ind
+                                       :stock_symbol (or (nth 9 r) "")
+                                       :stock_name (if (string-empty-p uname) "—" uname)
+                                       :stock_chg_pct upct
+                                       :transfer_price (nth 12 r)
+                                       :rating (let ((rt (or (nth 13 r) "")))
+                                                 (if (string-empty-p rt) "—" rt))
+                                       :conv_value (nth 14 r)
+                                       :premium_pct (nth 15 r)
+                                       :double_low (nth 16 r)
+                                       :mcap_yi (nth 14 r)
+                                       :pe_ttm (nth 15 r)
+                                       :pb (nth 16 r)
+                                       :roe upct)))
+                             cb-rows)))
                       (cons settled-p
-                            (list :preset preset
-                                  :board_code bcode
-                                  :board_name bname
-                                  :total tot
+                            (list :preset "cbond"
+                                  :board_code nil
+                                  :board_name nil
+                                  :total (length mapped)
                                   :from_local_view t
                                   :rows mapped)))))))
+
+             ;; 2. Technical Pattern Presets (`pat_*' on `v_security_overview' in Schema v15+)
+             ((and (string-prefix-p "pat_" (or preset ""))
+                   (string-empty-p (or bcode ""))
+                   (string-empty-p (or bname "")))
+              (when (>= sv 15)
+                (let ((ready-n
+                       (or (caar (egaf-db-query
+                                  db
+                                  "SELECT COUNT(*) FROM security_technicals
+                                   WHERE bars_count >= 40 AND high_22d_prev IS NOT NULL"
+                                  nil))
+                           0)))
+                  (when (>= ready-n 100)
+                    (let ((wheres
+                           (list "v.market = 'CN'" "v.asset_type = 'equity'"
+                                 "NOT (v.symbol GLOB 'sh000*' OR v.symbol GLOB 'sz399*' OR v.symbol GLOB 'bj899*')"
+                                 "v.last > 0"
+                                 (pcase preset
+                                   ("pat_platform_breakout"
+                                    "v.bars_count >= 40 AND v.high_35d_prev > v.low_35d_prev AND v.low_35d_prev > 0 AND ((v.high_35d_prev - v.low_35d_prev) / v.low_35d_prev) <= 0.30 AND v.last >= v.high_35d_prev * 0.972 AND v.change_pct >= 0.2 AND COALESCE(v.ma20, v.low_35d_prev) >= COALESCE(v.ma60, v.ma20, v.low_35d_prev) * 0.96")
+                                   ("pat_ma_convergence"
+                                    "v.bars_count >= 40 AND v.ma5 > 0 AND v.ma10 > 0 AND v.ma20 > 0 AND ((MAX(v.ma5, v.ma10, v.ma20) - MIN(v.ma5, v.ma10, v.ma20)) / v.ma20) <= 0.040 AND v.last >= v.ma20 * 0.99")
+                                   ("pat_pullback_support"
+                                    "v.bars_count >= 50 AND v.ma20 > 0 AND v.ma60 > 0 AND v.ma20_prev8 > 0 AND v.ma20 > v.ma60 AND v.ma20 > v.ma20_prev8 AND ((v.last - v.ma20) / v.ma20) >= -0.025 AND ((v.last - v.ma20) / v.ma20) <= 0.038 AND v.vol_ma10 > 0 AND (COALESCE(v.volume, 0) / v.vol_ma10) <= 1.08")
+                                   (_
+                                    "v.bars_count >= 40 AND v.high_22d_prev > v.low_22d_prev AND v.low_22d_prev > 0 AND v.high_64d_prev > v.low_64d_prev AND v.low_64d_prev > 0 AND v.last >= v.high_22d_prev * 0.965 AND v.change_pct >= 0.4 AND v.vol_ma10 > 0 AND (COALESCE(v.volume, 0) / v.vol_ma10) >= 1.08 AND v.last >= COALESCE(v.ma20, v.low_22d_prev) * 0.985 AND ((COALESCE(v.prev_close, v.last) - v.low_64d_prev) / (v.high_64d_prev - v.low_64d_prev)) <= 0.62")))))
+                      (pcase (or mcap "all")
+                        ("mega"  (push "v.mcap_yi >= 1000" wheres))
+                        ("large" (push "v.mcap_yi > 500" wheres))
+                        ("mid"   (push "v.mcap_yi >= 100 AND v.mcap_yi <= 500" wheres))
+                        ("small" (push "v.mcap_yi > 0 AND v.mcap_yi < 100" wheres)))
+                      (pcase (or pe "all")
+                        ((or "low" "low15") (push "v.pe_ttm > 0 AND v.pe_ttm <= 20" wheres))
+                        ((or "mid" "mid30") (push "v.pe_ttm > 20 AND v.pe_ttm <= 45" wheres)))
+                      (pcase (or chg "all")
+                        ((or "strong" "up5") (push "v.change_pct > 3.0" wheres))
+                        ("up"                (push "v.change_pct > 0" wheres))
+                        ("down"              (push "v.change_pct < 0" wheres)))
+                      (pcase (or turn "all")
+                        ((or "hot" "hot10")   (push "v.turnover_pct > 8.0" wheres))
+                        ((or "active" "act5") (push "v.turnover_pct > 3.0" wheres)))
+                      (let* ((cands
+                              (egaf-db-query
+                               db
+                               (format
+                                "SELECT v.symbol, v.code, v.name, v.market, v.decimals,
+                                        v.trade_date, v.last, v.change_amt, v.change_pct,
+                                        v.volume, v.amount, v.turnover_pct, v.amplitude_pct,
+                                        v.vol_ratio, v.pe_ttm, v.pb, v.roe, v.div_yield,
+                                        v.total_cap, v.float_cap, v.mcap_yi, v.industry_name,
+                                        v.main_inflow, v.main_net_pct, v.chg_5d, v.chg_20d,
+                                        v.chg_60d, v.chg_ytd, v.high_52w, v.low_52w, v.dd_52w_pct,
+                                        v.zt_count_1y, v.max_streak_1y, v.cur_streak,
+                                        v.prev_close, v.vol_ma10, v.ma5, v.ma10, v.ma20, v.ma60,
+                                        v.ma5_prev, v.ma20_prev8, v.macd_hist,
+                                        v.high_22d_prev, v.low_22d_prev,
+                                        v.high_35d_prev, v.low_35d_prev,
+                                        v.high_64d_prev, v.low_64d_prev
+                                 FROM v_security_overview v
+                                 WHERE %s
+                                 LIMIT 450"
+                                (mapconcat #'identity (nreverse wheres) " AND "))
+                               nil))
+                             (strict nil)
+                             (near nil))
+                        (dolist (r cands)
+                          (when-let* ((ev (egaf-market-api--eval-local-pattern-row preset r)))
+                            (let* ((amt (nth 10 r))
+                                   (flow (nth 22 r))
+                                   (base (append
+                                          (list :symbol (nth 0 r)
+                                                :code (or (nth 1 r) (nth 0 r))
+                                                :name (or (nth 2 r) (nth 0 r))
+                                                :market (or (nth 3 r) "CN")
+                                                :decimals (nth 4 r)
+                                                :trade_date (or (nth 5 r) "")
+                                                :last (nth 6 r)
+                                                :change (nth 7 r)
+                                                :change_pct (nth 8 r)
+                                                :volume (nth 9 r)
+                                                :amount amt
+                                                :amount_yi (and (numberp amt) (/ (fround (/ amt 1e6)) 100.0))
+                                                :turnover_pct (nth 11 r)
+                                                :amplitude_pct (nth 12 r)
+                                                :vol_ratio (or (nth 13 r) (plist-get ev :vol_mult))
+                                                :pe (nth 14 r)
+                                                :pe_ttm (nth 14 r)
+                                                :pb (nth 15 r)
+                                                :roe (nth 16 r)
+                                                :roe_pct (nth 16 r)
+                                                :dividend_pct (nth 17 r)
+                                                :total_cap (nth 18 r)
+                                                :float_cap (nth 19 r)
+                                                :mcap_yi (nth 20 r)
+                                                :industry (let ((ind (or (nth 21 r) "")))
+                                                            (if (string-empty-p ind) "—" ind))
+                                                :main_inflow flow
+                                                :inflow_wan (and (numberp flow) (round (/ flow 1e4)))
+                                                :main_net_pct (nth 23 r)
+                                                :chg_5d (nth 24 r)
+                                                :chg_20d (nth 25 r)
+                                                :chg_60d (nth 26 r)
+                                                :ytd_pct (nth 27 r)
+                                                :chg_ytd (nth 27 r)
+                                                :dd_52w_pct (nth 30 r))
+                                          ev)))
+                              (if (plist-get ev :pattern_matched)
+                                  (push base strict)
+                                (push base near)))))
+                        (let* ((cmp (lambda (a b)
+                                      (let ((sa (or (plist-get a :score) 0))
+                                            (sb (or (plist-get b :score) 0)))
+                                        (if (/= sa sb)
+                                            (> sa sb)
+                                          (> (or (plist-get a :vol_mult) 0)
+                                             (or (plist-get b :vol_mult) 0))))))
+                               (s-sorted (sort strict cmp))
+                               (n-sorted (sort near cmp))
+                               (final (seq-take
+                                       (if (>= (length s-sorted) 6)
+                                           s-sorted
+                                         (append s-sorted (seq-take n-sorted (max 0 (- 20 (length s-sorted))))))
+                                       65))
+                               (exp-td (egaf-market-api--latest-cn-trade-date))
+                               (settled-p (egaf-market-api--cn-post-close-p exp-td 0))
+                               (pat-lbl (pcase preset
+                                          ("pat_platform_breakout" "长期平台突破")
+                                          ("pat_ma_convergence" "均线多头粘合")
+                                          ("pat_pullback_support" "上升缩量回踩")
+                                          (_ "底部放量突破"))))
+                          (cons settled-p
+                                (list :preset preset
+                                      :pattern_mode t
+                                      :pattern_title pat-lbl
+                                      :scanned_count ready-n
+                                      :strict_count (length s-sorted)
+                                      :board_code nil
+                                      :board_name nil
+                                      :total (length final)
+                                      :from_local_view t
+                                      :rows final)))))))))
+
+             ;; 3. Multi-Market & Multi-Factor `v_security_overview' (CN, KCB, CYB, ETF, HK, US)
+             (t
+              (let* ((is-etf (equal preset "etf_core"))
+                     (is-hk (equal preset "hk_hot"))
+                     (is-us (equal preset "us_hot"))
+                     (min-cnt (if (or is-etf is-hk is-us) 15 3000))
+                     (sec-cnt-sql
+                      (cond (is-etf "SELECT COUNT(*) FROM securities WHERE asset_type = 'etf'")
+                            (is-hk  "SELECT COUNT(*) FROM securities WHERE market = 'HK' AND asset_type = 'equity'")
+                            (is-us  "SELECT COUNT(*) FROM securities WHERE market = 'US' AND asset_type = 'equity'")
+                            (t      "SELECT COUNT(*) FROM securities WHERE market = 'CN' AND asset_type = 'equity'")))
+                     (base-where
+                      (cond (is-etf "v.asset_type = 'etf' AND v.last > 0")
+                            (is-hk  "v.market = 'HK' AND v.asset_type = 'equity' AND v.last > 0")
+                            (is-us  "v.market = 'US' AND v.asset_type = 'equity' AND v.last > 0")
+                            (t      "v.market = 'CN' AND v.asset_type = 'equity' AND NOT (v.symbol GLOB 'sh000*' OR v.symbol GLOB 'sz399*' OR v.symbol GLOB 'bj899*') AND v.last > 0")))
+                     (uni-cnt (or (caar (egaf-db-query db sec-cnt-sql nil)) 0)))
+                (when (>= uni-cnt min-cnt)
+                  (let ((wheres (list base-where))
+                        (params nil)
+                        (join-sql "")
+                        (order-sql "v.change_pct DESC"))
+                    (when is-etf
+                      (push "NOT (v.name LIKE '%货币%' OR v.name LIKE '%日利%' OR v.name LIKE '%添益%' OR v.name LIKE '%快线%' OR v.name LIKE '%现金%' OR v.name LIKE '%保证金%' OR v.name LIKE '%短融%' OR v.name LIKE '%政金债%' OR v.name LIKE '%国开债%')"
+                            wheres))
+                    (cond
+                     ((and (stringp bcode) (not (string-empty-p bcode)))
+                      (setq join-sql "JOIN board_members bm ON bm.symbol = v.symbol")
+                      (push "bm.board_code = ?" wheres)
+                      (push bcode params))
+                     ((and (stringp bname) (not (string-empty-p bname)))
+                      (push "(v.industry_name = ? OR EXISTS (SELECT 1 FROM board_members bm JOIN boards b ON b.board_code = bm.board_code WHERE bm.symbol = v.symbol AND b.name = ?))"
+                            wheres)
+                      (push bname params)
+                      (push bname params)))
+                    (pcase (or mcap "all")
+                      ("mega"  (push "v.mcap_yi >= 1000" wheres))
+                      ("large" (push "v.mcap_yi >= 500" wheres))
+                      ("mid"   (push "v.mcap_yi >= 100 AND v.mcap_yi < 500" wheres))
+                      ("small" (push "v.mcap_yi > 0 AND v.mcap_yi < 100" wheres)))
+                    (pcase (or pe "all")
+                      ((or "low" "low15")   (push "v.pe_ttm > 0 AND v.pe_ttm <= 20" wheres))
+                      ((or "mid" "mid30")   (push "v.pe_ttm > 20 AND v.pe_ttm <= 45" wheres))
+                      ("growth"             (push "v.pe_ttm > 30 AND v.pe_ttm <= 80" wheres))
+                      ("high"               (push "v.pe_ttm > 80" wheres))
+                      ("loss"               (push "v.pe_ttm < 0" wheres)))
+                    (pcase (or chg "all")
+                      ("limit_up"           (push "v.change_pct >= 9.6" wheres))
+                      ((or "strong" "up5")  (push "v.change_pct > 3.0" wheres))
+                      ("up"                 (push "v.change_pct > 0" wheres))
+                      ("down"               (push "v.change_pct < 0" wheres))
+                      ("dn5"                (push "v.change_pct <= -5" wheres)))
+                    (pcase (or turn "all")
+                      ((or "hot" "hot10")   (push "v.turnover_pct >= 8.0" wheres))
+                      ((or "active" "act5") (push "v.turnover_pct >= 3.0" wheres))
+                      ("mid2"               (push "v.turnover_pct >= 2 AND v.turnover_pct < 5" wheres))
+                      ("calm"               (push "v.turnover_pct > 0 AND v.turnover_pct < 2" wheres)))
+                    (when (and (stringp pct-bkt) (not (string-empty-p pct-bkt)))
+                      (pcase pct-bkt
+                        ("zt"    (push "v.change_pct >= 9.8" wheres))
+                        ("dt"    (push "v.change_pct <= -9.8" wheres))
+                        ("gt7"   (push "v.change_pct >= 7 AND v.change_pct < 9.8" wheres))
+                        ((or "5to7" "5_7")   (push "v.change_pct >= 5 AND v.change_pct < 7" wheres))
+                        ((or "3_5" "2to5")   (push "v.change_pct >= 3 AND v.change_pct < 5" wheres))
+                        ((or "0_3" "0to2")   (push "v.change_pct > 0 AND v.change_pct < 3" wheres))
+                        ("flat"              (push "ABS(v.change_pct) < 0.001" wheres))
+                        ((or "n0_3" "n0to2") (push "v.change_pct < 0 AND v.change_pct > -3" wheres))
+                        ((or "n3_5" "n2to5") (push "v.change_pct <= -3 AND v.change_pct > -5" wheres))
+                        ((or "n5_7" "n5to7") (push "v.change_pct <= -5 AND v.change_pct > -7" wheres))
+                        ("lt7"               (push "v.change_pct <= -7 AND v.change_pct > -9.8" wheres))))
+                    (pcase preset
+                      ("cn_kcb"
+                       (push "v.symbol GLOB 'sh68*'" wheres)
+                       (setq order-sql "COALESCE(v.amount, 0) DESC"))
+                      ("cn_cyb"
+                       (push "v.symbol GLOB 'sz30*'" wheres)
+                       (setq order-sql "COALESCE(v.amount, 0) DESC"))
+                      ("etf_core"
+                       (setq order-sql "COALESCE(v.amount, 0) DESC"))
+                      ("hk_hot"
+                       (setq order-sql "COALESCE(v.amount, 0) DESC, COALESCE(v.total_cap, 0) DESC"))
+                      ("us_hot"
+                       (setq order-sql "COALESCE(v.total_cap, 0) DESC, COALESCE(v.amount, 0) DESC"))
+                      ("cn_inflow"     (setq order-sql "COALESCE(v.main_inflow, -1e18) DESC"))
+                      ("cn_outflow"    (setq order-sql "COALESCE(v.main_inflow, 1e18) ASC"))
+                      ("cn_gainers"    (setq order-sql "v.change_pct DESC"))
+                      ("cn_losers"     (setq order-sql "v.change_pct ASC"))
+                      ("cn_active"     (setq order-sql "COALESCE(v.amount, 0) DESC"))
+                      ("cn_turnover"   (setq order-sql "COALESCE(v.turnover_pct, 0) DESC"))
+                      ("cn_value"
+                       (push "v.pe_ttm > 0 AND v.pe_ttm <= 28 AND COALESCE(v.mcap_yi, 0) >= 150 AND (v.roe IS NULL OR v.roe >= 10)" wheres)
+                       (setq order-sql "COALESCE(v.mcap_yi, 0) DESC"))
+                      ("cn_dividend"
+                       (push "COALESCE(v.div_yield, 0) > 1.5" wheres)
+                       (setq order-sql "v.div_yield DESC"))
+                      ("cn_roe"
+                       (push "COALESCE(v.roe, 0) >= 12" wheres)
+                       (setq order-sql "v.roe DESC"))
+                      ("cn_5d_strong"  (setq order-sql "COALESCE(v.chg_5d, -999) DESC"))
+                      ("cn_20d_strong" (setq order-sql "COALESCE(v.chg_20d, -999) DESC"))
+                      ("cn_ytd_strong" (setq order-sql "COALESCE(v.chg_ytd, -999) DESC"))
+                      ("cn_52w_high"
+                       (push "v.high_52w > 0" wheres)
+                       (setq order-sql "COALESCE(v.dd_52w_pct, -999) DESC"))
+                      ("cn_limit_gene"
+                       (push "COALESCE(v.zt_count_1y, 0) > 0" wheres)
+                       (setq order-sql "v.cur_streak DESC, v.zt_count_1y DESC"))
+                      (_ (setq order-sql "v.change_pct DESC")))
+                    (setq params (nreverse params))
+                    (let* ((where-sql (mapconcat #'identity (nreverse wheres) " AND "))
+                           (rows (egaf-db-query
+                                  db
+                                  (format
+                                   "SELECT v.symbol, v.code, v.name, v.market, v.decimals,
+                                           v.trade_date, v.last, v.change_amt, v.change_pct,
+                                           v.volume, v.amount, v.turnover_pct, v.amplitude_pct,
+                                           v.vol_ratio, v.pe_ttm, v.pb, v.roe, v.div_yield,
+                                           v.total_cap, v.float_cap, v.mcap_yi, v.industry_name,
+                                           v.main_inflow, v.main_net_pct, v.chg_5d, v.chg_20d,
+                                           v.chg_60d, v.chg_ytd, v.high_52w, v.low_52w, v.dd_52w_pct,
+                                           v.zt_count_1y, v.max_streak_1y, v.cur_streak,
+                                           COUNT(*) OVER()
+                                    FROM v_security_overview v %s
+                                    WHERE %s
+                                    ORDER BY %s
+                                    LIMIT 260"
+                                   join-sql where-sql order-sql)
+                                  params))
+                           (tot (or (and (consp rows) (nth 34 (car rows))) 0))
+                           (exp-td (egaf-market-api--latest-cn-trade-date))
+                           (max-td (cl-loop for r in rows
+                                            for td = (or (nth 5 r) "")
+                                            when (not (string-empty-p td))
+                                            collect td into tds
+                                            finally return (car (sort tds #'string>))))
+                           (ref-sym (cond (is-hk "hkHSI")
+                                          (is-us "yh_^IXIC")
+                                          (t "sh000001")))
+                           (mkt-clk (egaf-market-api--session-clock ref-sym nil))
+                           (closed-p (memq (plist-get mkt-clk :phase) '(closed pre-open)))
+                           (settled-p (and (consp rows)
+                                           closed-p
+                                           (or is-hk is-us
+                                               (and (not (string-empty-p (or max-td "")))
+                                                    (not (string< max-td exp-td))))))
+                           (mapped
+                            (mapcar
+                             (lambda (r)
+                               (let ((amt (nth 10 r))
+                                     (flow (nth 22 r)))
+                                 (list :symbol (nth 0 r)
+                                       :code (or (nth 1 r) (nth 0 r))
+                                       :name (or (nth 2 r) (nth 0 r))
+                                       :market (if is-etf "ETF" (or (nth 3 r) "CN"))
+                                       :decimals (nth 4 r)
+                                       :trade_date (or (nth 5 r) "")
+                                       :last (nth 6 r)
+                                       :change (nth 7 r)
+                                       :change_pct (nth 8 r)
+                                       :volume (nth 9 r)
+                                       :amount amt
+                                       :amount_yi (and (numberp amt) (/ (fround (/ amt 1e6)) 100.0))
+                                       :turnover_pct (nth 11 r)
+                                       :amplitude_pct (nth 12 r)
+                                       :vol_ratio (nth 13 r)
+                                       :pe (nth 14 r)
+                                       :pe_ttm (nth 14 r)
+                                       :pb (nth 15 r)
+                                       :roe (nth 16 r)
+                                       :roe_pct (nth 16 r)
+                                       :dividend_pct (nth 17 r)
+                                       :total_cap (nth 18 r)
+                                       :float_cap (nth 19 r)
+                                       :mcap_yi (nth 20 r)
+                                       :industry (or (nth 21 r) "")
+                                       :main_inflow flow
+                                       :inflow_wan (and (numberp flow) (round (/ flow 1e4)))
+                                       :main_net_pct (nth 23 r)
+                                       :chg_5d (nth 24 r)
+                                       :chg_20d (nth 25 r)
+                                       :chg_60d (nth 26 r)
+                                       :ytd_pct (nth 27 r)
+                                       :chg_ytd (nth 27 r)
+                                       :high_52w (nth 28 r)
+                                       :low_52w (nth 29 r)
+                                       :dd_52w_pct (nth 30 r)
+                                       :zt_count_1y (nth 31 r)
+                                       :max_streak_1y (nth 32 r)
+                                       :cur_streak (nth 33 r))))
+                             rows)))
+                      (when (consp mapped)
+                        (cons settled-p
+                              (list :preset preset
+                                    :board_code bcode
+                                    :board_name bname
+                                    :total tot
+                                    :from_local_view t
+                                    :rows mapped)))))))))
           (error nil))))))
 
 (defun egaf-market-api--read-local-db-stats ()
@@ -7913,8 +8315,10 @@ Preserves any manual benchmark/sector/stock overlays pinned by the user."
            (sql-hit (or view-hit
                         (unless mem-hit
                           (egaf-market-api--read-local-dataset ds-key 'cn-settled))))
-           (cn-preset-p (not (member preset '("hk_hot" "us_hot"))))
-           (cn-clk (and cn-preset-p (egaf-market-api--session-clock "sh000001" app)))
+           (mkt-ref-sym (cond ((equal preset "hk_hot") "hkHSI")
+                              ((equal preset "us_hot") "yh_^IXIC")
+                              (t "sh000001")))
+           (cn-clk (egaf-market-api--session-clock mkt-ref-sym app))
            (cn-closed-p (and cn-clk (memq (plist-get cn-clk :phase) '(closed pre-open))))
            (hit (or mem-hit
                     (when sql-hit

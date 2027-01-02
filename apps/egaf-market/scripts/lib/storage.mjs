@@ -746,6 +746,16 @@ const MARKET_MIGRATIONS = [
           ma10 REAL,
           ma20 REAL,
           ma60 REAL,
+          vol_ma10 REAL,
+          ma5_prev REAL,
+          ma20_prev8 REAL,
+          macd_hist REAL,
+          high_22d_prev REAL,
+          low_22d_prev REAL,
+          high_35d_prev REAL,
+          low_35d_prev REAL,
+          high_64d_prev REAL,
+          low_64d_prev REAL,
           zt_count_1y INTEGER DEFAULT 0,
           zb_count_1y INTEGER DEFAULT 0,
           max_streak_1y INTEGER DEFAULT 0,
@@ -755,6 +765,16 @@ const MARKET_MIGRATIONS = [
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_sec_tech_chg20 ON security_technicals(chg_20d DESC);
         CREATE INDEX IF NOT EXISTS idx_sec_tech_ytd ON security_technicals(chg_ytd DESC);
+
+        CREATE TABLE IF NOT EXISTS convertible_bonds (
+          symbol TEXT PRIMARY KEY,
+          underlying_symbol TEXT NOT NULL DEFAULT '',
+          underlying_name TEXT DEFAULT '',
+          transfer_price REAL,
+          rating TEXT DEFAULT '',
+          updated_at INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_cbond_underlying ON convertible_bonds(underlying_symbol);
 
         CREATE TABLE IF NOT EXISTS security_financial_reports (
           symbol TEXT NOT NULL,
@@ -1003,6 +1023,16 @@ const MARKET_MIGRATIONS = [
           t.ma10,
           t.ma20,
           t.ma60,
+          t.vol_ma10,
+          t.ma5_prev,
+          t.ma20_prev8,
+          t.macd_hist,
+          t.high_22d_prev,
+          t.low_22d_prev,
+          t.high_35d_prev,
+          t.low_35d_prev,
+          t.high_64d_prev,
+          t.low_64d_prev,
           t.zt_count_1y,
           t.zb_count_1y,
           t.max_streak_1y,
@@ -1018,6 +1048,49 @@ const MARKET_MIGRATIONS = [
         LEFT JOIN security_quotes q ON q.symbol = s.symbol
         LEFT JOIN security_fundamentals f ON f.symbol = s.symbol
         LEFT JOIN security_technicals t ON t.symbol = s.symbol;
+
+        DROP VIEW IF EXISTS v_convertible_bond_overview;
+        CREATE VIEW v_convertible_bond_overview AS
+        SELECT
+          s.symbol,
+          s.code,
+          s.name,
+          s.decimals,
+          bq.trade_date,
+          bq.last,
+          bq.prev_close,
+          bq.change_amt,
+          bq.change_pct,
+          bq.volume,
+          bq.amount,
+          ROUND(COALESCE(bq.amount, 0) / 100000000.0, 2) AS amount_yi,
+          cb.underlying_symbol,
+          COALESCE(NULLIF(us.name, ''), cb.underlying_name) AS underlying_name,
+          uq.last AS underlying_last,
+          uq.change_pct AS underlying_change_pct,
+          cb.transfer_price,
+          cb.rating,
+          CASE
+            WHEN cb.transfer_price > 0 AND uq.last > 0
+            THEN ROUND((100.0 / cb.transfer_price) * uq.last, 2)
+            ELSE NULL
+          END AS conv_value,
+          CASE
+            WHEN cb.transfer_price > 0 AND uq.last > 0 AND bq.last > 0
+            THEN ROUND(((bq.last / ((100.0 / cb.transfer_price) * uq.last)) - 1.0) * 100.0, 2)
+            ELSE NULL
+          END AS premium_pct,
+          CASE
+            WHEN cb.transfer_price > 0 AND uq.last > 0 AND bq.last > 0
+            THEN ROUND(bq.last + (((bq.last / ((100.0 / cb.transfer_price) * uq.last)) - 1.0) * 100.0), 2)
+            ELSE ROUND(COALESCE(bq.last, 100.0) + 30.0, 2)
+          END AS double_low,
+          MAX(COALESCE(cb.updated_at, 0), COALESCE(bq.updated_at, 0), COALESCE(uq.updated_at, 0)) AS updated_at
+        FROM convertible_bonds cb
+        JOIN securities s ON s.symbol = cb.symbol
+        LEFT JOIN security_quotes bq ON bq.symbol = cb.symbol
+        LEFT JOIN securities us ON us.symbol = cb.underlying_symbol
+        LEFT JOIN security_quotes uq ON uq.symbol = cb.underlying_symbol;
 
         DROP VIEW IF EXISTS v_board_overview;
         CREATE VIEW v_board_overview AS
@@ -1084,6 +1157,235 @@ const MARKET_MIGRATIONS = [
           WHERE scope IN ('screener', 'multi_pk', 'f5', 'brief', 'f9', 'hist_intraday');
         `);
       } catch { /* optional table on synthetic v9 fixtures */ }
+    },
+  },
+  {
+    version: 15,
+    up(db) {
+      for (const col of [
+        'vol_ma10',
+        'ma5_prev',
+        'ma20_prev8',
+        'macd_hist',
+        'high_22d_prev',
+        'low_22d_prev',
+        'high_35d_prev',
+        'low_35d_prev',
+        'high_64d_prev',
+        'low_64d_prev',
+      ]) {
+        try {
+          db.exec(`ALTER TABLE security_technicals ADD COLUMN ${col} REAL;`);
+        } catch { /* column may already exist on fresh v13 DDL */ }
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS convertible_bonds (
+          symbol TEXT PRIMARY KEY,
+          underlying_symbol TEXT NOT NULL DEFAULT '',
+          underlying_name TEXT DEFAULT '',
+          transfer_price REAL,
+          rating TEXT DEFAULT '',
+          updated_at INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_cbond_underlying ON convertible_bonds(underlying_symbol);
+
+        DROP VIEW IF EXISTS v_security_overview;
+        CREATE VIEW v_security_overview AS
+        SELECT
+          s.symbol,
+          s.code,
+          s.display_code,
+          s.name,
+          s.pinyin,
+          s.market,
+          s.asset_type,
+          s.decimals,
+          s.lot_size,
+          s.limit_pct,
+          s.list_date,
+          s.industry_code,
+          s.industry_name,
+          s.sector_l1,
+          s.sector_l2,
+          s.region,
+          s.hk_peer_symbol,
+          q.trade_date,
+          q.quote_time,
+          q.last,
+          q.prev_close,
+          q.open,
+          q.high,
+          q.low,
+          q.change_amt,
+          q.change_pct,
+          q.speed_pct,
+          q.volume,
+          q.amount,
+          ROUND(COALESCE(q.amount, 0) / 100000000.0, 2) AS amount_yi,
+          q.avg_price,
+          q.turnover_pct,
+          q.amplitude_pct,
+          q.vol_ratio,
+          q.outer_vol,
+          q.inner_vol,
+          q.bid1,
+          q.bid1_vol,
+          q.ask1,
+          q.ask1_vol,
+          q.weibi_pct,
+          q.weicha,
+          q.limit_up,
+          q.limit_down,
+          q.main_in,
+          q.main_out,
+          q.main_inflow,
+          CASE WHEN q.main_inflow IS NOT NULL THEN ROUND(q.main_inflow / 10000.0, 0) ELSE NULL END AS inflow_wan,
+          q.main_net_pct,
+          q.super_inflow,
+          q.large_inflow,
+          q.med_inflow,
+          q.small_inflow,
+          q.net_5d,
+          q.net_20d,
+          f.report_period,
+          f.report_date,
+          f.pe_ttm,
+          f.pe_dyn,
+          f.pe_static,
+          f.pb,
+          f.ps_ttm,
+          f.div_yield,
+          f.roe,
+          f.roa,
+          f.gross_margin,
+          f.net_margin,
+          f.debt_ratio,
+          f.eps_ttm,
+          f.bps,
+          f.ocf_ps,
+          f.revenue_yi,
+          f.revenue_yoy,
+          f.profit_yi,
+          f.profit_yoy,
+          f.ded_profit_yi,
+          f.ded_profit_yoy,
+          f.total_shares,
+          f.float_shares,
+          f.free_float_shares,
+          f.total_cap,
+          CASE WHEN f.total_cap > 0 THEN ROUND(f.total_cap / 100000000.0, 2) ELSE NULL END AS mcap_yi,
+          f.float_cap,
+          CASE WHEN f.float_cap > 0 THEN ROUND(f.float_cap / 100000000.0, 2) ELSE NULL END AS float_cap_yi,
+          f.free_float_cap,
+          f.pe_p20,
+          f.pe_median,
+          f.pe_p80,
+          f.pe_percentile,
+          f.pb_p20,
+          f.pb_median,
+          f.pb_p80,
+          f.pb_percentile,
+          t.bars_count,
+          t.first_trade_date,
+          t.chg_3d,
+          t.chg_5d,
+          t.chg_10d,
+          t.chg_20d,
+          t.chg_60d,
+          t.chg_120d,
+          t.chg_mtd,
+          t.chg_ytd,
+          t.chg_ytd AS ytd_pct,
+          t.chg_1y,
+          t.high_52w,
+          t.low_52w,
+          t.dd_52w_pct,
+          t.hist_high,
+          t.hist_low,
+          t.amp_20d_pct,
+          t.amp_1y_pct,
+          t.ma5,
+          t.ma10,
+          t.ma20,
+          t.ma60,
+          t.vol_ma10,
+          t.ma5_prev,
+          t.ma20_prev8,
+          t.macd_hist,
+          t.high_22d_prev,
+          t.low_22d_prev,
+          t.high_35d_prev,
+          t.low_35d_prev,
+          t.high_64d_prev,
+          t.low_64d_prev,
+          t.zt_count_1y,
+          t.zb_count_1y,
+          t.max_streak_1y,
+          t.cur_streak,
+          t.last_zt_date,
+          MAX(
+            COALESCE(s.updated_at, 0),
+            COALESCE(q.updated_at, 0),
+            COALESCE(f.updated_at, 0),
+            COALESCE(t.updated_at, 0)
+          ) AS updated_at
+        FROM securities s
+        LEFT JOIN security_quotes q ON q.symbol = s.symbol
+        LEFT JOIN security_fundamentals f ON f.symbol = s.symbol
+        LEFT JOIN security_technicals t ON t.symbol = s.symbol;
+
+        DROP VIEW IF EXISTS v_convertible_bond_overview;
+        CREATE VIEW v_convertible_bond_overview AS
+        SELECT
+          s.symbol,
+          s.code,
+          s.name,
+          s.decimals,
+          bq.trade_date,
+          bq.last,
+          bq.prev_close,
+          bq.change_amt,
+          bq.change_pct,
+          bq.volume,
+          bq.amount,
+          ROUND(COALESCE(bq.amount, 0) / 100000000.0, 2) AS amount_yi,
+          cb.underlying_symbol,
+          COALESCE(NULLIF(us.name, ''), cb.underlying_name) AS underlying_name,
+          uq.last AS underlying_last,
+          uq.change_pct AS underlying_change_pct,
+          cb.transfer_price,
+          cb.rating,
+          CASE
+            WHEN cb.transfer_price > 0 AND uq.last > 0
+            THEN ROUND((100.0 / cb.transfer_price) * uq.last, 2)
+            ELSE NULL
+          END AS conv_value,
+          CASE
+            WHEN cb.transfer_price > 0 AND uq.last > 0 AND bq.last > 0
+            THEN ROUND(((bq.last / ((100.0 / cb.transfer_price) * uq.last)) - 1.0) * 100.0, 2)
+            ELSE NULL
+          END AS premium_pct,
+          CASE
+            WHEN cb.transfer_price > 0 AND uq.last > 0 AND bq.last > 0
+            THEN ROUND(bq.last + (((bq.last / ((100.0 / cb.transfer_price) * uq.last)) - 1.0) * 100.0), 2)
+            ELSE ROUND(COALESCE(bq.last, 100.0) + 30.0, 2)
+          END AS double_low,
+          MAX(COALESCE(cb.updated_at, 0), COALESCE(bq.updated_at, 0), COALESCE(uq.updated_at, 0)) AS updated_at
+        FROM convertible_bonds cb
+        JOIN securities s ON s.symbol = cb.symbol
+        LEFT JOIN security_quotes bq ON bq.symbol = cb.symbol
+        LEFT JOIN securities us ON us.symbol = cb.underlying_symbol
+        LEFT JOIN security_quotes uq ON uq.symbol = cb.underlying_symbol;
+
+        UPDATE security_technicals
+           SET updated_at = 0
+         WHERE bars_count >= 15 AND high_22d_prev IS NULL;
+
+        UPDATE securities
+           SET asset_type = 'index'
+         WHERE (symbol GLOB 'sh000*' OR symbol GLOB 'sz399*' OR symbol GLOB 'bj899*')
+           AND asset_type != 'index';
+      `);
     },
   },
 ];
@@ -3136,12 +3438,70 @@ function deriveTechnicalsFromDailyRows(symbol, rows, totalCount = 0, firstDate =
     return base > 0 ? round2(((lastClose - base) / base) * 100) : null;
   };
 
-  const maOf = (win) => {
-    if (n < win) return null;
+  const maOfAt = (win, endExclusive = n) => {
+    if (endExclusive < win) return null;
     let sum = 0;
-    for (let i = n - win; i < n; i++) sum += Number(rows[i].close) || 0;
+    for (let i = endExclusive - win; i < endExclusive; i++) {
+      sum += Number(rows[i].close) || 0;
+    }
     return Math.round((sum / win) * 1000) / 1000;
   };
+  const maOf = (win) => maOfAt(win, n);
+  const ma5Prev = n >= 6 ? maOfAt(5, n - 1) : null;
+  const ma20Prev8 = n >= 27 ? maOfAt(20, n - 7) : null;
+
+  let volMa10 = null;
+  if (n >= 1) {
+    const vStart = Math.max(0, n - 10);
+    let vSum = 0;
+    for (let i = vStart; i < n; i++) vSum += Math.max(0, Number(rows[i].volume) || 0);
+    const vAvg = vSum / Math.max(1, n - vStart);
+    volMa10 = vAvg > 0 ? Math.round(vAvg * 100) / 100 : null;
+  }
+
+  let macdHist = null;
+  if (n >= 26) {
+    const mStart = Math.max(0, n - 130);
+    let ema12 = Number(rows[mStart].close) || lastClose;
+    let ema26 = ema12;
+    let dea = 0;
+    const k12 = 2 / 13;
+    const k26 = 2 / 27;
+    const k9 = 2 / 10;
+    for (let i = mStart; i < n; i++) {
+      const c = Number(rows[i].close) || ema12;
+      if (i > mStart) {
+        ema12 = c * k12 + ema12 * (1 - k12);
+        ema26 = c * k26 + ema26 * (1 - k26);
+      }
+      const dif = ema12 - ema26;
+      dea = i === mStart ? dif : dif * k9 + dea * (1 - k9);
+      if (i === n - 1) macdHist = Math.round((dif - dea) * 2 * 10000) / 10000;
+    }
+  }
+
+  const priorWindowRange = (lookback, minLen, useMaxClose = false) => {
+    const s = Math.max(0, n - 1 - lookback);
+    const e = n - 1;
+    if (e - s < minLen) return [null, null];
+    let hi = -Infinity;
+    let lo = Infinity;
+    for (let i = s; i < e; i++) {
+      const r = rows[i];
+      const cl = Number(r.close) || 0;
+      const h = Number(r.high) || cl;
+      const l = Number(r.low) || cl;
+      const top = useMaxClose ? Math.max(h, cl) : h;
+      if (top > hi) hi = top;
+      if (l > 0 && l < lo) lo = l;
+    }
+    return hi > lo && lo > 0
+      ? [Math.round(hi * 1000) / 1000, Math.round(lo * 1000) / 1000]
+      : [null, null];
+  };
+  const [high22Prev, low22Prev] = priorWindowRange(22, 15, true);
+  const [high35Prev, low35Prev] = priorWindowRange(35, 24, false);
+  const [high64Prev, low64Prev] = priorWindowRange(64, 20, false);
 
   let prevYearClose = null;
   let prevMonthClose = null;
@@ -3230,6 +3590,16 @@ function deriveTechnicalsFromDailyRows(symbol, rows, totalCount = 0, firstDate =
     ma10: maOf(10),
     ma20: maOf(20),
     ma60: maOf(60),
+    vol_ma10: volMa10,
+    ma5_prev: ma5Prev,
+    ma20_prev8: ma20Prev8,
+    macd_hist: macdHist,
+    high_22d_prev: high22Prev,
+    low_22d_prev: low22Prev,
+    high_35d_prev: high35Prev,
+    low_35d_prev: low35Prev,
+    high_64d_prev: high64Prev,
+    low_64d_prev: low64Prev,
     zt_count_1y: ztCount1y,
     zb_count_1y: zbCount1y,
     max_streak_1y: maxStreak1y,
@@ -3285,8 +3655,10 @@ function syncSymbolTechnicalsInDb(db, symbol, adj = 'qfq') {
     `INSERT OR REPLACE INTO security_technicals
        (symbol, trade_date, bars_count, first_trade_date, chg_3d, chg_5d, chg_10d, chg_20d, chg_60d, chg_120d,
         chg_mtd, chg_ytd, chg_1y, high_52w, low_52w, dd_52w_pct, hist_high, hist_low, amp_20d_pct, amp_1y_pct,
-        ma5, ma10, ma20, ma60, zt_count_1y, zb_count_1y, max_streak_1y, cur_streak, last_zt_date, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ma5, ma10, ma20, ma60, vol_ma10, ma5_prev, ma20_prev8, macd_hist,
+        high_22d_prev, low_22d_prev, high_35d_prev, low_35d_prev, high_64d_prev, low_64d_prev,
+        zt_count_1y, zb_count_1y, max_streak_1y, cur_streak, last_zt_date, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     symbol,
     tech.trade_date,
@@ -3312,6 +3684,16 @@ function syncSymbolTechnicalsInDb(db, symbol, adj = 'qfq') {
     tech.ma10,
     tech.ma20,
     tech.ma60,
+    tech.vol_ma10,
+    tech.ma5_prev,
+    tech.ma20_prev8,
+    tech.macd_hist,
+    tech.high_22d_prev,
+    tech.low_22d_prev,
+    tech.high_35d_prev,
+    tech.low_35d_prev,
+    tech.high_64d_prev,
+    tech.low_64d_prev,
     tech.zt_count_1y,
     tech.zb_count_1y,
     tech.max_streak_1y,
@@ -4704,11 +5086,16 @@ export function queryScreenerView(
   const effMkt = market || (preset === 'hk_hot' ? 'HK' : preset === 'us_hot' ? 'US' : preset === 'etf_core' ? 'ETF' : 'CN');
   if (effMkt === 'ETF') {
     where.push("v.asset_type = 'etf'");
+    where.push(
+      "NOT (v.name LIKE '%货币%' OR v.name LIKE '%日利%' OR v.name LIKE '%添益%' OR v.name LIKE '%快线%' OR v.name LIKE '%现金%' OR v.name LIKE '%保证金%' OR v.name LIKE '%短融%' OR v.name LIKE '%政金债%' OR v.name LIKE '%国开债%')"
+    );
   } else if (effMkt === 'HK' || effMkt === 'US') {
     where.push("v.market = ? AND v.asset_type = 'equity'");
     params.push(effMkt);
   } else {
-    where.push("v.market = 'CN' AND v.asset_type = 'equity'");
+    where.push(
+      "v.market = 'CN' AND v.asset_type = 'equity' AND NOT (v.symbol GLOB 'sh000*' OR v.symbol GLOB 'sz399*' OR v.symbol GLOB 'bj899*')"
+    );
   }
 
   if (preset === 'cn_kcb') {
@@ -4816,7 +5203,7 @@ export function queryScreenerView(
       )
       .all(...params, lim);
     let maxTd = '';
-    for (let i = 0; i < Math.min(20, rows.length); i++) {
+    for (let i = 0; i < rows.length; i++) {
       if (rows[i].trade_date && rows[i].trade_date > maxTd) maxTd = rows[i].trade_date;
     }
     return {
@@ -4828,6 +5215,301 @@ export function queryScreenerView(
     };
   } catch {
     return { rows: [], universe_count: 0, matched_count: 0, trade_date: '', source: 'sqlite_view' };
+  }
+}
+
+export function upsertConvertibleBonds(stateDir, bondsList = []) {
+  const db = openMarketDb(stateDir);
+  if (!db || !Array.isArray(bondsList) || !bondsList.length) return 0;
+  const now = Date.now();
+  return withTransaction(db, () => {
+    const stmt = db.prepare(
+      `INSERT INTO convertible_bonds
+         (symbol, underlying_symbol, underlying_name, transfer_price, rating, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(symbol) DO UPDATE SET
+         underlying_symbol = COALESCE(NULLIF(excluded.underlying_symbol, ''), convertible_bonds.underlying_symbol),
+         underlying_name = COALESCE(NULLIF(excluded.underlying_name, ''), convertible_bonds.underlying_name),
+         transfer_price = COALESCE(excluded.transfer_price, convertible_bonds.transfer_price),
+         rating = COALESCE(NULLIF(excluded.rating, ''), convertible_bonds.rating),
+         updated_at = excluded.updated_at`
+    );
+    let n = 0;
+    for (const b of bondsList) {
+      if (!b?.symbol) continue;
+      stmt.run(
+        String(b.symbol).trim(),
+        String(b.underlying_symbol || b.stock_symbol || '').trim(),
+        String(b.underlying_name || b.stock_name || '').trim(),
+        finNum(b.transfer_price),
+        String(b.rating || '').trim(),
+        now
+      );
+      n += 1;
+    }
+    return n;
+  });
+}
+
+export function queryConvertibleBondsView(stateDir, limit = 80) {
+  const db = openMarketDb(stateDir);
+  if (!db) return [];
+  const lim = Math.max(10, Math.min(300, Number(limit) || 80));
+  try {
+    return db
+      .prepare(
+        `SELECT * FROM v_convertible_bond_overview
+         WHERE last > 0
+         ORDER BY
+           CASE WHEN conv_value IS NOT NULL AND last >= 75 THEN 0 ELSE 1 END ASC,
+           COALESCE(double_low, 999) ASC
+         LIMIT ?`
+      )
+      .all(lim);
+  } catch {
+    return [];
+  }
+}
+
+export function queryPatternScreenerView(
+  stateDir,
+  patternId = 'pat_bottom_breakout',
+  { mcap = 'all', pe = 'all', chg = 'all', turn = 'all', limit = 65 } = {}
+) {
+  const db = openMarketDb(stateDir);
+  if (!db) return null;
+  try {
+    const pendingCnt =
+      db
+        .prepare(
+          'SELECT COUNT(*) AS c FROM security_technicals WHERE updated_at = 0 AND bars_count >= 40'
+        )
+        .get()?.c ?? 0;
+    if (pendingCnt > 0) {
+      backfillMissingTechnicals(stateDir, Math.min(6000, pendingCnt + 50));
+    }
+    const scannedCnt =
+      db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM v_security_overview WHERE market = 'CN' AND asset_type = 'equity' AND bars_count >= 40 AND high_22d_prev IS NOT NULL"
+        )
+        .get()?.c ?? 0;
+    if (scannedCnt < 50) return null;
+
+    let patWhere = '';
+    if (patternId === 'pat_platform_breakout') {
+      patWhere = `
+        v.bars_count >= 40
+        AND v.high_35d_prev > v.low_35d_prev AND v.low_35d_prev > 0
+        AND ((v.high_35d_prev - v.low_35d_prev) / v.low_35d_prev) <= 0.30
+        AND v.last >= v.high_35d_prev * 0.972
+        AND v.change_pct >= 0.2
+        AND COALESCE(v.ma20, v.low_35d_prev) >= COALESCE(v.ma60, v.ma20, v.low_35d_prev) * 0.96`;
+    } else if (patternId === 'pat_ma_convergence') {
+      patWhere = `
+        v.bars_count >= 40
+        AND v.ma5 > 0 AND v.ma10 > 0 AND v.ma20 > 0
+        AND ((MAX(v.ma5, v.ma10, v.ma20) - MIN(v.ma5, v.ma10, v.ma20)) / v.ma20) <= 0.040
+        AND v.last >= v.ma20 * 0.99`;
+    } else if (patternId === 'pat_pullback_support') {
+      patWhere = `
+        v.bars_count >= 50
+        AND v.ma20 > 0 AND v.ma60 > 0 AND v.ma20_prev8 > 0
+        AND v.ma20 > v.ma60 AND v.ma20 > v.ma20_prev8
+        AND ((v.last - v.ma20) / v.ma20) >= -0.025
+        AND ((v.last - v.ma20) / v.ma20) <= 0.038
+        AND v.vol_ma10 > 0 AND (COALESCE(v.volume, 0) / v.vol_ma10) <= 1.08`;
+    } else {
+      patWhere = `
+        v.bars_count >= 40
+        AND v.high_22d_prev > v.low_22d_prev AND v.low_22d_prev > 0
+        AND v.high_64d_prev > v.low_64d_prev AND v.low_64d_prev > 0
+        AND v.last >= v.high_22d_prev * 0.965
+        AND v.change_pct >= 0.4
+        AND v.vol_ma10 > 0 AND (COALESCE(v.volume, 0) / v.vol_ma10) >= 1.08
+        AND v.last >= COALESCE(v.ma20, v.low_22d_prev) * 0.985
+        AND ((COALESCE(v.prev_close, v.last) - v.low_64d_prev) / (v.high_64d_prev - v.low_64d_prev)) <= 0.62`;
+    }
+
+    const extra = [
+      "v.market = 'CN'",
+      "v.asset_type = 'equity'",
+      "NOT (v.symbol GLOB 'sh000*' OR v.symbol GLOB 'sz399*' OR v.symbol GLOB 'bj899*')",
+      'v.last > 0',
+      patWhere,
+    ];
+    if (mcap === 'mid') extra.push('v.mcap_yi >= 100 AND v.mcap_yi <= 500');
+    else if (mcap === 'large') extra.push('v.mcap_yi > 500');
+    else if (mcap === 'mega') extra.push('v.mcap_yi >= 1000');
+    if (pe === 'low') extra.push('v.pe_ttm > 0 AND v.pe_ttm <= 20');
+    else if (pe === 'mid') extra.push('v.pe_ttm > 20 AND v.pe_ttm <= 45');
+    if (chg === 'strong') extra.push('v.change_pct > 3.0');
+    else if (chg === 'up') extra.push('v.change_pct > 0');
+    else if (chg === 'down') extra.push('v.change_pct < 0');
+    if (turn === 'active') extra.push('v.turnover_pct > 3.0');
+    else if (turn === 'hot') extra.push('v.turnover_pct > 8.0');
+
+    const cands = db
+      .prepare(`SELECT * FROM v_security_overview v WHERE ${extra.join(' AND ')} LIMIT 450`)
+      .all();
+
+    const strictHits = [];
+    const nearHits = [];
+    const rN = (val, d = 2) => (Number.isFinite(val) ? Math.round(val * 10 ** d) / 10 ** d : null);
+    for (const r of cands) {
+      const close = Number(r.last);
+      const prevClose = Number(r.prev_close) > 0 ? Number(r.prev_close) : close;
+      const chgPct = Number(r.change_pct) || 0;
+      const vol = Math.max(0, Number(r.volume) || 0);
+      const vma10 = Number(r.vol_ma10) > 0 ? Number(r.vol_ma10) : vol || 1;
+      const volMult = vma10 > 0 ? vol / vma10 : 1.0;
+      const hi60 = Number(r.high_64d_prev);
+      const lo60 = Number(r.low_64d_prev);
+      const prePos60 =
+        hi60 > lo60 && lo60 > 0 ? Math.max(0, Math.min(100, ((prevClose - lo60) / (hi60 - lo60)) * 100)) : 40;
+      const curPos60 =
+        hi60 > lo60 && lo60 > 0 ? Math.max(0, Math.min(100, ((close - lo60) / (hi60 - lo60)) * 100)) : 40;
+      const pdec = close < 3.0 ? 3 : 2;
+
+      let ev = null;
+      if (patternId === 'pat_platform_breakout') {
+        const platHi = Number(r.high_35d_prev);
+        const platLo = Number(r.low_35d_prev);
+        const boxAmpPct = ((platHi - platLo) / platLo) * 100;
+        const ma20 = Number(r.ma20) || platLo;
+        const ma60 = Number(r.ma60) || ma20;
+        const broke =
+          boxAmpPct <= 28 && close >= platHi * 0.997 && chgPct >= 1.4 && volMult >= 1.22 && ma20 >= ma60 * 0.97;
+        const near = !broke && boxAmpPct <= 30 && close >= platHi * 0.972 && chgPct >= 0.2 && ma20 >= ma60 * 0.96;
+        if (!broke && !near) continue;
+        const score = Math.round(
+          Math.max(
+            52,
+            Math.min(
+              98,
+              58 + Math.min(16, (volMult - 1.0) * 10) + Math.min(14, Math.max(0, (28 - boxAmpPct) * 0.6)) + (close > ma60 ? 6 : 0) - (near ? 11 : 0)
+            )
+          )
+        );
+        ev = {
+          pattern_matched: broke,
+          pattern_label: broke ? '长期平台突破' : '平台上沿蓄势',
+          score,
+          breakout_level: rN(platHi, pdec),
+          stop_level: rN(Math.max(platLo, ma20 * 0.98), pdec),
+          vol_mult: rN(volMult, 2),
+          pos_60d_pct: rN(curPos60, 1),
+          box_amp_pct: rN(boxAmpPct, 1),
+          summary: `35日平台振幅${rN(boxAmpPct, 1)}% · ${broke ? '突破颈线' : '紧贴上沿'}${rN(platHi, pdec)}`,
+        };
+      } else if (patternId === 'pat_ma_convergence') {
+        const ma5 = Number(r.ma5);
+        const ma10 = Number(r.ma10);
+        const ma20 = Number(r.ma20);
+        const ma60 = Number(r.ma60) || ma20;
+        const hiMa = Math.max(ma5, ma10, ma20);
+        const loMa = Math.min(ma5, ma10, ma20);
+        const spreadPct = ((hiMa - loMa) / ma20) * 100;
+        const prevMa5 = Number(r.ma5_prev) || ma5;
+        const matched = spreadPct <= 2.9 && close >= hiMa && ma5 >= prevMa5 && close >= ma60 * 0.96;
+        const near = !matched && spreadPct <= 4.0 && close >= ma20 * 0.99;
+        if (!matched && !near) continue;
+        const score = Math.round(
+          Math.max(52, Math.min(97, 62 + Math.max(0, (3.2 - spreadPct) * 8) + Math.min(10, Math.max(0, (volMult - 1) * 7)) - (near ? 10 : 0)))
+        );
+        ev = {
+          pattern_matched: matched,
+          pattern_label: matched ? '均线多头粘合' : '均线收敛待发',
+          score,
+          breakout_level: rN(hiMa, pdec),
+          stop_level: rN(loMa * 0.975, pdec),
+          vol_mult: rN(volMult, 2),
+          pos_60d_pct: rN(curPos60, 1),
+          box_amp_pct: rN(spreadPct, 2),
+          summary: `MA5/10/20乖离仅${rN(spreadPct, 2)}% · 站上多头簇${rN(hiMa, pdec)}`,
+        };
+      } else if (patternId === 'pat_pullback_support') {
+        const ma20 = Number(r.ma20);
+        const ma5 = Number(r.ma5) || close * 1.02;
+        const distPct = ((close - ma20) / ma20) * 100;
+        const matched = distPct >= -1.5 && distPct <= 2.8 && volMult <= 0.92;
+        const near = !matched && distPct >= -2.5 && distPct <= 3.8 && volMult <= 1.08;
+        if (!matched && !near) continue;
+        const score = Math.round(
+          Math.max(52, Math.min(96, 64 + Math.max(0, (1.0 - volMult) * 22) + Math.max(0, (2.8 - Math.abs(distPct)) * 4.5) - (near ? 10 : 0)))
+        );
+        ev = {
+          pattern_matched: matched,
+          pattern_label: matched ? '上升缩量回踩' : '趋势回踩支撑',
+          score,
+          breakout_level: rN(ma5, pdec),
+          stop_level: rN(ma20 * 0.975, pdec),
+          vol_mult: rN(volMult, 2),
+          pos_60d_pct: rN(curPos60, 1),
+          box_amp_pct: rN(Math.abs(distPct), 2),
+          summary: `MA20多头上行 · 回踩偏离${distPct >= 0 ? '+' : ''}${rN(distPct, 1)}% · 缩量${rN(volMult, 2)}x`,
+        };
+      } else {
+        const boxHi = Number(r.high_22d_prev);
+        const boxLo = Number(r.low_22d_prev);
+        const boxAmpPct = ((boxHi - boxLo) / boxLo) * 100;
+        const ma20 = Number(r.ma20) || boxLo;
+        const brokeOut = close >= boxHi * 0.996 && chgPct >= 1.5 && volMult >= 1.28 && close >= ma20;
+        const nearBreak = !brokeOut && close >= boxHi * 0.965 && chgPct >= 0.4 && volMult >= 1.08 && close >= ma20 * 0.985;
+        const lowEnough = prePos60 <= 52 || (boxAmpPct <= 20 && prePos60 <= 62);
+        if (!lowEnough || (!brokeOut && !nearBreak)) continue;
+        const scoreRaw =
+          56 +
+          Math.min(18, Math.max(0, (volMult - 1.0) * 11)) +
+          Math.min(14, Math.max(0, (55 - prePos60) * 0.34)) +
+          Math.min(8, Math.max(0, (24 - boxAmpPct) * 0.45)) +
+          (Number(r.macd_hist) > 0 ? 5 : 0) -
+          (nearBreak ? 12 : 0);
+        const score = Math.round(Math.max(50, Math.min(99, scoreRaw)));
+        const stopLv = Math.max(boxLo, Math.min(close * 0.945, ma20));
+        const distPct = ((close - boxHi) / boxHi) * 100;
+        ev = {
+          pattern_matched: brokeOut,
+          pattern_label: brokeOut ? '底部放量突破' : '底部蓄势临破',
+          score,
+          breakout_level: rN(boxHi, pdec),
+          stop_level: rN(stopLv, pdec),
+          vol_mult: rN(volMult, 2),
+          pos_60d_pct: rN(curPos60, 1),
+          box_amp_pct: rN(boxAmpPct, 1),
+          summary: brokeOut
+            ? `放量${rN(volMult, 1)}x破22日箱顶${rN(boxHi, pdec)} · 60日低位${Math.round(prePos60)}%`
+            : `距箱顶${rN(boxHi, pdec)}差${Math.abs(rN(distPct, 1))}% · 量比${rN(volMult, 1)}x蓄势`,
+        };
+      }
+
+      const item = {
+        ...r,
+        industry: r.industry_name || '—',
+        change: r.change_amt ?? 0,
+        vol_ratio: r.vol_ratio ?? ev.vol_mult,
+        pattern_id: patternId,
+        ...ev,
+      };
+      if (ev.pattern_matched) strictHits.push(item);
+      else nearHits.push(item);
+    }
+
+    strictHits.sort((a, b) => b.score - a.score || (b.vol_mult || 0) - (a.vol_mult || 0));
+    nearHits.sort((a, b) => b.score - a.score || (b.vol_mult || 0) - (a.vol_mult || 0));
+    const lim = Math.max(10, Math.min(120, Number(limit) || 65));
+    const combined =
+      strictHits.length >= 6
+        ? strictHits.slice(0, lim)
+        : [...strictHits, ...nearHits.slice(0, Math.max(0, 20 - strictHits.length))].slice(0, lim);
+
+    return {
+      scanned_count: Number(scannedCnt) || cands.length,
+      strict_count: strictHits.length,
+      rows: combined,
+    };
+  } catch {
+    return null;
   }
 }
 

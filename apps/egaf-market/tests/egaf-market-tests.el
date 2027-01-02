@@ -6286,5 +6286,115 @@ limit-up F5 orderbook status, Main-Board post-15:00 tick filtering, and `上市�
       (egaf-db-close-all)
       (ignore-errors (delete-directory tmp-dir t)))))
 
+(ert-deftest egaf-market-test-39-relational-v15-all-screener-views-and-cbond ()
+  "Verify Schema v15 rolling pattern technicals, convertible bond SQL view, and C `egaf-db' screener."
+  (let* ((node-info (egaf-market-api-node-info t))
+         (node-bin (plist-get node-info :path))
+         (worker-dir (file-name-directory (egaf-market-api--worker-script)))
+         (tmp-dir (make-temp-file "egaf-mkt-v15-" t)))
+    (skip-unless (and (plist-get node-info :ok) (stringp node-bin) (file-directory-p worker-dir)))
+    (unwind-protect
+        (let* ((db-mod (egaf-db-node-module))
+               (process-environment
+                (if (and (stringp db-mod) (file-exists-p db-mod))
+                    (cons (format "EGAF_DB_MODULE=%s" db-mod) process-environment)
+                  process-environment))
+               (storage-url (egaf-market-test--file-url
+                             (expand-file-name "lib/storage.mjs" worker-dir)))
+               (script
+                (format
+                 "import {
+                    openMarketDb, closeAllDbs, upsertOhlcvBars, upsertSecurityQuotes,
+                    upsertConvertibleBonds, queryConvertibleBondsView, queryPatternScreenerView
+                  } from %S;
+                  const dir = %S;
+                  const db = openMarketDb(dir);
+                  const td = '2026-12-31';
+                  // Seed 110 CN equities with 68 daily bars + 1 bottom-breakout hit (`sz000158')
+                  for (let k = 0; k < 110; k++) {
+                    const code = String(158 + k).padStart(6, '0');
+                    const sym = k === 0 ? 'sz000158' : (k < 25 ? 'sh688' + String(100 + k) : 'sz' + code);
+                    const bars = [];
+                    for (let i = 0; i < 68; i++) {
+                      const d = new Date(Date.UTC(2026, 8, 20 + i)).toISOString().slice(0, 10);
+                      const isLast = i === 67;
+                      const c = k === 0
+                        ? (isLast ? 11.40 : (i < 25 ? 14.2 - i * 0.14 : 10.6 + (i %% 5) * 0.08))
+                        : 20.0 + (i %% 4) * 0.05;
+                      bars.push({
+                        day: isLast ? td : d,
+                        open: c - 0.1,
+                        high: c + 0.15,
+                        low: c - 0.15,
+                        close: c,
+                        volume: k === 0 && isLast ? 48000 : 12000,
+                        amount: (k === 0 && isLast ? 48000 : 12000) * c * 100,
+                        change_pct: k === 0 && isLast ? 6.54 : 0.25,
+                      });
+                    }
+                    upsertOhlcvBars(dir, sym, '1D', 'qfq', bars);
+                  }
+                  // Seed ETF, HK, US, and 15 Convertible Bonds + underlying quotes
+                  const etfs = Array.from({ length: 16 }, (_, i) => ({
+                    symbol: 'sh510' + String(300 + i), code: '510' + String(300 + i),
+                    name: '沪深300ETF' + i, market: 'ETF', asset_type: 'etf',
+                    trade_date: td, last: 3.95, change_pct: 1.15, amount: 8e8
+                  }));
+                  const hks = Array.from({ length: 16 }, (_, i) => ({
+                    symbol: 'hk007' + String(10 + i), code: '007' + String(10 + i),
+                    name: '港股核心' + i, market: 'HK', asset_type: 'equity',
+                    trade_date: td, last: 412.0, change_pct: 1.85, amount: 15e8
+                  }));
+                  const cbQuotes = Array.from({ length: 15 }, (_, i) => ({
+                    symbol: 'sh113' + String(500 + i), code: '113' + String(500 + i),
+                    name: '转债' + i, market: 'CN', asset_type: 'bond', decimals: 3,
+                    trade_date: td, last: 108.5 + i, change_pct: 0.85, change: 0.9, amount: 9e7
+                  }));
+                  const cbMeta = cbQuotes.map((b, i) => ({
+                    symbol: b.symbol, stock_symbol: 'sz000158', stock_name: '常山北明',
+                    transfer_price: 10.0 + i * 0.2, rating: 'AA+'
+                  }));
+                  upsertSecurityQuotes(dir, [...etfs, ...hks, ...cbQuotes], td);
+                  upsertConvertibleBonds(dir, cbMeta);
+                  const pat = queryPatternScreenerView(dir, 'pat_bottom_breakout');
+                  const cbs = queryConvertibleBondsView(dir, 30);
+                  const ver = Number(db.prepare(\"SELECT value FROM _egaf_meta WHERE key = 'schema_version'\").get()?.value || 0);
+                  closeAllDbs();
+                  process.stdout.write(JSON.stringify({
+                    ver,
+                    patScanned: pat?.scanned_count || 0,
+                    patHit: pat?.rows?.[0]?.symbol || '',
+                    patScore: pat?.rows?.[0]?.score || 0,
+                    cbLen: cbs.length,
+                    cbFirstSym: cbs[0]?.symbol || '',
+                    cbFirstConv: cbs[0]?.conv_value || 0,
+                    cbFirstDl: cbs[0]?.double_low || 0,
+                  }));"
+                 storage-url tmp-dir))
+               (res (egaf-market-test--run-node-mjs node-bin script t)))
+          (should (= (plist-get res :ver) 15))
+          (should (>= (plist-get res :patScanned) 110))
+          (should (equal (plist-get res :patHit) "sz000158"))
+          (should (>= (plist-get res :patScore) 60))
+          (should (= (plist-get res :cbLen) 15))
+          (should (equal (plist-get res :cbFirstSym) "sh113500"))
+          (should (> (plist-get res :cbFirstConv) 110.0))
+          (should (> (plist-get res :cbFirstDl) 100.0))
+          ;; Verify C `egaf-db' Elisp `egaf-market-api--read-local-screener' directly on Schema v15!
+          (when (egaf-db-available-p)
+            (let ((egaf-market-state-dir tmp-dir)
+                  (egfx-default-backend 'auto))
+              (let ((local-pat (cdr (egaf-market-api--read-local-screener "pat_bottom_breakout")))
+                    (local-etf (cdr (egaf-market-api--read-local-screener "etf_core")))
+                    (local-hk  (cdr (egaf-market-api--read-local-screener "hk_hot")))
+                    (local-cb  (cdr (egaf-market-api--read-local-screener "cbond"))))
+                (should (equal (plist-get (car (plist-get local-pat :rows)) :symbol) "sz000158"))
+                (should (>= (length (plist-get local-etf :rows)) 15))
+                (should (>= (length (plist-get local-hk :rows)) 15))
+                (should (= (length (plist-get local-cb :rows)) 15))
+                (should (equal (plist-get (car (plist-get local-cb :rows)) :market) "CBOND"))))))
+      (egaf-db-close-all)
+      (ignore-errors (delete-directory tmp-dir t)))))
+
 (provide 'egaf-market-tests)
 ;;; egaf-market-tests.el ends here

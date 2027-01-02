@@ -12,6 +12,7 @@ import {
   upsertSecurityFilings, querySecurityFilings,
   upsertMarketDailySnapshot, getMarketDailySnapshot,
   queryScreenerView, querySecurityOverview, queryBoardsView, queryBoardConstituentsView,
+  upsertConvertibleBonds, queryConvertibleBondsView, queryPatternScreenerView,
 } from './storage.mjs';
 import { PATTERN_PRESETS, evaluateTechnicalPattern } from './indicators.mjs';
 import { isCnFundSym, normalizeSync, resolveSymbol, marketTagOf, resolveEmSecid, extractMentionedEntities } from './symbols.mjs';
@@ -1917,7 +1918,58 @@ async function fetchSinaScreenerFallback(presetKey, boardCode = '', boardName = 
   }
 }
 
-async function fetchConvertibleBondScreener(stateDir) {
+async function fetchConvertibleBondScreener(stateDir, { forceNetwork = false } = {}) {
+  const effStateDir = stateDir || getDefaultStateDir();
+  const wlSet = new Set(loadWatchlist(effStateDir));
+  const settledCnTd = resolveSettledTradeDate(effStateDir, 'sh000001');
+  if (!forceNetwork && cnSessionInfo().isPostClose) {
+    const localCb = queryConvertibleBondsView(effStateDir, 80);
+    if (
+      localCb.length >= 15 &&
+      localCb.some((r) => String(r.trade_date || '') >= settledCnTd)
+    ) {
+      const mapped = localCb.map((r) => {
+        const sname = String(r.underlying_name || '');
+        const spct = toNum(r.underlying_change_pct);
+        return {
+          symbol: r.symbol,
+          code: r.code || String(r.symbol || '').replace(/^(sh|sz|bj)/i, ''),
+          name: r.name || r.symbol,
+          market: 'CBOND',
+          decimals: r.decimals ?? 3,
+          trade_date: r.trade_date || settledCnTd,
+          industry: sname
+            ? `${sname}${spct !== null ? ` (${spct >= 0 ? '+' : ''}${roundN(spct, 1)}%)` : ''}`
+            : '可转债',
+          stock_symbol: r.underlying_symbol || '',
+          stock_name: sname || '—',
+          stock_chg_pct: spct,
+          transfer_price: toNum(r.transfer_price),
+          conv_value: toNum(r.conv_value),
+          premium_pct: toNum(r.premium_pct),
+          double_low: toNum(r.double_low),
+          rating: r.rating || '—',
+          last: toNum(r.last, 0),
+          change_pct: toNum(r.change_pct, 0),
+          change: toNum(r.change_amt, 0),
+          amount_yi: toNum(r.amount_yi),
+          mcap_yi: toNum(r.conv_value),
+          pe_ttm: toNum(r.premium_pct),
+          pb: toNum(r.double_low),
+          roe: spct,
+          in_watchlist: wlSet.has(r.symbol),
+        };
+      });
+      return {
+        preset: 'cbond',
+        board_code: null,
+        board_name: null,
+        total: mapped.length,
+        from_local_view: true,
+        rows: mapped,
+      };
+    }
+  }
   const metaKey = 'cbond:meta_map';
   let metaMap = cacheGet(metaKey, 600000);
   if (!metaMap) {
@@ -1966,7 +2018,6 @@ async function fetchConvertibleBondScreener(stateDir) {
     ),
   ];
   const sqMap = stockSyms.length ? await fetchQuotesMap(stockSyms) : {};
-  const wlSet = new Set(loadWatchlist(stateDir));
 
   const rows = bonds.map((b) => {
     const code = String(b.code || '');
@@ -2017,6 +2068,32 @@ async function fetchConvertibleBondScreener(stateDir) {
     if (aValid !== bValid) return aValid - bValid;
     return (a.double_low ?? 999) - (b.double_low ?? 999);
   });
+  if (rows.length) {
+    try {
+      const underQuotes = Object.values(sqMap).filter((q) => q?.symbol && toNum(q.last, 0) > 0);
+      if (underQuotes.length) {
+        upsertSecurityQuotes(effStateDir, underQuotes, settledCnTd);
+      }
+      upsertSecurityQuotes(
+        effStateDir,
+        rows.map((r) => ({
+          symbol: r.symbol,
+          code: r.code,
+          name: r.name,
+          market: 'CN',
+          asset_type: 'bond',
+          decimals: 3,
+          trade_date: settledCnTd,
+          last: r.last,
+          change_pct: r.change_pct,
+          change: r.change,
+          amount: Number.isFinite(r.amount_yi) ? Math.round(r.amount_yi * 1e8) : 0,
+        })),
+        settledCnTd
+      );
+      upsertConvertibleBonds(effStateDir, rows);
+    } catch { /* best-effort relational write-through */ }
+  }
   return {
     preset: 'cbond',
     board_code: null,
@@ -2144,6 +2221,34 @@ async function fetchTechnicalPatternScreener(stateDir, presetKey, params = {}) {
     }
   }
   const wl = loadWatchlist(effStateDir);
+  if (!params.force_network && cnSessionInfo().isPostClose) {
+    const sqlPatView = queryPatternScreenerView(effStateDir, presetKey, {
+      mcap: mcapF,
+      pe: peF,
+      chg: chgF,
+      turn: turnF,
+      limit: 65,
+    });
+    if (sqlPatView && sqlPatView.scanned_count >= 100) {
+      const wlFastSet = new Set(wl);
+      const fastRows = (sqlPatView.rows || []).map((r) => ({
+        ...r,
+        in_watchlist: wlFastSet.has(r.symbol),
+      }));
+      return {
+        preset: presetKey,
+        pattern_mode: true,
+        pattern_title: PATTERN_PRESETS[presetKey]?.label || '形态选股',
+        scanned_count: sqlPatView.scanned_count,
+        strict_count: sqlPatView.strict_count,
+        board_code: null,
+        board_name: null,
+        total: fastRows.length,
+        from_local_view: true,
+        rows: fastRows,
+      };
+    }
+  }
   const holdings = loadRealHoldingsRaw(effStateDir).map((h) => normalizeSync(h?.symbol)).filter(Boolean);
   let cachedList = listCachedDailySymbols(effStateDir, { minCount: 40 });
 
@@ -2366,11 +2471,12 @@ async function fetchScreener(stateDir, params = {}) {
   }
   if (presetKey === 'cbond' && !params.board_code && !params.board_name) {
     const ckey = 'scr:cbond_double_low';
-    const dsKey = 'scr2:cbond::::all:all:all:all';
-    const hit = cacheGet(ckey, 15000);
+    const hit = !params.force_network ? cacheGet(ckey, 15000) : null;
     if (hit) return hit;
     try {
-      const cbOut = await fetchConvertibleBondScreener(effStateDir);
+      const cbOut = await fetchConvertibleBondScreener(effStateDir, {
+        forceNetwork: Boolean(params.force_network),
+      });
       return cacheSet(ckey, cbOut);
     } catch {
       const stale = lastGoodGet(ckey);
@@ -2483,7 +2589,7 @@ async function fetchScreener(stateDir, params = {}) {
   if (
     !rawRows &&
     !params.force_network &&
-    cfg.market === 'CN' &&
+    (cfg.market === 'CN' || cfg.market === 'ETF' || cfg.market === 'HK' || cfg.market === 'US') &&
     cnSessionInfo().isPostClose
   ) {
     if (wantSpecificBoard) {
@@ -2498,15 +2604,16 @@ async function fetchScreener(stateDir, params = {}) {
           ? 'roe'
           : sortBy === 'inflow' || presetKey === 'cn_inflow'
             ? 'inflow_wan'
-            : sortBy === 'amount' || presetKey === 'cn_active'
+            : sortBy === 'amount' || presetKey === 'cn_active' || presetKey === 'cn_kcb' || presetKey === 'cn_cyb' || presetKey === 'etf_core' || presetKey === 'hk_hot'
               ? 'amount_yi'
-              : sortBy === 'mcap' || presetKey === 'cn_value'
+              : sortBy === 'mcap' || presetKey === 'cn_value' || presetKey === 'us_hot'
                 ? 'mcap_yi'
                 : sortBy === 'turnover'
                   ? 'turnover_pct'
                   : 'change_pct';
       const sqlView = queryScreenerView(effStateDir, {
         preset: presetKey,
+        market: cfg.market,
         min_pe: minPe,
         max_pe: maxPe,
         min_pb: minPb,
@@ -2521,8 +2628,9 @@ async function fetchScreener(stateDir, params = {}) {
         sort_by: vSort,
         limit: Math.max(pz, 260),
       });
+      const minUni = cfg.market === 'CN' && presetKey !== 'etf_core' ? 3000 : 15;
       if (
-        sqlView?.universe_count >= 3000 &&
+        sqlView?.universe_count >= minUni &&
         sqlView.trade_date >= settledCnTd &&
         sqlView.rows.length > 0 &&
         (presetKey !== 'cn_inflow' || sqlView.rows.some((r) => r.inflow_wan != null))
@@ -2755,7 +2863,7 @@ async function fetchScreener(stateDir, params = {}) {
         scrTd = rows[i].trade_date;
       }
     }
-    if (!scrTd && cfg.market === 'CN') scrTd = settledCnTd;
+    if (!scrTd) scrTd = settledCnTd;
     if (!isFullAllCn) {
       upsertSecurityQuotes(effStateDir, rows, scrTd);
     }
